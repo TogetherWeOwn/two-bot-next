@@ -191,7 +191,7 @@ fn utc_day_bounds(at_ms: i64) -> (i64, i64) {
 /// counters — including first awards with no `member_levels` row yet, where
 /// `SELECT … FOR UPDATE` would lock nothing. The row lock below is kept for
 /// existing members; the advisory lock covers the missing-row case.
-async fn lock_member_row(
+pub(crate) async fn lock_member_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: &str,
     member_id: &str,
@@ -330,7 +330,7 @@ async fn upsert_seasonal(
          VALUES ($1, $2, $3, $4, $5::text::timestamptz)
          ON CONFLICT (guild_id, season_id, member_id) DO UPDATE SET
            seasonal_xp = member_season_xp.seasonal_xp + excluded.seasonal_xp,
-           updated_at = excluded.updated_at,
+           updated_at = GREATEST(member_season_xp.updated_at, excluded.updated_at),
            decayed_weeks = 0
          WHERE member_season_xp.seasonal_xp <= $6",
     )
@@ -344,6 +344,65 @@ async fn upsert_seasonal(
     .await?
     .rows_affected();
     Ok(affected)
+}
+
+/// Apply a seeding credit inside a transaction that already holds the member
+/// lock. The caller rolls back the entire seeding operation on a ceiling hit.
+pub(crate) async fn credit_voice_seeding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    channel_id: &str,
+    at_ms: i64,
+    (amount, decision): crate::voice_seeding::XpAward,
+) -> Result<Option<XpAward>, LevelingStoreError> {
+    let at = format_iso_millis(at_ms);
+    let total: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO member_levels (guild_id, member_id, xp, voice_xp, updated_at)
+         VALUES ($1, $2, $3, $3, $4::text::timestamptz)
+         ON CONFLICT (guild_id, member_id) DO UPDATE SET
+           xp = member_levels.xp + excluded.xp,
+           voice_xp = member_levels.voice_xp + excluded.voice_xp,
+           updated_at = GREATEST(member_levels.updated_at, excluded.updated_at)
+         WHERE member_levels.xp <= $5
+         RETURNING xp",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(amount as i64)
+    .bind(&at)
+    .bind((MAX_STORED_XP - amount) as i64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(total) = total else {
+        return Ok(None);
+    };
+    let season_id = season_id_for_ms(at_ms);
+    if upsert_seasonal(tx, guild_id, &season_id, member_id, amount, &at).await? == 0 {
+        return Ok(None);
+    }
+    let total = total as u64;
+    sqlx::query(
+        "INSERT INTO xp_awards (guild_id, member_id, channel_id, occurred_at, source, xp, decision)
+         VALUES ($1, $2, $3, $4::text::timestamptz, 'voice_spark', $5, $6)",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(channel_id)
+    .bind(at)
+    .bind(amount as i32)
+    .bind(decision)
+    .execute(&mut **tx)
+    .await?;
+    let previous_level = level_for_xp(total - amount);
+    let level = level_for_xp(total);
+    Ok(Some(XpAward {
+        awarded: amount,
+        total_xp: total,
+        level,
+        previous_level,
+        leveled_up: level > previous_level,
+    }))
 }
 
 /// Leave the decision-marked 0-XP audit row for a policy-capped attempt

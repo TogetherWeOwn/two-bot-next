@@ -208,6 +208,8 @@ pub mod voice_room_controls;
 pub mod voice_room_name;
 pub mod voice_rooms;
 pub mod voice_seeding;
+#[cfg(feature = "db")]
+pub mod voice_seeding_store;
 pub mod voice_style;
 pub mod voice_template;
 pub mod voice_template_lint;
