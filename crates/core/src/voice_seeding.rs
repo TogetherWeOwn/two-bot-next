@@ -349,7 +349,7 @@ mod tests {
         let mut state = ChannelState::default();
         let [s, j, k] = [1, 2, 3].map(member);
         let room = open_room();
-        let mut at = |seconds, members: &[Member], entrant| {
+        let mut at = |seconds: u64, members: &[Member], entrant| {
             state.observe(seconds * 1000, room, members, entrant).1
         };
         at(0, &[s], Some(s.id));
