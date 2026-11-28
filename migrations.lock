@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0483_voice_seeding_incentives.sql": {
+      "sha256": "ed0154414e302e1b2d8feb9f7bdd303eec845fdf7c177d1b8cdd36ab6cb9c7d4",
+      "justification": "Store Voice Seeding rewards, lobby card state and member visibility preferences."
+    },
     "crates/cutover/migrations/0482_live_sequence_watermarks.sql": {
       "sha256": "50d83ac3393e4e524f0394dbda8a71af89f13d3326759866573860f38b0168d7",
       "justification": "Create the dormant live-hub reservation watermark for each guild."

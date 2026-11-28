@@ -93,6 +93,7 @@ pub const VOICE_RAW_RETENTION_DAYS: i32 = 30;
 /// Raw attendance sessions roll off by join time, whether open or closed.
 /// Use elapsed hours in SQL so daylight-saving transitions cannot shorten it.
 const ATTENDANCE_SESSION_RETENTION_DAYS: i32 = 90;
+const VOICE_SEEDING_DETAIL_RETENTION_DAYS: i32 = 90;
 /// Audit-log cache rows older than this expire.
 pub const AUDIT_CACHE_RETENTION_DAYS: i32 = 45;
 /// User deletion requests complete well inside this many hours.
@@ -135,6 +136,8 @@ pub struct RetentionReport {
     pub voice_raw_deleted: u64,
     /// Raw attendance sessions older than 90 days by `joined_at`.
     pub attendance_raw_deleted: u64,
+    /// Spark events and closed lobby beacons older than 90 elapsed days.
+    pub voice_seeding_detail_expired: u64,
     /// Audit-cache rows deleted (older than 45 days):
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
@@ -213,6 +216,7 @@ impl RetentionReport {
         self.presence_raw_deleted
             + self.voice_raw_deleted
             + self.attendance_raw_deleted
+            + self.voice_seeding_detail_expired
             + self.audit_cache_deleted
             + self.stream_live_delivered_expired
             + self.guild_rows_purged
@@ -390,6 +394,7 @@ async fn run_retention_inner(
                 presence_raw_deleted = report.presence_raw_deleted,
                 voice_raw_deleted = report.voice_raw_deleted,
                 attendance_raw_deleted = report.attendance_raw_deleted,
+                voice_seeding_detail_expired = report.voice_seeding_detail_expired,
                 audit_cache_deleted = report.audit_cache_deleted,
                 stream_live_delivered_expired = report.stream_live_delivered_expired,
                 guild_rows_purged = report.guild_rows_purged,
@@ -511,6 +516,7 @@ async fn run_retention_core(
             .bind(ATTENDANCE_SESSION_RETENTION_DAYS)
             .fetch_one(&mut *tx)
             .await?;
+            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
             let audit = count_audit_cache(&mut tx).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
@@ -559,6 +565,7 @@ async fn run_retention_core(
                 presence_raw_deleted: presence,
                 voice_raw_deleted: voice,
                 attendance_raw_deleted: attendance as u64,
+                voice_seeding_detail_expired,
                 audit_cache_deleted: audit,
                 stream_live_delivered_expired: live_expired,
                 guild_rows_purged: guild_rows,
@@ -630,6 +637,7 @@ async fn run_retention_core(
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
             let audit = sqlx::query(
             "DELETE FROM operational_audit_log WHERE occurred_at < now() - make_interval(days => $1)",
         )
@@ -787,6 +795,7 @@ async fn run_retention_core(
                 presence_raw_deleted: presence,
                 voice_raw_deleted: voice,
                 attendance_raw_deleted: attendance,
+                voice_seeding_detail_expired,
                 audit_cache_deleted: audit,
                 stream_live_delivered_expired: live_expired,
                 guild_rows_purged: guild_rows,
@@ -935,6 +944,7 @@ async fn count_raw_expiry_candidates(
         presence_raw_deleted: presence as u64,
         voice_raw_deleted: voice as u64,
         attendance_raw_deleted: 0,
+        voice_seeding_detail_expired: 0,
         audit_cache_deleted: audit as u64,
         stream_live_delivered_expired: 0,
         guild_rows_purged: 0,
@@ -1082,6 +1092,7 @@ pub async fn run_raw_expiry_batch(
         presence_raw_deleted: 0,
         voice_raw_deleted: 0,
         attendance_raw_deleted: 0,
+        voice_seeding_detail_expired: 0,
         audit_cache_deleted: 0,
         stream_live_delivered_expired: 0,
         guild_rows_purged: 0,
@@ -1397,7 +1408,16 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
             format!("joined_at < now() - make_interval(hours => ${first_placeholder} * 24)"),
             ATTENDANCE_SESSION_RETENTION_DAYS,
         )],
-        _ => Vec::new(),
+        _ => VOICE_SEEDING_EXPIRY
+            .into_iter()
+            .filter(|(target, _)| *target == table)
+            .map(|(_, predicate)| {
+                (
+                    predicate.replace("$1", &format!("${first_placeholder}")),
+                    VOICE_SEEDING_DETAIL_RETENTION_DAYS,
+                )
+            })
+            .collect(),
     }
 }
 
@@ -1570,6 +1590,48 @@ async fn count_audit_cache(
     .fetch_one(&mut **tx)
     .await?;
     Ok(operational as u64)
+}
+
+// The same predicates drive expiry and the guild projection, so a queued
+// guild's aged detail contributes to the age window only once.
+const VOICE_SEEDING_EXPIRY: [(&str, &str); 2] = [
+    (
+        "voice_spark_events",
+        "occurred_at < now() - make_interval(hours => $1 * 24)",
+    ),
+    (
+        "lobby_beacons",
+        "status = 'closed' AND closed_at < now() - make_interval(hours => $1 * 24)",
+    ),
+];
+
+async fn voice_seeding_detail_expiry(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mode: RetentionMode,
+) -> Result<u64, sqlx::Error> {
+    let mut total = 0;
+    for (table, predicate) in VOICE_SEEDING_EXPIRY {
+        let statement = match mode {
+            RetentionMode::DryRun => {
+                let query =
+                    sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE {predicate}"));
+                sqlx::query_scalar::<_, i64>(query)
+                    .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .fetch_one(&mut **tx)
+                    .await? as u64
+            }
+            RetentionMode::Execute => {
+                let query = sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {predicate}"));
+                sqlx::query(query)
+                    .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected()
+            }
+        };
+        total += statement;
+    }
+    Ok(total)
 }
 
 /// One dynamically-numbered bind for a guild-projection count.
@@ -1754,6 +1816,7 @@ mod retention_stage_order_tests {
             presence_raw_deleted: 0,
             voice_raw_deleted: 0,
             attendance_raw_deleted: 0,
+            voice_seeding_detail_expired: 0,
             audit_cache_deleted: 0,
             stream_live_delivered_expired: 0,
             guild_rows_purged: 0,
@@ -1888,6 +1951,7 @@ mod ledger_tests {
             presence_raw_deleted: presence,
             voice_raw_deleted: voice,
             attendance_raw_deleted: attendance,
+            voice_seeding_detail_expired: 0,
             audit_cache_deleted: audit,
             stream_live_delivered_expired: live_expired,
             guild_rows_purged: guild_rows,

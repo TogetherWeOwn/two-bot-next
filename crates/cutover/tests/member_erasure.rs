@@ -1247,3 +1247,69 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
     assert_eq!(audit_count(db.pool()).await, 1);
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn voice_seeding_retention_and_privacy_delete_cover_detail_and_aggregates() {
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!("fixtures/voice_seeding_erasure.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
+    assert_eq!(dry.voice_seeding_detail_expired, 2);
+    assert_eq!(snapshot(pool, "voice_spark_events").await.len(), 5);
+    let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(
+        live.voice_seeding_detail_expired,
+        dry.voice_seeding_detail_expired
+    );
+    assert_eq!(
+        run_retention(pool, RetentionMode::DryRun)
+            .await
+            .unwrap()
+            .voice_seeding_detail_expired,
+        0
+    );
+    let tables = [
+        "voice_seeding_daily",
+        "voice_spark_events",
+        "member_voice_seeding_stats",
+        "member_badges",
+        "lobby_beacons",
+        "member_beacon_opt_outs",
+        "member_leaderboard_opt_outs",
+    ];
+    for table in tables {
+        assert_eq!(
+            snapshot(pool, table).await.len(),
+            if table == "voice_spark_events" { 4 } else { 3 }
+        );
+    }
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    let erasure = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(erasure.deletions_completed, 1);
+    assert_eq!(erasure.voice_seeding_detail_expired, 0);
+    for table in tables {
+        let rows = snapshot(pool, table).await;
+        assert_eq!(rows.len(), 2, "{table}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains(USER)).count(),
+            1,
+            "{table}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("1545644954272137298") && row.contains(USER)),
+            "{table}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(GUILD) && row.contains(OTHER)),
+            "{table}"
+        );
+    }
+    db.close().await.unwrap();
+}
