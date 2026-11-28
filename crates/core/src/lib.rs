@@ -204,6 +204,7 @@ pub mod voice_rename_coalescer;
 pub mod voice_room_controls;
 pub mod voice_room_name;
 pub mod voice_rooms;
+pub mod voice_seeding;
 pub mod voice_style;
 pub mod voice_template;
 pub mod voice_template_lint;
