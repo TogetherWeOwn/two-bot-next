@@ -46,8 +46,7 @@ pub struct Member {
 }
 
 impl Room {
-    /// Presence, game, stream and chat data can enrich the UI independently.
-    /// Manual status, missing presence and self-mute have no effect here.
+    /// Manual status, missing presence and self-mute leave eligibility unchanged.
     pub fn eligible(self, member: Member) -> bool {
         matches!(self.kind, Some(ChannelKind::Voice | ChannelKind::Stage))
             && !(self.is_afk || self.is_creator || self.private || self.entry_denied)
@@ -72,13 +71,12 @@ impl SoloDay {
     pub fn award(&self, cap_minutes: u64, awarded_xp: u64) -> Option<XpAward> {
         let cap = cap_minutes.clamp(SOLO_VOICE_DAILY_CAP_MINUTES, 90) * SOLO_VOICE_XP_PER_MINUTE;
         let block_xp = SOLO_VOICE_MIN_BLOCK_SECONDS / 60 * SOLO_VOICE_XP_PER_MINUTE;
-        let available = cap.saturating_sub(awarded_xp);
-        let xp = self.blocks.saturating_mul(block_xp).min(available);
-        let decision = match xp {
-            0 => "solo_daily_cap",
-            _ => "solo_block",
-        };
-        (self.blocks > 0).then_some((xp, decision))
+        let requested = self.blocks.saturating_mul(block_xp);
+        match (self.blocks, requested.min(cap.saturating_sub(awarded_xp))) {
+            (0, _) => None,
+            (_, 0) => Some((0, "solo_daily_cap")),
+            (_, xp) => Some((xp, "solo_block")),
+        }
     }
 }
 
@@ -122,8 +120,8 @@ impl SparkCandidate {
         self.overlap_since_ms.saturating_add(overlap_ms)
     }
 
-    /// Use the committed latest award for the pair and both members' combined
-    /// role counts for the UTC day of maturation in the award transaction.
+    /// Read the latest pair award and both combined UTC-day role counts in the
+    /// award transaction. Serialize that transaction by pair and both members.
     pub fn awards(self, last_pair_at: Option<u64>, daily_counts: [u64; 2]) -> Option<[XpAward; 2]> {
         let now = self.matured_at_ms();
         let pair_allowed = last_pair_at.is_none_or(|last| {
@@ -176,7 +174,7 @@ impl ChannelState {
         };
     }
 
-    /// Supply an ordered, complete snapshot. Set entrant only for a join.
+    /// Supply complete snapshots on a nondecreasing clock. Set entrant only for a join.
     pub fn observe(
         &mut self,
         now_ms: u64,
@@ -291,11 +289,10 @@ pub fn founding_regular(is_bot: bool, starter_days: u64, rooms_sparked: u64) -> 
 }
 
 pub fn lobby_starter_tier(starter_days: u64, rooms_sparked: u64) -> &'static str {
-    match rooms_sparked {
-        25.. => "beacon",
-        10.. => "igniter",
-        3.. => "spark",
-        _ if starter_days >= 5 => "spark",
+    match (starter_days, rooms_sparked) {
+        (_, 25..) => "beacon",
+        (_, 10..) => "igniter",
+        (5.., _) | (_, 3..) => "spark",
         _ => "none",
     }
 }
@@ -312,9 +309,8 @@ mod tests {
     }
 
     fn open_room() -> Room {
-        let kind = Some(ChannelKind::Voice);
         Room {
-            kind,
+            kind: Some(ChannelKind::Voice),
             ..Room::default()
         }
     }
@@ -323,8 +319,7 @@ mod tests {
     fn solo_blocks_close_and_discard() {
         let mut state = ChannelState::default();
         let room = open_room();
-        let m = member(1);
-        let mut bot = member(2);
+        let [mut m, mut bot] = [1, 2].map(member);
         bot.is_bot = true;
         let start = DAY_MS - 120_000;
         state.observe(start, room, &[m, bot], None);
@@ -340,6 +335,11 @@ mod tests {
         state.observe(start + BLOCK_MS, afk, &[m], None);
         let after_afk = start + BLOCK_MS * 2;
         assert!(state.observe(after_afk, room, &[m], None).0.is_none());
+        afk.is_afk = false;
+        afk.private = true;
+        assert!(!afk.eligible(m));
+        m.self_deaf = true;
+        assert!(!room.eligible(m));
         state.discard_unflushed();
         assert!(state.observe(DAY_MS * 2, room, &[m], None).0.is_none());
     }
@@ -376,10 +376,11 @@ mod tests {
         let awards = candidate.awards(None, [2, 2]).unwrap();
         assert_eq!(awards, [(75, "spark_starter"), (50, "spark_joiner")]);
         assert!(candidate.awards(Some(now - 3_600_000), [0, 0]).is_none());
-        assert!(candidate.awards(Some(now), [0, 0]).is_none());
         assert!(candidate.awards(None, [0, 3]).is_none());
         candidate.starter_id += 1 << 22;
         assert!(candidate.awards(None, [0, 0]).is_none());
+        candidate.overlap_since_ms += 18_000_000;
+        assert!(candidate.awards(Some(now), [0, 0]).is_none());
     }
 
     #[test]
