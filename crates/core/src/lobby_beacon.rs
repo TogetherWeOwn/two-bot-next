@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn escapes_member_text_and_bounds_optional_controls() {
         let mut beacon = Beacon::new(90, 3, "<@111>*".into(), s(0), 1000);
-        beacon.observe(&[3], Some("@here\n**game** <@&7\\>".into()), s(0));
+        beacon.observe(&[3], Some("@here\n**game** <@&7>".into()), s(0));
         assert!(beacon.set_note(3, bounded_note("[test](https://example.com)").flatten()));
         let card = beacon.render();
         assert!(card.contains("<\u{200b}@111\\>\\*"));
