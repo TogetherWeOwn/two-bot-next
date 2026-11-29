@@ -109,9 +109,10 @@ are outside this implementation's scope.
   analytics (`game_activity_guild_aggregates`: per-guild per-game play/in-voice
   millis plus session counts, flushed hourly from the voice runtime's
   in-memory collector) belongs to this class: guild-keyed rows with no member
-  column, gated before every persist by the same per-user opt-out and the
-  presence toggle above, so opted-out members never persist and a disabled
-  guild drains and drops. The gate read and the upsert share one serializing
+  column, gated before every persist by the same per-user opt-out, raid
+  exclusions, known bots and the presence toggle above. Excluded members
+  contribute nothing. A disabled guild drains and drops its buffers.
+  The gate read and the upsert share one serializing
   transaction holding the suppression table, so an opt-out landing mid-flush
   either filters out of that flush or waits for its commit. The voice toggle
   is independent: with voice off but
@@ -122,7 +123,9 @@ are outside this implementation's scope.
   [Retention](#retention-and-explicit-exceptions)): aggregates whose
   `updated_at` is older than the horizon are deleted per guild.
   Operators read these rows through the [game-activity aggregate
-  report](game-activity-report.md).
+  report](game-activity-report.md). The website has a fixed game catalogue and
+  receives only recent cohort counts and an hourly timestamp from the
+  [game activity contract](bot-site-contract.md#0-ground-facts-verified-in-code-2026-11-03).
 
 The authoritative, ordered deletion manifest is
 [`member_erasure_plan.json`](../crates/cutover/src/member_erasure_plan.json).

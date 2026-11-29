@@ -8,7 +8,7 @@
 //!
 //! Containment (presence-probe precedent, `crate` core `presence`): the only
 //! output is guild-level aggregates keyed by (guild, game). No per-member
-//! row, no per-member reader, no publication. Buffers are in-memory and
+//! row and no per-member reader. Buffers are in-memory and
 //! per-guild bounded; the hourly `flush_loop` persists each due guild
 //! through the opt-out gate (`persist_guild`) into the core store, with
 //! label-free count-only telemetry and no metric label.
@@ -18,15 +18,15 @@
 //! [`PresenceUpdate`]: twilight_model::gateway::payload::incoming::PresenceUpdate
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use twilight_model::gateway::payload::incoming::PresenceUpdate;
 use twilight_model::gateway::presence::{Activity, ActivityButton, ActivityType};
 use two_bot_core::game_activity::{
-    self, ActivitySnapshot, ActivityType as CoreActivityType, GuildGameAggregate, PresenceDelta,
-    VoiceSpan,
+    self, ActivitySnapshot, ActivityType as CoreActivityType, GuildGameAggregate, PlaySession,
+    PresenceDelta, VoiceSpan,
 };
 use two_bot_core::game_activity_store::{self, GameActivityStoreError};
 
@@ -1070,6 +1070,77 @@ pub enum PersistOutcome {
     Empty,
 }
 
+const WEB_MIN_COHORT: usize = 3;
+
+impl GameActivityCollector {
+    fn active_web_counts(
+        &self,
+        guild: Snowflake,
+        now_ms: i64,
+        excluded: &BTreeSet<String>,
+        voice_off: bool,
+    ) -> BTreeMap<String, (i32, i32)> {
+        let Ok(inner) = self.inner.lock() else {
+            return BTreeMap::new();
+        };
+        let mut counts = BTreeMap::<String, (i32, i32)>::new();
+        let oldest = now_ms.saturating_sub(GAME_ACTIVITY_FLUSH_INTERVAL_MS);
+        for ((scope, user), play) in &inner.carry {
+            if *scope != guild
+                || play.is_streaming
+                || play.stopped_at.is_some()
+                || !(oldest..=now_ms).contains(&play.last_ms)
+                || excluded.contains(user)
+            {
+                continue;
+            }
+            let count = counts.entry(play.game.clone()).or_default();
+            count.0 += 1;
+            if !voice_off
+                && user.parse().is_ok_and(|member| {
+                    inner
+                        .open
+                        .get(&(guild, member))
+                        .is_some_and(|s| s.join_ms <= now_ms)
+                })
+            {
+                count.1 += 1;
+            }
+        }
+        counts
+    }
+}
+
+/// The in-memory input identifies distinct contributors to each game.
+/// Publish only Playing cohorts, and discard the contributor keys here.
+fn web_session_counts<'a>(
+    input: &[PresenceDelta],
+    sessions: &'a [PlaySession],
+) -> BTreeMap<&'a str, i64> {
+    let mut contributors = BTreeMap::<String, BTreeSet<&str>>::new();
+    for delta in input {
+        if let Some((game, false)) = game_activity::session_game(delta) {
+            contributors
+                .entry(game)
+                .or_default()
+                .insert(&delta.user_key);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for session in sessions.iter().filter(|s| !s.is_streaming) {
+        let Some(game) = session.game.as_deref() else {
+            continue;
+        };
+        if contributors
+            .get(game)
+            .is_some_and(|users| users.len() >= WEB_MIN_COHORT)
+        {
+            *counts.entry(game).or_default() += 1;
+        }
+    }
+    counts
+}
+
 /// Drain one guild's buffers through the opt-out gate into the store.
 ///
 /// Consults the per-user opt-out plus the guild presence toggle (privacy
@@ -1108,12 +1179,13 @@ pub async fn persist_guild(
     // precedent): the transaction holds ROW EXCLUSIVE on the suppression
     // table from before the first gate read until the upsert commits, so an
     // opt-out's SHARE ROW EXCLUSIVE either lands fully before the gate read
-    // or waits for the commit. ROW EXCLUSIVE never blocks other writers, and
-    // suppression is the only table this flush shares with the opt-out lock
-    // set, so there is no lock-ordering hazard. Gate failures still fail
-    // closed (rollback, buffers untouched); an upsert or commit failure
-    // requeues as before.
+    // or waits for the commit. Take the raid projection lock first, in
+    // erasure's alphabetical order, to serialize with roster refreshes too.
+    // Gate failures leave the buffers untouched.
     let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE member_exclusions IN SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("LOCK TABLE privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -1128,8 +1200,17 @@ pub async fn persist_guild(
         );
         return Ok(PersistOutcome::SkippedDisabled);
     }
-    let opted_out = game_activity_store::opted_out_user_keys_in(&mut tx, &guild_text).await?;
+    let mut opted_out = game_activity_store::opted_out_user_keys_in(&mut tx, &guild_text).await?;
+    let excluded: Vec<String> = sqlx::query_scalar(
+        "SELECT member_id FROM member_exclusions WHERE guild_id = $1
+         UNION ALL SELECT member_id FROM members WHERE guild_id = $1 AND is_bot",
+    )
+    .bind(&guild_text)
+    .fetch_all(&mut *tx)
+    .await?;
+    opted_out.extend(excluded);
     let voice_off = game_activity_store::voice_analytics_disabled_in(&mut tx, &guild_text).await?;
+    let active = collector.active_web_counts(guild, now_ms, &opted_out, voice_off);
     let (deltas, spans) = collector.drain_guild_at(guild, now_ms);
     if !opted_out.is_empty() {
         collector.drop_carry_users(guild, &opted_out);
@@ -1176,6 +1257,19 @@ pub async fn persist_guild(
     let session_total: u64 = rows.iter().map(|row| row.session_count).sum();
     let persisted: Result<u64, GameActivityStoreError> = async {
         let written = game_activity_store::upsert_guild_aggregates_in(&mut tx, &rows).await?;
+        for (game, count) in web_session_counts(&input, &sessions) {
+            let (presence, voice) = active.get(game).copied().unwrap_or_default();
+            game_activity_store::record_web_sample_in(
+                &mut tx,
+                &guild_text,
+                game,
+                now_ms,
+                count,
+                (presence >= WEB_MIN_COHORT as i32).then_some(presence),
+                (voice >= WEB_MIN_COHORT as i32).then_some(voice),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(written)
     }

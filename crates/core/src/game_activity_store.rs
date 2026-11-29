@@ -86,6 +86,49 @@ pub async fn upsert_guild_aggregates(
     Ok(written)
 }
 
+/// Record an anonymous sample in the same transaction as the operator fold.
+/// Keep only the last 30 UTC dates when updating a game. Quiet rows age out
+/// of the view on read and are removed by the existing aggregate retention.
+pub async fn record_web_sample_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    game: &str,
+    sample_ms: i64,
+    sessions: i64,
+    active_presence: Option<i32>,
+    active_voice: Option<i32>,
+) -> Result<(), GameActivityStoreError> {
+    sqlx::query(
+        "WITH sample AS (
+           SELECT to_timestamp($3::bigint / 1000.0) AS at
+         ), bucket AS (
+           SELECT at, (at AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS day FROM sample
+         )
+         UPDATE game_activity_guild_aggregates g SET
+           web_sample_at = b.at,
+           web_active_presence = $5,
+           web_active_voice = $6,
+           web_sessions_by_day = (
+             SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+             FROM jsonb_each(g.web_sessions_by_day)
+             WHERE key::integer BETWEEN b.day - 29 AND b.day - 1
+           ) || jsonb_build_object(b.day::text,
+                 coalesce((g.web_sessions_by_day ->> b.day::text)::bigint, 0) + $4::bigint)
+         FROM bucket b
+         WHERE g.guild_id = $1 AND g.game = $2
+           AND (g.web_sample_at IS NULL OR g.web_sample_at <= b.at)",
+    )
+    .bind(guild_id)
+    .bind(game)
+    .bind(sample_ms)
+    .bind(sessions)
+    .bind(active_presence)
+    .bind(active_voice)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 /// [`upsert_guild_aggregates`] on a borrowed connection: the rows join the
 /// caller's transaction instead of opening their own. The flush runs its
 /// suppression gate reads and this batch in one serializing transaction, so

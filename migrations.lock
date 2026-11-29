@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0485_web_game_activity.sql": {
+      "sha256": "7cb6cca420fb8789211b9534db791a0b51bf09e5c0b6f055422b41b21139c58f",
+      "justification": "Store bounded anonymous recent game activity on the existing guild aggregate."
+    },
     "crates/cutover/migrations/0484_internal_leaderboard_opt_out.sql": {
       "sha256": "08144d0808b382764baea5a8cac7d858d820e261eb376a94dc4f97351b6341a3",
       "justification": "Expand the internal action receipt allowlist for atomic leaderboard preference writes."

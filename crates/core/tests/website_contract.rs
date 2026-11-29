@@ -199,7 +199,7 @@ async fn intervals_are_the_contract_values() {
     assert_eq!(LIVE_COUNTER_INTERVAL_MS, 60_000);
     assert_eq!(RANK_SNAPSHOT_INTERVAL_MS, 600_000);
     assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(WEB_CONTRACT_VIEWS.len(), 14);
+    assert_eq!(WEB_CONTRACT_VIEWS.len(), 15);
 }
 
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn migrations_seed_ladder_version_and_views() {
             .fetch_one(&pool)
             .await
             .expect("meta row");
-    assert_eq!(version, "1.2");
+    assert_eq!(version, "1.3");
     assert_eq!(guild, None);
 
     let views: Vec<String> =
@@ -1428,7 +1428,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
     let fixture = connect().await;
     let pool = fixture.pool().clone();
 
-    assert_eq!(WEB_CONTRACT_VERSION, "1.2");
+    assert_eq!(WEB_CONTRACT_VERSION, "1.3");
     let (version, _guild): (String, Option<String>) =
         sqlx::query_as("SELECT contract_version, guild_id FROM web_contract_meta")
             .fetch_one(&pool)
@@ -1443,7 +1443,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
             .fetch_one(&pool)
             .await
             .expect("contract_meta");
-    assert_eq!(meta, ("1.2".to_owned(), None));
+    assert_eq!(meta, ("1.3".to_owned(), None));
 
     // Exact column shapes in ordinal order. CREATE OR REPLACE VIEW already
     // refuses renames/removes/retypes at deploy time; this pins appends too.
@@ -1460,6 +1460,18 @@ async fn contract_meta_pins_version_and_view_shapes() {
     }
     let expected: &[(&str, &[&str])] = &[
         ("contract_meta", &["contract_version", "guild_id"]),
+        (
+            "guild_game_activity",
+            &[
+                "game_slug",
+                "game_name",
+                "active_presence_count",
+                "active_voice_count",
+                "session_count_7d",
+                "session_count_30d",
+                "last_active_at",
+            ],
+        ),
         ("funnel_by_source", &["day", "source", "joins"]),
         (
             "funnel_daily",
