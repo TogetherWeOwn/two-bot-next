@@ -13098,7 +13098,7 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
     // silent outside the configured guild via the router fence).
     let mut dm = privacy_interaction_in(PRIVACY_GUILD, MEMBER_A, Some("status"));
     dm.guild_id = None;
-    crate::privacy_command::privacy_command(db.pool(), &executor, &dm).await;
+    crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None).await;
 
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 5, "one defer per dispatched command");
@@ -13192,9 +13192,23 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
         false,
     );
 
+    let dismissed = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&dismissed);
+    runtime.set_voice_beacon_dismissal(Arc::new(move |guild, member| {
+        observed
+            .lock()
+            .expect("dismissed beacons")
+            .push((guild, member));
+    }));
+
     let mut delete = privacy_request_interaction_in(PRIVACY_GUILD, MEMBER_A, "delete", None);
     delete.id = Id::new(DELETE_INTERACTION);
     runtime.on_interaction(&delete).await;
+    assert_eq!(
+        *dismissed.lock().expect("dismissal"),
+        [(PRIVACY_GUILD, MEMBER_A)]
+    );
+
     let request: (String, String, String, String) = sqlx::query_as(
         "SELECT request_id, guild_id, user_id, status FROM retention_deletion_requests \
          WHERE guild_id = $1 AND user_id = $2",
@@ -13237,6 +13251,8 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
     .await
     .expect("fixture marks this disposable-ledger row completed");
     runtime.on_interaction(&delete).await;
+    assert_eq!(dismissed.lock().expect("dismissal").len(), 1);
+
     let retried_requests: Vec<(String, String)> = sqlx::query_as(
         "SELECT request_id, status FROM retention_deletion_requests \
          WHERE guild_id = $1 AND user_id = $2",

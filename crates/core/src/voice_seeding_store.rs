@@ -6,8 +6,8 @@ use time::{Date, OffsetDateTime};
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
 use crate::voice_seeding::{
-    qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SPARK_MIN_OVERLAP_SECONDS,
-    SPARK_MIN_SOLO_LEAD_SECONDS,
+    qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SOLO_VOICE_DAILY_CAP_MINUTES,
+    SPARK_MIN_OVERLAP_SECONDS, SPARK_MIN_SOLO_LEAD_SECONDS,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -15,6 +15,28 @@ const DAY_MS: u64 = 86_400_000;
 const REPLAY_HORIZON_MS: u64 = 89 * DAY_MS;
 // The gateway and Postgres can disagree at the instant a Spark matures.
 const FUTURE_SKEW_MS: u64 = 30_000;
+
+/// Completed evidence from the observer, ready for the durable award fence.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Credit {
+    Solo(u64, SoloFlush),
+    Spark(u64, SparkCandidate),
+}
+
+impl Credit {
+    pub async fn persist(&self, pool: &PgPool, guild: u64) -> Result<(), LevelingStoreError> {
+        match self {
+            Self::Solo(channel, flush) => {
+                let cap = SOLO_VOICE_DAILY_CAP_MINUTES;
+                record_solo(pool, guild, *channel, flush.clone(), cap).await?;
+            }
+            Self::Spark(channel, candidate) => {
+                record_spark(pool, guild, *channel, *candidate).await?;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default, sqlx::FromRow)]
 struct Daily {
@@ -24,8 +46,30 @@ struct Daily {
     qualified_starter_day: bool,
 }
 
-async fn begin_credit(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+async fn begin_credit<'a>(
+    pool: &'a PgPool,
+    guild: &str,
+    members: &[u64],
+) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Match the analytics privacy writer's pair lock. Spark callers supply
+    // snowflake order, so awards involving the same members cannot cycle.
+    for member in members {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("privacy:{guild}:{member}"))
+            .execute(&mut *tx)
+            .await?;
+        let suppressed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+        )
+        .bind(guild)
+        .bind(member.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if suppressed {
+            return Ok(None);
+        }
+    }
     // Take table locks in erasure order before advisory or row locks.
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
@@ -33,7 +77,7 @@ async fn begin_credit(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::
     )
     .execute(&mut *tx)
     .await?;
-    Ok(tx)
+    Ok(Some(tx))
 }
 
 async fn recent(
@@ -102,7 +146,9 @@ pub async fn record_spark(
         "{guild}:{channel}:{low}:{high}:{}",
         candidate.overlap_since_ms
     );
-    let mut tx = begin_credit(pool).await?;
+    let Some(mut tx) = begin_credit(pool, &guild, &[low, high]).await? else {
+        return Ok(None);
+    };
     sqlx::query("SELECT pg_advisory_xact_lock(483, hashtext($1))")
         .bind(format!("{guild}:{low}:{high}"))
         .execute(&mut *tx)
@@ -290,8 +336,11 @@ pub async fn record_solo(
     {
         return Ok(Vec::new());
     }
-    let mut tx = begin_credit(pool).await?;
-    let (guild, member, channel) = (guild.to_string(), member.to_string(), channel.to_string());
+    let guild = guild.to_string();
+    let Some(mut tx) = begin_credit(pool, &guild, &[member]).await? else {
+        return Ok(Vec::new());
+    };
+    let (member, channel) = (member.to_string(), channel.to_string());
     lock_member_row(&mut tx, &guild, &member).await?;
     if !recent(&mut tx, range.start, range.end).await? {
         return Ok(Vec::new());

@@ -31,6 +31,7 @@ pub struct LobbyBeacons {
     name_policy: Arc<AutomodPolicy>,
     executor: two_bot_discord::ActionExecutor,
     aliases: AliasTable,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl LobbyBeacons {
@@ -67,11 +68,15 @@ impl LobbyBeacons {
         let service = Arc::new(service);
         service.restore().await.ok()?;
         let weak = Arc::downgrade(&service);
+        let wake = Arc::clone(&service.wake);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = wake.notified() => {}
+                }
                 let Some(service) = weak.upgrade() else { break };
                 service.tick(&http).await;
             }
@@ -96,6 +101,7 @@ impl LobbyBeacons {
             name_policy: Arc::default(),
             executor,
             aliases,
+            wake: Arc::default(),
         }
     }
 
@@ -158,6 +164,23 @@ impl LobbyBeacons {
         state.dwell.clear();
     }
 
+    pub(super) fn dismiss_member(&self, member: u64) {
+        let now = self.now();
+        let mut state = self.state();
+        if let Some(channel) = state.locations.get(&member).copied() {
+            state.quiet.insert(member, channel);
+        }
+        for open in state
+            .cards
+            .values_mut()
+            .filter(|open| open.card.starter == member)
+        {
+            open.card.close_for_privacy(now);
+        }
+        state.refresh(&self.aliases, now);
+        self.wake.notify_one();
+    }
+
     pub fn observe(
         &self,
         event: &Event,
@@ -208,6 +231,24 @@ impl LobbyBeacons {
         state.names = sample.names;
         state.live = Some(live);
         state.may_send = sample.may_send;
+        if let Event::VoiceStateUpdate(update) = event {
+            let sent_to_afk = update.channel_id.is_some_and(|channel| {
+                cache
+                    .guild(Id::new(guild))
+                    .and_then(|guild| guild.afk_channel_id())
+                    == Some(channel)
+            });
+            if sent_to_afk || update.self_deaf || update.deaf {
+                let member = update.user_id.get();
+                for open in state
+                    .cards
+                    .values_mut()
+                    .filter(|open| open.card.starter == member)
+                {
+                    open.card.close(self.now());
+                }
+            }
+        }
         state.refresh(&self.aliases, self.now());
     }
 
@@ -336,7 +377,7 @@ impl LobbyBeacons {
             Publication::Declined => return,
         };
         let mut state = self.state();
-        if state.quiet.contains_key(&starter) {
+        if state.dwell.get(&channel) != Some(&Some(dwell)) {
             card.close(self.now());
         }
         state.cards.insert(
@@ -440,6 +481,20 @@ mod tests {
         service.clock -= Duration::from_secs(75);
         service.tick(&http).await;
         assert_eq!(service.state().cards[&200].message.message_id, 70);
+        let _ = live.set_presence(
+            20,
+            MemberPresence {
+                game: Some("Fixture Game".to_owned()),
+                ..MemberPresence::default()
+            },
+        );
+        let mut state = service.state();
+        state.refresh(&service.aliases, service.now());
+        assert!(state.cards[&200]
+            .card
+            .render()
+            .contains("Game: Fixture Game"));
+        drop(state);
 
         observe(&service, voice_event(21, Some(200)));
         service.clock -= Duration::from_secs(10);
@@ -448,6 +503,17 @@ mod tests {
             .await
             .expect("open receipt");
         assert_eq!((rows[0].message, rows[0].peak), (Some(70), 2));
+        service.dismiss_member(20);
+        {
+            let mut state = service.state();
+            assert_eq!(state.quiet.get(&20), Some(&200));
+            let card = &mut state.cards.get_mut(&200).expect("active card").card;
+            let text = card
+                .edit(service.now())
+                .expect("privacy close bypasses edit debounce");
+            assert!(text.starts_with("**Closed"));
+            assert!(!text.contains("Starter"));
+        }
         service.state().cards.clear();
         service.restore().await.expect("restore receipt");
         assert!(service.state().cards[&200].card.closed.is_some());

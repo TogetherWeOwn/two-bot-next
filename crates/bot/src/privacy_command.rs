@@ -221,6 +221,7 @@ pub(crate) async fn privacy_command(
     pool: &Pool<Postgres>,
     executor: &ActionExecutor,
     interaction: &Interaction,
+    dismiss: Option<&crate::command_runtime::DismissMemberBeacon>,
 ) {
     let Some(guild) = interaction.guild_id.map(|id| id.get()) else {
         finish(executor, interaction, GUILD_ONLY_REPLY).await;
@@ -338,6 +339,9 @@ pub(crate) async fn privacy_command(
             .await
             {
                 Ok(ack) => {
+                    if let ("pending", Some(dismiss)) = (ack.status.as_str(), dismiss) {
+                        dismiss(guild, member_id);
+                    }
                     let reply = match ack.status.as_str() {
                         "pending" => format!(
                             "Your deletion request was accepted and queued as pending. This is not a completion receipt; use `/privacy deletion-status` with request id `{}` to check progress.",
@@ -513,7 +517,7 @@ mod tests {
             let invocation = interaction(tap, "opt-out");
             taps.push(tokio::spawn(async move {
                 barrier.wait().await;
-                privacy_command(db.pool(), &executor, &invocation).await;
+                privacy_command(db.pool(), &executor, &invocation, None).await;
             }));
         }
         for tap in taps {
@@ -546,8 +550,8 @@ mod tests {
             .await
             .expect("suppressed"));
 
-        privacy_command(db.pool(), &executor, &interaction(8, "opt-in")).await;
-        privacy_command(db.pool(), &executor, &interaction(9, "opt-out")).await;
+        privacy_command(db.pool(), &executor, &interaction(8, "opt-in"), None).await;
+        privacy_command(db.pool(), &executor, &interaction(9, "opt-out"), None).await;
         assert!(!is_opted_out(&db, &guild, &member)
             .await
             .expect("re-enabled"));
@@ -561,7 +565,7 @@ mod tests {
             (10, "leaderboard-opt-out", true),
             (11, "leaderboard-opt-in", false),
         ] {
-            privacy_command(db.pool(), &executor, &interaction(tap, action)).await;
+            privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
             assert_eq!(
                 leaderboard_opted_out(db.pool(), GUILD, MEMBER)
                     .await

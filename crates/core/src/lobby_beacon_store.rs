@@ -112,6 +112,8 @@ pub async fn reserve(
              WHERE EXISTS (SELECT FROM lobby_beacon_settings WHERE guild_id=$2 AND beacon_channel_id=$5
                            AND opt_in_role_id=$8 AND auto_beacon_enabled AND NOT ($3=ANY(excluded_channel_ids)))
              AND NOT EXISTS (SELECT FROM member_beacon_opt_outs WHERE guild_id=$2 AND member_id=$4)
+             AND NOT EXISTS (SELECT FROM retention_deletion_requests
+                             WHERE guild_id=$2 AND user_id=$4 AND status='pending')
              AND NOT EXISTS (SELECT FROM lobby_beacons WHERE guild_id=$2 AND starter_id=$4 AND created_at > now()-make_interval(secs => $7))
              ON CONFLICT DO NOTHING RETURNING pinged_role"
         ).bind(id.to_string()).bind(scope.guild.to_string()).bind(channel.to_string())
@@ -233,6 +235,12 @@ mod tests {
             role: settings.role,
             timing: settings.timing,
         };
+        assert_eq!(
+            reserve(pool, &scope, 4, 10, 92)
+                .await
+                .expect("pending deletion"),
+            None
+        );
         set_permanent_quiet(pool, 1, 20, true)
             .await
             .expect("quiet on");

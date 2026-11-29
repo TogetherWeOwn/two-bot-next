@@ -958,6 +958,10 @@ async fn run(cli_args: &[String]) {
                     // moderation refuses an occupant. Both runtimes exist
                     // only inside this task, so the delegate wires here.
                     if let (Some(runtime), Some(voice)) = (runtime.as_ref(), voice.as_ref()) {
+                        let beacons = Arc::clone(voice);
+                        runtime.set_voice_beacon_dismissal(Arc::new(move |guild, member| {
+                            beacons.dismiss_member_beacons(guild, member);
+                        }));
                         let voice = Arc::clone(voice);
                         runtime.set_voice_kick_vote(Arc::new(move |interaction| {
                             let voice = Arc::clone(&voice);
