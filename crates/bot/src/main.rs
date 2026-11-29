@@ -1123,11 +1123,8 @@ async fn run(cli_args: &[String]) {
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
     // Same remaining deadline for the game-activity flush released above.
-    join_worker_supervisors(
-        flush_task.into_iter().chain(capture_task).collect(),
-        &latch_mark,
-    )
-    .await;
+    join_worker_supervisors(flush_task.into_iter().collect(), &latch_mark).await;
+    join_worker_supervisors(capture_task.into_iter().collect(), &latch_mark).await;
     if result.is_err() {
         tracing::error!(
             msg = "shutdown_failed",

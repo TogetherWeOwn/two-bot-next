@@ -37,8 +37,8 @@ add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
 Live capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and `TWO_RETENTION_MODE=execute`.
-Presence also needs `TWO_VOICE_PRESENCE`. The guild-scoped writer deduplicates by
-gateway session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
+deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
 
 ## Retention and erasure wiring
 
