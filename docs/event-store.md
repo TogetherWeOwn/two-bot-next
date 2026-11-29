@@ -60,6 +60,15 @@ true for `public.idx_event_store_member_ids`.
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
 
+## Daily channel counts
+
+The rollup reads one guild, channel and UTC day when the channel-activity flag
+is `1`. It returns counts by dispatch type from retained live writer rows.
+Thread traffic counts under the thread channel ID. A list sync counts each
+listed thread once per delivery. Counts reflect member erasure and opt-out
+as soon as the raw deletes commit and age out with the 90-day raw window.
+The reader has a two-second deadline and does not run as a background job.
+
 ## Operations
 
 ### Lag threshold
