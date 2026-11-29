@@ -2,7 +2,7 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0485_web_game_activity.sql": {
-      "sha256": "7cb6cca420fb8789211b9534db791a0b51bf09e5c0b6f055422b41b21139c58f",
+      "sha256": "14efcf27a5690d3a613acd833364bf2691a9d2938555e5574c221b88885fd336",
       "justification": "Store bounded anonymous recent game activity on the existing guild aggregate."
     },
     "crates/cutover/migrations/0484_internal_leaderboard_opt_out.sql": {
