@@ -132,7 +132,7 @@ impl RestClient {
     pub(crate) async fn history_roles<T: serde::de::DeserializeOwned>(
         &self,
         guild: Id<GuildMarker>,
-    ) -> Result<Option<T>, RestError> {
+    ) -> Result<Option<Vec<T>>, RestError> {
         self.exec_list(|| self.inner.client.roles(guild).try_into_request())
             .await
             .map(ListPage::into_option)
@@ -142,7 +142,7 @@ impl RestClient {
         &self,
         channel: Id<ChannelMarker>,
         before: Option<Id<MessageMarker>>,
-    ) -> Result<Option<T>, RestError> {
+    ) -> Result<Option<Vec<T>>, RestError> {
         self.exec_list(|| {
             let request = self
                 .inner

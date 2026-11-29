@@ -119,7 +119,7 @@ async fn prove_public(
         return Err(BackfillError::Ineligible);
     }
     let everyone = rest
-        .history_roles::<Vec<HistoryRole>>(scope.guild)
+        .history_roles::<HistoryRole>(scope.guild)
         .await
         .ok()
         .flatten()
