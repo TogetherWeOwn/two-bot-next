@@ -1594,6 +1594,7 @@ async fn count_audit_cache(
 
 // The same predicates drive expiry and the guild projection, so a queued
 // guild's aged detail contributes to the age window only once.
+// Each predicate uses $1 only for the age bound the projection renumbers.
 const VOICE_SEEDING_EXPIRY: [(&str, &str); 2] = [
     (
         "voice_spark_events",
