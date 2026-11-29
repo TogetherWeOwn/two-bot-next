@@ -1,8 +1,8 @@
 //! Private internal-action receiver (announcement, event read, settings, moderation,
 //! automations). Never merge this router into the health socket. Authentication and a
 //! committed nonce precede JSON; a committed intent precedes the effect (except
-//! keyless reads). Cancellation leaves durable ownership, never a new execution
-//! lease.
+//! keyless reads and atomic preference writes). External effects retain durable
+//! ownership on cancellation.
 //!
 //! Wired effects: `announcement.post` (single-attempt send), `event.read`
 //! (keyless mapped GET), `voice.snapshot` (keyless gateway-cache projection),
@@ -70,7 +70,8 @@ use two_bot_core::{
         require_field_str, require_snowflake, unmapped_event_key, validate_announcement,
         validate_event_input, validate_event_key, validate_idempotency_key, ActionError,
         AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode, GuildAddMemberRequest,
-        InternalFlags, RoleAssignRequest, TokenBuckets, ACTIONS_PATH, MAX_BODY_BYTES, SKEW_SECONDS,
+        InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult, RoleAssignRequest,
+        TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES, SKEW_SECONDS,
     },
     internal_settings::SettingsCommand,
     member_moderation_store::PgMemberModerationStore,
@@ -1647,6 +1648,9 @@ async fn receive(
     } else {
         flags.enabled.remove("voice.move_member");
     }
+    if state.config.leaderboard_opt_out_guild().is_some() {
+        flags.enabled.insert(LEADERBOARD_OPT_OUT_ACTION.to_owned());
+    }
     let decision = {
         let mut buckets = state.buckets.lock().expect("buckets lock");
         burned.authorize(&flags, true, true, &mut buckets)
@@ -1751,6 +1755,10 @@ async fn receive(
     }
     if decision.action == "settings.set" {
         return write_setting(state, &decision, headers.idempotency, &raw, id, key, action).await;
+    }
+    if decision.action == LEADERBOARD_OPT_OUT_ACTION {
+        return write_leaderboard_opt_out(state, &decision, headers.idempotency, &raw, id, key)
+            .await;
     }
     if decision.action == "automations.export" {
         return export_automations(state, &decision, id, key, action).await;
@@ -2644,6 +2652,61 @@ fn event_read_response(result: Value, id: &str) -> Response {
         .into_response();
     wire.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    wire
+}
+
+async fn write_leaderboard_opt_out(
+    state: &ReceiverState,
+    decision: &AuthDecision,
+    idempotency_header: Option<&str>,
+    raw: &[u8],
+    id: &str,
+    key: KeyLabel,
+) -> Response {
+    let action = ActionLabel::Known(LEADERBOARD_OPT_OUT_ACTION);
+    let reject = |failure| state.reject(failure, key.clone(), action, id);
+    let idempotency = match validate_idempotency_key(idempotency_header, LEADERBOARD_OPT_OUT_ACTION)
+    {
+        Ok(key) => key,
+        Err(error) => return reject(Failure::from_action(error)),
+    };
+    let request = match LeaderboardOptOutRequest::validate(&decision.body) {
+        Ok(request) => request,
+        Err(error) => return reject(Failure::from_action(error)),
+    };
+    if state.config.leaderboard_opt_out_guild() != Some(request.guild_id) {
+        return reject(Failure::code(ErrorCode::ActionNotAllowed));
+    }
+    let Some(caller) = state.config.caller_for(&decision.key_id) else {
+        return reject(Failure::code(ErrorCode::Internal));
+    };
+    let identity = match RequestIdentity::new(caller, idempotency, LEADERBOARD_OPT_OUT_ACTION, raw)
+    {
+        Ok(identity) => identity,
+        Err(_) => return reject(Failure::code(ErrorCode::Internal)),
+    };
+    if state.draining.load(Ordering::SeqCst) {
+        return reject(Failure::code(ErrorCode::InProgress));
+    }
+    let replayed = match state
+        .store
+        .write_leaderboard_opt_out(&identity, request)
+        .await
+    {
+        Ok(Some(replayed)) => replayed,
+        Ok(None) => return reject(Failure::code(ErrorCode::VersionConflict)),
+        Err(InternalStoreError::TransitionRefused) => return reject(Failure::reconciliation()),
+        Err(_) => return reject(Failure::code(ErrorCode::Internal)),
+    };
+    state
+        .action_metrics()
+        .internal_action(internal_family(action), "executed");
+    let opted_out = request.opted_out;
+    let mut wire = event_read_response(json!(LeaderboardOptOutResult { opted_out }), id);
+    if replayed {
+        wire.headers_mut()
+            .insert("idempotent-replay", HeaderValue::from_static("true"));
+    }
     wire
 }
 

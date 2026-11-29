@@ -184,6 +184,14 @@ test("gateway readiness failure injection forwards only under the staging marker
   assert.equal(armed["TWO_DEPLOY_ENV"], "staging");
 });
 
+test("leaderboard preference capability forwards only to the enabled staging receiver", () => {
+  const key = "TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT";
+  const enabled = { TWO_INTERNAL_ACTIONS: "1", [key]: "1" };
+  assert.equal(containerEnv({ ...enabled, TWO_DEPLOY_ENV: "staging" })[key], "1");
+  assert.equal(containerEnv({ ...enabled, TWO_DEPLOY_ENV: "production" })[key], undefined);
+  assert.equal(containerEnv({ [key]: "1", TWO_DEPLOY_ENV: "staging" })[key], undefined);
+});
+
 test("remediation-drill switches never reach the Container: Worker-only trigger input", () => {
   for (const key of ["TWO_VOICE_STALL_FAULT_INJECTION", "TWO_GATEWAY_UNPAIRED_FAULT_INJECTION"]) {
     // Never on the generic flag allowlist, even armed.

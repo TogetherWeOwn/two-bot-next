@@ -171,7 +171,7 @@ fn key_label_echoes_only_configured_ids() {
 
 #[test]
 fn action_label_echoes_only_catalog_names() {
-    assert_eq!(IMPLEMENTED_ACTIONS.len(), 21);
+    assert_eq!(IMPLEMENTED_ACTIONS.len(), 22);
     for name in IMPLEMENTED_ACTIONS {
         assert_eq!(ActionLabel::new(Some(name)), ActionLabel::Known(name));
         assert_eq!(ActionLabel::new(Some(name)).as_str(), name);

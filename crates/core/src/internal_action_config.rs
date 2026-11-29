@@ -7,8 +7,8 @@ use std::{collections::HashMap, env, net::SocketAddr};
 use crate::{
     config::ConfigError,
     internal_actions::{
-        assert_private_bind, build_channel_keys, build_role_keys, parse_keys, KeyRing, SigningKey,
-        MIN_KEY_SECRET_LEN,
+        assert_private_bind, build_channel_keys, build_role_keys, canonical_snowflake_id,
+        parse_keys, KeyRing, SigningKey, MIN_KEY_SECRET_LEN,
     },
     Secret,
 };
@@ -22,6 +22,7 @@ pub struct InternalActionConfig {
     channel_keys: HashMap<String, String>,
     role_keys: HashMap<String, String>,
     live_snapshot_key: Option<SigningKey>,
+    leaderboard_opt_out_guild: Option<u64>,
 }
 
 impl std::fmt::Debug for InternalActionConfig {
@@ -228,6 +229,17 @@ impl InternalActionConfig {
             None
         };
 
+        let leaderboard_opt_out_guild = if lookup("TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT")
+            .is_ok_and(|value| value == "1")
+        {
+            Some(
+                canonical_snowflake_id(&required(&mut lookup, "GUILD_ID")?)
+                    .ok_or_else(|| invalid("GUILD_ID", "expected a canonical Discord guild ID"))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             listen_addr,
             keys: KeyRing::new(keys),
@@ -235,6 +247,7 @@ impl InternalActionConfig {
             channel_keys,
             role_keys,
             live_snapshot_key,
+            leaderboard_opt_out_guild,
         }))
     }
 
@@ -267,6 +280,11 @@ impl InternalActionConfig {
     #[must_use]
     pub fn role_keys(&self) -> &HashMap<String, String> {
         &self.role_keys
+    }
+
+    #[must_use]
+    pub fn leaderboard_opt_out_guild(&self) -> Option<u64> {
+        self.leaderboard_opt_out_guild
     }
 }
 

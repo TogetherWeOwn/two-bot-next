@@ -11,8 +11,8 @@ use crate::channel_moderation::PurgeStopReason;
 use crate::clock_guard::CLOCK_SKEW_TOLERANCE_MS;
 use crate::internal_actions::{
     body_hash, is_implemented, is_snowflake, valid_event_key, valid_idempotency_key,
-    valid_nonce_format, within_skew, CLAIM_STALE_SECONDS, MAX_BODY_BYTES, NONCE_TTL_SECONDS,
-    SKEW_SECONDS,
+    valid_nonce_format, within_skew, LeaderboardOptOutRequest, CLAIM_STALE_SECONDS,
+    LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES, NONCE_TTL_SECONDS, SKEW_SECONDS,
 };
 
 /// Clock domain for the durable nonce high-water mark. One guard per clock
@@ -494,6 +494,16 @@ impl InternalActionStore {
         subject: &AuditSubject,
     ) -> Result<InternalClaim, InternalStoreError> {
         let mut tx = self.pool.begin().await?;
+        let result = Self::claim_in_tx(&mut tx, identity, subject).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn claim_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        identity: &RequestIdentity,
+        subject: &AuditSubject,
+    ) -> Result<InternalClaim, InternalStoreError> {
         let inserted: Option<i64> = sqlx::query_scalar(
             "INSERT INTO internal_idempotency \
              (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id, resolved_role_id) \
@@ -508,7 +518,7 @@ impl InternalActionStore {
         .bind(subject.actor_id.as_ref().map(DiscordId::as_str))
         .bind(subject.target_id.as_ref().map(DiscordId::as_str))
         .bind(subject.resolved_role_id.as_ref().map(DiscordId::as_str))
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let result = if let Some(intent_id) = inserted {
             // As with nonce insertion, start diagnostics after any speculative
@@ -519,15 +529,15 @@ impl InternalActionStore {
                  FROM fresh WHERE intent_id = $1",
             )
             .bind(intent_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-            Self::audit(&mut tx, intent_id, "intent", None).await?;
+            Self::audit(tx, intent_id, "intent", None).await?;
             InternalClaim::Claimed(ExecutionClaim {
                 intent_id,
                 identity: identity.clone(),
             })
         } else {
-            let row = Self::lock_identity(&mut tx, identity).await?;
+            let row = Self::lock_identity(tx, identity).await?;
             if !Self::matches(&row, identity)? {
                 InternalClaim::Mismatch
             } else {
@@ -542,7 +552,7 @@ impl InternalActionStore {
                              created_at = now, updated_at = now FROM fresh WHERE intent_id = $1",
                         )
                         .bind(row.try_get::<i64, _>("intent_id")?)
-                        .execute(&mut *tx)
+                        .execute(&mut **tx)
                         .await?;
                         InternalClaim::Claimed(ExecutionClaim {
                             intent_id: row.try_get("intent_id")?,
@@ -557,8 +567,56 @@ impl InternalActionStore {
                 }
             }
         };
-        tx.commit().await?;
         Ok(result)
+    }
+
+    /// Keep the preference, idempotency claim and terminal audit in the same
+    /// transaction. A dropped request leaves either a replayable receipt or
+    /// no write, so a retry with the same key never applies a committed intent twice.
+    /// Returns whether the response is a replay; `None` means key reuse with different bytes.
+    pub async fn write_leaderboard_opt_out(
+        &self,
+        identity: &RequestIdentity,
+        request: LeaderboardOptOutRequest,
+    ) -> Result<Option<bool>, InternalStoreError> {
+        if identity.action != LEADERBOARD_OPT_OUT_ACTION {
+            return Err(InternalStoreError::InvalidInput);
+        }
+        let subject = AuditSubject {
+            guild_id: Some(DiscordId::new(&request.guild_id.to_string())?),
+            target_id: Some(DiscordId::new(&request.discord_id.to_string())?),
+            ..AuditSubject::default()
+        };
+        let mut tx = self.pool.begin().await?;
+        let replayed = match Self::claim_in_tx(&mut tx, identity, &subject).await? {
+            InternalClaim::Claimed(claim) => {
+                let changed = crate::voice_seeding_store::set_leaderboard_opt_out(
+                    &mut *tx,
+                    request.guild_id,
+                    request.discord_id,
+                    request.opted_out,
+                )
+                .await?;
+                let terminal = TerminalResponse::Success {
+                    resource_id: None,
+                    affected: u32::from(changed),
+                    outcome: None,
+                    stop_reason: None,
+                };
+                Self::complete_locked(&mut tx, claim.intent_id, &terminal, None).await?;
+                false
+            }
+            InternalClaim::Replay(TerminalResponse::Success {
+                resource_id: None,
+                affected: 0 | 1,
+                outcome: None,
+                stop_reason: None,
+            }) => true,
+            InternalClaim::Mismatch => return Ok(None),
+            _ => return Err(InternalStoreError::TransitionRefused),
+        };
+        tx.commit().await?;
+        Ok(Some(replayed))
     }
 
     /// Release only when the caller proves the mutation was never dispatched.
