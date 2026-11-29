@@ -839,6 +839,7 @@ impl ReceivedDispatch {
 
 enum ReceivedWork {
     Clear(std::time::Duration),
+    VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
@@ -1097,8 +1098,8 @@ fn apply_dispatch<I: InviteSource>(
     acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
     committed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), sqlx::Error> {
-    // Presence updates (TWO_VOICE_PRESENCE) only feed in-memory voice-room
-    // name facts: no funnel, audit or durable effect. They stay in gateway
+    // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
+    // and lobby-card enrichment. They stay in gateway
     // order with GUILD_CREATE (whose presence snapshot this worker applies)
     // but skip the checkpoint commit, one Postgres transaction per dispatch.
     // The next committed dispatch carries the cursor past them, and a RESUME
@@ -1613,6 +1614,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
+    let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Twilight owns reconnect backoff; add only a small decorrelation spread,
     // reseeded per run, not a second growing retry schedule.
     let reconnect_seed = two_bot_core::jitter_seed();
@@ -1625,8 +1628,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
             crate::gateway_metrics::Observer::default(),
             None::<tokio::sync::oneshot::Receiver<()>>,
             live,
+            seeding_tick,
         ),
-        move |(mut shard, mut received, mut deadline, mut observer, mut bootstrap, live)| {
+        move |(
+            mut shard,
+            mut received,
+            mut deadline,
+            mut observer,
+            mut bootstrap,
+            live,
+            mut seeding_tick,
+        )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
             let generation_wake = Arc::clone(&receive_generation_wake);
@@ -1662,7 +1674,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     // new poll means the transport delivered since.
                     let mut reconnect_failures = 0u32;
                     loop {
-                        let item = match shard.next().await {
+                        // Put ticks in the same FIFO as gateway evidence. A
+                        // queued deafen or AFK move must beat a later flush.
+                        let next = tokio::select! {
+                            biased;
+                            next = shard.next() => next,
+                            _ = seeding_tick.tick(), if voice.is_some() => {
+                                return Ok(Some(ReceivedWork::VoiceSeedingCheckpoint(
+                                    tokio::time::Instant::now(), generation.load(Ordering::Acquire),
+                                )));
+                            }
+                        };
+                        let item = match next {
                             Some(item) => item,
                             None => break,
                         };
@@ -1945,15 +1968,19 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 if work.is_err() {
                     disconnect_live(live.as_deref()).await;
                 }
+                let next = (
+                    shard,
+                    received,
+                    deadline,
+                    observer,
+                    bootstrap,
+                    live,
+                    seeding_tick,
+                );
                 match work {
-                    Ok(Some(work)) => {
-                        Some((work, (shard, received, deadline, observer, bootstrap, live)))
-                    }
+                    Ok(Some(work)) => Some((work, next)),
                     Ok(None) => None,
-                    Err(error) => Some((
-                        ReceivedWork::Failed(error),
-                        (shard, received, deadline, observer, bootstrap, live),
-                    )),
+                    Err(error) => Some((ReceivedWork::Failed(error), next)),
                 }
             }
         },
@@ -2030,6 +2057,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     cleared
                 }
                 ReceivedWork::Failed(error) => Err(error),
+                ReceivedWork::VoiceSeedingCheckpoint(at, observed_generation) => {
+                    if let Some(voice) = worker_voice
+                        .as_ref()
+                        .filter(|_| generation.load(Ordering::Acquire) == observed_generation)
+                    {
+                        voice.checkpoint_voice_seeding(pipeline.cache(), at);
+                    }
+                    Ok(())
+                }
                 ReceivedWork::Dispatch {
                     dispatch,
                     edit,

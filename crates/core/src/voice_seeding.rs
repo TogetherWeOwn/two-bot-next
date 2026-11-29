@@ -20,6 +20,13 @@ pub const SPARK_PAIR_COOLDOWN_SECONDS: u64 = 14_400;
 pub const SPARK_MEMBER_DAILY_CAP: u64 = 3;
 pub const SPARK_MIN_ACCOUNT_AGE_DAYS: u64 = 7;
 
+pub const P0_KEY: &str = "TWO_VOICE_LOBBY_BEACON_P0";
+
+/// Gate P0 requires explicit activation and live retention.
+pub fn activation_enabled(p0: Option<&str>, retention: Option<&str>) -> bool {
+    p0 == Some("1") && retention == Some("execute")
+}
+
 const DAY_MS: u64 = 86_400_000;
 const BLOCK_MS: u64 = SOLO_VOICE_MIN_BLOCK_SECONDS * 1000;
 const REARM_MS: u64 = SPARK_ROOM_REARM_SECONDS * 1000;

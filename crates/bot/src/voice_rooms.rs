@@ -7686,6 +7686,7 @@ pub trait VoiceEventSink: Send + Sync {
         false
     }
     fn dismiss_member_beacons(&self, _guild: u64, _member: u64) {}
+    fn checkpoint_voice_seeding(&self, _cache: &DefaultInMemoryCache, _at: tokio::time::Instant) {}
     /// Start a room vote-kick for a `/kick` the shared router has already
     /// refused for moderation (moderation off, or the invoker lacks Kick
     /// Members). The router is the only answerer of `/kick`; this is its
@@ -10873,6 +10874,12 @@ impl VoiceResponder<PgRoomStore, RoomHttp, RoomHttp> {
         token: &str,
         get: impl Fn(&str) -> Option<String>,
     ) -> Self {
+        if two_bot_core::voice_seeding::activation_enabled(
+            get(two_bot_core::voice_seeding::P0_KEY).as_deref(),
+            get("TWO_RETENTION_MODE").as_deref(),
+        ) {
+            self.seeding = Some(seeding::Seeding::start(guild, pool.clone()));
+        }
         self.lobby_beacon = tokio::time::timeout(
             Duration::from_secs(5),
             lobby_beacon::LobbyBeacons::boot(
@@ -15988,6 +15995,7 @@ pub struct VoiceResponder<S, H, R> {
     replies: Arc<R>,
     admission: Arc<ResponderAdmission>,
     lobby_beacon: Option<Arc<lobby_beacon::LobbyBeacons>>,
+    seeding: Option<seeding::Seeding>,
 }
 
 impl<S, H, R> VoiceResponder<S, H, R>
@@ -16002,6 +16010,7 @@ where
             replies,
             admission: Arc::new(ResponderAdmission::new()),
             lobby_beacon: None,
+            seeding: None,
         }
     }
 
@@ -16263,6 +16272,14 @@ where
         if !self.runtime.enabled {
             return;
         }
+        if let Some(seeding) = &self.seeding {
+            seeding.observe(
+                Some(event),
+                cache,
+                |guild| self.runtime.live_actor(guild).map(|actor| actor.live),
+                received,
+            );
+        }
         if let Some(beacon) = &self.lobby_beacon {
             beacon.observe(event, cache, || {
                 self.runtime
@@ -16351,7 +16368,21 @@ where
         }
     }
 
+    fn checkpoint_voice_seeding(&self, cache: &DefaultInMemoryCache, at: tokio::time::Instant) {
+        if let Some(seeding) = &self.seeding {
+            seeding.observe(
+                None,
+                cache,
+                |guild| self.runtime.live_actor(guild).map(|actor| actor.live),
+                at,
+            );
+        }
+    }
+
     fn disconnect(&self) {
+        if let Some(seeding) = &self.seeding {
+            seeding.disconnect();
+        }
         if let Some(beacon) = &self.lobby_beacon {
             beacon.disconnect();
         }
@@ -16359,6 +16390,9 @@ where
     }
 
     fn disconnect_from_drop(&self) {
+        if let Some(seeding) = &self.seeding {
+            seeding.disconnect();
+        }
         if let Some(beacon) = &self.lobby_beacon {
             beacon.disconnect();
         }
@@ -16390,6 +16424,7 @@ pub mod lobby_beacon;
 pub mod lobby_beacon_delivery;
 pub mod lobby_beacon_evidence;
 mod presence;
+mod seeding;
 pub use limit::{LimitArg, LimitCommand};
 mod private_runtime;
 pub use private_runtime::PrivacyCommand;

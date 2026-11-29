@@ -1009,8 +1009,12 @@ impl LevelingRuntime {
             )
             .await?;
         let seeding_visible = guild != two_bot_core::backup::guild_config::LIVE_GUILD_ID
-            || (std::env::var("TWO_VOICE_LOBBY_BEACON_P0").as_deref() == Ok("1")
-                && std::env::var("TWO_RETENTION_MODE").as_deref() == Ok("execute"));
+            || two_bot_core::voice_seeding::activation_enabled(
+                std::env::var(two_bot_core::voice_seeding::P0_KEY)
+                    .ok()
+                    .as_deref(),
+                std::env::var("TWO_RETENTION_MODE").ok().as_deref(),
+            );
         let content = match read {
             PendingRead::Rank {
                 member_id,

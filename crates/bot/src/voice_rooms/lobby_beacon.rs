@@ -11,16 +11,11 @@ use two_bot_core::{
     lobby_beacon::{Beacon, Dwell, BEACON_TTL},
     lobby_beacon_store::{self as store, BeaconSettings, Scope},
     voice_alias::AliasTable,
+    voice_seeding::{activation_enabled, P0_KEY},
 };
 use two_bot_discord::lobby_beacon::buttons;
 
 const NONCE_GRACE: Duration = Duration::from_secs(30);
-const P0_KEY: &str = "TWO_VOICE_LOBBY_BEACON_P0";
-
-fn activation_enabled(p0: Option<&str>, retention: Option<&str>) -> bool {
-    p0 == Some("1") && retention == Some("execute")
-}
-
 pub struct LobbyBeacons {
     guild: u64,
     settings: BeaconSettings,

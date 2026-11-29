@@ -563,6 +563,32 @@ impl SharedCache {
     }
 }
 
+/// Gateway frames that change reward evidence for the configured guild.
+/// The consumer reads the post-dispatch cache and treats session boundaries
+/// separately. Presence and message events cannot advance eligibility.
+pub fn changes_voice_room_evidence(event: &Event, guild: Snowflake) -> bool {
+    matches!(event, Event::Ready(_) | Event::Resumed)
+        || (event.guild_id().is_some_and(|id| id.get() == guild)
+            && matches!(
+                event,
+                Event::GuildCreate(_)
+                    | Event::GuildUpdate(_)
+                    | Event::GuildDelete(_)
+                    | Event::UnavailableGuild(_)
+                    | Event::VoiceStateUpdate(_)
+                    | Event::ChannelCreate(_)
+                    | Event::ChannelUpdate(_)
+                    | Event::ChannelDelete(_)
+                    | Event::RoleCreate(_)
+                    | Event::RoleUpdate(_)
+                    | Event::RoleDelete(_)
+                    | Event::MemberAdd(_)
+                    | Event::MemberUpdate(_)
+                    | Event::MemberRemove(_)
+                    | Event::MemberChunk(_)
+            ))
+}
+
 fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake> {
     let guild = event.guild_id()?;
     let changed = |user, roles: &[_], timeout| {

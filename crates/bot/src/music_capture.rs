@@ -269,6 +269,12 @@ impl VoiceEventSink for MusicVoiceTap {
             .is_some_and(|inner| inner.needs_bootstrap(cache))
     }
 
+    fn checkpoint_voice_seeding(&self, cache: &DefaultInMemoryCache, at: tokio::time::Instant) {
+        if let Some(inner) = &self.inner {
+            inner.checkpoint_voice_seeding(cache, at);
+        }
+    }
+
     fn kick_vote(
         &self,
         interaction: Interaction,
