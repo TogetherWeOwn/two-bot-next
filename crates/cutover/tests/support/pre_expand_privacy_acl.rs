@@ -307,7 +307,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     let mut release_store = through(&two_bot_store::MIGRATOR, 478);
     release_store.dangerous_set_table_name(two_bot_store::TABLE_NAME);
     release_store.run(&migrator).await.unwrap();
-    two_bot_core::apply_web_contract(&migrator).await.unwrap();
+    two_bot_store::apply_web_contract(&migrator).await.unwrap();
     let mut grants = pool.begin().await.unwrap();
     install_roles(&mut grants, name, Phase::Bootstrap)
         .await

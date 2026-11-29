@@ -476,6 +476,12 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     ] {
         as_role(pool, &roles[2], &format!("SELECT * FROM web_v1.{view}")).await?;
     }
+    for view in VOICE_SEEDING_VIEWS {
+        let query = format!("SELECT * FROM web_v1.{view}");
+        as_role(pool, &roles[2], &query).await?;
+        denied(pool, &roles[1], &query).await?;
+        denied(pool, &roles[3], &query).await?;
+    }
     admission_as_runtime(pool, &roles[1]).await?;
     as_role(
         pool,
@@ -642,12 +648,35 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         findings(pool, roles).await?.is_empty(),
         "restored matrix drifted",
     )?;
+    // Reconstruct the published 1.1 contract for the historical heat backout.
+    sqlx::raw_sql(
+        "DROP VIEW web_v1.voice_seeding_leaderboard, web_v1.member_voice_seeding,
+                   web_v1.voice_seeding_guild_summary;
+         UPDATE web_contract_meta SET contract_version = '1.1' WHERE singleton;",
+    )
+    .execute(pool)
+    .await?;
     exercise_voice_heat_backout(pool, roles).await
 }
 
+const VOICE_SEEDING_VIEWS: [&str; 3] = [
+    "member_voice_seeding",
+    "voice_seeding_leaderboard",
+    "voice_seeding_guild_summary",
+];
+
 async fn exercise_voice_heat_backout(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
-    // The pre-heat verifier uses the same SQL without the new matrix entry.
-    let prior = ROLE_MATRIX.replace("    ('web_v1', 'voice_heat', 'view'),\n", "");
+    // A pre-heat verifier has none of the newer view entries.
+    let prior = ROLE_MATRIX
+        .lines()
+        .filter(|row| {
+            !VOICE_SEEDING_VIEWS
+                .into_iter()
+                .chain(["voice_heat"])
+                .any(|view| row.contains(&format!("('web_v1', '{view}', 'view')")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let drift = findings_for_matrix(pool, roles, &prior).await?;
     let heat_select = |row: &String| row.ends_with("/web_v1.voice_heat/SELECT");
     require(
