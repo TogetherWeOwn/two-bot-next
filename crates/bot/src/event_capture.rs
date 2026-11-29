@@ -13,6 +13,7 @@ use twilight_model::gateway::{
     event::Event,
     presence::{ActivityType, Status},
 };
+use twilight_model::id::Id;
 use two_bot_core::gateway_session::GatewaySession;
 
 const CAPACITY: usize = 2048;
@@ -101,27 +102,23 @@ impl Capture {
                     },
                 )
             }
-            Event::VoiceStateUpdate(voice)
-                if voice.guild_id.is_some_and(|id| id.get() == self.guild) =>
-            {
-                (
-                    voice.user_id.get(),
-                    Fields::VoiceStateUpdate {
-                        channel_id: voice.channel_id.map(|id| id.to_string()),
-                        mute: voice.mute,
-                        deaf: voice.deaf,
-                        self_mute: voice.self_mute,
-                        self_deaf: voice.self_deaf,
-                        self_video: voice.self_video,
-                        self_stream: voice.self_stream,
-                        suppress: voice.suppress,
-                    },
-                )
-            }
+            Event::VoiceStateUpdate(voice) if voice.guild_id.map(Id::get) == Some(self.guild) => (
+                voice.user_id.get(),
+                Fields::VoiceStateUpdate {
+                    channel_id: voice.channel_id.map(|id| id.to_string()),
+                    mute: voice.mute,
+                    deaf: voice.deaf,
+                    self_mute: voice.self_mute,
+                    self_deaf: voice.self_deaf,
+                    self_video: voice.self_video,
+                    self_stream: voice.self_stream,
+                    suppress: voice.suppress,
+                },
+            ),
             _ => return,
         };
         let session = hex::encode(Sha256::digest(checkpoint.session_id.as_bytes()));
-        self.enqueue(Row {
+        let row = Row {
             user_id: user.to_string(),
             dedup_key: format!(
                 "voice-presence:{}:{session}:{}",
@@ -129,10 +126,7 @@ impl Capture {
             ),
             observed_ms: checkpoint.updated_at_ms,
             fields,
-        });
-    }
-
-    fn enqueue(&self, row: Row) {
+        };
         if self.sender.try_send(row).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
