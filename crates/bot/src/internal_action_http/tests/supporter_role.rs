@@ -31,7 +31,7 @@ async fn supporter_role_sync_authorizes_and_converges_with_private_audit() {
     .await;
     let mut vars = config_vars("127.0.0.1:8091");
     vars.insert("GUILD_ID".into(), staging_guild().into());
-    let app = |vars| {
+    let app = |vars: &HashMap<String, String>| {
         let mut receiver = state(
             db.pool().clone(),
             Arc::new(MockEffect::new(MockOutcome::Success)),
