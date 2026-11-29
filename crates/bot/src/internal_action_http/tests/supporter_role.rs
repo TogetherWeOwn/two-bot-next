@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 
 const MEMBER: &str = "111111111111111111";
