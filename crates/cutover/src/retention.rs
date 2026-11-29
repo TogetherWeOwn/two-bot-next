@@ -107,7 +107,7 @@ const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
 /// anonymous voice-server rows that carry no user id.
 const CAPTURE_VOICE: [&str; 2] = ["VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"];
 /// `event_store.event_type` for cached Discord audit-log entries.
-const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
 
 /// How the run treats rows it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

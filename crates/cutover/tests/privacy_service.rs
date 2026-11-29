@@ -74,10 +74,7 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
     let counts = opt_out_member(&db, GUILD, MEMBER, "operator:privacy-review")
         .await
         .expect("service opt-out commits");
-    // Four purge tables since review finding 1 extended the opt-out to
-    // `community_facts`; this fixture holds no community rows, so the new
-    // table contributes zero and the purged sum is unchanged.
-    assert_eq!(counts.len(), 4);
+    assert_eq!(counts.len(), 5);
     let purged: i64 = counts.iter().map(|c| c.rows).sum();
     assert_eq!(purged, 2, "one events row plus one members row");
 
@@ -111,6 +108,145 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
         .unwrap();
     assert!(inserted, "opt-back-in restores persistence");
 
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
+// Each identity can identify the opted-out member independently. Exercise
+// rows with several subjects, the same user in another guild, and the audit
+// exception through both purge and writes hitting the database trigger.
+const CAPTURE_FIXTURE: &str = "
+    INSERT INTO event_store
+        (dedup_key, event_type, guild_id, user_id, actor_id, target_id, inviter_id, event_time)
+    SELECT prefix || '-' || suffix, kind, guild, subject, actor, target, inviter, now()
+    FROM (VALUES
+        ('user', 'MESSAGE_CREATE', $1::text, $3::text, NULL, NULL, NULL),
+        ('actor', 'THREAD_MEMBER_UPDATE', $1, $4, $3, NULL, NULL),
+        ('target', 'INTERACTION_CREATE', $1, $4, NULL, $3, NULL),
+        ('inviter', 'INVITE_CREATE', $1, NULL, NULL, NULL, $3),
+        ('other-guild', 'GUILD_MEMBER_ADD', $2::text, $3, NULL, NULL, NULL),
+        ('other-user', 'MESSAGE_REACTION_ADD', $1, $4::text, NULL, NULL, NULL),
+        ('anonymous', 'VOICE_SERVER_UPDATE', $1, NULL, NULL, NULL, NULL),
+        ('audit', 'GUILD_AUDIT_LOG_ENTRY_CREATE', $1, NULL, $3, $4, NULL)
+    ) AS fixture(suffix, kind, guild, subject, actor, target, inviter)
+    CROSS JOIN (SELECT $5::text AS prefix) AS key
+    ON CONFLICT (dedup_key) DO NOTHING";
+
+async fn insert_capture_fixture(pool: &sqlx::PgPool, prefix: &str) -> u64 {
+    sqlx::query(CAPTURE_FIXTURE)
+        .bind(GUILD)
+        .bind(OTHER_GUILD)
+        .bind(MEMBER)
+        .bind(OTHER_MEMBER)
+        .bind(prefix)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected()
+}
+
+#[tokio::test]
+async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+
+    assert_eq!(insert_capture_fixture(db.pool(), "seed").await, 8);
+    let counts = opt_out_member(&db, GUILD, MEMBER, "member:self-serve")
+        .await
+        .unwrap();
+    assert_eq!(
+        counts
+            .iter()
+            .find(|count| count.table == "event_store")
+            .unwrap()
+            .rows,
+        4
+    );
+    let survivors: Vec<String> =
+        sqlx::query_scalar("SELECT dedup_key FROM event_store ORDER BY dedup_key")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        survivors,
+        [
+            "seed-anonymous",
+            "seed-audit",
+            "seed-other-guild",
+            "seed-other-user"
+        ]
+    );
+    assert_eq!(insert_capture_fixture(db.pool(), "replay").await, 4);
+
+    let mut stale_snapshot = db.pool().begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *stale_snapshot)
+        .await
+        .unwrap();
+    let error = sqlx::query(
+        "INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key)
+         VALUES ('MESSAGE_CREATE', $1, $2, now(), 'stale')",
+    )
+    .bind(GUILD)
+    .bind(MEMBER)
+    .execute(&mut *stale_snapshot)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref(),
+        Some("0A000")
+    );
+    stale_snapshot.rollback().await.unwrap();
+
+    assert!(opt_back_in(&db, GUILD, MEMBER).await.unwrap());
+    assert_eq!(insert_capture_fixture(db.pool(), "opted-in").await, 8);
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_store_writer_waiting_on_opt_out_observes_committed_suppression() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+
+    let mut opt_out = db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE event_store IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *opt_out)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(MEMBER)
+        .execute(&mut *opt_out)
+        .await
+        .unwrap();
+
+    let pool = db.pool().clone();
+    let capture = tokio::spawn(async move { insert_capture_fixture(&pool, "racing").await });
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_locks
+                WHERE relation = 'event_store'::regclass
+                  AND mode = 'RowExclusiveLock' AND NOT granted
+             )",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("capture reached the opt-out lock");
+    opt_out.commit().await.unwrap();
+    assert_eq!(capture.await.unwrap(), 4);
     db.close().await;
     test_db.close().await.unwrap();
 }

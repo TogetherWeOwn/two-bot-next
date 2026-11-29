@@ -2301,6 +2301,31 @@ async fn restore_never_reissues_values_handed_out_before_their_rows_were_deleted
 }
 
 #[tokio::test]
+async fn restore_refuses_an_archive_with_suppressed_event_store_captures() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let directory = ArchiveDirectory::new();
+    let mut contents = current_archive(pool, &directory).await;
+    contents.buffers.get_mut("event_store").unwrap()[0].extend([
+        ("guild_id".to_owned(), json!("100000000000000001")),
+        ("user_id".to_owned(), json!("100000000000000005")),
+        ("event_type".to_owned(), json!("MESSAGE_CREATE")),
+    ]);
+    let path = directory.path("suppressed-capture.ndjson.gz");
+    write_archive(&path, &contents);
+    forget_moderation_history(pool).await;
+    let covered = ["event_store".to_owned(), "privacy_opt_outs".to_owned()];
+    let before = snapshot(pool, &covered).await;
+    assert!(matches!(
+        restore(pool, &path).await,
+        Err(DbDumpError::Refused(reason)) if reason.contains("suppressed members")
+    ));
+    assert_eq!(snapshot(pool, &covered).await, before);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn restore_sql_failures_and_late_sequence_exhaustion_roll_back_data_guards_and_sequences() {
     let Some(db) = database().await else {
         return;

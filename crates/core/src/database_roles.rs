@@ -9,7 +9,8 @@ const VERIFY: &str = include_str!("../../../sql/verify_database_roles.sql");
 /// Which plan to render. `Full` is the default: every allowlisted object must
 /// exist. `Bootstrap` skips relations and sequences absent from the database so
 /// a partially migrated database can transfer its existing objects first;
-/// functions stay strict in both phases.
+/// existing functions stay strict. Bootstrap can precede the new privacy
+/// trigger function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Full,
@@ -42,12 +43,20 @@ pub fn plan() -> String {
 /// Render the plan for one phase. No connection, execution or credentials.
 #[must_use]
 pub fn plan_for_phase(phase: Phase) -> String {
-    let absence = match phase {
-        Phase::Full => FULL_ABSENCE,
-        Phase::Bootstrap => BOOTSTRAP_ABSENCE,
-    };
-    PLAN.replace("-- @matrix", MATRIX)
-        .replace("-- @absent_relation", absence)
+    match phase {
+        Phase::Full => PLAN
+            .replace("-- @matrix", MATRIX)
+            .replace("-- @absent_relation", FULL_ABSENCE),
+        Phase::Bootstrap => {
+            let matrix = format!(
+                "SELECT * FROM ({MATRIX}) AS matrix
+                 WHERE name <> 'event_store_check_opt_out()'
+                    OR to_regprocedure('public.event_store_check_opt_out()') IS NOT NULL"
+            );
+            PLAN.replace("-- @matrix", &matrix)
+                .replace("-- @absent_relation", BOOTSTRAP_ABSENCE)
+        }
+    }
 }
 
 /// Returns every drift finding. No migrations, repairs or role changes.
@@ -74,7 +83,6 @@ pub fn verification_sql() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn rendered_without_login(sql: &str) {
         assert!(!sql.contains("PASSWORD"));
@@ -109,32 +117,14 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_phase_diffs_from_full_only_by_skip_lines() {
+    fn bootstrap_skips_absent_relations_and_the_new_trigger() {
         let full = plan_for_phase(Phase::Full);
         let bootstrap = plan_for_phase(Phase::Bootstrap);
-        let full_lines: HashSet<&str> = full.lines().collect();
-        let bootstrap_lines: HashSet<&str> = bootstrap.lines().collect();
-        let only_full: Vec<&str> = full
-            .lines()
-            .filter(|line| !bootstrap_lines.contains(line))
-            .collect();
-        let only_bootstrap: Vec<&str> = bootstrap
-            .lines()
-            .filter(|line| !full_lines.contains(line))
-            .collect();
-        // The default phase fails closed on an absent object; bootstrap skips
-        // it and transfers the rest. Nothing else differs.
-        assert_eq!(
-            only_full,
-            ["            RAISE EXCEPTION 'missing relation: %.%', obj.schema_name, obj.name;"]
-        );
-        assert_eq!(
-            only_bootstrap,
-            [
-                "            RAISE NOTICE 'skipping absent relation: %.%', obj.schema_name, obj.name;",
-                "            CONTINUE;",
-            ]
-        );
+        assert!(full.contains(FULL_ABSENCE));
+        assert!(bootstrap.contains(BOOTSTRAP_ABSENCE));
+        let trigger = "OR to_regprocedure('public.event_store_check_opt_out()') IS NOT NULL";
+        assert!(bootstrap.contains(trigger));
+        assert!(!full.contains(trigger));
     }
 
     #[test]

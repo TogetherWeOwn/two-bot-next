@@ -166,12 +166,14 @@ Individual data stays in TWO's bot and member-only surfaces, outside ad platform
 (guild) at a time. Opting out in guild A changes nothing in guild B.
 When your opt-out runs, the bot:
 
-1. Deletes your event-store rows for that guild: your `events` rows
+1. Deletes analytics records that identify you in that guild: your `events` rows
    (including rows that merely mention your ID in serialized metadata, with
    the same guild+identity matching as member erasure), your `members`
    projection row, any invite-snapshot rows attributing invites to you, and
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
+   It also deletes raw `event_store` analytics captures that name you as
+   the user, actor, target or inviter.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -180,7 +182,10 @@ When your opt-out runs, the bot:
    (message facts follow the activity switch, voice facts the voice switch,
    join/rules facts are suppression-only), invite-attribution writes
    (invite use counts keep counting, with the inviter field blanked), and
-   the standalone capture's counter baseline. A join attributed to your
+   the standalone capture's counter baseline. The raw `event_store` write
+   guard drops attributed analytics rows for the suppressed pair, including
+   replayed or backfilled writes. Cached Discord audit entries retain their
+   separate safety purpose. A join attributed to your
    invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
 3. Writes exactly one audit receipt: the guild/member scope plus the
