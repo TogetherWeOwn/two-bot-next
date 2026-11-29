@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use serde_json::{json, Value};
 use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
