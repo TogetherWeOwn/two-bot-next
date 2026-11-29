@@ -3,7 +3,7 @@
 //! Maps twilight presences to [`MemberPresence`] and lets a game or stream
 //! change re-render the occupant's room on the next template-name tick.
 
-use twilight_model::gateway::presence::{ActivityType, Presence, UserOrId};
+use twilight_model::gateway::presence::{ActivityType, Presence, Status, UserOrId};
 use two_bot_core::voice_presence::{ActivityFacts, ActivityKind, MemberPresence};
 
 use super::{GuildRoomWorker, RoomPersistence, RoomWrites, Snowflake};
@@ -16,6 +16,9 @@ pub(super) fn member_id(presence: &Presence) -> Snowflake {
 }
 
 pub(super) fn facts(presence: &Presence) -> MemberPresence {
+    if matches!(presence.status, Status::Invisible | Status::Offline) {
+        return MemberPresence::default();
+    }
     let activities: Vec<ActivityFacts<'_>> = presence
         .activities
         .iter()
@@ -125,5 +128,15 @@ mod tests {
     fn idle_presence_is_empty() {
         let presence = presence(json!([{"type": 4, "name": "Custom Status", "state": "afk"}]));
         assert!(facts(&presence).is_empty());
+    }
+
+    #[test]
+    fn invisible_and_offline_status_clear_stale_game_facts() {
+        let mut event = presence(json!([{"type": 0, "name": "Minecraft"}]));
+        assert_eq!(facts(&event).game.as_deref(), Some("Minecraft"));
+        for status in [Status::Invisible, Status::Offline] {
+            event.status = status;
+            assert!(facts(&event).is_empty());
+        }
     }
 }

@@ -80,7 +80,7 @@ mod room_access_inspect_tests;
 #[path = "voice_setup_access_paging_acceptance_tests.rs"]
 mod setup_access_paging_acceptance;
 #[path = "voice_rooms_sink_tests.rs"]
-mod sink;
+pub(super) mod sink;
 #[path = "voice_snapshot_fence_acceptance_tests.rs"]
 mod snapshot_fence_acceptance;
 #[path = "voice_textchannels_reset_acceptance_tests.rs"]

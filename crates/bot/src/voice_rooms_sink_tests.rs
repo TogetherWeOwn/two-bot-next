@@ -347,7 +347,7 @@ fn runtime(store: Arc<Store>, http: GatedHttp) -> Runtime {
     .with_empty_grace(Duration::ZERO)
 }
 
-fn ready_event() -> Event {
+pub(in crate::voice_rooms) fn ready_event() -> Event {
     Event::Ready(serde_json::from_value::<Ready>(json!({
         "v": 10, "user": {"id": "999", "username": "mock-bot", "discriminator": "0", "bot": true, "mfa_enabled": false},
         "session_id": "session", "resume_gateway_url": "wss://gateway.discord.gg",
@@ -355,7 +355,7 @@ fn ready_event() -> Event {
     })).unwrap())
 }
 
-fn guild_event(extra: &[u64], allowed: Permissions) -> Event {
+pub(in crate::voice_rooms) fn guild_event(extra: &[u64], allowed: Permissions) -> Event {
     let mut guild: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
     guild["roles"][0]["permissions"] = json!(allowed.bits().to_string());
@@ -370,7 +370,7 @@ fn guild_event(extra: &[u64], allowed: Permissions) -> Event {
     )))
 }
 
-fn voice_event(member: u64, channel: Option<u64>) -> Event {
+pub(in crate::voice_rooms) fn voice_event(member: u64, channel: Option<u64>) -> Event {
     Event::VoiceStateUpdate(Box::new(serde_json::from_value::<VoiceStateUpdate>(json!({
         "guild_id": GUILD.to_string(), "user_id": member.to_string(),
         "channel_id": channel.map(|id| id.to_string()), "session_id": "voice",
