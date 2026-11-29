@@ -386,8 +386,8 @@ Before enabling Lobby Starter, Rooms Sparked, or automated `#voice-lobby`
 cards in production, verify that Privacy Policy Version 9 is live at
 [togetherweown.com/privacy](https://togetherweown.com/privacy) and
 [`/privacy.md`](https://togetherweown.com/privacy.md). Confirm that the serving
-production revision includes all five merged bot slices and runs with
-`TWO_RETENTION_MODE=execute`. Verify the effective mode with a successful
+production revisions include all five bot slices and both web slices. Confirm
+the bot runs with `TWO_RETENTION_MODE=execute`. Verify the effective mode with a successful
 production Workers Logs `retention_run` event showing `mode=Execute` for that
 same revision.
 The approved rollout uses the published policy without a Discord

@@ -164,6 +164,9 @@ SELECT schema_name, name, kind FROM (VALUES
     ('web_v1', 'funnel_daily', 'view'),
     ('web_v1', 'funnel_by_source', 'view'),
     ('web_v1', 'voice_heat', 'view'),
+    ('web_v1', 'member_voice_seeding', 'view'),
+    ('web_v1', 'voice_seeding_leaderboard', 'view'),
+    ('web_v1', 'voice_seeding_guild_summary', 'view'),
     ('web_v1', '_ts(text)', 'function'),
     ('web_v1', '_iso(timestamp with time zone)', 'function'),
     ('web_v1', '_json(text)', 'function')

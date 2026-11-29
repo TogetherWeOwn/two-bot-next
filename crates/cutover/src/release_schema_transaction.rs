@@ -562,8 +562,11 @@ pub async fn apply_release_schema(
                 .map_err(|_| failure("release migration failed"))?;
         }
     }
-    let (_, voice_heat_contract) = WEB_CONTRACT
+    let (voice_heat_contract, _) = WEB_CONTRACT
         .split_once("-- Voice heat contract 1.1: trailing 28 complete UTC days; all 168 cells.\n")
+        .and_then(|(_, after_heat_marker)| {
+            after_heat_marker.split_once("-- Voice Seeding contract 1.2")
+        })
         .ok_or_else(|| failure("release contract delta unavailable"))?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(voice_heat_contract))
         .execute(&mut *tx)

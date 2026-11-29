@@ -15,7 +15,13 @@
 - `internal_action_log` (bot DB) already records every signed action: `audit_id, intent_id, phase, caller_hash, action, guild_id, actor_id, target_id, response_code, http_status, evidence_code, created_at` (+ `resource_id`, `affected`, `outcome`, `stop_reason`). It is never pruned. Two different things are called "log" in §6 and must not be conflated: (a) the **bot-side facts publication log**, a durable outbox the bot derives as a whitelisted projection of this table (bot-wire kinds only, read through `botlog.read`), never the table itself; and (b) the **site feed**, the public bot log the site composes in its own database from those pulled facts plus its own site-origin lines (such as `echo.frozen`). Only (a) is on the wire.
 - Both in-flight bot branches add a migration numbered `0471`. Whichever merges second renumbers (§12).
 
-**Transport rule (new, binding):** *member-level facts travel only on signed actions; `web_v1` carries guild aggregates and directory facts the member has already made visible in Discord.* Live who-is-where, attendance and the bot log are member-level → signed actions. The heat grid is a guild aggregate → it may be a `web_v1` view (§5). No new direct table reads; the site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
+**Transport rule:** Live who-is-where, attendance and the bot log travel on signed actions. `web_v1` carries guild aggregates, directory facts and the Voice Seeding v1.2 projections. The site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
+
+Voice Seeding v1.2 adds `member_voice_seeding` for member profiles and
+`voice_seeding_leaderboard` for the members-only board. Both omit bots, excluded
+members and members with an analytics or leaderboard opt-out. The site also
+checks current membership and its own leaderboard preference before ranking.
+`voice_seeding_guild_summary` carries only guild totals and their update timestamp.
 
 ## 1. Transport, signing, versioning (carried + pinned)
 
