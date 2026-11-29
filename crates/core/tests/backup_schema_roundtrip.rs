@@ -508,15 +508,16 @@ async fn triggers(pool: &PgPool) -> Vec<(String, String, String, String)> {
     .unwrap()
 }
 
-/// Migrated settings triggers. Restore suspends only the two guards; the CAS
+/// Migrated application triggers. Restore suspends only the two settings guards; the CAS
 /// allocator stays enabled so restored rows receive fresh tokens.
-fn assert_settings_triggers(triggers: &[(String, String, String, String)]) {
+fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
     assert_eq!(
         triggers
             .iter()
             .map(|(table, name, _, _)| (table.as_str(), name.as_str()))
             .collect::<Vec<_>>(),
         vec![
+            ("event_store", "trg_event_store_check_opt_out"),
             ("guild_settings", "trg_guild_settings_revision"),
             ("guild_settings", "trg_guild_settings_version"),
             (
@@ -524,7 +525,7 @@ fn assert_settings_triggers(triggers: &[(String, String, String, String)]) {
                 "trg_guild_settings_audit_append_only"
             ),
         ],
-        "every migrated settings trigger exists"
+        "every migrated application trigger exists"
     );
 }
 
@@ -1125,7 +1126,7 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         "schema_migrations".to_owned(),
     ];
     let guard_before = triggers(pool).await;
-    assert_settings_triggers(&guard_before);
+    assert_restore_triggers(&guard_before);
     assert_guards_work(pool).await;
     let directory = ArchiveDirectory::new();
     let original = directory.path("complete.ndjson.gz");
