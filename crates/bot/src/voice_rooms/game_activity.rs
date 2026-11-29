@@ -643,7 +643,8 @@ impl GameActivityCollector {
         self.flush_guilds(false)
     }
 
-    fn flush_guilds(&self, include_carry: bool) -> Vec<Snowflake> {
+    /// List guilds with activity, optionally including carry-only presence.
+    pub fn flush_guilds(&self, include_carry: bool) -> Vec<Snowflake> {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
         };

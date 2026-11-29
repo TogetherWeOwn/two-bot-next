@@ -1458,7 +1458,6 @@ async fn contract_meta_pins_version_and_view_shapes() {
     for (view, col) in &cols {
         by_view.entry(view.as_str()).or_default().push(col.as_str());
     }
-    // The bot's game activity fixture pins this view's full serialized shape.
     assert_eq!(by_view.remove("guild_game_activity").unwrap().len(), 7);
     let expected: &[(&str, &[&str])] = &[
         ("contract_meta", &["contract_version", "guild_id"]),
