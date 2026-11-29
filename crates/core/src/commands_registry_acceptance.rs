@@ -15,13 +15,21 @@ fn core_commands_match_legacy_names() {
     // Guild-only, DM off (legacy `setDMPermission(false)`).
     assert!(core.iter().all(|c| !c.dm_permission));
     // `rank` and `help` have optional selectors, `reopen` a required one;
-    // `leaderboard` and the Next-only `welcome-preview` take none, while
+    // `leaderboard` has a board choice, `welcome-preview` takes no options and
     // `game-mix` takes the three optional browse selectors pinned below.
     // Help stays open to everyone and names are not frozen to builtin choices.
     assert_eq!(core[0].options.len(), 1);
     assert_eq!(core[0].options[0].kind, 6);
     assert!(core[0].options[0].required.is_none());
-    assert!(core[1].options.is_empty());
+    assert_eq!(core[1].options.len(), 1);
+    let board = &core[1].options[0];
+    assert_eq!(board.name, "board");
+    assert_eq!(board.kind, CommandOptionType::String.as_u8());
+    assert!(board.required.is_none());
+    assert_eq!(
+        board.choices.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(),
+        ["xp", "sparks"],
+    );
     assert_eq!(core[2].options.len(), 2);
     assert_eq!(core[2].options[0].name, "command");
     assert_eq!(core[2].options[0].kind, 3);
@@ -46,10 +54,10 @@ fn core_commands_match_legacy_names() {
     // subcommands, is open to everyone, and takes no target-user option.
     assert_eq!(core[3].description, PRIVACY_DESCRIPTION);
     assert!(core[3].default_member_permissions.is_none());
-    assert_eq!(core[3].options.len(), 6);
+    assert_eq!(core[3].options.len(), 8);
     let mut subcommands: Vec<&str> = core[3].options.iter().map(|o| o.name.as_str()).collect();
     subcommands.sort_unstable();
-    assert_eq!(subcommands, ["delete", "deletion-receipt", "deletion-status", "opt-in", "opt-out", "status"]);
+    assert_eq!(subcommands, ["delete", "deletion-receipt", "deletion-status", "leaderboard-opt-in", "leaderboard-opt-out", "opt-in", "opt-out", "status"]);
     for option in &core[3].options {
         assert_eq!(option.kind, CommandOptionType::SubCommand.as_u8());
         assert!(option.required.is_none());

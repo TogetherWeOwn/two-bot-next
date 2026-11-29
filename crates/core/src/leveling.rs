@@ -499,6 +499,49 @@ pub fn rank_reply(profile: &LevelProfile, display_name: &str) -> RankReply {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct VoiceSeedingRank {
+    pub rooms_sparked: u64,
+    pub streak_days: u64,
+    pub founding_regular: bool,
+}
+
+impl VoiceSeedingRank {
+    pub fn append_to(&self, content: &mut String) {
+        if *self == Self::default() {
+            return;
+        }
+        use std::fmt::Write;
+        let badge = if self.founding_regular {
+            " · Founding Regular"
+        } else {
+            ""
+        };
+        let _ = write!(
+            content,
+            "\nRooms Sparked: {} · {}d streak{badge}",
+            self.rooms_sparked, self.streak_days,
+        );
+    }
+}
+
+/// Render ranked starter counts for one season. Discord resolves display
+/// names, and the reply uses the same mention suppression as the XP board.
+pub fn sparks_leaderboard_reply(entries: &[(String, i64)], season: &str) -> LeaderboardReply {
+    use std::fmt::Write;
+    let mut content = format!("**Rooms Sparked Leaderboard ({season})**");
+    if entries.is_empty() {
+        content.push_str("\nNo Rooms Sparked have been earned yet.");
+    }
+    for (index, (member, count)) in entries.iter().enumerate() {
+        let _ = write!(content, "\n**{}**. <@{member}> · **{count}**", index + 1);
+    }
+    LeaderboardReply {
+        content,
+        suppress_mentions: true,
+    }
+}
+
 /// A `/leaderboard` reply: legacy posts it publicly with mentions suppressed
 /// (`allowedMentions: { parse: [] }`), never ephemerally.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -41,6 +41,7 @@ pub const INTENTIONAL_DIFFERENCES: &[(&str, &str)] = &[
     ("schedule-list", "docs/parity.md §1 #19 page"),
     ("feed-list", "docs/parity.md §1 #30 page"),
     ("privacy", "docs/parity.md §1 privacy"),
+    ("leaderboard", "docs/parity.md §1 leaderboard board"),
     ("command-list", "docs/parity.md §1 #16 page"),
     ("reopen", "docs/parity.md §1 reopen"),
     ("feed-inspect", "docs/parity.md §1 feed-inspect"),
@@ -104,6 +105,25 @@ pub fn expected_registry() -> Value {
         2,
         "do not silently dedupe the legacy attendance collision"
     );
+    let leaderboard = commands
+        .iter_mut()
+        .find(|c| c["name"] == "leaderboard")
+        .expect("frozen legacy leaderboard");
+    leaderboard["options"] = json!([CommandOption::new(
+        "board",
+        "Choose a seasonal leaderboard.",
+        CommandOptionType::String
+    )
+    .choices(vec![
+        CommandChoice {
+            name: "XP".into(),
+            value: "xp".into()
+        },
+        CommandChoice {
+            name: "Rooms Sparked".into(),
+            value: "sparks".into()
+        },
+    ])]);
     let rsvp = commands
         .iter_mut()
         .find(|c| c["name"] == "attendance" && c["options"][0]["name"] == "event-id")
@@ -234,6 +254,16 @@ pub fn expected_registry() -> Value {
             CommandOption::new(
                 "delete",
                 "Request deletion of your stored data for this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
+                "leaderboard-opt-out",
+                "Hide your rank and leaderboard entries for this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
+                "leaderboard-opt-in",
+                "Allow your rank and leaderboard entries for this server.",
                 CommandOptionType::SubCommand,
             ),
             CommandOption::new(

@@ -21,8 +21,8 @@ use two_bot_core::{
         voice_ended_fact, voice_started_fact, CommunityStoreError, FactWrite, MessageFactInput,
     },
     leveling::{
-        leaderboard_reply_for_season, plan_reward_roles, rank_reply, season_id_for_ms,
-        RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
+        leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
+        sparks_leaderboard_reply, RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
     },
     leveling_store::{self, LevelingStoreError},
     ClassifierConfig, ClassifyInput, FactsSink, FunnelHandlers, FunnelStore, HandlerId,
@@ -802,6 +802,7 @@ enum PendingRead {
     },
     Leaderboard {
         season: String,
+        sparks: bool,
     },
 }
 
@@ -953,6 +954,8 @@ impl LevelingRuntime {
         // Pure validation before the acknowledgement: resolving the rank
         // target and the leaderboard season touches no store.
         let ephemeral = matches!(handler, HandlerId::Rank);
+        let at_ms =
+            two_bot_core::parse_iso_millis(at).ok_or(LevelingRuntimeError::InvalidInteraction)?;
         let read = match handler {
             HandlerId::Rank => {
                 let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref()
@@ -978,10 +981,22 @@ impl LevelingRuntime {
                 }
             }
             HandlerId::Leaderboard => {
-                let at_ms = two_bot_core::parse_iso_millis(at)
-                    .ok_or(LevelingRuntimeError::InvalidInteraction)?;
+                let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref()
+                else {
+                    return Err(LevelingRuntimeError::InvalidInteraction);
+                };
+                let sparks = match data.options.as_slice() {
+                    [] => false,
+                    [option] if option.name == "board" => match &option.value {
+                        CommandOptionValue::String(board) if board == "xp" => false,
+                        CommandOptionValue::String(board) if board == "sparks" => true,
+                        _ => return Err(LevelingRuntimeError::InvalidInteraction),
+                    },
+                    _ => return Err(LevelingRuntimeError::InvalidInteraction),
+                };
                 PendingRead::Leaderboard {
                     season: season_id_for_ms(at_ms),
+                    sparks,
                 }
             }
             _ => unreachable!(),
@@ -997,10 +1012,31 @@ impl LevelingRuntime {
             PendingRead::Rank {
                 member_id,
                 display_name,
-            } => leveling_store::profile(&self.pool, &guild, &member_id)
+            } => leveling_store::visible_rank(&self.pool, &guild, &member_id, at_ms)
                 .await
-                .map(|profile| rank_reply(&profile, &display_name).content),
-            PendingRead::Leaderboard { season } => leveling_store::seasonal_leaderboard(
+                .map(|rank| {
+                    let Some((xp, rank, count, progress)) = rank else {
+                        return "This member's rank is private.".to_owned();
+                    };
+                    let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
+                    progress.append_to(&mut content);
+                    content
+                }),
+            PendingRead::Leaderboard {
+                season,
+                sparks: true,
+            } => leveling_store::seasonal_sparks(
+                &self.pool,
+                &guild,
+                &season,
+                LEADERBOARD_DEFAULT_LIMIT,
+            )
+            .await
+            .map(|entries| sparks_leaderboard_reply(&entries, &season).content),
+            PendingRead::Leaderboard {
+                season,
+                sparks: false,
+            } => leveling_store::seasonal_leaderboard(
                 &self.pool,
                 &guild,
                 &season,

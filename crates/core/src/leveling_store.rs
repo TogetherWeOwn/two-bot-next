@@ -48,7 +48,7 @@ use super::leveling::{
     adjudicate_message_award, clamp_leaderboard_limit, level_for_xp, normalize_role_rewards,
     season_id_for_ms, seasonal_decay_new_weeks, seasonal_xp_after_decay_weeks,
     voice_xp_for_duration, LeaderboardEntry, LevelProfile, LevelRoleReward, MessageAwardInput,
-    RewardConfigError, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
+    RewardConfigError, VoiceSeedingRank, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
     MESSAGE_DAILY_CAP_XP, MESSAGE_SHORT_MIN_LEN, MESSAGE_XP, VOICE_DAILY_CAP_XP,
 };
 
@@ -1020,6 +1020,57 @@ pub async fn profile(
     })
 }
 
+/// Read the command's lifetime rank and seeding line under the same visibility
+/// snapshot. Hidden members also disappear from the visible rank denominator.
+pub async fn visible_rank(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    at_ms: i64,
+) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
+    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
+        "WITH hidden AS (
+             SELECT member_id FROM member_leaderboard_opt_outs WHERE guild_id = $1
+             UNION SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
+             UNION SELECT member_id FROM member_exclusions WHERE guild_id = $1
+         ), visible_levels AS (
+             SELECT l.* FROM member_levels l WHERE l.guild_id = $1
+               AND NOT EXISTS (SELECT FROM hidden h WHERE h.member_id = l.member_id)
+         )
+         SELECT COALESCE(m.xp, 0),
+                CASE WHEN m.member_id IS NOT NULL THEN
+                    (SELECT COUNT(*) + 1 FROM visible_levels
+                     WHERE xp > m.xp OR (xp = m.xp AND member_id < $2)) END,
+                (SELECT COUNT(*) FROM visible_levels),
+                COALESCE(s.rooms_sparked_lifetime, 0),
+                CASE WHEN s.last_qualified_day >= ($3::text::timestamptz AT TIME ZONE 'UTC')::date - 1
+                     THEN s.current_streak_days ELSE 0 END,
+                EXISTS (SELECT FROM member_badges
+                        WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
+         FROM (SELECT 1) AS one
+         LEFT JOIN visible_levels m ON m.member_id = $2
+         LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2
+         WHERE NOT EXISTS (SELECT FROM hidden WHERE member_id = $2)",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(format_iso_millis(at_ms))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
+        (
+            xp as u64,
+            rank.map(|rank| rank as u64),
+            count as u64,
+            VoiceSeedingRank {
+                rooms_sparked: sparks as u64,
+                streak_days: streak as u64,
+                founding_regular: badge,
+            },
+        )
+    }))
+}
+
 /// Leaderboard page (legacy `leaderboard`): XP descending, member id
 /// ascending, 1-based page ranks. The limit clamps to 1–25
 /// ([`clamp_leaderboard_limit`]).
@@ -1065,9 +1116,15 @@ pub async fn seasonal_leaderboard(
     limit: u64,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT member_id, seasonal_xp FROM member_season_xp
-         WHERE guild_id = $1 AND season_id = $2
-         ORDER BY seasonal_xp DESC, member_id ASC LIMIT $3",
+        "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
+         WHERE xp.guild_id = $1 AND xp.season_id = $2
+           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
+                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)
+           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
+                           WHERE p.guild_id = $1 AND p.member_id = xp.member_id)
+           AND NOT EXISTS (SELECT FROM member_exclusions e
+                           WHERE e.guild_id = $1 AND e.member_id = xp.member_id)
+         ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
     )
     .bind(guild_id)
     .bind(season_id)
@@ -1087,6 +1144,31 @@ pub async fn seasonal_leaderboard(
             }
         })
         .collect())
+}
+
+/// Sum starter credits across the season before ranking visible members.
+pub async fn seasonal_sparks(
+    pool: &PgPool,
+    guild_id: &str,
+    season: &str,
+    limit: u64,
+) -> Result<Vec<(String, i64)>, LevelingStoreError> {
+    Ok(sqlx::query_as(
+        "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
+         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0
+           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
+                           WHERE o.guild_id = $1 AND o.member_id = d.member_id)
+           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
+                           WHERE p.guild_id = $1 AND p.member_id = d.member_id)
+           AND NOT EXISTS (SELECT FROM member_exclusions e
+                           WHERE e.guild_id = $1 AND e.member_id = d.member_id)
+         GROUP BY d.member_id ORDER BY sparks DESC, d.member_id ASC LIMIT $3",
+    )
+    .bind(guild_id)
+    .bind(season)
+    .bind(clamp_leaderboard_limit(limit) as i64)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Stored reward ladder, ascending by level (legacy `roleRewards`).
