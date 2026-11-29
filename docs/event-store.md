@@ -38,12 +38,12 @@ adding a second unique constraint.
 
 ## Live channel activity
 
-`TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` enables capture for the configured guild.
-The worker batches up to 128 rows from a 2,048-row queue without waiting in the gateway.
-Queue overflow and failed writes increment `two_bot_db_errors_total{op="other"}`.
-The capture uses no message-content intent. Reactions retain the channel and
-reactor IDs only. Edits and deletes without a supplied actor use a retained
-same-guild create record. Events that cannot be attributed are skipped.
+Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
+Managed Containers keep this flag unbound until activation. The gateway queues
+up to 2,048 rows for 128-row writes. Overflow and failed writes increment
+`two_bot_db_errors_total{op="other"}`. Shutdown can discard queued rows.
+Capture uses existing intents. Reactions keep channel and reactor IDs only.
+Edits and deletes without a supplied actor need a retained matching create.
 
 ## Retention and erasure wiring
 

@@ -472,7 +472,7 @@ voice.
 | Family | Switch | Gated event types |
 | --- | --- | --- |
 | Presence | `presence_enabled` | `presence_update` |
-| Activity | `activity_enabled` | `first/second/third_message`, community `message_created` facts |
+| Activity | `activity_enabled` | `first/second/third_message`, community `message_created` facts, [live channel activity](event-store.md#live-channel-activity) |
 | Voice | `voice_enabled` | `voice_session_start/end`, `first_voice_session`, community `voice_session_started/ended` facts |
 
 Every other event type still persists: joins, leaves, gate clears,

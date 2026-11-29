@@ -944,7 +944,7 @@ async fn run(cli_args: &[String]) {
                                 })?,
                             };
                             let mode = resolved.mode();
-                            let automod = automod_gateway::build(resolved, pool.clone(), executor);
+                            let automod = automod_gateway::build(resolved, pool, executor);
                             let _ = slot.set(Arc::clone(&automod));
                             if let Some(runtime) = &runtime {
                                 runtime.set_automod(Arc::clone(&automod));
@@ -975,15 +975,13 @@ async fn run(cli_args: &[String]) {
                     // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
                     let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id));
 
+                    let capture_flag = std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY").ok();
                     let (channel_activity, capture_worker) =
-                        two_bot::channel_activity::Activity::new(
-                            pool,
+                        two_bot::channel_activity::Capture::start(
+                            db.pool().clone(),
                             guild_id,
-                            std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY")
-                                .ok()
-                                .as_deref(),
+                            capture_flag.as_deref(),
                         )
-                        .map(two_bot::channel_activity::Activity::start)
                         .unzip();
                     let shard_state = ShardState {
                         readiness: Arc::clone(&state),
@@ -1030,10 +1028,8 @@ async fn run(cli_args: &[String]) {
                     )
                     .await;
                     if let Some(mut worker) = capture_worker {
-                        if tokio::time::timeout(std::time::Duration::from_secs(3), &mut worker)
-                            .await
-                            .is_err()
-                        {
+                        let wait = std::time::Duration::from_secs(3);
+                        if tokio::time::timeout(wait, &mut worker).await.is_err() {
                             worker.abort();
                         }
                     }

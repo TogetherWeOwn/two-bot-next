@@ -9,7 +9,7 @@ use twilight_model::{
     id::{marker::GenericMarker, Id},
     util::Timestamp,
 };
-use two_bot_cutover::retention::ANALYTICS_RAW_RETENTION_DAYS;
+use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
 
 type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
@@ -89,36 +89,21 @@ pub struct Capture {
     sender: mpsc::Sender<Row>,
 }
 
-pub struct Activity {
-    pool: PgPool,
-    guild: Snowflake,
-}
-
-impl Activity {
-    pub fn new(pool: PgPool, guild: u64, flag: Option<&str>) -> Option<Self> {
+impl Capture {
+    pub fn start(
+        pool: PgPool,
+        guild: u64,
+        flag: Option<&str>,
+    ) -> Option<(Self, tokio::task::JoinHandle<()>)> {
         if flag != Some("1") {
             return None;
         }
-        Some(Self {
-            pool,
-            guild: Snowflake::new_checked(guild)?,
-        })
-    }
-
-    pub fn start(self) -> (Capture, tokio::task::JoinHandle<()>) {
+        let guild = Snowflake::new_checked(guild)?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let task = tokio::spawn(write_batches(self.pool, self.guild.to_string(), receiver));
-        (
-            Capture {
-                guild: self.guild,
-                sender,
-            },
-            task,
-        )
+        let task = tokio::spawn(write_batches(pool, guild.to_string(), receiver));
+        Some((Self { guild, sender }, task))
     }
-}
 
-impl Capture {
     /// Returns whether a valid guild-scoped partial edit was recognized, even
     /// when the analytics queue is full. Twilight requires a complete message.
     pub fn observe(
@@ -156,8 +141,8 @@ fn project(
     }
     // Discord reuses sequence numbers across sessions. Keep only a digest of
     // the opaque session ID. A row ID distinguishes fan-out within a dispatch.
-    let session = Sha256::digest(session.as_bytes());
-    let delivery = format!("activity:dispatch:{guild}:{session:x}:{sequence}");
+    let session = hex::encode(Sha256::digest(session.as_bytes()));
+    let delivery = format!("activity:dispatch:{guild}:{session}:{sequence}");
     let rows = if kind == Kind::ThreadListSync {
         let Envelope { d }: Envelope<ListSync> = serde_json::from_str(text).ok()?;
         if d.guild_id != guild || d.threads.len() > MAX_THREADS {
@@ -227,9 +212,13 @@ async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver
 }
 
 async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    lock_analytics_settings(&mut tx, guild).await?;
     sqlx::query(
         "WITH batch AS (
-           SELECT *, to_timestamp(event_us / 1000000.0) AS event_time
+           SELECT *, LEAST(to_timestamp(event_us / 1000000.0), statement_timestamp()) AS event_time
            FROM jsonb_to_recordset($1) AS r(event_type text, channel_id text, message_id text,
                 thread_id text, parent_id text, user_id text, event_us bigint, dedup_key text,
                 archived boolean, locked boolean, invitable boolean)
@@ -239,6 +228,7 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
              WHEN event_type = 'THREAD_DELETE' THEN 'activity:thread:' || $2 || ':' || channel_id
            END END AS origin
            FROM batch WHERE event_time >= statement_timestamp() - $3 * interval '24 hours'
+             AND COALESCE((SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $2), true)
          ), attributed AS (
            SELECT b.*, COALESCE(b.user_id, stored.user_id, arrived.user_id) AS member
            FROM recent b
@@ -256,16 +246,19 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
     .bind(Json(rows))
     .bind(guild)
     .bind(f64::from(ANALYTICS_RAW_RETENTION_DAYS))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use two_bot_cutover::{privacy::opt_out_member, CutoverDb};
+    use two_bot_cutover::{
+        privacy::{opt_out_member, set_analytics_settings},
+        CutoverDb,
+    };
 
     const GUILD: &str = "100000000000000001";
     const USER: &str = "200000000000000001";
@@ -296,15 +289,28 @@ mod tests {
 
     async fn exercise(pool: PgPool) {
         let guild = GUILD.parse().unwrap();
-        assert!(Activity::new(pool.clone(), guild, None).is_none());
-        assert!(Activity::new(pool.clone(), guild, Some("true")).is_none());
-        let start = || Activity::new(pool.clone(), guild, Some("1")).unwrap();
+        assert!(Capture::start(pool.clone(), guild, None).is_none());
+        assert!(Capture::start(pool.clone(), guild, Some("true")).is_none());
+        let start = || Capture::start(pool.clone(), guild, Some("1")).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let at = now.unix_timestamp() * 1_000;
         let frames: Vec<(Kind, Value)> =
             serde_json::from_str(include_str!("../tests/fixtures/channel_activity.json")).unwrap();
-        for opted_out in [false, true] {
-            let (capture, worker) = start().start();
+        let db = CutoverDb::from_pool(pool.clone());
+        for phase in 0..3 {
+            match phase {
+                1 => set_analytics_settings(&db, GUILD, true, false, true)
+                    .await
+                    .unwrap(),
+                2 => {
+                    set_analytics_settings(&db, GUILD, true, true, true)
+                        .await
+                        .unwrap();
+                    opt_out_member(&db, GUILD, USER, "fixture").await.unwrap();
+                }
+                _ => {}
+            }
+            let (capture, worker) = start();
             for (index, (kind, data)) in frames.iter().enumerate() {
                 let mut data = data.clone();
                 if *kind == Kind::MessageCreate && data.get("timestamp").is_none() {
@@ -312,7 +318,7 @@ mod tests {
                         .format(&time::format_description::well_known::Rfc3339)
                         .unwrap());
                 }
-                let seq = index as u64 + 20 * u64::from(opted_out);
+                let seq = index as u64 + 20 * phase;
                 let text = packet(data);
                 for _ in 0..2 {
                     let partial = capture.observe(*kind, &text, "secret-session", seq, at);
@@ -325,7 +331,7 @@ mod tests {
                 .fetch_all(&pool).await.unwrap();
             assert_eq!(
                 counts,
-                if opted_out {
+                if phase == 2 {
                     vec![]
                 } else {
                     vec![("3".to_owned(), 5), ("4".to_owned(), 5)]
@@ -338,11 +344,6 @@ mod tests {
                 OR (event_type LIKE 'MESSAGE_REACTION_%' AND (message_id IS NOT NULL OR target_id IS NOT NULL))")
                 .fetch_one(&pool).await.unwrap();
             assert_eq!(invalid, 0);
-            if !opted_out {
-                opt_out_member(&CutoverDb::from_pool(pool.clone()), GUILD, USER, "fixture")
-                    .await
-                    .unwrap();
-            }
         }
     }
 }
