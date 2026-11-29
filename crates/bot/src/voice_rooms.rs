@@ -10851,6 +10851,35 @@ pub fn build_production_runtime(
     ))
 }
 
+impl VoiceResponder<PgRoomStore, RoomHttp, RoomHttp> {
+    pub async fn with_lobby_beacon(
+        self,
+        pool: sqlx::PgPool,
+        guild: Snowflake,
+        token: &str,
+    ) -> Self {
+        self.install_lobby_beacon(pool, guild, token, |key| std::env::var(key).ok())
+            .await
+    }
+
+    async fn install_lobby_beacon(
+        mut self,
+        pool: sqlx::PgPool,
+        guild: Snowflake,
+        token: &str,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        self.lobby_beacon = tokio::time::timeout(
+            Duration::from_secs(5),
+            lobby_beacon::LobbyBeacons::boot(pool, guild, token, Arc::clone(&self.replies), get),
+        )
+        .await
+        .ok()
+        .flatten();
+        self
+    }
+}
+
 /// Longest configurable empty-room grace.
 const MAX_EMPTY_ROOM_GRACE_SECONDS: u64 = 600;
 
@@ -15947,6 +15976,7 @@ pub struct VoiceResponder<S, H, R> {
     runtime: Arc<VoiceRuntime<S, H>>,
     replies: Arc<R>,
     admission: Arc<ResponderAdmission>,
+    lobby_beacon: Option<Arc<lobby_beacon::LobbyBeacons>>,
 }
 
 impl<S, H, R> VoiceResponder<S, H, R>
@@ -15960,6 +15990,7 @@ where
             runtime,
             replies,
             admission: Arc::new(ResponderAdmission::new()),
+            lobby_beacon: None,
         }
     }
 
@@ -16221,6 +16252,13 @@ where
         if !self.runtime.enabled {
             return;
         }
+        if let Some(beacon) = &self.lobby_beacon {
+            beacon.observe(event, cache, || {
+                self.runtime
+                    .live_actor(beacon.guild())
+                    .map(|actor| actor.live)
+            });
+        }
         if let Event::InteractionCreate(created) = event {
             let command = self.runtime.parse_voice_command(&created.0);
             // The shared router answers `/kick`; see `kick_vote`.
@@ -16282,10 +16320,16 @@ where
     }
 
     fn disconnect(&self) {
+        if let Some(beacon) = &self.lobby_beacon {
+            beacon.disconnect();
+        }
         self.runtime.disconnect();
     }
 
     fn disconnect_from_drop(&self) {
+        if let Some(beacon) = &self.lobby_beacon {
+            beacon.disconnect();
+        }
         self.runtime.disconnect_from_drop();
     }
 

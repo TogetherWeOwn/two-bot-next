@@ -13,6 +13,12 @@ use two_bot_core::{
 };
 
 const NONCE_GRACE: Duration = Duration::from_secs(30);
+const P0_KEY: &str = "TWO_VOICE_LOBBY_BEACON_P0";
+
+fn activation_enabled(p0: Option<&str>, retention: Option<&str>) -> bool {
+    p0 == Some("1") && retention == Some("execute")
+}
+
 pub struct LobbyBeacons {
     guild: u64,
     settings: BeaconSettings,
@@ -24,6 +30,48 @@ pub struct LobbyBeacons {
 }
 
 impl LobbyBeacons {
+    pub(super) async fn boot(
+        pool: PgPool,
+        guild: u64,
+        token: &str,
+        http: Arc<RoomHttp>,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Option<Arc<Self>> {
+        let p0 = get(P0_KEY);
+        let retention = get("TWO_RETENTION_MODE");
+        if !activation_enabled(p0.as_deref(), retention.as_deref()) {
+            return None;
+        }
+        let settings = BeaconSettings::load(&pool, guild).await.ok()??;
+        let config = PgRoomStore::new(pool.clone())
+            .config_snapshot(guild)
+            .await
+            .ok()?;
+        let aliases =
+            AliasTable::from_entries(config.aliases.into_iter().map(|a| (a.game, a.alias))).ok()?;
+        let admission =
+            two_bot_core::send_admission::PgSendAdmission::new(pool.clone(), token).ok()?;
+        let executor = two_bot_discord::ActionExecutor::with_admission(
+            token.to_owned(),
+            None,
+            Arc::new(admission),
+        )
+        .ok()?;
+        let service = Arc::new(Self::new(guild, settings, pool, executor, aliases));
+        service.restore().await.ok()?;
+        let weak = Arc::downgrade(&service);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(service) = weak.upgrade() else { break };
+                service.tick(&http).await;
+            }
+        });
+        Some(service)
+    }
+
     pub fn new(
         guild: u64,
         settings: BeaconSettings,
@@ -393,5 +441,19 @@ mod tests {
         server.abort();
         drop(service);
         db.close().await.expect("clean up fixture");
+    }
+    #[test]
+    fn activation_requires_explicit_p0_and_retention_execute() {
+        for (p0, retention) in [
+            (None, Some("execute")),
+            (Some("0"), Some("execute")),
+            (Some("true"), Some("execute")),
+            (Some("1"), None),
+            (Some("1"), Some("off")),
+            (Some("1"), Some("dry-run")),
+        ] {
+            assert!(!activation_enabled(p0, retention));
+        }
+        assert!(activation_enabled(Some("1"), Some("execute")));
     }
 }
