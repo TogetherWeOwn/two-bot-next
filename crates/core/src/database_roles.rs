@@ -122,10 +122,11 @@ mod tests {
         let bootstrap = plan_for_phase(Phase::Bootstrap);
         assert!(full.contains(FULL_ABSENCE));
         assert!(bootstrap.contains(BOOTSTRAP_ABSENCE));
-        let trigger =
-            "WHERE name NOT IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()')";
-        assert!(bootstrap.contains(trigger));
-        assert!(!full.contains(trigger));
+        let filter = "WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()')
+                         THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
+                         ELSE true END";
+        assert!(bootstrap.contains(filter));
+        assert!(!full.contains(filter));
     }
 
     #[test]
