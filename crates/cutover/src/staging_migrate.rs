@@ -43,9 +43,12 @@ use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 mod release_schema_transaction;
 pub use release_schema_transaction::{
     apply_release_schema, classify_interrupted_release, confirm_release_pre,
-    recover_release_schema, undo_release_schema, AppliedRelease, InterruptedRelease,
+    recover_release_schema, release_verification_sql, undo_release_schema, AppliedRelease,
+    InterruptedRelease,
 };
-use release_schema_transaction::{cutover_pending, release_pending, retained_fence};
+use release_schema_transaction::{
+    cutover_pending, release_pending, retained_fence, source_is_release,
+};
 
 /// Fixed binding names; each value is a secret and is never echoed.
 /// Plan reads only the RO binding; apply reads only the migrator binding.
@@ -1500,6 +1503,9 @@ async fn run_release_recovery(
     }
     let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
     let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    if !source_is_release(&cutover, &store) {
+        return refuse("release inverse requires the protected bundle source");
+    }
     let cutover_hash = check_plan_binding(req, &cutover_pending, &cutover)?;
     let store_hash = check_store_binding(req, &store_pending, &store)?;
     let plan = bound_plan_artifact(req, &cutover_hash, &store_hash)?;

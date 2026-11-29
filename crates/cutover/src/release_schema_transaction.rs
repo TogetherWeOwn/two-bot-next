@@ -2,12 +2,16 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{migrate::Migrate, Acquire, PgConnection, PgPool};
+use sqlx::{
+    migrate::{Migrate, Migrator},
+    Acquire, PgConnection, PgPool,
+};
 
 use super::{read_ledger, read_store_ledger, reconcile, Chain, LedgerRow, RunError, MIGRATOR_ROLE};
 
 const CUTOVER: [i64; 5] = [475, 479, 480, 481, 482];
 const STORE: [i64; 1] = [478];
+const MATRIX: &str = include_str!("../../../sql/release_schema_0482_matrix.sql");
 const INVERSE: &str = include_str!("../../../sql/release_schema_inverse.sql");
 const WEB_CONTRACT: &str = include_str!("../../../sql/web_v1.sql");
 const GRANTS: &str = "
@@ -36,6 +40,38 @@ pub(super) fn release_pending(cutover: &[i64], store: &[i64]) -> bool {
     store == STORE && (cutover == cutover_pending(false) || cutover == cutover_pending(true))
 }
 
+const fn release_limit(chain: Chain) -> i64 {
+    match chain {
+        Chain::Cutover => CUTOVER[CUTOVER.len() - 1],
+        Chain::Store => STORE[STORE.len() - 1],
+    }
+}
+
+pub(super) fn source_is_release(cutover: &Migrator, store: &Migrator) -> bool {
+    [(Chain::Cutover, cutover), (Chain::Store, store)]
+        .into_iter()
+        .all(|(chain, source)| source.iter().all(|m| m.version <= release_limit(chain)))
+}
+
+// Scope historical operations to their release inventory. An applied later
+// version remains visible in the ledger and reconcile rejects it.
+fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
+    let source = chain.migrator().map_err(RunError::Refused)?;
+    Ok(Migrator::with_migrations(
+        source
+            .iter()
+            .filter(|m| m.version <= release_limit(chain))
+            .cloned()
+            .collect(),
+    ))
+}
+
+/// Render the pinned POST verifier for the checked-in recovery bundle.
+#[doc(hidden)]
+pub fn release_verification_sql() -> String {
+    super::AUDIT_VERIFY.replace("-- @matrix", MATRIX)
+}
+
 async fn ledgers(conn: &mut PgConnection) -> Result<(Vec<LedgerRow>, Vec<LedgerRow>), RunError> {
     let cutover = read_ledger(conn)
         .await
@@ -49,7 +85,7 @@ async fn ledgers(conn: &mut PgConnection) -> Result<(Vec<LedgerRow>, Vec<LedgerR
 fn legacy_verifier() -> String {
     // All existing grants stay in place. The inverse drops only these
     // release-created objects, along with their grants.
-    let matrix = super::AUDIT_MATRIX.trim_end().trim_end_matches(';');
+    let matrix = MATRIX.trim_end().trim_end_matches(';');
     let legacy = format!(
         "SELECT * FROM ({matrix}) AS matrix WHERE (schema_name, name) NOT IN (
             ('public', 'voice_heat_hours'), ('public', 'event_attendance_windows'),
@@ -179,7 +215,7 @@ async fn expanded_schema(conn: &mut PgConnection) -> Result<bool, RunError> {
     .map_err(|_| failure("release POST schema read failed"))?;
     Ok(expanded
         && retained_attendance_schema(conn).await?
-        && release_roles_clean(conn, two_bot_core::database_roles::verification_sql()).await?)
+        && release_roles_clean(conn, release_verification_sql()).await?)
 }
 
 async fn lock_recovery_ledgers(conn: &mut PgConnection) -> Result<(), RunError> {
@@ -237,8 +273,8 @@ pub async fn confirm_release_pre(
     expected_cutover: &[LedgerRow],
     expected_store: &[LedgerRow],
 ) -> Result<(), RunError> {
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let cutover = release_migrator(Chain::Cutover)?;
+    let store = release_migrator(Chain::Store)?;
     let mut tx = begin_release_readback(pool).await?;
     let (actual_cutover, actual_store) = ledgers(&mut tx).await?;
     if actual_cutover != expected_cutover
@@ -274,8 +310,8 @@ pub async fn classify_interrupted_release(
     expected_store: &[LedgerRow],
     retained: Option<&str>,
 ) -> Result<InterruptedRelease, RunError> {
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let cutover = release_migrator(Chain::Cutover)?;
+    let store = release_migrator(Chain::Store)?;
     let mut tx = begin_release_readback(pool).await?;
     let (actual_cutover, actual_store) = ledgers(&mut tx).await?;
     let unproved = || RunError::Refused("interrupted release database state unproved".to_owned());
@@ -345,8 +381,8 @@ pub async fn recover_release_schema(
     expected_store: &[LedgerRow],
     expected_fence: Option<&str>,
 ) -> Result<(Vec<LedgerRow>, Vec<LedgerRow>), RunError> {
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let cutover = release_migrator(Chain::Cutover)?;
+    let store = release_migrator(Chain::Store)?;
     let mut conn = pool
         .acquire()
         .await
@@ -406,7 +442,7 @@ pub async fn recover_release_schema(
     }
     if before_cutover != expected_cutover
         || before_store != expected_store
-        || !release_roles_clean(&mut tx, two_bot_core::database_roles::verification_sql()).await?
+        || !release_roles_clean(&mut tx, release_verification_sql()).await?
     {
         return Err(RunError::Refused(
             "release inverse post-apply evidence changed".to_owned(),
@@ -441,8 +477,8 @@ pub async fn apply_release_schema(
     expected_store: &[LedgerRow],
     retained: Option<&str>,
 ) -> Result<AppliedRelease, RunError> {
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let cutover = release_migrator(Chain::Cutover)?;
+    let store = release_migrator(Chain::Store)?;
     let mut conn = pool
         .acquire()
         .await
@@ -538,7 +574,7 @@ pub async fn apply_release_schema(
         .await
         .map_err(|_| failure("release grants failed"))?;
     let after = ledgers(&mut tx).await?;
-    if !release_roles_clean(&mut tx, two_bot_core::database_roles::verification_sql()).await?
+    if !release_roles_clean(&mut tx, release_verification_sql()).await?
         || !reconcile(&after.0, &cutover).is_ok_and(|pending| pending.is_empty())
         || !reconcile(&after.1, &store).is_ok_and(|pending| pending.is_empty())
     {
@@ -567,4 +603,31 @@ pub struct AppliedRelease {
     pub cutover: Vec<LedgerRow>,
     pub store: Vec<LedgerRow>,
     pub attendance_fence_sha256: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_source_rejects_later_migration_tails() {
+        let cutover = release_migrator(Chain::Cutover).unwrap();
+        let store = release_migrator(Chain::Store).unwrap();
+        assert!(source_is_release(&cutover, &store));
+        let with_later_version = |migrator: &Migrator, chain| {
+            let mut migrations: Vec<_> = migrator.iter().cloned().collect();
+            let mut late = migrations.last().unwrap().clone();
+            late.version = release_limit(chain) + 1;
+            migrations.push(late);
+            Migrator::with_migrations(migrations)
+        };
+        assert!(!source_is_release(
+            &with_later_version(&cutover, Chain::Cutover),
+            &store
+        ));
+        assert!(!source_is_release(
+            &cutover,
+            &with_later_version(&store, Chain::Store)
+        ));
+    }
 }
