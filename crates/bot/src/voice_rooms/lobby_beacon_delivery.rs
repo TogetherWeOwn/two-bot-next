@@ -116,7 +116,7 @@ impl BeaconDelivery<'_> {
             }
         }
 
-        let removed = if message.message_id == 0 {
+        let terminal = if message.message_id == 0 {
             true
         } else {
             match self
@@ -125,11 +125,19 @@ impl BeaconDelivery<'_> {
                 .await
             {
                 Ok(()) => false,
-                Err(RoomHttpError::NotFound) => true,
+                Err(
+                    RoomHttpError::NotFound
+                    | RoomHttpError::AccessDenied
+                    | RoomHttpError::Unauthorized
+                    | RoomHttpError::InvalidRequest
+                    | RoomHttpError::Rejected {
+                        status: 400..=499, ..
+                    },
+                ) => true,
                 Err(_) => return Settlement::Retry,
             }
         };
-        let closed = edit.closed || removed;
+        let closed = edit.closed || terminal;
         if store::record_progress(
             self.pool,
             self.guild,
@@ -201,7 +209,7 @@ mod tests {
                         recorded.lock().expect("history").push(json!({
                             "id": "71", "channel_id": "2", "author": {"id": "99"}, "nonce": body["nonce"],
                         }));
-                        (StatusCode::OK, json!({}))
+                        (StatusCode::BAD_GATEWAY, json!({}))
                     } else {
                         (StatusCode::OK, json!({"id": "70"}))
                     };
@@ -216,6 +224,9 @@ mod tests {
             .route("/api/v10/channels/2/messages/{id}", patch(move |Json(body): Json<Value>| {
                 let edited = edited.clone();
                 async move {
+                    if body["content"] == "Denied" {
+                        return StatusCode::FORBIDDEN;
+                    }
                     edited.try_send(body).expect("capture edit");
                     StatusCode::NO_CONTENT
                 }
@@ -279,10 +290,18 @@ mod tests {
         let edit = edits.try_recv().expect("edited card");
         assert_eq!(edit["allowed_mentions"], json!({"parse": []}));
         assert_eq!(
-            delivery.edit(&mut message, revise(4, true)).await,
+            delivery
+                .edit(
+                    &mut message,
+                    CardEdit {
+                        text: "Denied",
+                        ..revise(4, false)
+                    }
+                )
+                .await,
             Settlement::Closed
         );
-        edits.try_recv().expect("closed card");
+        assert!(edits.try_recv().is_err());
         assert!(matches!(
             delivery
                 .publish(&scope, 5, &make(10, 20), &[], || true)
@@ -367,6 +386,10 @@ mod tests {
             Settlement::Closed
         );
         assert!(edits.try_recv().is_err());
+        assert!(store::load_open(db.pool(), 1)
+            .await
+            .expect("closed after grace")
+            .is_empty());
 
         server.abort();
         db.close().await.expect("clean up fixture");
