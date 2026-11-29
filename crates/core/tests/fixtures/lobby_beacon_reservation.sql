@@ -10,6 +10,7 @@ CREATE TABLE member_beacon_opt_outs (
   guild_id text NOT NULL, member_id text NOT NULL, opted_out_at timestamptz NOT NULL,
   PRIMARY KEY (guild_id, member_id)
 );
+CREATE TABLE retention_deletion_requests (guild_id text, user_id text, status text);
 CREATE TABLE lobby_beacons (
   id text PRIMARY KEY, guild_id text NOT NULL, voice_channel_id text NOT NULL,
   starter_id text NOT NULL, text_channel_id text NOT NULL, message_id text NOT NULL,
@@ -30,3 +31,4 @@ INSERT INTO lobby_beacon_settings VALUES
   ('5', '2', '3', true, '{}', -1, 1800),
   ('6', '2', '3', true, '{0}', 75, 1800);
 INSERT INTO member_beacon_opt_outs (guild_id, member_id, opted_out_at) VALUES ('1', '91', now());
+INSERT INTO retention_deletion_requests VALUES ('1', '92', 'pending');

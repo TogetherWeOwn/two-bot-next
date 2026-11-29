@@ -31,6 +31,7 @@ pub struct LobbyBeacons {
     name_policy: Arc<AutomodPolicy>,
     executor: two_bot_discord::ActionExecutor,
     aliases: AliasTable,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl LobbyBeacons {
@@ -67,11 +68,15 @@ impl LobbyBeacons {
         let service = Arc::new(service);
         service.restore().await.ok()?;
         let weak = Arc::downgrade(&service);
+        let wake = Arc::clone(&service.wake);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = wake.notified() => {}
+                }
                 let Some(service) = weak.upgrade() else { break };
                 service.tick(&http).await;
             }
@@ -96,6 +101,7 @@ impl LobbyBeacons {
             name_policy: Arc::default(),
             executor,
             aliases,
+            wake: Arc::default(),
         }
     }
 
@@ -158,6 +164,23 @@ impl LobbyBeacons {
         state.dwell.clear();
     }
 
+    pub(super) fn dismiss_member(&self, member: u64) {
+        let now = self.now();
+        let mut state = self.state();
+        if let Some(channel) = state.locations.get(&member).copied() {
+            state.quiet.insert(member, channel);
+        }
+        for open in state
+            .cards
+            .values_mut()
+            .filter(|open| open.card.starter == member)
+        {
+            open.card.close_for_privacy(now);
+        }
+        state.refresh(&self.aliases, now);
+        self.wake.notify_one();
+    }
+
     pub fn observe(
         &self,
         event: &Event,
@@ -208,6 +231,20 @@ impl LobbyBeacons {
         state.names = sample.names;
         state.live = Some(live);
         state.may_send = sample.may_send;
+        if let Event::VoiceStateUpdate(update) = event {
+            let afk = cache
+                .guild(Id::new(guild))
+                .and_then(|guild| guild.afk_channel_id());
+            if afk.is_some() && update.channel_id == afk {
+                for open in state
+                    .cards
+                    .values_mut()
+                    .filter(|open| open.card.starter == update.user_id.get())
+                {
+                    open.card.close(self.now());
+                }
+            }
+        }
         state.refresh(&self.aliases, self.now());
     }
 
@@ -336,8 +373,8 @@ impl LobbyBeacons {
             Publication::Declined => return,
         };
         let mut state = self.state();
-        if state.quiet.contains_key(&starter) {
-            card.close(self.now());
+        if state.dwell.get(&channel) != Some(&Some(dwell)) {
+            card.close_for_privacy(self.now());
         }
         state.cards.insert(
             channel,
@@ -383,6 +420,7 @@ mod tests {
             .await
             .expect("settings")
             .expect("enabled");
+        let (patches, mut edits) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
             .route(
                 "/api/v10/channels/2/messages",
@@ -390,7 +428,10 @@ mod tests {
             )
             .route(
                 "/api/v10/channels/2/messages/70",
-                patch(|| async { StatusCode::NO_CONTENT }),
+                patch(move |Json(body): Json<serde_json::Value>| async move {
+                    patches.send(body).expect("mock Discord edit");
+                    StatusCode::NO_CONTENT
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -414,12 +455,13 @@ mod tests {
         let live = LiveGuild::new(service.guild());
         let ready = ready_event();
         cache.update(&ready);
-        let Event::GuildCreate(mut event) = guild_event(&[], Permissions::all()) else {
+        let Event::GuildCreate(mut event) = guild_event(&[201], Permissions::all()) else {
             unreachable!("guild fixture");
         };
         let GuildCreate::Available(guild) = event.as_mut() else {
             unreachable!("available guild");
         };
+        guild.afk_channel_id = Some(Id::new(201));
         let mut role = guild.roles[0].clone();
         role.id = Id::new(3);
         role.permissions = Permissions::empty();
@@ -440,7 +482,13 @@ mod tests {
         service.clock -= Duration::from_secs(75);
         service.tick(&http).await;
         assert_eq!(service.state().cards[&200].message.message_id, 70);
-
+        let _ = live.set_presence(
+            20,
+            MemberPresence {
+                game: Some("Fixture Game".to_owned()),
+                ..MemberPresence::default()
+            },
+        );
         observe(&service, voice_event(21, Some(200)));
         service.clock -= Duration::from_secs(10);
         service.tick(&http).await;
@@ -448,6 +496,23 @@ mod tests {
             .await
             .expect("open receipt");
         assert_eq!((rows[0].message, rows[0].peak), (Some(70), 2));
+        let occupancy = edits.try_recv().expect("occupancy edit");
+        assert!(occupancy["content"]
+            .as_str()
+            .expect("occupancy text")
+            .contains("Game: Fixture Game"));
+        observe(&service, voice_event(20, Some(201)));
+        assert!(service.state().cards[&200].card.closed.is_some());
+        service.dismiss_member(20);
+        service.tick(&http).await;
+        let dismissed = edits.try_recv().expect("immediate privacy edit");
+        let content = dismissed["content"].as_str().expect("closed text");
+        assert!(content.starts_with("**Closed"));
+        assert!(!content.contains("Starter") && !content.contains("Fixture Game"));
+        sqlx::query("UPDATE lobby_beacons SET status='open', closed_at=NULL")
+            .execute(db.pool())
+            .await
+            .expect("restore an unclosed receipt");
         service.state().cards.clear();
         service.restore().await.expect("restore receipt");
         assert!(service.state().cards[&200].card.closed.is_some());

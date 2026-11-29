@@ -380,6 +380,7 @@ mod tests {
             .expect("loopback control executor"),
             aliases: AliasTable::from_entries([] as [(&str, &str); 0]).expect("empty aliases"),
             role_writes: tokio::sync::Mutex::new(()),
+            wake: Arc::default(),
             name_policy: Arc::new(AutomodPolicy::default()),
         });
         service.state().cards.insert(

@@ -5,6 +5,8 @@ use two_bot_core::{
     lobby_beacon::{Beacon, Dwell, Timing, BEACON_TTL},
     lobby_beacon_store::BeaconSettings,
     voice_alias::{resolve_game, AliasTable},
+    voice_config::ChannelKind,
+    voice_seeding::{Member, Room},
 };
 
 #[derive(Default)]
@@ -32,13 +34,8 @@ pub fn observe(
     if live.guild_id != guild {
         return None;
     }
-    let guild_key = Id::new_checked(guild)?;
-    let cached_guild = cache.guild(guild_key)?;
-    let users = guild_voice_users(cache, guild_key)?;
     let facts = live.read_state();
-    if !facts.ready {
-        return None;
-    }
+    let samples = voice_rooms(guild, cache, &facts)?;
     let role = facts
         .bot
         .as_ref()
@@ -56,38 +53,26 @@ pub fn observe(
     let mut rooms = HashMap::<u64, ObservedRoom>::new();
     let mut names = HashMap::new();
     let mut locations = HashMap::new();
-    for user in users {
-        let voice = cache.voice_state(user, guild_key)?;
-        let channel = voice.channel_id().get();
-        locations.insert(user.get(), channel);
-        let room = rooms.entry(channel).or_default();
-        match cache.user(user) {
-            Some(user) if user.bot => continue,
-            None => {
-                room.unknown = true;
-                continue;
+    for (channel, sample) in samples {
+        let public = sample.room.kind == Some(ChannelKind::Voice)
+            && sample.room.is_open()
+            && !settings.excluded.contains(&channel);
+        let mut room = ObservedRoom {
+            public,
+            unknown: sample.incomplete,
+            ..ObservedRoom::default()
+        };
+        for member in sample.members {
+            locations.insert(member.id, channel);
+            if !member.is_bot {
+                room.occupants.push(member.id);
             }
-            _ => {}
+            if public && sample.room.eligible(member) {
+                room.starter = Some(member.id);
+                names.insert(member.id, display_name(cache, guild, member.id));
+            }
         }
-        room.occupants.push(user.get());
-        if !voice.deaf()
-            && !voice.self_deaf()
-            && cache
-                .member(guild_key, user)
-                .is_some_and(|member| !member.pending())
-        {
-            room.starter = Some(user.get());
-            names.insert(user.get(), display_name(cache, guild, user.get()));
-        }
-    }
-    for (&channel, room) in &mut rooms {
-        room.public = Some(channel) != cached_guild.afk_channel_id().map(Id::get)
-            && !facts.creator_channels.contains(&channel)
-            && !settings.excluded.contains(&channel)
-            && facts
-                .channels
-                .get(&channel)
-                .is_some_and(|ch| public_voice(guild, facts.bot.as_ref(), ch));
+        rooms.insert(channel, room);
     }
     Some(BeaconObservation {
         rooms,
@@ -97,22 +82,81 @@ pub fn observe(
     })
 }
 
+#[derive(Default)]
+pub(super) struct VoiceRoomSample {
+    pub(super) room: Room,
+    pub(super) members: Vec<Member>,
+    pub(super) incomplete: bool,
+}
+
+pub(super) fn voice_rooms(
+    guild: u64,
+    cache: &DefaultInMemoryCache,
+    facts: &LiveState,
+) -> Option<HashMap<u64, VoiceRoomSample>> {
+    let key = Id::new_checked(guild)?;
+    let afk = cache.guild(key)?.afk_channel_id().map(Id::get);
+    if !facts.ready {
+        return None;
+    }
+    let mut rooms = HashMap::<u64, VoiceRoomSample>::new();
+    for user in guild_voice_users(cache, key)? {
+        let voice = cache.voice_state(user, key)?;
+        let channel = voice.channel_id().get();
+        let Some(channel_data) = facts.channels.get(&channel) else {
+            continue;
+        };
+        let sample = rooms.entry(channel).or_insert_with(|| VoiceRoomSample {
+            room: Room {
+                kind: match channel_data.kind {
+                    ChannelType::GuildVoice => Some(ChannelKind::Voice),
+                    ChannelType::GuildStageVoice => Some(ChannelKind::Stage),
+                    _ => None,
+                },
+                is_afk: afk == Some(channel),
+                is_creator: facts.creator_channels.contains(&channel),
+                user_limit: channel_data.user_limit.map(u64::from),
+                entry_denied: !open_to_members(guild, facts.bot.as_ref(), channel_data),
+                ..Room::default()
+            },
+            ..VoiceRoomSample::default()
+        });
+        if let Some(user_data) = cache.user(user) {
+            sample.members.push(Member {
+                id: user.get(),
+                is_bot: user_data.bot,
+                pending: cache
+                    .member(key, user)
+                    .is_none_or(|member| member.pending()),
+                suppress: voice.suppress(),
+                self_deaf: voice.self_deaf(),
+                deaf: voice.deaf(),
+            });
+        } else {
+            sample.incomplete = true;
+        }
+    }
+    Some(rooms)
+}
+
 pub fn visible_game(live: &LiveGuild, member: u64, aliases: &AliasTable) -> Option<String> {
     let facts = live.read_state();
     let game = facts.presences.get(&member)?.game.as_deref()?;
     Some(resolve_game(game, aliases).to_owned())
 }
 
-fn public_voice(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bool {
+fn open_to_members(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bool {
     let Some(bot) = bot else { return false };
     let Some(overwrites) = channel.permission_overwrites.as_deref() else {
         return false;
     };
     let access = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
-    channel.kind == ChannelType::GuildVoice
-        && !overwrites
-            .iter()
-            .any(|overwrite| overwrite.deny.intersects(access))
+    matches!(
+        channel.kind,
+        ChannelType::GuildVoice | ChannelType::GuildStageVoice
+    ) && !overwrites
+        .iter()
+        .any(|overwrite| overwrite.deny.intersects(access))
         && effective_permissions(
             guild,
             bot.guild_owner_id,

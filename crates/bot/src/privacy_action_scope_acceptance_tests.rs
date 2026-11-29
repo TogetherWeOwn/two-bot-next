@@ -400,7 +400,7 @@ async fn guild_and_unknown_member_refusals_remain_private_without_store_access()
         let start = mock.requests().len();
         // The dispatcher itself fences guild-less traffic. Direct handler
         // invocation covers its defensive guard after the caller's defer.
-        crate::privacy_command::privacy_command(&pool, &executor, &interaction).await;
+        crate::privacy_command::privacy_command(&pool, &executor, &interaction, None).await;
         let requests = mock.requests();
         assert_eq!(requests.len(), start + 1);
         let completion = &requests[start];
