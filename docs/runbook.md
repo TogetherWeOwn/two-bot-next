@@ -3212,7 +3212,7 @@ This is source behavior, not evidence of a migration or live release.
 
 ### Game Night n8n webhooks
 
-Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Unset it and restart to stop delivery. Supply `GAME_NIGHT_WEBHOOK_URL` (HTTPS), `GAME_NIGHT_WEBHOOK_SECRET` (a dedicated 32–256 byte key), `GAME_NIGHT_EVENT_ID`, the mapped `GAME_NIGHT_EVENT_KEY`, and `GAME_NIGHT_PUBLIC_TITLE`. Keep the destination and key private.
+Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Unset it and restart to stop delivery. Supply `GAME_NIGHT_WEBHOOK_URL` (HTTPS), `GAME_NIGHT_WEBHOOK_SECRET` (a dedicated 32–256 byte key), `GAME_NIGHT_EVENT_ID`, the mapped `GAME_NIGHT_EVENT_KEY`, and `GAME_NIGHT_PUBLIC_TITLE`. Missing or invalid settings leave delivery off. Keep the destination and key private. The production Worker does not forward these settings. Production wiring belongs with the n8n receiver rollout.
 
 Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
 
