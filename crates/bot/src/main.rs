@@ -1174,12 +1174,11 @@ fn build_interaction_runtime(
     // Apply the exact boot activation narrowing so the ordered router carries
     // the same capability policy as the shared command runtime. Never widen.
     let router = two_bot_core::InteractionRouter::new(activation.constrain_router(gates));
-    let webhook = game_night::start(pool, guild_id);
     Some(Arc::new(
         two_bot_discord::interactions::InteractionRuntime::with_router(
             router,
             pool.clone(),
-            executor.with_rsvp_webhook(webhook),
+            executor.with_rsvp_webhook(game_night::start(pool, guild_id)),
             0,
             two_bot_core::ClassifierConfig::from_env(),
         )

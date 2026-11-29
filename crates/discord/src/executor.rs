@@ -1491,7 +1491,7 @@ struct RewardRole {
 #[derive(Debug, Clone)]
 pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
-    pub(crate) rsvp_webhook: Option<two_bot_core::game_night::RsvpWebhook>,
+    pub(crate) rsvp_webhook: Option<Arc<two_bot_core::game_night::RsvpWebhook>>,
 }
 
 #[cfg(test)]
@@ -1657,7 +1657,7 @@ impl ActionExecutor {
         mut self,
         webhook: Option<two_bot_core::game_night::RsvpWebhook>,
     ) -> Self {
-        self.rsvp_webhook = webhook;
+        self.rsvp_webhook = webhook.map(Arc::new);
         self
     }
 

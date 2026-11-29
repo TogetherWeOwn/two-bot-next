@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
 use hyper::{body::Bytes, header, Request, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -11,13 +10,12 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tracing::instrument::WithSubscriber;
 use two_bot_core::{
     funnel::format_iso_millis,
-    game_night::{RsvpNotice, RsvpWebhook},
-    internal_actions::valid_event_key,
+    game_night::{sign, RsvpNotice, RsvpWebhook},
+    internal_actions::{body_hash, is_snowflake, valid_event_key},
     Secret,
 };
 
@@ -49,7 +47,7 @@ impl Config {
             || url.authority().contains('@')
             || !(32..=256).contains(&key.len())
             || key.trim() != key
-            || !two_bot_core::internal_actions::is_snowflake(&event)
+            || !is_snowflake(&event)
             || event.starts_with('0')
             || !valid_event_key(&event_key)
             || title.trim().is_empty()
@@ -94,14 +92,14 @@ pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut recap_sent = false;
+        let mut last_recap = String::new();
         loop {
             let job = tokio::select! {
                 notice = receiver.recv() => {
                     let Some(notice) = notice else { break };
                     tokio::time::timeout(TIMEOUT, rsvp(&pool, &config, &guild, notice)).await
                 }
-                _ = interval.tick(), if !recap_sent => {
+                _ = interval.tick() => {
                     tokio::time::timeout(TIMEOUT, recap(&pool, &config, &guild)).await
                 }
             };
@@ -109,11 +107,11 @@ pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
                 tracing::warn!("game night webhook aggregate unavailable");
                 continue;
             };
-            if let Some((id, payload)) = job {
-                let delivered = deliver(&client, &config, &id, payload).await;
-                recap_sent |= delivered && id.starts_with("recap:");
-                if !delivered {
+            if let Some((id, payload)) = job.filter(|(id, _)| id != &last_recap) {
+                if !deliver(&client, &config, &id, payload).await {
                     tracing::warn!("game night webhook delivery failed");
+                } else if id.starts_with("recap:") {
+                    last_recap = id;
                 }
             }
         }
@@ -145,7 +143,7 @@ async fn rsvp(
     .fetch_optional(pool)
     .await?;
     Ok(counts.map(|(going, interested, declined)| {
-        let id = format!("rsvp:{}", hex::encode(Sha256::digest(notice.interaction_id.to_be_bytes())));
+        let id = format!("rsvp:{}", body_hash(&notice.interaction_id.to_be_bytes()));
         let data = json!({"status": notice.status.as_str(), "counts": { "going": going, "interested": interested, "declined": declined }});
         let payload = config.payload(guild, "rsvp.changed", &id, &notice.occurred_at, data);
         (id, payload)
@@ -170,18 +168,14 @@ async fn recap(pool: &PgPool, config: &Config, guild: &str) -> Result<Job, sqlx:
     }))
 }
 
-fn signature(key: &[u8], body: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(body);
-    hex::encode(mac.finalize().into_bytes())
-}
-
 async fn deliver(client: &WebhookClient, config: &Config, id: &str, payload: Value) -> bool {
     let body = payload.to_string();
-    let signed = signature(config.key.expose().as_bytes(), body.as_bytes());
+    let at = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let signed = sign(config.key.expose().as_bytes(), &at, id, body.as_bytes());
     let Ok(request) = Request::post(config.url.expose().clone())
         .header(header::CONTENT_TYPE, "application/json")
         .header("idempotency-key", id)
+        .header("x-two-timestamp", at)
         .header("x-two-signature", signed)
         .body(Full::new(Bytes::from(body)))
     else {
@@ -228,8 +222,8 @@ mod tests {
     #[test]
     fn signs_exact_body_bytes() {
         assert_eq!(
-            signature(&[0x0b; 20], b"Hi There"),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+            sign(&[0x0b; 20], "1795914000", "rsvp:fixture", b"Hi There"),
+            "sha256=2d8f3b7fbd961ada5ca760dfbccb7d267be19c03ce775641e8dd141b85b78448"
         );
     }
 }

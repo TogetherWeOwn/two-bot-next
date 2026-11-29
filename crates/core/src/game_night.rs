@@ -2,7 +2,11 @@
 
 use tokio::sync::mpsc;
 
-use crate::{RsvpRecord, RsvpStatus, RsvpTransition};
+use crate::{internal_actions::sign_post, RsvpRecord, RsvpStatus, RsvpTransition};
+
+pub fn sign(key: &[u8], timestamp: &str, id: &str, raw: &[u8]) -> String {
+    sign_post("/game-night/v1", key, timestamp, id, raw)
+}
 
 pub struct RsvpNotice {
     pub member_id: String,
@@ -11,7 +15,7 @@ pub struct RsvpNotice {
     pub occurred_at: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RsvpWebhook {
     guild_id: String,
     event_id: String,
@@ -38,7 +42,6 @@ impl RsvpWebhook {
         {
             return;
         }
-        // Reserve before copying. Queue failures never affect the saved reply.
         match self.sender.try_reserve() {
             Ok(permit) => permit.send(RsvpNotice {
                 member_id: record.user_id.clone(),

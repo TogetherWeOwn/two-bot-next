@@ -158,9 +158,7 @@ pub async fn finalized_attendance(
 
 pub type RecapCounts = (i64, i64, i64, Option<i64>, Option<i64>);
 
-/// Exact-instance recap aggregates for a configured public event. A missing
-/// capture window produces null counts. A spark requires both participants in
-/// the same event room at its qualification time.
+/// Recap counts for the exact instance. Absent capture yields null counts.
 pub async fn recap_counts(
     pool: &PgPool,
     guild: &str,
@@ -170,8 +168,7 @@ pub async fn recap_counts(
     sqlx::query_as(
         "WITH recap_window AS (
             SELECT w.*, h.event_key, h.capture_stops
-            FROM event_instance_windows w
-            JOIN internal_event_keys k USING (guild_id, event_id)
+            FROM event_instance_windows w JOIN internal_event_keys k USING (guild_id, event_id)
             LEFT JOIN event_attendance_windows h
               ON (h.guild_id, h.event_id, h.event_key, h.instance_starts_at) =
                  (w.guild_id, w.event_id, k.event_key, w.instance_starts_at)
@@ -188,9 +185,8 @@ pub async fn recap_counts(
             FROM recap_window w JOIN event_voice_sessions s ON s.guild_id = w.guild_id
              AND s.event_keys @> ARRAY[w.event_key || '/' || w.event_id || '/' ||
                  trunc(EXTRACT(EPOCH FROM w.instance_starts_at) * 1000000)::text]
-            WHERE NOT s.is_bot AND NOT s.afk
-              AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                              WHERE p.guild_id = $1 AND p.member_id = s.member_id)
+            WHERE NOT s.is_bot AND NOT s.afk AND NOT EXISTS (
+                SELECT FROM privacy_opt_outs p WHERE p.guild_id = $1 AND p.member_id = s.member_id)
             LIMIT 4097
         )
         SELECT trunc(EXTRACT(EPOCH FROM w.instance_starts_at) * 1000000)::bigint,

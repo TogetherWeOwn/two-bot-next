@@ -360,3 +360,11 @@ Catalog entries: 139.
 | `TWO_TWITCH_CLIENT_ID` | env_only | Not specified in Next | environment only | Twitch application client id for Helix calls; Operator-provisioned and never dashboard-stored. |
 | `TWO_TWITCH_CLIENT_SECRET` | env_only | Not rendered (secret) | environment only | Twitch application client secret for app-token refresh; Operator-provisioned and never rendered. |
 | `TWO_TWITCH_WEBHOOK_SECRET` | env_only | Not rendered (secret) | environment only | Signing secret for Twitch EventSub deliveries; Operator-provisioned and never rendered. |
+
+### Game Night n8n webhooks
+
+Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Unset it and restart to stop delivery. Supply `GAME_NIGHT_WEBHOOK_URL` (HTTPS), `GAME_NIGHT_WEBHOOK_KEY` (a dedicated 32–256 byte key), `GAME_NIGHT_EVENT_ID`, the mapped `GAME_NIGHT_EVENT_KEY`, and `GAME_NIGHT_PUBLIC_TITLE`. Keep the destination and key private.
+
+Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
+
+The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild ID, event ID, title), and `data`. `rsvp.changed` carries the saved status and aggregate counts. The bounded queue can drop notices. `event.recap` carries the finalized time window and voice attendee and spark counts, which can be null when capture is unavailable. Recaps retry for up to 24 hours after the event ends.
