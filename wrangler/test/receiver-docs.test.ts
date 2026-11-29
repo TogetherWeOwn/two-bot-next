@@ -26,6 +26,7 @@ const headers = {
   [REQUEST_ID_HEADER]: id,
 };
 const voiceMove = "TWO_INTERNAL_ALLOW_VOICE_MOVE";
+const supporterSync = "TWO_INTERNAL_SUPPORTER_ROLE_SYNC";
 const stagingCapabilities = [voiceMove, "TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT"];
 const blocked = Object.entries(NOT_FORWARDED).filter(([key, reason]) =>
   (key.startsWith("TWO_INTERNAL_ALLOW_") || key === "TWO_INTERNAL_ROLE_KEYS") &&
@@ -161,7 +162,8 @@ async function observe(t: TestContext): Promise<Evidence> {
   assert.equal(log["log_url"], LOG_QUERY_URL);
   assert.equal(log["request_id"], id);
   return { intake, forwarding, forwardedHeaders: [...checked.headers.keys()], log,
-    env: startupEnv({ TWO_DEPLOY_ENV: "staging", ...Object.fromEntries(stagingCapabilities.map((key) => [key, "1"])) }) };
+    env: startupEnv({ TWO_DEPLOY_ENV: "staging", ...Object.fromEntries(stagingCapabilities.map((key) => [key, "1"])),
+      [supporterSync]: "synthetic:222222222222222222:444444444444444444" }) };
 }
 
 function conforms(markdown: string, evidence: Evidence): void {
@@ -241,4 +243,8 @@ test("receiver runbook matches observed budgets, headers, logs and container wir
       assert.throws(() => conforms(mutant!, evidence), { name: "AssertionError" });
     });
   }
+});
+
+test("Supporter sync config stays out of production", () => {
+  assert.equal(startupEnv({ TWO_DEPLOY_ENV: "production", [supporterSync]: "synthetic:222222222222222222:444444444444444444" })[supporterSync], undefined);
 });

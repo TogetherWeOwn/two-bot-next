@@ -11,8 +11,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 use twilight_http::request::{Request, TryIntoRequest};
 use twilight_model::id::{marker::GenericMarker, Id};
+use two_bot_core::internal_action_config::SupporterRoleConfig;
 use two_bot_core::internal_actions::{
-    ActionError, ErrorCode, GuildAddMemberRequest, RoleAssignRequest,
+    canonical_snowflake_id, ActionError, ErrorCode, GuildAddMemberRequest, RoleAssignRequest,
 };
 
 #[cfg(feature = "db")]
@@ -76,6 +77,8 @@ pub enum MemberOutcome {
     AlreadyMember,
     Assigned,
     AlreadyHeld,
+    SupporterChanged,
+    SupporterUnchanged,
 }
 
 impl MemberOutcome {
@@ -487,6 +490,73 @@ impl ActionExecutor {
         }
         response.complete().await;
         Ok(MemberOutcome::Assigned)
+    }
+
+    /// Converge only the configured role after a fresh verified-member read.
+    pub async fn sync_supporter_role(
+        &self,
+        policy: &SupporterRoleConfig,
+        user_id: &str,
+        present: bool,
+    ) -> Result<MemberOutcome, ActionError> {
+        let guild_id = numeric_id(&policy.guild_id)?.get();
+        let member_id = numeric_id(user_id)?.get();
+        let error = |err: super::DiscordError| {
+            let code = if matches!(err, super::DiscordError::Rejected(_)) {
+                ErrorCode::DiscordRejected
+            } else {
+                ErrorCode::DiscordUnavailable
+            };
+            ActionError::new(
+                code,
+                "Discord could not sync the Supporter role",
+                err.cause(),
+            )
+        };
+        let roles = self
+            .member_role_ids(guild_id, member_id)
+            .await
+            .map_err(error)?;
+        if roles.iter().any(|id| canonical_snowflake_id(id).is_none()) {
+            return Err(unreadable());
+        }
+        if !roles.contains(&policy.verified_role_id) {
+            return Err(ActionError::new(
+                ErrorCode::ActionNotAllowed,
+                "The member is not verified",
+                "member_not_verified",
+            ));
+        }
+        if roles.contains(&policy.supporter_role_id) == present {
+            return Ok(MemberOutcome::SupporterUnchanged);
+        }
+        if present {
+            let role = numeric_id(&policy.supporter_role_id)?.cast();
+            let request = Self::request_of(self.inner.factory.role(Id::new(guild_id), role))
+                .map_err(error)?;
+            let role: serde_json::Value = self.role_read(request).await.map_err(error)?;
+            let permissions = role["permissions"]
+                .as_str()
+                .and_then(|bits| bits.parse::<u64>().ok());
+            if role["id"].as_str() != Some(policy.supporter_role_id.as_str())
+                || role["managed"].as_bool() != Some(false)
+                || !permissions.is_some_and(|bits| {
+                    bits & !two_bot_core::self_roles::SELF_ROLE_ALLOWED_MASK == 0
+                })
+            {
+                return Err(error(super::DiscordError::Rejected("unsafe role".into())));
+            }
+        }
+        self.set_member_role(
+            &policy.guild_id,
+            user_id,
+            &policy.supporter_role_id,
+            present,
+            "Internal Supporter role sync",
+        )
+        .await
+        .map_err(error)?;
+        Ok(MemberOutcome::SupporterChanged)
     }
 }
 

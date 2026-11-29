@@ -35,12 +35,12 @@ mod rehearsal;
 pub use governor::{Clock, CooldownGovernor, MAX_CHANNEL_HOLDS};
 pub use rehearsal::RehearsalAnnouncementConnector;
 
-/// Every verb the receiver will run: the Discord send, the two event verbs
+/// Announcement and adjacent receiver verbs: the Discord send, the two event verbs
 /// (executed through [`ActionExecutor::execute_event`](crate::ActionExecutor::execute_event)
 /// behind the receiver's claim and key mapping, never via this adapter's
 /// transport) and the two settings verbs (executed via the settings store,
 /// never via this adapter's transport). `event.read` is a keyless read path,
-/// not listed. All other core verbs stay refused.
+/// not listed. Membership verbs use the separate member executor.
 pub const SUPPORTED_ACTIONS: &[&str] = &[
     "announcement.post",
     "event.upsert",
