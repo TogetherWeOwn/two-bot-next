@@ -6,7 +6,8 @@ use time::{Date, OffsetDateTime};
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
 use crate::voice_seeding::{
-    SparkCandidate, SPARK_MIN_OVERLAP_SECONDS, SPARK_MIN_SOLO_LEAD_SECONDS,
+    qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SPARK_MIN_OVERLAP_SECONDS,
+    SPARK_MIN_SOLO_LEAD_SECONDS,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -14,6 +15,14 @@ const DAY_MS: u64 = 86_400_000;
 const REPLAY_HORIZON_MS: u64 = 89 * DAY_MS;
 // The gateway and Postgres can disagree at the instant a Spark matures.
 const FUTURE_SKEW_MS: u64 = 30_000;
+
+#[derive(Default, sqlx::FromRow)]
+struct Daily {
+    spark_count: i32,
+    solo_xp_awarded: i32,
+    last_solo_flush_end_ms: Option<i64>,
+    qualified_starter_day: bool,
+}
 
 async fn begin_credit(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -27,13 +36,17 @@ async fn begin_credit(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::
     Ok(tx)
 }
 
-async fn recent(tx: &mut Transaction<'_, Postgres>, at: u64) -> Result<bool, sqlx::Error> {
+async fn recent(
+    tx: &mut Transaction<'_, Postgres>,
+    start: u64,
+    end: u64,
+) -> Result<bool, sqlx::Error> {
     let now: i64 =
         sqlx::query_scalar("SELECT floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
             .fetch_one(&mut **tx)
             .await?;
     let now = now as u64;
-    Ok((now.saturating_sub(REPLAY_HORIZON_MS)..=now.saturating_add(FUTURE_SKEW_MS)).contains(&at))
+    Ok(start >= now.saturating_sub(REPLAY_HORIZON_MS) && end <= now.saturating_add(FUTURE_SKEW_MS))
 }
 
 async fn daily(
@@ -41,9 +54,10 @@ async fn daily(
     guild: &str,
     member: &str,
     day: Date,
-) -> Result<(i32, bool), sqlx::Error> {
+) -> Result<Daily, sqlx::Error> {
     Ok(sqlx::query_as(
-        "SELECT sparks_started + sparks_joined AS spark_count, qualified_starter_day
+        "SELECT sparks_started + sparks_joined AS spark_count, qualified_starter_day,
+                solo_xp_awarded, last_solo_flush_end_ms
          FROM voice_seeding_daily WHERE guild_id = $1 AND member_id = $2 AND utc_day = $3",
     )
     .bind(guild)
@@ -96,7 +110,7 @@ pub async fn record_spark(
     for member in [low, high] {
         lock_member_row(&mut tx, &guild, &member.to_string()).await?;
     }
-    if !recent(&mut tx, at_ms).await? {
+    if !recent(&mut tx, at_ms, at_ms).await? {
         return Ok(None);
     }
     let last_pair: Option<i64> = sqlx::query_scalar(
@@ -109,11 +123,14 @@ pub async fn record_spark(
     .bind(high.to_string())
     .fetch_optional(&mut *tx)
     .await?;
-    let (starter_count, starter_qualified) = daily(&mut tx, &guild, &starter, at.date()).await?;
-    let (joiner_count, _) = daily(&mut tx, &guild, &joiner, at.date()).await?;
+    let starter_day = daily(&mut tx, &guild, &starter, at.date()).await?;
+    let joiner_day = daily(&mut tx, &guild, &joiner, at.date()).await?;
     let Some([starter_credit, joiner_credit]) = candidate.awards(
         last_pair.map(|ms| ms as u64),
-        [starter_count as u64, joiner_count as u64],
+        [
+            starter_day.spark_count as u64,
+            joiner_day.spark_count as u64,
+        ],
     ) else {
         return Ok(None);
     };
@@ -149,19 +166,35 @@ pub async fn record_spark(
     let roles = [(&starter, starter_credit), (&joiner, joiner_credit)];
     let first = usize::from(joiner < starter);
     let (member, credit) = roles[first];
-    let Some(first_award) =
-        credit_voice_seeding(&mut tx, &guild, member, &channel, at_ms, credit).await?
+    let Some(first_award) = credit_voice_seeding(
+        &mut tx,
+        &guild,
+        member,
+        &channel,
+        at_ms,
+        "voice_spark",
+        credit,
+    )
+    .await?
     else {
         return Ok(None);
     };
     let (member, credit) = roles[1 - first];
-    let Some(second_award) =
-        credit_voice_seeding(&mut tx, &guild, member, &channel, at_ms, credit).await?
+    let Some(second_award) = credit_voice_seeding(
+        &mut tx,
+        &guild,
+        member,
+        &channel,
+        at_ms,
+        "voice_spark",
+        credit,
+    )
+    .await?
     else {
         return Ok(None);
     };
     count_spark(&mut tx, &guild, &starter, &joiner, at.date(), &season).await?;
-    if !starter_qualified {
+    if !starter_day.qualified_starter_day {
         refresh_streak(&mut tx, &guild, &starter).await?;
     }
     tx.commit().await?;
@@ -236,4 +269,166 @@ async fn refresh_streak(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Persist a flush of newly completed solo blocks and credit its XP. The
+/// observer sends each member's flushes in order. A replay or an overlapping
+/// flush leaves the entire range unchanged, including across midnight.
+pub async fn record_solo(
+    pool: &PgPool,
+    guild: u64,
+    channel: u64,
+    (member, range): SoloFlush,
+    cap_minutes: u64,
+) -> Result<Vec<XpAward>, LevelingStoreError> {
+    let block_ms = crate::voice_seeding::SOLO_VOICE_MIN_BLOCK_SECONDS * 1000;
+    if guild == 0
+        || member == 0
+        || channel == 0
+        || range.is_empty()
+        || !(range.end - range.start).is_multiple_of(block_ms)
+    {
+        return Ok(Vec::new());
+    }
+    let mut tx = begin_credit(pool).await?;
+    let (guild, member, channel) = (guild.to_string(), member.to_string(), channel.to_string());
+    lock_member_row(&mut tx, &guild, &member).await?;
+    if !recent(&mut tx, range.start, range.end).await? {
+        return Ok(Vec::new());
+    }
+    let mut awards = Vec::new();
+    let mut qualified = false;
+    for slice in solo_days(range.clone()) {
+        let day_start = slice.utc_day * DAY_MS;
+        let start = range.start.max(day_start);
+        let end = range.end.min(day_start + DAY_MS);
+        let at = stamp(end - 1)?;
+        let day = daily(&mut tx, &guild, &member, at.date()).await?;
+        if day
+            .last_solo_flush_end_ms
+            .is_some_and(|previous| start < previous as u64)
+        {
+            return Ok(Vec::new());
+        }
+        let credit = slice.award(cap_minutes, day.solo_xp_awarded as u64);
+        if let Some(credit) = credit {
+            let Some(award) = credit_voice_seeding(
+                &mut tx,
+                &guild,
+                &member,
+                &channel,
+                (end - 1) as i64,
+                "voice_solo",
+                credit,
+            )
+            .await?
+            else {
+                return Ok(Vec::new());
+            };
+            awards.push(award);
+        }
+        let newly_qualified: bool = sqlx::query_scalar(
+            "INSERT INTO voice_seeding_daily
+               (guild_id, member_id, utc_day, season_id, eligible_solo_seconds,
+                solo_xp_awarded, qualified_starter_day, last_solo_flush_end_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (guild_id, member_id, utc_day) DO UPDATE SET
+               eligible_solo_seconds = voice_seeding_daily.eligible_solo_seconds + EXCLUDED.eligible_solo_seconds,
+               solo_xp_awarded = voice_seeding_daily.solo_xp_awarded + EXCLUDED.solo_xp_awarded,
+               qualified_starter_day = voice_seeding_daily.sparks_started > 0 OR
+                 voice_seeding_daily.eligible_solo_seconds + EXCLUDED.eligible_solo_seconds >= $9,
+               last_solo_flush_end_ms = EXCLUDED.last_solo_flush_end_ms,
+               updated_at = now()
+             RETURNING qualified_starter_day",
+        )
+        .bind(&guild)
+        .bind(&member)
+        .bind(at.date())
+        .bind(season_id_for_ms((end - 1) as i64))
+        .bind(slice.eligible_solo_seconds as i32)
+        .bind(credit.map_or(0, |(xp, _)| xp as i32))
+        .bind(qualified_starter_day(slice.eligible_solo_seconds, 0))
+        .bind(end as i64)
+        .bind((crate::voice_seeding::SOLO_STREAK_MIN_MINUTES * 60) as i32)
+        .fetch_one(&mut *tx)
+        .await?;
+        qualified |= newly_qualified && !day.qualified_starter_day;
+    }
+    if qualified {
+        refresh_streak(&mut tx, &guild, &member).await?;
+    }
+    tx.commit().await?;
+    Ok(awards)
+}
+
+/// Persist a Founding Regular badge after the runtime verifies the founding
+/// window and qualification. A repeated grant preserves the original window.
+pub async fn grant_founding_regular(
+    pool: &PgPool,
+    guild: u64,
+    member: u64,
+    source_window: &str,
+) -> Result<bool, sqlx::Error> {
+    if guild == 0
+        || member == 0
+        || source_window.is_empty()
+        || source_window.len() > 128
+        || source_window.chars().any(char::is_control)
+    {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid founding badge scope".into(),
+        ));
+    }
+    let result = sqlx::query(
+        "INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)
+         VALUES ($1, $2, 'founding_regular', $3)
+         ON CONFLICT (guild_id, member_id, badge_key) DO NOTHING",
+    )
+    .bind(guild.to_string())
+    .bind(member.to_string())
+    .bind(source_window)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Read the member's leaderboard preference. Readers also apply analytics
+/// suppression and member exclusions.
+pub async fn leaderboard_opted_out(
+    pool: &PgPool,
+    guild: u64,
+    member: u64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+    )
+    .bind(guild.to_string())
+    .bind(member.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+/// Set or clear the leaderboard preference and report whether it changed.
+pub async fn set_leaderboard_opt_out(
+    pool: &PgPool,
+    guild: u64,
+    member: u64,
+    opted_out: bool,
+) -> Result<bool, sqlx::Error> {
+    if guild == 0 || member == 0 {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid leaderboard opt-out scope".into(),
+        ));
+    }
+    let statement = if opted_out {
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2"
+    };
+    let result = sqlx::query(statement)
+        .bind(guild.to_string())
+        .bind(member.to_string())
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }

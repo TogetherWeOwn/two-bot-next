@@ -354,12 +354,13 @@ pub(crate) async fn credit_voice_seeding(
     member_id: &str,
     channel_id: &str,
     at_ms: i64,
+    source: &'static str,
     (amount, decision): crate::voice_seeding::XpAward,
 ) -> Result<Option<XpAward>, LevelingStoreError> {
     let at = format_iso_millis(at_ms);
     let total: Option<i64> = sqlx::query_scalar(
         "INSERT INTO member_levels (guild_id, member_id, xp, voice_xp, updated_at)
-         VALUES ($1, $2, $3, $3, $4::text::timestamptz)
+         SELECT $1, $2, $3, $3, $4::text::timestamptz WHERE $3::bigint > 0
          ON CONFLICT (guild_id, member_id) DO UPDATE SET
            xp = member_levels.xp + excluded.xp,
            voice_xp = member_levels.voice_xp + excluded.voice_xp,
@@ -374,22 +375,24 @@ pub(crate) async fn credit_voice_seeding(
     .bind((MAX_STORED_XP - amount) as i64)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some(total) = total else {
-        return Ok(None);
+    let total = match total {
+        Some(total) => total as u64,
+        None if amount == 0 => total_in_tx(tx, guild_id, member_id).await?,
+        None => return Ok(None),
     };
     let season_id = season_id_for_ms(at_ms);
-    if upsert_seasonal(tx, guild_id, &season_id, member_id, amount, &at).await? == 0 {
+    if amount > 0 && upsert_seasonal(tx, guild_id, &season_id, member_id, amount, &at).await? == 0 {
         return Ok(None);
     }
-    let total = total as u64;
     sqlx::query(
         "INSERT INTO xp_awards (guild_id, member_id, channel_id, occurred_at, source, xp, decision)
-         VALUES ($1, $2, $3, $4::text::timestamptz, 'voice_spark', $5, $6)",
+         VALUES ($1, $2, $3, $4::text::timestamptz, $5, $6, $7)",
     )
     .bind(guild_id)
     .bind(member_id)
     .bind(channel_id)
     .bind(at)
+    .bind(source)
     .bind(amount as i32)
     .bind(decision)
     .execute(&mut **tx)
