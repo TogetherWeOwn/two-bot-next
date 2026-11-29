@@ -111,6 +111,8 @@ pub mod lfg_list;
 #[cfg(feature = "db")]
 pub mod lfg_store;
 pub mod lobby_beacon;
+#[cfg(feature = "db")]
+pub mod lobby_beacon_store;
 pub mod lockdown_preview;
 pub mod mac;
 pub mod mee6;
