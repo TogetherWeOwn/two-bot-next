@@ -10,8 +10,7 @@ use crate::voice_seeding::{
 };
 
 const DAY_MS: u64 = 86_400_000;
-// Leave one day of headroom inside the 90-day detail horizon so even an
-// accepted late Spark has its whole UTC day and its cooldown history available.
+// Keep a full UTC day of replay headroom before the 90-day expiry.
 const REPLAY_HORIZON_MS: u64 = 89 * DAY_MS;
 // The gateway and Postgres can disagree at the instant a Spark matures.
 const FUTURE_SKEW_MS: u64 = 30_000;
