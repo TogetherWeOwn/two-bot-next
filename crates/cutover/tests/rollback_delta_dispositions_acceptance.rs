@@ -63,6 +63,7 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("voice_channel_templates", ACCEPT_WITH_REASON),
     ("voice_command_role_members", ACCEPT_WITH_REASON),
     ("voice_command_roles", ACCEPT_WITH_REASON),
+    ("voice_create_reservation_deletions", ACCEPT_WITH_REASON),
     // Voice window: accepted with the export pair plus full-row dump
     // comparison as alternate evidence.
     ("voice_creators", ACCEPT_WITH_REASON),

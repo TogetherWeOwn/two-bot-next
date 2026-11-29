@@ -5,8 +5,7 @@ Read the status line first: the capture slices land incrementally, and each
 landing slice registers its columns across the migration lock, the database
 role matrix, the backup inventory, the member-erasure plan and the docs.
 Until a slice's registration lands, this note describes the wired end-state
-each slice must reach. The privacy dispositions live in [privacy.md](privacy.md)
-and the operator responses live in the
+each slice must reach. See [privacy.md](privacy.md) and the
 [operations runbook](runbook.md#event-store-capture-gaps-and-lag).
 
 ## Privacy fence: ids, timestamps and enums only
