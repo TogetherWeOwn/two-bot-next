@@ -738,6 +738,46 @@ impl GameActivityCollector {
         (deltas, spans)
     }
 
+    fn active_web_counts(
+        &self,
+        guild: Snowflake,
+        now_ms: i64,
+        excluded: &BTreeSet<String>,
+        voice_off: bool,
+    ) -> BTreeMap<String, (i32, i32, i64)> {
+        let Ok(inner) = self.inner.lock() else {
+            return BTreeMap::new();
+        };
+        let mut counts = BTreeMap::<String, (i32, i32, i64)>::new();
+        let oldest = now_ms.saturating_sub(GAME_ACTIVITY_CARRY_TTL_MS);
+        for ((scope, user), play) in &inner.carry {
+            if *scope != guild
+                || play.is_streaming
+                || play.stopped_at.is_some()
+                || play.presence_generation != Some(inner.presence_generation)
+                || play.from_ms < oldest
+                || play.last_ms > now_ms
+                || excluded.contains(user)
+            {
+                continue;
+            }
+            let count = counts.entry(play.game.clone()).or_default();
+            count.0 += 1;
+            if !voice_off
+                && user.parse().is_ok_and(|member| {
+                    inner
+                        .open
+                        .get(&(guild, member))
+                        .is_some_and(|s| s.join_ms <= now_ms)
+                })
+            {
+                count.1 += 1;
+            }
+        }
+        counts.retain(|_, count| count.0 >= WEB_MIN_COHORT);
+        counts
+    }
+
     /// This guild's carried play states, keyed by member key.
     fn guild_carry(&self, guild: Snowflake) -> BTreeMap<String, PlayCarry> {
         let Ok(inner) = self.inner.lock() else {
@@ -1100,48 +1140,6 @@ pub enum PersistOutcome {
 
 const WEB_MIN_COHORT: i32 = 3;
 
-impl GameActivityCollector {
-    fn active_web_counts(
-        &self,
-        guild: Snowflake,
-        now_ms: i64,
-        excluded: &BTreeSet<String>,
-        voice_off: bool,
-    ) -> BTreeMap<String, (i32, i32, i64)> {
-        let Ok(inner) = self.inner.lock() else {
-            return BTreeMap::new();
-        };
-        let mut counts = BTreeMap::<String, (i32, i32, i64)>::new();
-        let oldest = now_ms.saturating_sub(GAME_ACTIVITY_CARRY_TTL_MS);
-        for ((scope, user), play) in &inner.carry {
-            if *scope != guild
-                || play.is_streaming
-                || play.stopped_at.is_some()
-                || play.presence_generation != Some(inner.presence_generation)
-                || play.from_ms < oldest
-                || play.last_ms > now_ms
-                || excluded.contains(user)
-            {
-                continue;
-            }
-            let count = counts.entry(play.game.clone()).or_default();
-            count.0 += 1;
-            if !voice_off
-                && user.parse().is_ok_and(|member| {
-                    inner
-                        .open
-                        .get(&(guild, member))
-                        .is_some_and(|s| s.join_ms <= now_ms)
-                })
-            {
-                count.1 += 1;
-            }
-        }
-        counts.retain(|_, count| count.0 >= WEB_MIN_COHORT);
-        counts
-    }
-}
-
 /// The in-memory input identifies distinct contributors to each game.
 /// Publish only Playing cohorts, and discard the contributor keys here.
 fn web_session_counts<'a>(
@@ -1158,10 +1156,11 @@ fn web_session_counts<'a>(
         }
     }
     let mut counts = BTreeMap::new();
-    for session in sessions.iter().filter(|s| !s.is_streaming) {
-        let Some(game) = session.game.as_deref() else {
-            continue;
-        };
+    let games = sessions
+        .iter()
+        .filter(|s| !s.is_streaming)
+        .filter_map(|s| s.game.as_deref());
+    for game in games {
         if contributors
             .get(game)
             .is_some_and(|users| users.len() >= WEB_MIN_COHORT as usize)
@@ -2529,8 +2528,7 @@ mod tests {
 
     #[tokio::test]
     async fn website_reports_only_eligible_guild_game_cohorts() {
-        let url =
-            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
         let db = two_bot_testsupport::TestDatabase::create(
             &url,
             &sqlx::migrate!("../cutover/migrations"),
@@ -2575,10 +2573,10 @@ mod tests {
             observe(8, member, "Minecraft");
         }
         observe(7, 47, "Fortnite");
+        let flush =
+            |guild, at| persist_guild(pool, &collector, guild, GAME_ACTIVITY_GAP_TIMEOUT_MS, at);
         for guild in [7, 8] {
-            persist_guild(pool, &collector, guild, 900_000, observed_at)
-                .await
-                .unwrap();
+            flush(guild, observed_at).await.unwrap();
         }
 
         let read = || {
@@ -2588,9 +2586,8 @@ mod tests {
             .fetch_all(pool)
         };
         let games = read().await.unwrap();
-        let [game] = games.as_slice() else {
-            panic!("expected exactly one public game")
-        };
+        assert_eq!(games.len(), 1);
+        let game = &games[0];
         let last_active = game["last_active_at"].as_str().unwrap();
         assert!(last_active.ends_with(":00:00.000Z"));
         assert_eq!(
@@ -2605,35 +2602,29 @@ mod tests {
                 "last_active_at": last_active,
             })
         );
-        let age_sample = || {
-            sqlx::query("UPDATE game_activity_guild_aggregates SET web_sample_at = now() - interval '71 minutes' WHERE game = 'Apex Legends'").execute(pool)
-        };
-        age_sample().await.unwrap();
+        let execute = |sql: &'static str| sqlx::query(sql).execute(pool);
+        let age_sample = "UPDATE game_activity_guild_aggregates
+                          SET web_sample_at = now() - interval '71 minutes' WHERE game = 'Apex Legends'";
+        execute(age_sample).await.unwrap();
         assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
-        persist_guild(pool, &collector, 7, 900_000, observed_at + 3_660_000)
-            .await
-            .unwrap();
+        flush(7, observed_at + 61 * MIN).await.unwrap();
         let games = read().await.unwrap();
         assert_eq!(games[0]["active_presence_count"], 3);
         assert_eq!(games[0]["active_voice_count"], 3);
         assert_eq!(games[0]["session_count_7d"], 3);
-        sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('7', '44')")
-            .execute(pool)
+        execute("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('7', '44')")
             .await
             .unwrap();
         let game = &read().await.unwrap()[0];
         assert!(game["active_presence_count"].is_null());
         assert!(game["active_voice_count"].is_null());
         assert_eq!(game["session_count_30d"], 10);
-        sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = '7' AND member_id = '44'")
-            .execute(pool)
+        execute("DELETE FROM privacy_opt_outs WHERE guild_id = '7' AND member_id = '44'")
             .await
             .unwrap();
-        age_sample().await.unwrap();
+        execute(age_sample).await.unwrap();
         collector.close_all_opens(observed_at + 62 * MIN);
-        persist_guild(pool, &collector, 7, 900_000, observed_at + 122 * MIN)
-            .await
-            .unwrap();
+        flush(7, observed_at + 122 * MIN).await.unwrap();
         assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
         db.close().await.unwrap();
     }

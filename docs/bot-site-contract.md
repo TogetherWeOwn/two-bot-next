@@ -28,8 +28,9 @@ Game activity v1.3 publishes fixed names and slugs for the site guild in
 Session totals sum qualifying hourly fragments over 7 or 30 UTC dates
 including today. Live counts come from the latest qualifying sample and expire
 after 70 minutes or a newer opt-out. A disconnect requires new presence before
-players count again. Eligibility follows opt-outs, raid exclusions, departures,
-known bots and guild settings. `last_active_at` is rounded down to the UTC hour.
+players count again. Raid exclusions, departures and known bots are filtered
+at sampling time. Guild settings also apply at read time. `last_active_at`
+rounds down to the UTC hour.
 
 ## 1. Transport, signing, versioning (carried + pinned)
 

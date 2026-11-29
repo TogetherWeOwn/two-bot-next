@@ -123,8 +123,7 @@ are outside this implementation's scope.
   [Retention](#retention-and-explicit-exceptions)): aggregates whose
   `updated_at` is older than the horizon are deleted per guild.
   Operators read these rows through the [game-activity aggregate
-  report](game-activity-report.md). The website receives only fixed game
-  names and slugs, recent cohort counts and an hourly timestamp.
+  report](game-activity-report.md).
 
 The authoritative, ordered deletion manifest is
 [`member_erasure_plan.json`](../crates/cutover/src/member_erasure_plan.json).

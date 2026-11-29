@@ -1458,20 +1458,10 @@ async fn contract_meta_pins_version_and_view_shapes() {
     for (view, col) in &cols {
         by_view.entry(view.as_str()).or_default().push(col.as_str());
     }
+    // The bot's game activity fixture pins this view's full serialized shape.
+    assert_eq!(by_view.remove("guild_game_activity").unwrap().len(), 7);
     let expected: &[(&str, &[&str])] = &[
         ("contract_meta", &["contract_version", "guild_id"]),
-        (
-            "guild_game_activity",
-            &[
-                "game_slug",
-                "game_name",
-                "active_presence_count",
-                "active_voice_count",
-                "session_count_7d",
-                "session_count_30d",
-                "last_active_at",
-            ],
-        ),
         ("funnel_by_source", &["day", "source", "joins"]),
         (
             "funnel_daily",
