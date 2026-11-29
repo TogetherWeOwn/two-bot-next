@@ -17,8 +17,8 @@ sanitized artifact:
    "audit": {"truncated": false,
              "rows": [{"ordinal": 1, "actor": "...", "opted_out_at": "...Z"}]}}
 
-`counts` answers purge verification (the four purge tables), suppression
-presence (`privacy_opt_outs`, 0 or 1) and the receipt count
+`counts` covers the four purge tables granted to this staging reader,
+suppression presence (`privacy_opt_outs`, 0 or 1) and the receipt count
 (`privacy_opt_out_audit`). `audit.rows` carries the receipt actor labels and
 timestamps behind a small cap; the count stays exact regardless.
 `sweep_extra` counts rows the purge would delete beyond direct ownership:
@@ -116,8 +116,8 @@ DB_ROLE = "two_bot_privacy_verify_ro"
 DB_NAME = "two_bot"
 SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 GUILD_ALIASES = ("g", "h")
-# The four opt-out purge tables (crates/cutover/src/privacy.rs PURGE_TABLES),
-# then suppression presence and the receipt table.
+# The four opt-out purge tables approved for this staging role, then
+# suppression presence and receipts. Raw event_store has separate DB tests.
 COUNT_TABLES = ("events", "members", "invite_snapshots", "community_facts",
                 "privacy_opt_outs", "privacy_opt_out_audit")
 # Owner columns for the equality pair predicates. invite_snapshots
@@ -126,7 +126,7 @@ OWNER_COLUMN = {"events": "member_id", "members": "member_id",
                 "invite_snapshots": "inviter_id", "community_facts": "actor_id",
                 "privacy_opt_outs": "member_id",
                 "privacy_opt_out_audit": "member_id"}
-# Only events and community_facts match beyond direct ownership (serialized
+# Here, events and community_facts match beyond direct ownership (serialized
 # metadata / source-event / idempotency-key mentions). The members and
 # invite_snapshots manifest predicates ARE the equality predicates, so no
 # beyond-ownership match exists there by construction and no sweep runs.
