@@ -105,7 +105,14 @@ const FUNNEL_VOICE_EVENT_TYPES: &str =
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
 /// `event_store.event_type` values for raw voice captures, including the
 /// anonymous voice-server rows that carry no user id.
-const CAPTURE_VOICE: [&str; 2] = ["VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"];
+const CAPTURE_VOICE: [&str; 6] = [
+    "VOICE_STATE_UPDATE",
+    "VOICE_SERVER_UPDATE",
+    "room_created",
+    "room_renamed",
+    "room_deleted",
+    "room_peak",
+];
 /// `event_store.event_type` for cached Discord audit-log entries.
 pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
 
@@ -957,14 +964,13 @@ async fn count_raw_expiry_candidates(
         &eligible_users,
     )
     .await?;
+    let short_lived: Vec<_> = [CAPTURE_PRESENCE, CAPTURE_AUDIT]
+        .into_iter()
+        .chain(CAPTURE_VOICE)
+        .collect();
     let analytics = count_raw_expiry_class(
         &mut tx,
-        &[
-            CAPTURE_PRESENCE,
-            CAPTURE_VOICE[0],
-            CAPTURE_VOICE[1],
-            CAPTURE_AUDIT,
-        ],
+        &short_lived,
         true,
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS)),
         &queued_unguarded,
@@ -1082,8 +1088,10 @@ pub async fn run_raw_expiry_batch(
     ), candidates AS (\
         SELECT page.* FROM families CROSS JOIN LATERAL (\
             SELECT id, event_time, event_type FROM event_store \
-            WHERE event_type = families.event_type AND event_time <= CASE families.event_type \
-                WHEN $5 THEN $1::timestamptz WHEN $6 THEN $2 WHEN $7 THEN $2 WHEN $8 THEN $3 ELSE $9 END \
+            WHERE event_type = families.event_type AND event_time <= CASE \
+                WHEN families.event_type = $5 THEN $1::timestamptz \
+                WHEN families.event_type = ANY($6::text[]) THEN $2 \
+                WHEN families.event_type = $7 THEN $3 ELSE $8 END \
             ORDER BY event_time, id LIMIT $4) AS page\
     )";
     let mut tx = pool.begin().await?;
@@ -1100,8 +1108,7 @@ pub async fn run_raw_expiry_batch(
             .bind(audit_cutoff)
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
-            .bind(CAPTURE_VOICE[0])
-            .bind(CAPTURE_VOICE[1])
+            .bind(&CAPTURE_VOICE[..])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
             .fetch_all(&mut *tx)
@@ -1122,8 +1129,7 @@ pub async fn run_raw_expiry_batch(
             .bind(audit_cutoff)
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
-            .bind(CAPTURE_VOICE[0])
-            .bind(CAPTURE_VOICE[1])
+            .bind(&CAPTURE_VOICE[..])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
             .fetch_all(&mut *tx)

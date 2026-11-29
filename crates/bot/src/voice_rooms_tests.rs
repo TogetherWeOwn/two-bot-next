@@ -14082,6 +14082,78 @@ async fn failed_create_compensation_orphan_is_counted_without_a_channel_id() {
 }
 
 #[tokio::test]
+async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
+    use crate::event_capture::{rollup, RollupPeriod};
+    use two_bot_cutover::retention::{run_retention, RetentionMode};
+    use two_bot_testsupport::TestDatabase;
+
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        return;
+    };
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("disposable database");
+    let pool = db.pool();
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD.to_string())
+        .bind((MEMBER + 1).to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let (close, drained) = tokio::sync::watch::channel(false);
+    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained);
+    let (live, store, http, _) = fixture();
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    worker.event_capture = Some(capture.clone());
+
+    join(&mut worker, MEMBER);
+    dispatch(&mut worker, 0).await;
+    dispatch(&mut worker, 1).await;
+    worker.live.voice_update(MEMBER, Some(500), Some(false));
+    let arrival = worker
+        .live
+        .voice_update(MEMBER + 1, Some(500), Some(false))
+        .unwrap();
+    worker.capture_room_peak(arrival);
+    worker.propose_name(500, "room-name-sentinel", 2);
+    dispatch(&mut worker, 2).await;
+    worker.live.remove_channel(500);
+    worker.reconcile();
+    dispatch(&mut worker, 3).await;
+
+    close.send_replace(true);
+    writer.await.unwrap();
+    let at = sqlx::query_scalar(
+        "UPDATE event_store SET event_time = now() - interval '1 hour' RETURNING event_time",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for period in [RollupPeriod::Hour, RollupPeriod::Day] {
+        let rows = rollup(pool, GUILD, at, period).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["room_created", "room_deleted", "room_peak", "room_renamed"]
+        );
+        assert!(rows.iter().all(|row| row.updates == 1));
+        assert_eq!(rows[2].room_peak, Some(1));
+    }
+    sqlx::query("UPDATE event_store SET event_time = now() - interval '31 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let report = run_retention(pool, RetentionMode::DryRun).await.unwrap();
+    assert_eq!(report.voice_raw_deleted, 4);
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.voice_raw_deleted, 4);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_new_room_is_created_with_its_template_name_and_never_renamed() {
     let (live, store, http, trace) = fixture();
     store.creators.lock().unwrap()[0].name_template = "@@owner@@'s den".to_owned();

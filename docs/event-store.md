@@ -57,6 +57,18 @@ Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
 deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
 
+The same gate covers the room actor's `room_created`, `room_renamed`, and
+`room_deleted` outcomes. `room_peak` samples the live human occupancy of
+tracked rooms at valid join tickets, up to 256 occupants. It stores a count
+after opt-out filtering. Room names and occupant lists are never stored.
+Room lifecycle rows follow the 30-day voice TTL.
+
+Run `two-bot analytics-rollup <hour|day> <RFC3339 instant>` in an authorized
+operator context with the same gate, `GUILD_ID` and `DATABASE_URL`. It reads
+one UTC bucket, returning captured member and flag counts, lifecycle counts,
+and maximum sampled room occupancy. It uses no extra rollup writes or external
+view. Buckets reflect capture gaps and member deletions on the next read.
+
 ## Live channel activity
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.

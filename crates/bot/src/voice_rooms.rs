@@ -16,11 +16,12 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::event_capture::{Capture, RoomEvent};
 use crate::voice_room_plan::{
     category_room_ids, plan_room_diagnosed, RoomPlanError, RoomPlanInput, BOT_ROOM_ACCESS,
 };
@@ -3006,6 +3007,7 @@ struct Creation {
 /// Accepted joins wake dispatch immediately; the timer remains a retry and
 /// reconciliation backstop. Gateway receipt never waits for the HTTP writes.
 pub struct GuildRoomWorker<S, H> {
+    event_capture: Option<Capture>,
     live: LiveGuild,
     store: S,
     /// Shared writer handle: the actor loop's watchdog sibling holds a clone
@@ -3472,6 +3474,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             http: Arc::new(http),
             creators,
             creators_refresh_due: false,
+            event_capture: None,
             creators_read_ms: None,
             creators_merged_ms: None,
             creators_generation,
@@ -5552,6 +5555,30 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         self.failures.push_back(failure);
     }
 
+    fn capture_room_event(&self, channel: Snowflake, kind: RoomEvent) {
+        if let (Some(capture), Some(room)) = (&self.event_capture, self.rooms.get(&channel)) {
+            capture.room(room, kind, []);
+        }
+    }
+
+    fn capture_room_peak(&self, ticket: JoinTicket) {
+        let (Some(capture), Some(room)) = (&self.event_capture, self.rooms.get(&ticket.creator_id))
+        else {
+            return;
+        };
+        let live = self.live.read_state();
+        if live.ticket_valid(ticket)
+            && live.counts_as_human(ticket.member_id, live.members[&ticket.member_id].bot)
+            && !self.compensation.contains(&room.channel_id)
+        {
+            let occupants = live.members.iter().filter_map(|(&id, member)| {
+                (member.channel_id == Some(room.channel_id) && live.counts_as_human(id, member.bot))
+                    .then_some(id)
+            });
+            capture.room(room, RoomEvent::Peak, occupants);
+        }
+    }
+
     /// Publish current ghost-verification gauges (TOG-13543): tracked rooms
     /// plus compensation-pending orphans. No IDs leave the process.
     fn observe_voice_state(&self) {
@@ -6064,6 +6091,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         let room = VoiceRoom::from_spec(creation.spec, channel_id);
                         self.live.upsert_channel(channel);
                         self.rooms.insert(channel_id, room.clone());
+                        self.capture_room_event(channel_id, RoomEvent::Created);
                         // The room and its reservation transfer commit together.
                         // On failure, keep the hold through compensation; neither
                         // a SQL error nor elapsed time proves channel absence.
@@ -6431,6 +6459,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                                 let dropped =
                                     self.queue.drain_for_channel(self.live.guild_id, channel_id);
                                 self.settle_dropped_limits(dropped);
+                                self.capture_room_event(channel_id, RoomEvent::Deleted);
                                 self.forget_privacy(channel_id);
                                 self.rooms.remove(&channel_id);
                                 self.companions.remove(&channel_id);
@@ -7106,6 +7135,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 };
                 match result {
                     Ok(()) => {
+                        self.capture_room_event(channel_id, RoomEvent::Renamed);
                         log_rename_decision(
                             self.live.guild_id,
                             channel_id,
@@ -7488,6 +7518,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             self.renames_in_flight.remove(&channel_id);
             let retry_in = match result {
                 Ok(()) => {
+                    self.capture_room_event(channel_id, RoomEvent::Renamed);
                     log_rename_decision(self.live.guild_id, channel_id, "renamed", "", 0, false);
                     self.rename_timeouts.remove(&channel_id);
                     if let Some(channel) = self.live.write_state().channels.get_mut(&channel_id) {
@@ -8514,6 +8545,7 @@ pub struct VoiceRuntime<S, H> {
     /// every presence and voice frame alongside the room-name facts above;
     /// in-memory and guild-aggregate-only, never a durable per-member row.
     game_activity: Arc<game_activity::GameActivityCollector>,
+    event_capture: OnceLock<Capture>,
     command_identities: RwLock<two_bot_discord::command_identity::CommandIdentities>,
 }
 
@@ -8548,10 +8580,16 @@ where
             pending_imports: Mutex::new(HashMap::new()),
             name_policy: Arc::new(AutomodPolicy::default()),
             game_activity: Arc::new(game_activity::GameActivityCollector::new()),
+            event_capture: OnceLock::new(),
             command_identities: RwLock::new(
                 two_bot_discord::command_identity::CommandIdentities::default(),
             ),
         }
+    }
+
+    /// Install the shared capture queue before gateway intake starts.
+    pub fn set_event_capture(&self, capture: Capture) {
+        let _ = self.event_capture.set(capture);
     }
 
     fn parse_voice_command(&self, interaction: &Interaction) -> Option<VoiceCommand> {
@@ -8771,6 +8809,7 @@ where
         let live_source = Arc::clone(&self.live_source);
         let admission_config = self.admission_config;
         let backpressure = actor.backpressure.clone();
+        let event_capture = self.event_capture.get().cloned();
         tokio::spawn(async move {
             let mut rx = rx;
             let Some((worker, buffered)) =
@@ -8779,6 +8818,7 @@ where
                 return;
             };
             let mut worker = worker.with_name_policy(name_policy);
+            worker.event_capture = event_capture;
             worker.live_source = live_source;
             // `load` captures the fallback from the shared live state, which
             // already holds the stored override here; restore the true boot
@@ -10663,6 +10703,7 @@ fn apply_command<S: RoomPersistence, H: RoomWrites>(
             // or not the worker accepts it. `handled` is the create/move
             // success counters; received > handled for >2min means a stall.
             metrics::global().voice_join_received();
+            worker.capture_room_peak(ticket);
             accepted_join =
                 worker.accept_join_received(ticket, &display, seed, created_at, received);
             worker.reconcile();

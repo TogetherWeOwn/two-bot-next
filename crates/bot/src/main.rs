@@ -195,6 +195,16 @@ use website_jobs::serve;
 async fn main() {
     ensure_crypto_provider();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args
+        .first()
+        .is_some_and(|arg| arg == "analytics-rollup")
+    {
+        if let Err(reason) = analytics_rollup(&cli_args[1..]).await {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if cli_args.first().is_some_and(|arg| arg == "preflight") {
         std::process::exit(preflight::dispatch(&cli_args[1..]).await);
     }
@@ -234,6 +244,48 @@ async fn main() {
 
     logging::init();
     run(&cli_args).instrument(logging::run_span()).await;
+}
+
+fn voice_presence_capture_enabled() -> bool {
+    two_bot::event_capture::enabled(
+        std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+        std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+    )
+}
+
+async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    use two_bot::event_capture::{rollup, RollupPeriod};
+
+    let [period, at] = args else {
+        return Err("Usage: two-bot analytics-rollup <hour|day> <RFC3339 instant>");
+    };
+    let period = match period.as_str() {
+        "hour" => RollupPeriod::Hour,
+        "day" => RollupPeriod::Day,
+        _ => return Err("Expected hour or day"),
+    };
+    let at = OffsetDateTime::parse(at, &Rfc3339).map_err(|_| "Expected an RFC3339 instant")?;
+    if !voice_presence_capture_enabled() {
+        return Err("Voice and presence analytics is disabled");
+    }
+    let config = Config::from_env().map_err(|_| "Invalid analytics configuration")?;
+    let guild = config
+        .guild_id
+        .filter(|id| *id != 0)
+        .ok_or("GUILD_ID required")?;
+    let url = config
+        .database_url
+        .as_ref()
+        .ok_or("DATABASE_URL required")?;
+    let db = two_bot_cutover::connect(url.expose(), 1, true)
+        .await
+        .map_err(|_| "Analytics database unavailable")?;
+    let rows = rollup(db.pool(), guild, at, period)
+        .await
+        .map_err(|_| "Analytics rollup unavailable")?;
+    serde_json::to_writer(std::io::stdout().lock(), &rows)
+        .map_err(|_| "Cannot write analytics rollup")
 }
 
 async fn run(cli_args: &[String]) {
@@ -609,21 +661,19 @@ async fn run(cli_args: &[String]) {
     let (capture, capture_task) = config
         .guild_id
         .zip(store.as_ref())
-        .filter(|_| {
-            two_bot::event_capture::enabled(
-                std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
-                std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
-            )
-        })
+        .filter(|_| voice_presence_capture_enabled())
         .map(|(guild, db)| {
             two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
         })
         .unzip();
-    let (voice, flush_task) =
-        match build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain).await {
-            Some((sink, flush)) => (Some(sink), Some(flush)),
-            None => (None, None),
-        };
+    let (voice, flush_task) = build_voice_runtime(
+        &config,
+        VoiceGates::from_env().enabled,
+        activity_drain,
+        capture.clone(),
+    )
+    .await
+    .unzip();
 
     // M3.3 reconcile: once at startup plus a bounded interval while
     // `TWO_EVENTSUB` is exactly `1`. The loop shares the bound receiver's
