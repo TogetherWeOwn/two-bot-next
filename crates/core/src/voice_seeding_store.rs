@@ -52,6 +52,9 @@ async fn begin_credit<'a>(
     members: &[u64],
 ) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     // Match the analytics privacy writer's pair lock. Spark callers supply
     // snowflake order, so awards involving the same members cannot cycle.
     for member in members {
@@ -70,7 +73,7 @@ async fn begin_credit<'a>(
             return Ok(None);
         }
     }
-    // Take table locks in erasure order before advisory or row locks.
+    // Use erasure table order before taking the leveling locks.
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
                     voice_seeding_daily, voice_spark_events, xp_awards IN ROW EXCLUSIVE MODE",

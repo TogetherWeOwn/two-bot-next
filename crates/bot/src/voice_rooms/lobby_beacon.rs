@@ -378,7 +378,7 @@ impl LobbyBeacons {
         };
         let mut state = self.state();
         if state.dwell.get(&channel) != Some(&Some(dwell)) {
-            card.close(self.now());
+            card.close_for_privacy(self.now());
         }
         state.cards.insert(
             channel,
