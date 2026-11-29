@@ -44,7 +44,7 @@ use twilight_model::{
         },
     },
     id::{
-        marker::{ApplicationMarker, InteractionMarker, RoleMarker},
+        marker::{ApplicationMarker, ChannelMarker, InteractionMarker, RoleMarker},
         Id,
     },
 };
@@ -317,6 +317,48 @@ fn creation_receipt(
 pub struct MessageRef {
     pub channel_id: Snowflake,
     pub message_id: Snowflake,
+}
+
+fn lobby_beacon_payload(
+    card: &two_bot_core::lobby_beacon::Beacon,
+    role: Option<Snowflake>,
+) -> (String, AllowedMentions) {
+    let content = card.render();
+    let mut mentions = AllowedMentions::default();
+    let Some(role) = role
+        .and_then(Id::new_checked)
+        .filter(|_| card.closed.is_none())
+    else {
+        return (content, mentions);
+    };
+    mentions.roles.push(role);
+    (format!("<@&{role}>\n{content}"), mentions)
+}
+
+#[cfg(test)]
+#[test]
+fn lobby_beacon_notifications_are_role_only() {
+    let mut beacon =
+        two_bot_core::lobby_beacon::Beacon::new(90, 3, "Test".into(), Duration::ZERO, 1);
+    beacon.observe(&[3], Some("<@&42> @everyone".into()), Duration::ZERO);
+    let (content, mentions) = lobby_beacon_payload(&beacon, Some(42));
+    assert!(content.starts_with("<@&42>\n"));
+    assert_eq!(content.matches("<@&42>").count(), 1);
+    assert!(!content.contains("@everyone"));
+    assert_eq!(
+        serde_json::to_value(mentions).expect("allowed mentions"),
+        serde_json::json!({"parse": [], "roles": ["42"]})
+    );
+    for role in [None, Some(0)] {
+        let (_, mentions) = lobby_beacon_payload(&beacon, role);
+        assert_eq!(
+            serde_json::to_value(mentions).expect("allowed mentions"),
+            serde_json::json!({"parse": []})
+        );
+    }
+    beacon.close(Duration::ZERO);
+    let (_, mentions) = lobby_beacon_payload(&beacon, Some(42));
+    assert!(mentions.roles.is_empty());
 }
 
 /// A global rate-limit wait longer than this never parks the guild actor:
@@ -1326,6 +1368,34 @@ impl RoomHttp {
             .map_err(classify_http_error)?;
         let body = self.send(request, || true).await?;
         parse_posted_message(channel_id, &body)
+    }
+
+    /// Send one automatic lobby card. Only this creation may notify its
+    /// configured opt-in role. The validity fence is checked at the wire.
+    pub async fn post_lobby_beacon(
+        &self,
+        channel: Snowflake,
+        card: &two_bot_core::lobby_beacon::Beacon,
+        components: &[Component],
+        nonce: Snowflake,
+        role: Option<Snowflake>,
+        still_valid: impl Fn() -> bool + Send,
+    ) -> Result<MessageRef, RoomHttpError> {
+        let channel_id =
+            Id::<ChannelMarker>::new_checked(channel).ok_or(RoomHttpError::InvalidRequest)?;
+        let (content, mentions) = lobby_beacon_payload(card, role);
+        let request = twilight_http::request::RequestBuilder::raw(
+            twilight_http::request::Method::Post,
+            format!("channels/{channel_id}/messages"),
+        )
+        .json(&serde_json::json!({
+            "content": content, "components": components, "allowed_mentions": mentions,
+            "nonce": nonce.to_string(), "enforce_nonce": true, "flags": 4,
+        }))
+        .build()
+        .map_err(|_| RoomHttpError::InvalidRequest)?;
+        let body = self.send(request, still_valid).await?;
+        parse_posted_message(channel, &body)
     }
 
     /// Replace the text and buttons of a message the bot posted. An empty

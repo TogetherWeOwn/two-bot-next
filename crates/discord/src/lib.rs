@@ -53,6 +53,7 @@ pub mod leveling_runtime;
 pub mod lfg_interactions;
 #[cfg(feature = "db")]
 mod lfg_list;
+pub mod lobby_beacon;
 pub mod lockdown_preview;
 pub mod member_moderation;
 mod message_safety;
