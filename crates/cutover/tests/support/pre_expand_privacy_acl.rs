@@ -506,7 +506,7 @@ async fn assert_unsettled_reservations_defer(runtime: &PgPool) {
         .unwrap();
     assert_eq!(
         orphan,
-        [("member-orphan".to_owned(), CHANNEL.parse().unwrap())]
+        [("member-orphan".to_owned(), CHANNEL.parse::<u64>().unwrap())]
     );
     // Model confirmed channel absence and a definitively refused create.
     for id in ["member-orphan", "guild-unbound"] {
