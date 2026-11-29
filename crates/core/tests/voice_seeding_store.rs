@@ -116,6 +116,9 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
         .collect();
     assert_eq!(amounts, [40, 120]);
     assert!(record_solo(pool, guild, 1, flush, 60).await?.is_empty());
+    sqlx::query("UPDATE member_season_xp SET decayed_weeks = 1")
+        .execute(pool)
+        .await?;
     let capped = record_solo(
         pool,
         guild,
@@ -148,6 +151,30 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
     sqlx::raw_sql(include_str!("fixtures/solo_overlap_rollback.sql"))
         .execute(pool)
         .await?;
+
+    let cumulative_member = B + 1;
+    for completed in 1..=3 {
+        let end = midnight + completed * 300_000;
+        let block = (cumulative_member, end - 300_000..end);
+        let awards = record_solo(pool, guild, 1, block, 60).await?;
+        assert_eq!(awards[0].awarded, 10);
+        let qualified: bool = sqlx::query_scalar(
+            "SELECT qualified_starter_day FROM voice_seeding_daily WHERE guild_id = $1 AND member_id = $2",
+        )
+        .bind(guild.to_string())
+        .bind(cumulative_member.to_string())
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(qualified, completed == 3);
+    }
+    let cumulative_streak: (i32, i32) = sqlx::query_as(
+        "SELECT current_streak_days, best_streak_days FROM member_voice_seeding_stats WHERE guild_id = $1 AND member_id = $2",
+    )
+    .bind(guild.to_string())
+    .bind(cumulative_member.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(cumulative_streak, (1, 1));
 
     assert!(grant_founding_regular(pool, guild, member, "fixture").await?);
     assert!(!grant_founding_regular(pool, guild, member, "fixture").await?);
