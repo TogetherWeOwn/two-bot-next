@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 
 const EVENT: &str = "01H00000000000000000000000";
