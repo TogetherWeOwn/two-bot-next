@@ -37,18 +37,31 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests
+            (request_id, guild_id, user_id, status, completed_at, receipt_id)
+         VALUES ('completed', '10', '42', 'completed', now(), 'receipt'),
+                ('pending', '10', '43', 'pending', NULL, NULL)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     let page = [
+        message(fresh, 6, Some(42)),
+        message(fresh, 5, Some(43)),
         message(fresh, 4, Some(40)),
         message(fresh, 3, Some(30)),
         message(fresh, 2, None),
         message(fresh, 1, Some(41)),
         message(old, 9, Some(40)),
         message(old, 8, Some(30)),
+        message(old, 7, Some(42)),
+        message(old, 6, Some(43)),
     ];
     // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
                  VALUES ('MESSAGE_CREATE', '10', '20', $1, '41', $2, 'MESSAGE_CREATE:' || $1)")
-        .bind(page[3].id.to_string()).bind(fresh).execute(pool).await.unwrap();
+        .bind(page[5].id.to_string()).bind(fresh).execute(pool).await.unwrap();
     assert!(matches!(
         scope.record_page(pool, None, &[]).await,
         Err(HistoryError::Invalid)
@@ -62,7 +75,7 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         (Ok(_), Err(HistoryError::Concurrent)) | (Err(HistoryError::Concurrent), Ok(_))
     ));
     let cursor: Option<Id<MessageMarker>> = scope.cursor(pool).await.unwrap();
-    assert_eq!(cursor, Some(page[5].id));
+    assert_eq!(cursor, page.last().map(|row| row.id));
     assert!(matches!(
         scope.record_page(pool, cursor, &page).await,
         Err(HistoryError::Invalid)
@@ -75,7 +88,7 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     assert_eq!(authors, ["40", "41"]);
 
     let older_page = [
-        message(old, 7, Some(40)),
+        message(old, 5, Some(40)),
         message(now - Duration::days(366), 1, Some(40)),
     ];
     // Force an overflow in the derived write and verify that the cursor rolls back.

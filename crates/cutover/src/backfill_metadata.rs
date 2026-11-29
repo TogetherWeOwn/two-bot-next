@@ -78,15 +78,19 @@ impl HistoryChannel {
             .collect();
         let mut tx = pool.begin().await?;
         sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'",
         )
         .execute(&mut *tx)
         .await?;
         // Same lock order as opt-out. Take both before the suppression read,
         // including pages that only increment anonymous counts.
-        sqlx::query("LOCK TABLE public.event_store, public.privacy_opt_outs IN ROW EXCLUSIVE MODE")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::raw_sql(
+            "LOCK TABLE public.event_store, public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
+                       LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
+        )
+        .execute(&mut *tx)
+        .await?;
         let changed = if let Some(before) = before {
             sqlx::query(
                 "UPDATE public.backfill_cursors SET cursor = $2, updated_at = now()
@@ -125,13 +129,18 @@ impl HistoryChannel {
 }
 
 const WRITE_PAGE_SQL: &str = "
-    WITH eligible AS (
+    WITH timed AS (
         SELECT message_id, author_id,
                to_timestamp((floor(message_id::numeric / 4194304) + 1420070400000) / 1000)
                    AS event_time
         FROM unnest($3::text[], $4::text[]) AS page(message_id, author_id)
-        WHERE author_id IS NOT NULL AND NOT EXISTS (
+        WHERE author_id IS NOT NULL
+    ), eligible AS (
+        SELECT * FROM timed WHERE NOT EXISTS (
             SELECT FROM public.privacy_opt_outs p WHERE p.guild_id = $1 AND p.member_id = author_id
+        ) AND NOT EXISTS (
+            SELECT FROM public.retention_deletion_requests d WHERE d.guild_id = $1 AND d.user_id = author_id
+              AND (d.status = 'pending' OR event_time <= d.completed_at)
         )
     ), raw AS (
         INSERT INTO public.event_store

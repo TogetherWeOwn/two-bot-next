@@ -2,7 +2,7 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {
-      "sha256": "f19b0d0c8cbd7dbc2ffd8b5c53de88586fd4f24cdaa3d9b2538def687056428a",
+      "sha256": "015f499c378fa5aa4599afb53434afc3b71eec25de0bf94e32c6f9726957ecef",
       "justification": "Store anonymous UTC-day channel counts from bounded historical message backfill."
     },
     "crates/store/migrations/0490_retire_history_writes.sql": {

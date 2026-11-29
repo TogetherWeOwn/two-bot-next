@@ -95,7 +95,9 @@ the gap.
 Store writes are insert-only. Catch-up up to 90 days old must use
 guild-scoped `event_store` metadata. For older history, aggregate directly
 into anonymous daily counts per channel with zero stored author IDs and no
-per-message rows. The retired `backfill_history_messages` table must stay
+per-message rows. Both writers suppress authors who opted out or have pending
+deletion requests, and skip history through the completion time of a fulfilled
+request. The retired `backfill_history_messages` table must stay
 empty. A backfill or repair run may only insert capture rows
 with fresh `dedup_key` values; it must never `UPDATE` or `DELETE` existing
 rows (history is not rewritten) and must never replay an uncertain Discord
