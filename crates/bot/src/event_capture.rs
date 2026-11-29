@@ -59,7 +59,7 @@ enum Fields {
     Room {
         kind: RoomEvent,
         channel_id: String,
-        peak_joiner: Option<u64>,
+        target_id: Option<u64>,
         occupants: Vec<u64>,
     },
 }
@@ -176,7 +176,7 @@ impl Capture {
         &self,
         room: &VoiceRoom,
         kind: RoomEvent,
-        peak_joiner: Option<u64>,
+        target_id: Option<u64>,
         occupants: impl IntoIterator<Item = u64>,
     ) {
         if room.guild_id != self.guild {
@@ -206,7 +206,7 @@ impl Capture {
             fields: Fields::Room {
                 kind,
                 channel_id: channel.to_string(),
-                peak_joiner,
+                target_id,
                 occupants,
             },
         });
@@ -329,11 +329,11 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
     let lag = sqlx::query_scalar(
         "WITH inserted AS (
             INSERT INTO event_store (
-                event_type, guild_id, user_id, dedup_key, event_time,
+                event_type, guild_id, user_id, target_id, dedup_key, event_time,
                 presence_status, activity_type, application_id, channel_id,
                 mute, deaf, self_mute, self_deaf, self_video, self_stream, suppress, room_peak_size
             )
-            SELECT COALESCE('room_' || e.kind, e.event_type), $1, e.user_id, e.dedup_key,
+            SELECT COALESCE('room_' || e.kind, e.event_type), $1, e.user_id, e.target_id, e.dedup_key,
                 to_timestamp(e.observed_ms::double precision / 1000),
                 e.presence_status, e.activity_type, e.application_id, e.channel_id,
                 e.mute, e.deaf, e.self_mute, e.self_deaf, e.self_video, e.self_stream, e.suppress,
@@ -350,18 +350,16 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
                 presence_status text, activity_type integer, application_id text, channel_id text,
                 mute boolean, deaf boolean, self_mute boolean, self_deaf boolean,
                 self_video boolean, self_stream boolean, suppress boolean, kind text,
-                peak_joiner text, occupants jsonb
+                target_id text, occupants jsonb
             )
             LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
             WHERE CASE e.event_type WHEN 'PRESENCE_UPDATE'
                 THEN COALESCE(s.presence_enabled, true)
                 ELSE COALESCE(s.voice_enabled, true) END
-              AND NOT EXISTS (SELECT 1 FROM privacy_opt_outs o
-                  WHERE o.guild_id = $1 AND o.member_id = e.peak_joiner)
               AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue q WHERE q.guild_id = $1)
               AND NOT EXISTS (
                   SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
-                    AND a.member_id IN (e.user_id, e.peak_joiner)
+                    AND a.member_id IN (e.user_id, e.target_id)
                     AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000)
               )
             ON CONFLICT (dedup_key) DO NOTHING

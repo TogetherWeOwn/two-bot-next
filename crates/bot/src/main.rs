@@ -195,10 +195,7 @@ use website_jobs::serve;
 async fn main() {
     ensure_crypto_provider();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    if cli_args
-        .first()
-        .is_some_and(|arg| arg == "analytics-rollup")
-    {
+    if cli_args.first().map(String::as_str) == Some("analytics-rollup") {
         if let Err(reason) = analytics_rollup(&cli_args[1..]).await {
             eprintln!("{reason}");
             std::process::exit(2);

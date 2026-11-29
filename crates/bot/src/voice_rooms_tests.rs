@@ -1091,7 +1091,7 @@ impl RoomWrites for Http {
     }
     async fn create(
         &self,
-        _: u64,
+        guild: u64,
         name: &str,
         attributes: &RoomChannelAttributes,
         guard: WriteGuard,
@@ -1118,6 +1118,7 @@ impl RoomWrites for Http {
             .unwrap()
             .push(attributes.clone());
         let mut result = channel(id, 2, attributes.parent_id);
+        result.guild_id = Some(Id::new(guild));
         result.name = Some(name.to_owned());
         if *self.echo_positions.lock().unwrap() {
             result.position = attributes.position.and_then(|p| i32::try_from(p).ok());
@@ -14085,8 +14086,11 @@ async fn failed_create_compensation_orphan_is_counted_without_a_channel_id() {
 async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
     use crate::event_capture::{rollup, RollupPeriod};
     use two_bot_cutover::retention::{run_retention, RetentionMode};
+    use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
     use two_bot_testsupport::TestDatabase;
 
+    const GUILD: u64 = 100_000_000_000_000_041;
+    const ERASED_GUEST: u64 = 100_000_000_000_000_042;
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
         assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
         return;
@@ -14095,24 +14099,27 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
         .await
         .expect("disposable database");
     let pool = db.pool();
-    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
-        .bind(GUILD.to_string())
-        .bind((MEMBER + 1).to_string())
-        .execute(pool)
-        .await
-        .unwrap();
+    let cutover = CutoverDb::from_pool(pool.clone());
+    let guild = GUILD.to_string();
+    let opt_out = async |member: u64| {
+        opt_out_member(&cutover, &guild, &member.to_string(), "fixture")
+            .await
+            .unwrap()
+    };
+    opt_out(ERASED_GUEST + 1).await;
 
     let (close, drained) = tokio::sync::watch::channel(false);
     let (capture, writer) = Capture::start(GUILD, pool.clone(), drained);
-    let (live, store, http, _) = fixture();
+    let (live, store, http, _) = fixture_for_guild(GUILD);
+    store.creators.lock().unwrap()[0].guild_id = GUILD;
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    worker.event_capture = Some(capture.clone());
+    worker.event_capture = Some(capture);
 
     join(&mut worker, MEMBER);
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 1).await;
     worker.live.voice_update(MEMBER, Some(500), Some(false));
-    for member in [MEMBER + 1, MEMBER + 2] {
+    for member in [ERASED_GUEST + 1, ERASED_GUEST] {
         let ticket = worker
             .live
             .voice_update(member, Some(500), Some(false))
@@ -14161,8 +14168,12 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
         .unwrap();
     let report = run_retention(pool, RetentionMode::DryRun).await.unwrap();
     assert_eq!(report.voice_raw_deleted, 4);
+    assert!(opt_out(ERASED_GUEST)
+        .await
+        .iter()
+        .any(|count| count.table == "event_store" && count.rows == 1));
     let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
-    assert_eq!(report.voice_raw_deleted, 4);
+    assert_eq!(report.voice_raw_deleted, 3);
     db.close().await.unwrap();
 }
 
