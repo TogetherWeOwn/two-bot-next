@@ -134,6 +134,18 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
     .fetch_one(pool)
     .await?;
     assert_eq!(streak, (2, 2));
+    sqlx::raw_sql(include_str!("fixtures/solo_credit_accounting.sql"))
+        .execute(pool)
+        .await?;
+
+    let seed = record_solo(pool, guild, 1, (B, midnight..midnight + 300_000), 60).await?;
+    assert_eq!(seed[0].awarded, 10);
+    let overlap = (B, midnight - 300_000..midnight + 300_000);
+    assert!(record_solo(pool, guild, 1, overlap, 60).await?.is_empty());
+    sqlx::raw_sql(include_str!("fixtures/solo_overlap_rollback.sql"))
+        .execute(pool)
+        .await?;
+
     assert!(grant_founding_regular(pool, guild, member, "fixture").await?);
     assert!(!grant_founding_regular(pool, guild, member, "fixture").await?);
     assert!(OptOut::Beacon.set(pool, guild, member, true).await?);
