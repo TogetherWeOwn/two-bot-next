@@ -19,5 +19,15 @@ BEGIN
     LEFT JOIN member_levels AS total USING (guild_id, member_id)
     WHERE total.voice_xp IS DISTINCT FROM award.xp
   );
+  ASSERT NOT EXISTS (
+    SELECT FROM (
+      SELECT guild_id, season_id, role.member_id, sum(role.xp) AS xp
+      FROM voice_spark_events
+      CROSS JOIN LATERAL (VALUES (starter_id, 75), (joiner_id, 50)) AS role(member_id, xp)
+      GROUP BY guild_id, season_id, role.member_id
+    ) AS expected
+    LEFT JOIN member_season_xp AS total USING (guild_id, season_id, member_id)
+    WHERE total.seasonal_xp IS DISTINCT FROM expected.xp
+  );
 END;
 $$;
