@@ -356,6 +356,8 @@ pub const OPTIONAL_LEGACY_TABLES: &[&str] = &[];
 
 /// Explicit migrated-schema exclusions, checked by the schema coverage test.
 pub const EXCLUDED_TABLES: &[&str] = &[
+    // INSERT is rewritten to a settled-reservation DELETE. No rows are stored.
+    "voice_create_reservation_deletions",
     // Short-lived XP award throttles, not XP totals/history. Never replay a
     // pre-restore cooldown into a recovered process.
     "xp_cooldowns",

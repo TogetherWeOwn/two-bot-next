@@ -9,8 +9,7 @@ const VERIFY: &str = include_str!("../../../sql/verify_database_roles.sql");
 /// Which plan to render. `Full` is the default: every allowlisted object must
 /// exist. `Bootstrap` skips relations and sequences absent from the database so
 /// a partially migrated database can transfer its existing objects first;
-/// existing functions stay strict. Bootstrap matches historical ACLs on
-/// schemas that predate the privacy trigger.
+/// existing functions stay strict. Bootstrap can precede the privacy triggers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Full,
@@ -49,16 +48,10 @@ pub fn plan_for_phase(phase: Phase) -> String {
             .replace("-- @absent_relation", FULL_ABSENCE),
         Phase::Bootstrap => {
             let matrix = format!(
-                "SELECT schema_name, name,
-                    CASE WHEN NOT privacy_installed AND name = 'voice_create_reservations'
-                             THEN 'admission'
-                         WHEN NOT privacy_installed AND name = 'backfill_history_messages'
-                             THEN 'table'
-                         ELSE kind END AS kind
-                 FROM ({MATRIX}) AS matrix
-                 CROSS JOIN (SELECT to_regprocedure('public.event_store_check_opt_out()')
-                                    IS NOT NULL AS privacy_installed) AS release
-                 WHERE privacy_installed OR name <> 'event_store_check_opt_out()'"
+                "SELECT * FROM ({MATRIX}) AS matrix
+                 WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()')
+                         THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
+                         ELSE true END"
             );
             PLAN.replace("-- @matrix", &matrix)
                 .replace("-- @absent_relation", BOOTSTRAP_ABSENCE)
@@ -129,7 +122,8 @@ mod tests {
         let bootstrap = plan_for_phase(Phase::Bootstrap);
         assert!(full.contains(FULL_ABSENCE));
         assert!(bootstrap.contains(BOOTSTRAP_ABSENCE));
-        let trigger = "WHERE privacy_installed OR name <> 'event_store_check_opt_out()'";
+        let trigger =
+            "WHERE name NOT IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()')";
         assert!(bootstrap.contains(trigger));
         assert!(!full.contains(trigger));
     }
@@ -178,8 +172,9 @@ mod tests {
                         .trim_end_matches('(')
                         .to_owned();
                     let kind = match name.as_str() {
-                        "discord_send_admission" | "live_sequence_watermarks" => "admission",
-                        "backfill_history_messages" => "retired_history",
+                        "discord_send_admission"
+                        | "live_sequence_watermarks"
+                        | "voice_create_reservations" => "admission",
                         "member_erasure_audit" | "invite_campaigns" => "migrator",
                         "voice_heat_hours" => "retained_aggregate",
                         _ => "table",

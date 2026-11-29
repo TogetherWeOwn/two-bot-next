@@ -1,9 +1,13 @@
 {
   "version": 1,
   "migrations": {
-    "crates/cutover/migrations/0489_privacy_drain_grants.sql": {
-      "sha256": "799627df8f08385fe59df61b74ff0359b2434022032402de67ee2726aefb8149",
-      "justification": "Authorize runtime reservation erasure and retire legacy identity writes."
+    "crates/store/migrations/0490_retire_history_writes.sql": {
+      "sha256": "6bd8226a4b688075bd807af833edd4c4bb6f4282edda95cce0412a5e0fba6662",
+      "justification": "Reject runtime writes to the legacy author history table while retaining restore access."
+    },
+    "crates/cutover/migrations/0489_voice_reservation_erasure.sql": {
+      "sha256": "5310c02e412f7884a43ae396be06de92ae006f7a959cf878b44ea51ef2758fc5",
+      "justification": "Add a settled-only reservation erasure operation without changing admission grants."
     },
     "crates/cutover/migrations/0488_event_store_opt_out.sql": {
       "sha256": "e9792dd709d7ff2f4b04e5858e4ed97958c2ce7a280c3fcdfa63d3de7aa07197",

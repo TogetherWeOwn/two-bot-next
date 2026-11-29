@@ -12,7 +12,7 @@ holds no membership path into the migrator group.
 | Group | Database | Bot schema | Bot tables | Sequences | `web_v1` |
 | --- | --- | --- | --- | --- | --- |
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
-| `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only; retired history: SELECT, DELETE | USAGE, SELECT; no UPDATE | No access |
+| `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
 | `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
 | `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on bot tables, admission lanes and SQLx ledger; no DML | No access | USAGE; no view or function access |
 
@@ -30,19 +30,21 @@ privileges, so a plan run can never change data or schema. Migrator-only tables
 stay unreadable to it, exactly as for runtime and reader.
 
 Existing append-only audit triggers continue to constrain DML after a grant.
-The restricted admission tables `discord_send_admission` and
-`live_sequence_watermarks` grant runtime SELECT, INSERT and UPDATE.
-`voice_create_reservations` also grants DELETE for the scheduled member
-deletion and guild purge. Normal room creation and settlement preserve
-the admission history. All three deny runtime TRUNCATE, web reader and
-PUBLIC access. The read-only migrator group has SELECT.
-
-The retired `backfill_history_messages` table grants runtime SELECT and
-DELETE so emptiness can be proved under a writer-excluding SHARE lock.
-Runtime INSERT, UPDATE and TRUNCATE are denied. The `0489` migration
-updates existing scoped roles. Bootstrap preserves historical grants on
-schemas before the privacy trigger. The full plan reconciles current
-privileges and the role verifier checks the applied grants.
+Restricted admission tables
+(`discord_send_admission`, `voice_create_reservations` and
+`live_sequence_watermarks`) grant runtime SELECT, INSERT and UPDATE only,
+with DELETE and TRUNCATE denied.
+Room reservation rows preserve accepted room-create history across rollback,
+deletion and restart. Runtime can settle a hold but cannot erase the history.
+Reader and PUBLIC receive no admission-lane access.
+The verifier requires these three runtime privileges,
+read-only SELECT for the migrator-plan role, and rejects extra erase or public access.
+Standalone member erasure uses the migrator-only audit table. Scheduled
+retention erases settled reservations through the empty
+`voice_create_reservation_deletions` relation. Its INSERT rule runs the
+settled-only DELETE as the relation owner, preserving the runtime's direct
+admission grants. The legacy `backfill_history_messages` statement trigger
+refuses non-owner writes, while preserving the ACL and owner recovery path.
 
 `voice_heat_hours` is a migrator-owned `retained_aggregate`. The role plan
 lets runtime select, insert and delete hourly rows for immutable flushes and
@@ -200,9 +202,9 @@ the end, which covers the usable self-grant that `CREATE ROLE` adds when the
 identity's `createrole_self_grant` setting is non-empty (PostgreSQL 16+); that
 row is never one the operator put there. Memberships the same setting adds in
 the runtime, web reader and read-only migrator groups are outside this rule and
-are not touched. Bootstrap skips absent objects and retains the historical
-reservation and history privileges before the privacy trigger. Both phases
-produce SQL without passwords or login grants.
+are not touched. Bootstrap skips absent relations and the two privacy
+trigger functions before their migrations. Neither phase contains passwords
+or login grants.
 
 `plan` prints SQL without opening a connection, reading a database URL or executing
 anything. There is deliberately **no apply subcommand or --apply flag**. This is
@@ -223,10 +225,11 @@ never returns PASS. Verification checks missing groups/objects, group attributes
 and memberships, database/schema privileges, ownership/object kinds, effective
 table/column/sequence/function privileges (including PUBLIC), grant options, parsed
 boolean view invoker settings and unsafe future grants. Explicit grants cover the
-reviewed matrix's ordinary bot tables, restricted admission lanes, retired
-history, migration ledgers, migrator-only tables, sequences, web views and
-functions. The read-only migrator group reads ordinary tables, admission lanes,
-retired history and the migration ledgers. This includes
+reviewed matrix's ordinary bot tables, restricted admission lanes, migration
+ledgers, migrator-only tables, sequences, web views and functions (trigger helpers
+and `web_v1` helpers). The read-only migrator group additionally reads the ordinary tables,
+the admission lanes and the ledger; it reads no migrator-only table, sequence,
+view or function. This includes
 `gateway_onboarding_jobs` and its sequence: the DML-only gateway must recover and
 write this queue, while the web reader must not access it. A detached SERIAL
 sequence remains required even after `OWNED BY NONE`. New relations/sequences need

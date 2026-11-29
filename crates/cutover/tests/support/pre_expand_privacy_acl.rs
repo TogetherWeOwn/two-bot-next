@@ -403,7 +403,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     // Model a grant missing on an upgraded installation. The scheduler
     // must keep both queues until the scoped ACL has been repaired.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "REVOKE DELETE ON public.voice_create_reservations FROM {name}_b"
+        "REVOKE INSERT ON public.voice_create_reservation_deletions FROM {name}_b"
     )))
     .execute(&migrator)
     .await
@@ -422,7 +422,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         .await
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "GRANT DELETE ON public.voice_create_reservations TO {name}_b"
+        "GRANT INSERT ON public.voice_create_reservation_deletions TO {name}_b"
     )))
     .execute(&migrator)
     .await
@@ -486,6 +486,30 @@ async fn assert_unsettled_reservations_defer(runtime: &PgPool) {
     .execute(runtime)
     .await
     .unwrap();
+
+    let mut tx = runtime.begin().await.unwrap();
+    require_denied(
+        &mut tx,
+        "DELETE FROM voice_create_reservations WHERE id = 'member-orphan'",
+    )
+    .await
+    .unwrap();
+    let ignored: Option<String> = sqlx::query_scalar(
+        "INSERT INTO voice_create_reservation_deletions VALUES ('member-orphan') RETURNING id",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(ignored, None);
+    assert_eq!(
+        count(
+            &mut *tx,
+            "SELECT count(*) FROM voice_create_reservation_deletions"
+        )
+        .await,
+        0
+    );
+    tx.rollback().await.unwrap();
 
     for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
         let report = run_retention(runtime, mode).await.unwrap();

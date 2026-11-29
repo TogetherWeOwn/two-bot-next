@@ -292,13 +292,14 @@ The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling nominal windows when invoked: raw presence/voice rows use a
 30-day window and the audit-log cache uses 45 days. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
-guards. Migration `0489` and the role plan grant the runtime DELETE on
-`voice_create_reservations`. A missing grant keeps both drains queued and
-overdue requests visible. Standalone erasure needs migrator-only audit access.
+guards. Migration `0489` gives the runtime a settled-only deletion operation
+while preserving the reservation ACL used by the prior release. A missing
+operation or grant keeps both drains queued. Standalone erasure needs
+migrator-only audit access.
 
 Store migration `0409` created `backfill_history_messages` with author IDs
 and no guild key. The table is retired and must stay empty. The legacy
-writer refuses writes and the runtime role cannot insert or update rows.
+writer and the `0490` statement trigger refuse runtime writes.
 Do not populate it without a guild key and a reviewed erasure plan. Both
 drains and standalone erasure require proof that it is empty. Execute
 holds a writer-excluding lock through commit and dry run uses a read-only
