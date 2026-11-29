@@ -6,7 +6,7 @@
 //! the per-(guild, game) counters, and
 //! [`read_guild_aggregates`] reads a guild's rows back
 //! for the operator trend report. There is deliberately no per-member row,
-//! no per-member reader and no public-surface view: the table carries no
+//! nor a per-member reader. The website view also carries no
 //! member column at all (presence-probe containment precedent).
 //!
 //! Behind the `db` feature so domain unit tests never need a Postgres driver.
@@ -84,46 +84,6 @@ pub async fn upsert_guild_aggregates(
     let written = upsert_guild_aggregates_in(&mut tx, aggregates).await?;
     tx.commit().await?;
     Ok(written)
-}
-
-/// Record an anonymous sample in the same transaction as the operator fold.
-/// Keep only the last 30 UTC dates when updating a game. Quiet rows age out
-/// of the view on read and are removed by the existing aggregate retention.
-pub async fn record_web_sample_in(
-    connection: &mut PgConnection,
-    guild_id: &str,
-    game: &str,
-    sessions: i64,
-    active_presence: Option<i32>,
-    active_voice: Option<i32>,
-) -> Result<(), GameActivityStoreError> {
-    sqlx::query(
-        "WITH bucket AS (
-           SELECT statement_timestamp() AS at,
-                  (statement_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS day
-         )
-         UPDATE game_activity_guild_aggregates g SET
-           web_sample_at = b.at,
-           web_active_presence = $4,
-           web_active_voice = $5,
-           web_sessions_by_day = (
-             SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
-             FROM jsonb_each(g.web_sessions_by_day)
-             WHERE key::integer BETWEEN b.day - 29 AND b.day - 1
-           ) || jsonb_build_object(b.day::text,
-                 coalesce((g.web_sessions_by_day ->> b.day::text)::bigint, 0) + $3::bigint)
-         FROM bucket b
-         WHERE g.guild_id = $1 AND g.game = $2
-           AND (g.web_sample_at IS NULL OR g.web_sample_at <= b.at)",
-    )
-    .bind(guild_id)
-    .bind(game)
-    .bind(sessions)
-    .bind(active_presence)
-    .bind(active_voice)
-    .execute(connection)
-    .await?;
-    Ok(())
 }
 
 /// [`upsert_guild_aggregates`] on a borrowed connection: the rows join the

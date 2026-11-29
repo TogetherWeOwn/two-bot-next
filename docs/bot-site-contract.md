@@ -23,15 +23,13 @@ members and members with an analytics or leaderboard opt-out. The site also
 checks current membership and its own leaderboard preference before ranking.
 `voice_seeding_guild_summary` carries only guild totals and their update timestamp.
 
-Game activity v1.3 adds `web_v1.guild_game_activity` for the configured site
-guild. Look up a supported game by `game_slug`. The view serves fixed game
-names and slugs. Session counts sum qualifying hourly fragments from the
-last 7 or 30 UTC dates, including today. Presence and voice counts describe
-the latest qualifying sample and null out after 70 minutes or a newer opt-out.
-Each metric requires three distinct eligible players. Opt-outs, raid
-exclusions, known bots and guild analytics settings apply when sampled.
-Historical counts reflect eligibility when recorded. `last_active_at` is
-the latest qualifying sample rounded down to the UTC hour.
+Game activity v1.3 publishes fixed names and slugs for the site guild in
+`web_v1.guild_game_activity`. Each metric requires three eligible players.
+Session totals sum qualifying hourly fragments over 7 or 30 UTC dates
+including today. Live counts come from the latest qualifying sample and expire
+after 70 minutes or a newer opt-out. A disconnect requires new presence before
+players count again. Eligibility follows opt-outs, raid exclusions, departures,
+known bots and guild settings. `last_active_at` is rounded down to the UTC hour.
 
 ## 1. Transport, signing, versioning (carried + pinned)
 

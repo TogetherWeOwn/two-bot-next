@@ -180,6 +180,8 @@ struct PlayCarry {
     from_ms: i64,
     /// The last real observation time, guarding against out-of-order frames.
     last_ms: i64,
+    /// Transport generation of the last real presence frame.
+    presence_generation: Option<u64>,
     /// The stop time when the member's last observation was an empty delta.
     /// `None` while a game is asserted. A re-asserted game clears it; a game
     /// change ends its close-out here instead of at the change clock.
@@ -197,6 +199,7 @@ struct CollectorInner {
     spans: HashMap<Snowflake, Vec<VoiceSpan>>,
     open: HashMap<(Snowflake, Snowflake), OpenSpan>,
     carry: HashMap<(Snowflake, String), PlayCarry>,
+    presence_generation: u64,
     dropped_deltas: u64,
     dropped_spans: u64,
 }
@@ -234,9 +237,14 @@ impl GameActivityCollector {
     /// stop still bridges there). Out-of-order frames older than the tracked
     /// state still buffer (sessionize sorts) but never clobber it.
     pub fn observe_presence(&self, guild: Snowflake, delta: PresenceDelta) {
+        self.buffer_presence(guild, delta, true);
+    }
+
+    fn buffer_presence(&self, guild: Snowflake, delta: PresenceDelta, from_gateway: bool) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        let presence_generation = from_gateway.then_some(inner.presence_generation);
         let observed_at_ms = delta.observed_at_ms;
         let user_key = delta.user_key.clone();
         let asserted = game_activity::session_game(&delta);
@@ -280,6 +288,7 @@ impl GameActivityCollector {
                                 is_streaming,
                                 from_ms,
                                 last_ms: observed_at_ms,
+                                presence_generation,
                                 // A re-asserted game resumes play: the earlier
                                 // stop no longer bounds the run.
                                 stopped_at: None,
@@ -346,6 +355,7 @@ impl GameActivityCollector {
                                 is_streaming,
                                 from_ms: observed_at_ms,
                                 last_ms: observed_at_ms,
+                                presence_generation,
                                 stopped_at: None,
                                 resumed_at: None,
                             });
@@ -373,6 +383,7 @@ impl GameActivityCollector {
                         is_streaming,
                         from_ms: observed_at_ms,
                         last_ms: observed_at_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     });
@@ -495,6 +506,7 @@ impl GameActivityCollector {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        inner.presence_generation += 1;
         let mut closed: Vec<(Snowflake, VoiceSpan)> = Vec::new();
         inner.open.retain(|(guild, member), open| {
             if now_ms <= open.join_ms {
@@ -687,7 +699,7 @@ impl GameActivityCollector {
                 .collect()
         };
         for (guild, delta) in refreshes {
-            self.observe_presence(guild, delta);
+            self.buffer_presence(guild, delta, false);
         }
     }
 
@@ -1014,6 +1026,9 @@ fn plan_flush(
                 }
             }
         }
+        let presence_generation = carry
+            .get(*user_key)
+            .and_then(|play| play.presence_generation);
         match open {
             Some((started_ms, open_game, open_streaming)) if now_ms > started_ms => {
                 fill_ticks(
@@ -1038,6 +1053,7 @@ fn plan_flush(
                         is_streaming: open_streaming,
                         from_ms: now_ms,
                         last_ms: now_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     },
@@ -1053,6 +1069,7 @@ fn plan_flush(
                         is_streaming: open_streaming,
                         from_ms: started_ms,
                         last_ms: started_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     },
@@ -1100,6 +1117,7 @@ impl GameActivityCollector {
             if *scope != guild
                 || play.is_streaming
                 || play.stopped_at.is_some()
+                || play.presence_generation != Some(inner.presence_generation)
                 || play.from_ms < oldest
                 || play.last_ms > now_ms
                 || excluded.contains(user)
@@ -1216,7 +1234,7 @@ pub async fn persist_guild(
     let mut opted_out = game_activity_store::opted_out_user_keys_in(&mut tx, &guild_text).await?;
     let excluded: Vec<String> = sqlx::query_scalar(
         "SELECT member_id FROM member_exclusions WHERE guild_id = $1
-         UNION ALL SELECT member_id FROM members WHERE guild_id = $1 AND is_bot",
+         UNION ALL SELECT member_id FROM members WHERE guild_id = $1 AND (is_bot OR left_at IS NOT NULL)",
     )
     .bind(&guild_text)
     .fetch_all(&mut *tx)
@@ -1274,14 +1292,31 @@ pub async fn persist_guild(
     let persisted: Result<u64, GameActivityStoreError> = async {
         let written = game_activity_store::upsert_guild_aggregates_in(&mut tx, &rows).await?;
         for (game, (presence, voice, count)) in web_samples {
-            game_activity_store::record_web_sample_in(
-                &mut tx,
-                &guild_text,
-                &game,
-                count,
-                (presence >= WEB_MIN_COHORT).then_some(presence),
-                (voice >= WEB_MIN_COHORT).then_some(voice),
+            sqlx::query(
+                "WITH bucket AS (
+                   SELECT statement_timestamp() AS at,
+                          (statement_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS day
+                 )
+                 UPDATE game_activity_guild_aggregates g SET
+                   web_sample_at = b.at,
+                   web_active_presence = $4,
+                   web_active_voice = $5,
+                   web_sessions_by_day = (
+                     SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+                     FROM jsonb_each(g.web_sessions_by_day)
+                     WHERE key::integer BETWEEN b.day - 29 AND b.day - 1
+                   ) || jsonb_build_object(b.day::text,
+                         coalesce((g.web_sessions_by_day ->> b.day::text)::bigint, 0) + $3::bigint)
+                 FROM bucket b
+                 WHERE g.guild_id = $1 AND g.game = $2
+                   AND (g.web_sample_at IS NULL OR g.web_sample_at <= b.at)",
             )
+            .bind(&guild_text)
+            .bind(&game)
+            .bind(count)
+            .bind((presence >= WEB_MIN_COHORT).then_some(presence))
+            .bind((voice >= WEB_MIN_COHORT).then_some(voice))
+            .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
@@ -2510,6 +2545,7 @@ mod tests {
                  VALUES ('7', '42', now() - interval '1 hour');
              INSERT INTO member_exclusions (guild_id, member_id, reason, updated_at)
                  VALUES ('7', '43', 'raid', now()::text);
+             INSERT INTO members (guild_id, member_id, left_at) VALUES ('7', '48', now());
              INSERT INTO game_activity_guild_aggregates (guild_id, game, session_count)
                  VALUES ('7', 'Apex Legends', 1000), ('7', 'War Thunder', 1000);
              UPDATE game_activity_guild_aggregates
@@ -2531,7 +2567,7 @@ mod tests {
             collector.observe_presence(guild, delta);
             collector.observe_join(guild, member, observed_at);
         };
-        for member in [42, 43, 44, 45, 46] {
+        for member in [42, 43, 44, 45, 46, 48] {
             observe(7, member, "Apex Legends");
         }
         for member in [51, 52, 53] {
@@ -2569,8 +2605,10 @@ mod tests {
                 "last_active_at": last_active,
             })
         );
-        sqlx::query("UPDATE game_activity_guild_aggregates SET web_sample_at = now() - interval '71 minutes' WHERE game = 'Apex Legends'")
-            .execute(pool).await.unwrap();
+        let age_sample = || {
+            sqlx::query("UPDATE game_activity_guild_aggregates SET web_sample_at = now() - interval '71 minutes' WHERE game = 'Apex Legends'").execute(pool)
+        };
+        age_sample().await.unwrap();
         assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
         persist_guild(pool, &collector, 7, 900_000, observed_at + 3_660_000)
             .await
@@ -2587,16 +2625,16 @@ mod tests {
         assert!(game["active_presence_count"].is_null());
         assert!(game["active_voice_count"].is_null());
         assert_eq!(game["session_count_30d"], 10);
-        sqlx::query(
-            "UPDATE game_activity_guild_aggregates
-             SET web_sessions_by_day = jsonb_build_object(
-                 ((now() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' - 30)::text, 99)
-             WHERE guild_id = '7' AND game = 'Apex Legends'",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-        assert!(read().await.unwrap().is_empty());
+        sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = '7' AND member_id = '44'")
+            .execute(pool)
+            .await
+            .unwrap();
+        age_sample().await.unwrap();
+        collector.close_all_opens(observed_at + 62 * MIN);
+        persist_guild(pool, &collector, 7, 900_000, observed_at + 122 * MIN)
+            .await
+            .unwrap();
+        assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
         db.close().await.unwrap();
     }
 

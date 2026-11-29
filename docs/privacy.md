@@ -110,7 +110,7 @@ are outside this implementation's scope.
   millis plus session counts, flushed hourly from the voice runtime's
   in-memory collector) belongs to this class: guild-keyed rows with no member
   column, gated before every persist by the same per-user opt-out, raid
-  exclusions, known bots and the presence toggle above. Excluded members
+  exclusions, departures, known bots and the presence toggle. Excluded members
   contribute nothing. A disabled guild drains and drops its buffers.
   The gate read and the upsert share one serializing
   transaction holding the suppression table, so an opt-out landing mid-flush
