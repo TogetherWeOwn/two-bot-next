@@ -1,3 +1,4 @@
+-- rollback-compatible: The new trigger-only function revokes its own public EXECUTE and no prior grant.
 -- The opt-out transaction holds SHARE ROW EXCLUSIVE on event_store before
 -- it counts/deletes captures and inserts suppression. An earlier writer
 -- commits before that lock is granted. A later writer waits on its implicit
