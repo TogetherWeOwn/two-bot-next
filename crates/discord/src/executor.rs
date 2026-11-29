@@ -1491,6 +1491,7 @@ struct RewardRole {
 #[derive(Debug, Clone)]
 pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
+    pub(crate) rsvp_webhook: Option<two_bot_core::game_night::RsvpWebhook>,
 }
 
 #[cfg(test)]
@@ -1629,6 +1630,7 @@ impl ActionExecutor {
             users: vec![],
         });
         Ok(Self {
+            rsvp_webhook: None,
             inner: Arc::new(ExecutorInner {
                 transport,
                 factory: builder.build(),
@@ -1648,6 +1650,15 @@ impl ActionExecutor {
                 requests: std::sync::atomic::AtomicU64::new(0),
             }),
         })
+    }
+
+    #[must_use]
+    pub fn with_rsvp_webhook(
+        mut self,
+        webhook: Option<two_bot_core::game_night::RsvpWebhook>,
+    ) -> Self {
+        self.rsvp_webhook = webhook;
+        self
     }
 
     /// Identity snapshots shared with interaction admission and voice handlers.

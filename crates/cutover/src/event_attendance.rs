@@ -155,3 +155,61 @@ pub async fn finalized_attendance(
         sessions,
     }))
 }
+
+pub type RecapCounts = (i64, i64, i64, Option<i64>, Option<i64>);
+
+/// Exact-instance recap aggregates for a configured public event. A missing
+/// capture window produces null counts. A spark requires both participants in
+/// the same event room at its qualification time.
+pub async fn recap_counts(
+    pool: &PgPool,
+    guild: &str,
+    event: &str,
+    key: &str,
+) -> Result<Option<RecapCounts>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH recap_window AS (
+            SELECT w.*, h.event_key, h.capture_stops
+            FROM event_instance_windows w
+            JOIN internal_event_keys k USING (guild_id, event_id)
+            LEFT JOIN event_attendance_windows h
+              ON (h.guild_id, h.event_id, h.event_key, h.instance_starts_at) =
+                 (w.guild_id, w.event_id, k.event_key, w.instance_starts_at)
+             AND cardinality(h.capture_stops) <= 4096
+            WHERE w.guild_id = $1 AND w.event_id = $2 AND k.event_key = $3
+              AND w.is_current AND NOT w.identity_ambiguous AND w.revoked_at IS NULL
+              AND w.status = 'completed' AND w.starts_at < w.ends_at
+              AND w.ends_at BETWEEN NOW() - INTERVAL '1 day' AND NOW() - INTERVAL '15 minutes'
+              AND w.starts_at >= w.ends_at - INTERVAL '1 day'
+        ), spans AS MATERIALIZED (
+            SELECT s.member_id, s.channel_id, GREATEST(s.joined_at, w.starts_at) AS joined,
+                   LEAST(s.left_at, w.ends_at, (SELECT MIN(stop)
+                         FROM unnest(w.capture_stops) AS t(stop) WHERE stop >= s.joined_at)) AS left_at
+            FROM recap_window w JOIN event_voice_sessions s ON s.guild_id = w.guild_id
+             AND s.event_keys @> ARRAY[w.event_key || '/' || w.event_id || '/' ||
+                 trunc(EXTRACT(EPOCH FROM w.instance_starts_at) * 1000000)::text]
+            WHERE NOT s.is_bot AND NOT s.afk
+              AND NOT EXISTS (SELECT FROM privacy_opt_outs p
+                              WHERE p.guild_id = $1 AND p.member_id = s.member_id)
+            LIMIT 4097
+        )
+        SELECT trunc(EXTRACT(EPOCH FROM w.instance_starts_at) * 1000000)::bigint,
+               trunc(EXTRACT(EPOCH FROM w.starts_at) * 1000)::bigint,
+               trunc(EXTRACT(EPOCH FROM w.ends_at) * 1000)::bigint,
+               attendees, CASE WHEN attendees IS NOT NULL THEN (
+                   SELECT COUNT(*) FROM voice_spark_events e
+                   WHERE e.guild_id = $1 AND e.occurred_at >= w.starts_at AND e.occurred_at < w.ends_at
+                     AND ARRAY[e.starter_id, e.joiner_id] <@ ARRAY(
+                         SELECT member_id FROM spans WHERE channel_id = e.channel_id
+                         AND joined <= e.occurred_at AND left_at > e.occurred_at)) END
+        FROM recap_window w LEFT JOIN LATERAL (
+            SELECT COUNT(DISTINCT member_id) FILTER (WHERE joined < left_at) AS attendees
+            FROM spans HAVING w.event_key IS NOT NULL AND COUNT(*) <= 4096
+        ) counts ON TRUE",
+    )
+    .bind(guild)
+    .bind(event)
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+}
