@@ -137,44 +137,33 @@ identity-bearing field require source review and an explicit manifest update.
 
 ## Voice Seeding and lobby cards
 
-This storage slice prepares the following behavior for guilds where Voice
-Seeding and automated lobby cards are enabled.
+These records apply where Voice Seeding and automated lobby cards are enabled.
 
 - `voice_seeding_daily` stores each member's eligible solo seconds, voice XP
   and Spark counts per UTC day. `member_voice_seeding_stats` stores lifetime
   Rooms Sparked and join counts and Lobby Starter streaks. `member_badges`
   records the Founding Regular badge earned during the founding window.
-- `voice_spark_events` records the starter, first eligible joiner, unordered
-  pair, voice channel and timing needed to credit both members and apply the
-  pair limits. The bot uses voice state and visible presence signals without
-  collecting voice audio.
-- An automated `#voice-lobby` card shows the open voice channel, the starter's
-  display name, the active game when visible, and any note the starter adds.
-  Live updates reflect occupancy and closure. The bot stores the card state
-  and Discord message reference in `lobby_beacons`. Alerts use the opt-in
-  `@Voice Open` role. Closed card records expire from the bot database after
-  90 elapsed days. Posted messages stay in Discord. Members can ask a
-  server moderator to remove a posted card.
-- `/quiet session` stops automated cards for the current session.
-  `/quiet always` persists the preference in `member_beacon_opt_outs`;
-  `/quiet off` clears it. `/privacy leaderboard-opt-out` hides the member from
-  supported boards via `member_leaderboard_opt_outs`. `/privacy opt-out`
-  stops per-guild analytics persistence and, where Voice Seeding is enabled,
-  stops new solo and Spark tracking and hides the member from Rooms Sparked
-  boards. Use `/quiet` separately to control automated cards.
-- `/privacy delete` erases the member's daily and lifetime seeding stats,
-  badges, beacon records and both Voice Seeding preferences for that guild. It
-  removes Spark detail if the member was either the starter or the joiner,
-  including the pair IDs and deduplication key. The other participant's
-  earned totals stay with that participant. The existing analytics-suppression
-  tombstone and erasure receipts follow their own rules below. Guild members
-  can reapply their beacon and leaderboard preferences after erasure.
-  Where the card runtime is enabled, accepting a delete request closes an
-  active card. Database erasure cannot remove a message already posted.
+- `voice_spark_events` records the starter, first eligible joiner, pair, channel
+  and timing for credit and limits. The bot uses voice state and visible
+  presence signals without collecting voice audio.
+- `#voice-lobby` cards show the room, starter's display name, visible game and
+  optional note. `lobby_beacons` stores the card state and Discord message
+  reference. Alerts ping the opt-in `@Voice Open` role. Retention prunes closed
+  beacon records and Spark detail after 90 elapsed days. Posted messages stay
+  in Discord, where members can ask a moderator to remove them.
+- `/quiet session` stops cards for the session. `/quiet always` saves the setting
+  in `member_beacon_opt_outs` and `/quiet off` clears it. `/privacy leaderboard-opt-out`
+  hides members on supported boards via `member_leaderboard_opt_outs`.
+  `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking,
+  and Rooms Sparked visibility. Use `/quiet` to control cards.
+- `/privacy delete` erases the member's seeding totals, badges, beacons and
+  preferences in that guild, plus Spark detail for either role, including pair
+  IDs and the deduplication key. The other member keeps their earned totals.
+  Accepting the request closes an active card where enabled. Preferences can be
+  set again after erasure. Suppression and receipts follow the rules below.
 
-Member-identifying Voice Seeding data stays in TWO's bot and member-only
-surfaces. The public `/join` page uses aggregates and ad platforms receive
-no individual voice data.
+Individual Voice Seeding data stays in TWO's bot and member-only surfaces,
+outside ad platforms. The public `/join` page uses aggregates.
 
 ## Member opt-out (per-user, per-guild)
 
