@@ -23,6 +23,13 @@ members and members with an analytics or leaderboard opt-out. The site also
 checks current membership and its own leaderboard preference before ranking.
 `voice_seeding_guild_summary` carries only guild totals and their update timestamp.
 
+Game activity v1.3 serves fixed names and slugs in `web_v1.guild_game_activity`
+for the site guild. Each metric needs three eligible players. Session counts sum
+hourly fragments over the last 7 or 30 UTC dates. Live counts show the latest
+qualifying sample for up to 70 minutes or until a newer opt-out. Reconnect
+requires fresh presence. Raid exclusions, departures and known bots apply at
+sampling. Guild settings also apply on read. `last_active_at` is the sample's UTC hour.
+
 ## 1. Transport, signing, versioning (carried + pinned)
 
 - **No push, no websocket, no bot→site callback in v2.** All flows are site-initiated polls or calls: synchronous reads (2.5 s budget, `event.read` precedent), synchronous self-move (5 s), queued mutations and cron pulls through `src/jobs/*`. The Discord-button accept/decline cut stands *(v1 §8.1)*.

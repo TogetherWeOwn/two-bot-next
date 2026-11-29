@@ -8,7 +8,7 @@
 //!
 //! Containment (presence-probe precedent, `crate` core `presence`): the only
 //! output is guild-level aggregates keyed by (guild, game). No per-member
-//! row, no per-member reader, no publication. Buffers are in-memory and
+//! row and no per-member reader. Buffers are in-memory and
 //! per-guild bounded; the hourly `flush_loop` persists each due guild
 //! through the opt-out gate (`persist_guild`) into the core store, with
 //! label-free count-only telemetry and no metric label.
@@ -18,15 +18,15 @@
 //! [`PresenceUpdate`]: twilight_model::gateway::payload::incoming::PresenceUpdate
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use twilight_model::gateway::payload::incoming::PresenceUpdate;
 use twilight_model::gateway::presence::{Activity, ActivityButton, ActivityType};
 use two_bot_core::game_activity::{
-    self, ActivitySnapshot, ActivityType as CoreActivityType, GuildGameAggregate, PresenceDelta,
-    VoiceSpan,
+    self, ActivitySnapshot, ActivityType as CoreActivityType, GuildGameAggregate, PlaySession,
+    PresenceDelta, VoiceSpan,
 };
 use two_bot_core::game_activity_store::{self, GameActivityStoreError};
 
@@ -180,6 +180,8 @@ struct PlayCarry {
     from_ms: i64,
     /// The last real observation time, guarding against out-of-order frames.
     last_ms: i64,
+    /// Transport generation of the last real presence frame.
+    presence_generation: Option<u64>,
     /// The stop time when the member's last observation was an empty delta.
     /// `None` while a game is asserted. A re-asserted game clears it; a game
     /// change ends its close-out here instead of at the change clock.
@@ -197,6 +199,7 @@ struct CollectorInner {
     spans: HashMap<Snowflake, Vec<VoiceSpan>>,
     open: HashMap<(Snowflake, Snowflake), OpenSpan>,
     carry: HashMap<(Snowflake, String), PlayCarry>,
+    presence_generation: u64,
     dropped_deltas: u64,
     dropped_spans: u64,
 }
@@ -234,9 +237,14 @@ impl GameActivityCollector {
     /// stop still bridges there). Out-of-order frames older than the tracked
     /// state still buffer (sessionize sorts) but never clobber it.
     pub fn observe_presence(&self, guild: Snowflake, delta: PresenceDelta) {
+        self.buffer_presence(guild, delta, true);
+    }
+
+    fn buffer_presence(&self, guild: Snowflake, delta: PresenceDelta, from_gateway: bool) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        let presence_generation = from_gateway.then_some(inner.presence_generation);
         let observed_at_ms = delta.observed_at_ms;
         let user_key = delta.user_key.clone();
         let asserted = game_activity::session_game(&delta);
@@ -280,6 +288,7 @@ impl GameActivityCollector {
                                 is_streaming,
                                 from_ms,
                                 last_ms: observed_at_ms,
+                                presence_generation,
                                 // A re-asserted game resumes play: the earlier
                                 // stop no longer bounds the run.
                                 stopped_at: None,
@@ -346,6 +355,7 @@ impl GameActivityCollector {
                                 is_streaming,
                                 from_ms: observed_at_ms,
                                 last_ms: observed_at_ms,
+                                presence_generation,
                                 stopped_at: None,
                                 resumed_at: None,
                             });
@@ -373,6 +383,7 @@ impl GameActivityCollector {
                         is_streaming,
                         from_ms: observed_at_ms,
                         last_ms: observed_at_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     });
@@ -495,6 +506,7 @@ impl GameActivityCollector {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        inner.presence_generation += 1;
         let mut closed: Vec<(Snowflake, VoiceSpan)> = Vec::new();
         inner.open.retain(|(guild, member), open| {
             if now_ms <= open.join_ms {
@@ -628,6 +640,11 @@ impl GameActivityCollector {
     /// the flush loop's per-guild due check.
     #[must_use]
     pub fn guilds(&self) -> Vec<Snowflake> {
+        self.flush_guilds(false)
+    }
+
+    /// List guilds with activity, optionally including carry-only presence.
+    pub fn flush_guilds(&self, include_carry: bool) -> Vec<Snowflake> {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
         };
@@ -637,6 +654,13 @@ impl GameActivityCollector {
             .chain(inner.spans.keys())
             .chain(inner.open.keys().map(|(guild, _)| guild))
             .copied()
+            .chain(
+                inner
+                    .carry
+                    .keys()
+                    .filter(|_| include_carry)
+                    .map(|(guild, _)| *guild),
+            )
             .collect();
         guilds.sort_unstable();
         guilds.dedup();
@@ -676,7 +700,7 @@ impl GameActivityCollector {
                 .collect()
         };
         for (guild, delta) in refreshes {
-            self.observe_presence(guild, delta);
+            self.buffer_presence(guild, delta, false);
         }
     }
 
@@ -713,6 +737,46 @@ impl GameActivityCollector {
             open.join_ms = now_ms;
         }
         (deltas, spans)
+    }
+
+    fn active_web_counts(
+        &self,
+        guild: Snowflake,
+        now_ms: i64,
+        excluded: &BTreeSet<String>,
+        voice_off: bool,
+    ) -> BTreeMap<String, (i32, i32, i64)> {
+        let Ok(inner) = self.inner.lock() else {
+            return BTreeMap::new();
+        };
+        let mut counts = BTreeMap::<String, (i32, i32, i64)>::new();
+        let oldest = now_ms.saturating_sub(GAME_ACTIVITY_CARRY_TTL_MS);
+        for ((scope, user), play) in &inner.carry {
+            if *scope != guild
+                || play.is_streaming
+                || play.stopped_at.is_some()
+                || play.presence_generation != Some(inner.presence_generation)
+                || play.from_ms < oldest
+                || play.last_ms > now_ms
+                || excluded.contains(user)
+            {
+                continue;
+            }
+            let count = counts.entry(play.game.clone()).or_default();
+            count.0 += 1;
+            if !voice_off
+                && user.parse().is_ok_and(|member| {
+                    inner
+                        .open
+                        .get(&(guild, member))
+                        .is_some_and(|s| s.join_ms <= now_ms)
+                })
+            {
+                count.1 += 1;
+            }
+        }
+        counts.retain(|_, count| count.0 >= WEB_MIN_COHORT);
+        counts
     }
 
     /// This guild's carried play states, keyed by member key.
@@ -1003,6 +1067,9 @@ fn plan_flush(
                 }
             }
         }
+        let presence_generation = carry
+            .get(*user_key)
+            .and_then(|play| play.presence_generation);
         match open {
             Some((started_ms, open_game, open_streaming)) if now_ms > started_ms => {
                 fill_ticks(
@@ -1027,6 +1094,7 @@ fn plan_flush(
                         is_streaming: open_streaming,
                         from_ms: now_ms,
                         last_ms: now_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     },
@@ -1042,6 +1110,7 @@ fn plan_flush(
                         is_streaming: open_streaming,
                         from_ms: started_ms,
                         last_ms: started_ms,
+                        presence_generation,
                         stopped_at: None,
                         resumed_at: None,
                     },
@@ -1068,6 +1137,38 @@ pub enum PersistOutcome {
     SkippedDisabled,
     /// Nothing buffered, or every buffered member opted out: nothing written.
     Empty,
+}
+
+const WEB_MIN_COHORT: i32 = 3;
+
+/// Count Playing cohorts using distinct in-memory contributors.
+fn web_session_counts<'a>(
+    input: &[PresenceDelta],
+    sessions: &'a [PlaySession],
+) -> BTreeMap<&'a str, i64> {
+    let mut contributors = BTreeMap::<String, BTreeSet<&str>>::new();
+    for delta in input {
+        if let Some((game, false)) = game_activity::session_game(delta) {
+            contributors
+                .entry(game)
+                .or_default()
+                .insert(&delta.user_key);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    let games = sessions
+        .iter()
+        .filter(|s| !s.is_streaming)
+        .filter_map(|s| s.game.as_deref());
+    for game in games {
+        if contributors
+            .get(game)
+            .is_some_and(|users| users.len() >= WEB_MIN_COHORT as usize)
+        {
+            *counts.entry(game).or_default() += 1;
+        }
+    }
+    counts
 }
 
 /// Drain one guild's buffers through the opt-out gate into the store.
@@ -1108,12 +1209,13 @@ pub async fn persist_guild(
     // precedent): the transaction holds ROW EXCLUSIVE on the suppression
     // table from before the first gate read until the upsert commits, so an
     // opt-out's SHARE ROW EXCLUSIVE either lands fully before the gate read
-    // or waits for the commit. ROW EXCLUSIVE never blocks other writers, and
-    // suppression is the only table this flush shares with the opt-out lock
-    // set, so there is no lock-ordering hazard. Gate failures still fail
-    // closed (rollback, buffers untouched); an upsert or commit failure
-    // requeues as before.
+    // or waits for the commit. Take the raid projection lock first, in
+    // erasure's alphabetical order, to serialize with roster refreshes too.
+    // Gate failures leave the buffers untouched.
     let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE member_exclusions IN SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("LOCK TABLE privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -1128,8 +1230,17 @@ pub async fn persist_guild(
         );
         return Ok(PersistOutcome::SkippedDisabled);
     }
-    let opted_out = game_activity_store::opted_out_user_keys_in(&mut tx, &guild_text).await?;
+    let mut opted_out = game_activity_store::opted_out_user_keys_in(&mut tx, &guild_text).await?;
+    let excluded: Vec<String> = sqlx::query_scalar(
+        "SELECT member_id FROM member_exclusions WHERE guild_id = $1
+         UNION ALL SELECT member_id FROM members WHERE guild_id = $1 AND (is_bot OR left_at IS NOT NULL)",
+    )
+    .bind(&guild_text)
+    .fetch_all(&mut *tx)
+    .await?;
+    opted_out.extend(excluded);
     let voice_off = game_activity_store::voice_analytics_disabled_in(&mut tx, &guild_text).await?;
+    let mut web_samples = collector.active_web_counts(guild, now_ms, &opted_out, voice_off);
     let (deltas, spans) = collector.drain_guild_at(guild, now_ms);
     if !opted_out.is_empty() {
         collector.drop_carry_users(guild, &opted_out);
@@ -1154,7 +1265,10 @@ pub async fn persist_guild(
     let spans = if voice_off { Vec::new() } else { spans };
     let sessions = game_activity::sessionize(&input, &spans, gap_timeout_ms);
     let rows = game_activity::aggregate_guild(&guild_text, &sessions);
-    if rows.is_empty() {
+    for (game, count) in web_session_counts(&input, &sessions) {
+        web_samples.entry(game.to_owned()).or_default().2 = count;
+    }
+    if rows.is_empty() && web_samples.is_empty() {
         tracing::debug!(
             deltas = input.len(),
             spans = spans.len(),
@@ -1176,6 +1290,34 @@ pub async fn persist_guild(
     let session_total: u64 = rows.iter().map(|row| row.session_count).sum();
     let persisted: Result<u64, GameActivityStoreError> = async {
         let written = game_activity_store::upsert_guild_aggregates_in(&mut tx, &rows).await?;
+        for (game, (presence, voice, count)) in web_samples {
+            sqlx::query(
+                "WITH bucket AS (
+                   SELECT statement_timestamp() AS at,
+                          (statement_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS day
+                 )
+                 UPDATE game_activity_guild_aggregates g SET
+                   web_sample_at = b.at,
+                   web_active_presence = $4,
+                   web_active_voice = $5,
+                   web_sessions_by_day = (
+                     SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+                     FROM jsonb_each(g.web_sessions_by_day)
+                     WHERE key::integer BETWEEN b.day - 29 AND b.day - 1
+                   ) || jsonb_build_object(b.day::text,
+                         coalesce((g.web_sessions_by_day ->> b.day::text)::bigint, 0) + $3::bigint)
+                 FROM bucket b
+                 WHERE g.guild_id = $1 AND g.game = $2
+                   AND (g.web_sample_at IS NULL OR g.web_sample_at <= b.at)",
+            )
+            .bind(&guild_text)
+            .bind(&game)
+            .bind(count)
+            .bind((presence >= WEB_MIN_COHORT).then_some(presence))
+            .bind((voice >= WEB_MIN_COHORT).then_some(voice))
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(written)
     }
@@ -1193,6 +1335,9 @@ pub async fn persist_guild(
                 if !silent_spans.is_empty() {
                     collector.requeue(guild, Vec::new(), silent_spans);
                 }
+            }
+            if written == 0 {
+                return Ok(PersistOutcome::Empty);
             }
             tracing::info!(
                 rows = written,
@@ -1222,7 +1367,7 @@ pub async fn flush_due_guilds(
     now_ms: i64,
     gap_timeout_ms: i64,
 ) {
-    for guild in collector.guilds() {
+    for guild in collector.flush_guilds(true) {
         let last = last_flush_ms.get(&guild).copied();
         if last.is_none() {
             last_flush_ms.insert(guild, now_ms);
@@ -2379,6 +2524,106 @@ mod tests {
             "stale carry must not bridge, got {:?}",
             rows[0]
         );
+    }
+
+    #[tokio::test]
+    async fn website_reports_only_eligible_guild_game_cohorts() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .unwrap();
+        let pool = db.pool();
+        two_bot_core::apply_web_contract(pool).await.unwrap();
+        sqlx::raw_sql(
+            "UPDATE web_contract_meta SET guild_id = '7';
+             INSERT INTO privacy_opt_outs (guild_id, member_id, opted_out_at)
+                 VALUES ('7', '42', now() - interval '1 hour');
+             INSERT INTO member_exclusions (guild_id, member_id, reason, updated_at)
+                 VALUES ('7', '43', 'raid', now()::text);
+             INSERT INTO members (guild_id, member_id, left_at) VALUES ('7', '48', now());
+             INSERT INTO game_activity_guild_aggregates (guild_id, game, session_count)
+                 VALUES ('7', 'Apex Legends', 1000), ('7', 'War Thunder', 1000);
+             UPDATE game_activity_guild_aggregates
+             SET web_sample_at = now() - interval '192 hours',
+                 web_sessions_by_day = jsonb_build_object((today - 31)::text, 999, (today - 8)::text, 7)
+             FROM (SELECT (now() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS today) days
+             WHERE guild_id = '7' AND game = 'Apex Legends';",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let observed_at = 1_800_000_000_000;
+        let collector = GameActivityCollector::new();
+        let observe = |guild, member: u64, game| {
+            let mut delta = presence_delta(&update(json!([playing_activity(game)])), observed_at);
+            delta.user_key = member.to_string();
+            collector.observe_presence(guild, delta);
+            collector.observe_join(guild, member, observed_at);
+        };
+        for member in [42, 43, 44, 45, 46, 48] {
+            observe(7, member, "Apex Legends");
+        }
+        for member in [51, 52, 53] {
+            observe(7, member, "private-username-123456789");
+            observe(8, member, "Minecraft");
+        }
+        observe(7, 47, "Fortnite");
+        let flush =
+            |guild, at| persist_guild(pool, &collector, guild, GAME_ACTIVITY_GAP_TIMEOUT_MS, at);
+        for guild in [7, 8] {
+            flush(guild, observed_at).await.unwrap();
+        }
+        let read = || {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT to_jsonb(game) FROM web_v1.guild_game_activity game",
+            )
+            .fetch_all(pool)
+        };
+        let games = read().await.unwrap();
+        assert_eq!(games.len(), 1);
+        let game = &games[0];
+        let last_active = game["last_active_at"].as_str().unwrap();
+        assert!(last_active.ends_with(":00:00.000Z"));
+        assert_eq!(
+            *game,
+            serde_json::json!({
+                "game_slug": "apex-legends",
+                "game_name": "Apex Legends",
+                "active_presence_count": 3,
+                "active_voice_count": 3,
+                "session_count_7d": 3,
+                "session_count_30d": 10,
+                "last_active_at": last_active,
+            })
+        );
+        let execute = |sql: &'static str| sqlx::query(sql).execute(pool);
+        let age_sample = "UPDATE game_activity_guild_aggregates
+                          SET web_sample_at = now() - interval '71 minutes' WHERE game = 'Apex Legends'";
+        execute(age_sample).await.unwrap();
+        assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
+        flush(7, observed_at + 61 * MIN).await.unwrap();
+        let games = read().await.unwrap();
+        assert_eq!(games[0]["active_presence_count"], 3);
+        assert_eq!(games[0]["active_voice_count"], 3);
+        assert_eq!(games[0]["session_count_7d"], 3);
+        execute("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('7', '44')")
+            .await
+            .unwrap();
+        let game = &read().await.unwrap()[0];
+        assert!(game["active_presence_count"].is_null());
+        assert!(game["active_voice_count"].is_null());
+        assert_eq!(game["session_count_30d"], 10);
+        execute("DELETE FROM privacy_opt_outs WHERE guild_id = '7' AND member_id = '44'")
+            .await
+            .unwrap();
+        execute(age_sample).await.unwrap();
+        collector.close_all_opens(observed_at + 62 * MIN);
+        flush(7, observed_at + 122 * MIN).await.unwrap();
+        assert!(read().await.unwrap()[0]["active_presence_count"].is_null());
+        db.close().await.unwrap();
     }
 
     #[tokio::test]

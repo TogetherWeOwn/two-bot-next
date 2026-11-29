@@ -1110,7 +1110,13 @@ fn apply_dispatch<I: InviteSource>(
     }) = dispatch.as_deref()
     {
         if let Some(voice) = worker_voice.as_ref() {
-            voice.presence(update);
+            // Serialize intake with the receiver's transport generation bump.
+            let transport = worker_state.blocking_read();
+            if *transport != GatewayState::Draining
+                && generation.load(Ordering::Acquire) == observed_generation
+            {
+                voice.presence(update);
+            }
         }
         return Ok(());
     }
@@ -4075,7 +4081,8 @@ mod tests {
                 "client_status": {"desktop": "online"}
             }))
             .expect("presence");
-        let dispatch = ReceivedDispatch::new(Event::PresenceUpdate(Box::new(update)));
+        let dispatch = || ReceivedDispatch::new(Event::PresenceUpdate(Box::new(update.clone())));
+        let queued = dispatch();
         let checkpoint = GatewaySession {
             session_id: "test-session".to_owned(),
             sequence: 8,
@@ -4083,7 +4090,7 @@ mod tests {
             updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
         };
         let voice: Arc<dyn VoiceEventSink> = sink.clone();
-        let outcome = tokio::task::block_in_place(|| {
+        let run = |dispatch, checkpoint, voice| {
             apply_dispatch(
                 &tokio::runtime::Handle::current(),
                 &state,
@@ -4105,11 +4112,17 @@ mod tests {
                 None,
                 None,
             )
-        });
+        };
+        let outcome =
+            tokio::task::block_in_place(|| run(dispatch(), checkpoint.clone(), voice.clone()));
         assert!(
             outcome.is_ok(),
             "presence must not attempt a commit: {outcome:?}"
         );
+        assert_eq!(*sink.0.lock().unwrap(), [42]);
+        transport_disconnected(&state, &generation, &tokio::sync::Notify::new()).await;
+        tokio::task::block_in_place(|| run(queued, checkpoint, voice))
+            .expect("ignore old presence");
         assert_eq!(*sink.0.lock().unwrap(), [42]);
     }
 
