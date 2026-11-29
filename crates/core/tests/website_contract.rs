@@ -199,7 +199,7 @@ async fn intervals_are_the_contract_values() {
     assert_eq!(LIVE_COUNTER_INTERVAL_MS, 60_000);
     assert_eq!(RANK_SNAPSHOT_INTERVAL_MS, 600_000);
     assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(WEB_CONTRACT_VIEWS.len(), 11);
+    assert_eq!(WEB_CONTRACT_VIEWS.len(), 14);
 }
 
 #[tokio::test]
