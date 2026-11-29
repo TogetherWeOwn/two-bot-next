@@ -754,7 +754,7 @@ pub fn auth_failure(log_reason: impl Into<String>) -> ActionError {
 /// (TOG-5510), plus `voice.snapshot`, the keyless gateway-cache read. Adding
 /// a verb here without deciding which side of [`NEEDS_IDEMPOTENCY_KEY`] it
 /// falls on is the mistake that set exists to prevent.
-pub const IMPLEMENTED_ACTIONS: [&str; 21] = [
+pub const IMPLEMENTED_ACTIONS: [&str; 22] = [
     "role.assign",
     "guild.add_member",
     "announcement.post",
@@ -776,14 +776,17 @@ pub const IMPLEMENTED_ACTIONS: [&str; 21] = [
     "moderation.unlock",
     "voice.snapshot",
     "voice.move_member",
+    LEADERBOARD_OPT_OUT_ACTION,
 ];
+
+pub const LEADERBOARD_OPT_OUT_ACTION: &str = "leaderboard_opt_out";
 
 /// Actions where a repeat is not harmless, so the caller must send an
 /// `Idempotency-Key` and the bot must remember the result. A settings write
 /// sits here because two deliveries of the same save are two audit rows and
 /// two version bumps — and a concurrent save landing in between would be
 /// silently reverted by the second delivery.
-pub const NEEDS_IDEMPOTENCY_KEY: [&str; 14] = [
+pub const NEEDS_IDEMPOTENCY_KEY: [&str; 15] = [
     "announcement.post",
     "event.upsert",
     "event.cancel",
@@ -798,6 +801,7 @@ pub const NEEDS_IDEMPOTENCY_KEY: [&str; 14] = [
     "moderation.slowmode",
     "moderation.lockdown",
     "moderation.unlock",
+    LEADERBOARD_OPT_OUT_ACTION,
 ];
 
 /// Actions that cannot run without the config store wired in. Configured-on
@@ -1086,6 +1090,50 @@ pub fn require_settings_key<'a>(
 pub fn is_snowflake(value: &str) -> bool {
     let bytes = value.as_bytes();
     (17..=20).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn canonical_snowflake_id(value: &str) -> Option<u64> {
+    if !is_snowflake(value) || value.starts_with('0') {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// A preference update submitted by the signed website caller for its member.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaderboardOptOutRequest {
+    pub guild_id: u64,
+    pub discord_id: u64,
+    pub opted_out: bool,
+}
+
+impl LeaderboardOptOutRequest {
+    pub fn validate(body: &Map<String, Value>) -> Result<Self, ActionError> {
+        let invalid = |field| {
+            ActionError::new(
+                ErrorCode::Malformed,
+                "Invalid leaderboard preference",
+                field,
+            )
+        };
+        let id = |field| {
+            canonical_snowflake_id(require_field_str(body, field)?).ok_or_else(|| invalid(field))
+        };
+        Ok(Self {
+            guild_id: id("guild_id")?,
+            discord_id: id("discord_id")?,
+            opted_out: body
+                .get("opted_out")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| invalid("bad_opted_out"))?,
+        })
+    }
+}
+
+/// The preference applied by the original request.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LeaderboardOptOutResult {
+    pub opted_out: bool,
 }
 
 /// Length in UTF-16 code units — the unit JavaScript's `string.length` counts
@@ -3395,6 +3443,14 @@ mod tests {
         let settings = on("TWO_INTERNAL_ALLOW_SETTINGS");
         assert!(settings.is_enabled("settings.get"));
         assert!(settings.is_enabled("settings.set"));
+    }
+
+    #[test]
+    fn leaderboard_opt_out_is_idempotent_and_disabled_by_default() {
+        let action = LEADERBOARD_OPT_OUT_ACTION;
+        assert!(is_implemented(action));
+        assert!(needs_idempotency_key(action));
+        assert!(!InternalFlags::from_map(&HashMap::new()).is_enabled(action));
     }
 
     #[test]

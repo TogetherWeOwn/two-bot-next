@@ -461,8 +461,8 @@ pub async fn leaderboard_opted_out(
 }
 
 /// Set or clear the leaderboard preference and report whether it changed.
-pub async fn set_leaderboard_opt_out(
-    pool: &PgPool,
+pub async fn set_leaderboard_opt_out<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     guild: u64,
     member: u64,
     opted_out: bool,
@@ -480,7 +480,7 @@ pub async fn set_leaderboard_opt_out(
     let result = sqlx::query(statement)
         .bind(guild.to_string())
         .bind(member.to_string())
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(result.rows_affected() == 1)
 }

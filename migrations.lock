@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0484_internal_leaderboard_opt_out.sql": {
+      "sha256": "08144d0808b382764baea5a8cac7d858d820e261eb376a94dc4f97351b6341a3",
+      "justification": "Expand the internal action receipt allowlist for atomic leaderboard preference writes."
+    },
     "crates/cutover/migrations/0483_voice_seeding_incentives.sql": {
       "sha256": "f083c5e92760925df8e31351c82b0624dc2e4eb63e43eb064b79892dbcc89661",
       "justification": "Store Voice Seeding rewards, lobby card state and member visibility preferences."

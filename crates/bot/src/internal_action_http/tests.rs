@@ -18,6 +18,7 @@ use two_bot_testsupport::TestDatabase;
 mod adapter;
 mod automations;
 mod drain_shutdown;
+mod leaderboard_opt_out;
 mod receipt_lifecycle;
 mod settings;
 
@@ -65,7 +66,13 @@ fn config() -> InternalActionConfig {
 }
 
 fn config_with_bind(bind: &str) -> InternalActionConfig {
-    InternalActionConfig::from_map(&HashMap::from([
+    InternalActionConfig::from_map(&config_vars(bind))
+        .unwrap()
+        .unwrap()
+}
+
+fn config_vars(bind: &str) -> HashMap<String, String> {
+    HashMap::from([
         ("TWO_INTERNAL_ACTIONS".to_owned(), "1".to_owned()),
         ("TWO_INTERNAL_BIND".to_owned(), bind.to_owned()),
         ("TWO_INTERNAL_CONTAINER".to_owned(), "1".to_owned()),
@@ -85,9 +92,7 @@ fn config_with_bind(bind: &str) -> InternalActionConfig {
             "TWO_INTERNAL_ROLE_KEYS".to_owned(),
             "member:222222222222222222".to_owned(),
         ),
-    ]))
-    .unwrap()
-    .unwrap()
+    ])
 }
 
 fn lazy_pool() -> sqlx::PgPool {

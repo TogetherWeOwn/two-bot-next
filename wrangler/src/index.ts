@@ -302,6 +302,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
   TWO_INTERNAL_KEYS?: string;
   /** Operator-set staging ceiling. The wildcard receiver also needs a lease. */
   TWO_INTERNAL_ALLOW_VOICE_MOVE?: string;
+  TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT?: string;
   TWO_INTERNAL_LIVE_SNAPSHOT_ENABLED?: string;
   TWO_INTERNAL_LIVE_SNAPSHOT_KEY_ID?: string;
   TWO_INTERNAL_LIVE_SNAPSHOT_SECRET?: string;
@@ -833,6 +834,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
     if (env.TWO_INTERNAL_KEYS) vars["TWO_INTERNAL_KEYS"] = env.TWO_INTERNAL_KEYS;
     if (env.TWO_DEPLOY_ENV === "staging" && env.TWO_INTERNAL_ALLOW_VOICE_MOVE === "1") {
       vars["TWO_INTERNAL_ALLOW_VOICE_MOVE"] = "1";
+    }
+    if (env.TWO_DEPLOY_ENV === "staging" && env.TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT === "1") {
+      vars["TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT"] = "1";
     }
     const snapshot = liveSnapshotScope(env);
     if (snapshot && env.TWO_INTERNAL_LIVE_SNAPSHOT_SECRET) {

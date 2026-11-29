@@ -24,7 +24,7 @@ catalogue's broader defaults. Every other verb stays refused by the per-effect
 fences.
 The public health/readiness/metrics router has no action route. The shipped
 Worker exposes only the staging ingress below, dark until separately enabled.
-Its container wiring forwards the default-off staging gate for `voice.move_member`.
+Its container wiring forwards the default-off staging gates for `voice.move_member` and `leaderboard_opt_out`.
 Other optional gates and role targets stay absent. The ungated `announcement.post` and
 `event.upsert` paths remain subject to receiver authentication, target validation
 and durable execution fences; this is not evidence that either has run.
@@ -59,6 +59,14 @@ No signing key, secret custodian or export authority is supplied by this code.
 Key creation and transfer into the website's staging secret store stay on HOLD
 until separately approved and recorded. Never use the signing test fixture as a
 runtime credential.
+
+## Leaderboard preference write
+
+Send a signed `POST /internal/actions` with `Idempotency-Key` and `{"action":"leaderboard_opt_out","guild_id":"…","discord_id":"…","opted_out":true}`.
+Use canonical Discord ID strings. `guild_id` must match the receiver's `GUILD_ID`, and `discord_id` must identify the member authenticated by the signing caller.
+Use `false` to clear this preference. Analytics suppression and member exclusions still apply.
+The result echoes the original `opted_out` boolean. Retry with the same body, key and a fresh signed nonce.
+Committed replays include `Idempotent-Replay: true`. A different valid body with the same caller and key returns `409 version_conflict`.
 
 ## Staging ingress (default dark)
 
@@ -147,6 +155,7 @@ only while `TWO_INTERNAL_ACTIONS` is exactly `1`:
 | `TWO_INTERNAL_CHANNEL_KEYS` | Worker secret, e.g. `smoke-throwaway:<channel snowflake in the TWO Staging guild>` |
 | `TWO_INTERNAL_KEYS` | Worker secret `web-staging:<64 hex>`; never a var, never logged |
 | `TWO_INTERNAL_ALLOW_VOICE_MOVE` | Optional staging Worker secret. Forwarded only as exactly `1` with the private receiver enabled and `TWO_DEPLOY_ENV=staging`. The container repeats those checks at bind. Its wildcard listener also requires the private relay's per-request lease deadline. |
+| `TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT` | Optional staging Worker secret. Forwarded only as exactly `1` with the private receiver enabled and `TWO_DEPLOY_ENV=staging`. An enabled receiver requires a valid `GUILD_ID`. |
 
 `NOT_FORWARDED` in `wrangler/src/container-env.ts` deliberately excludes the
 following. Setting them as Worker secrets cannot change the container's
