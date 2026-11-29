@@ -16310,6 +16310,7 @@ pub mod game_activity;
 mod kick_ballots;
 #[path = "voice_rooms_limit.rs"]
 mod limit;
+pub mod lobby_beacon_delivery;
 pub mod lobby_beacon_evidence;
 mod presence;
 pub use limit::{LimitArg, LimitCommand};
