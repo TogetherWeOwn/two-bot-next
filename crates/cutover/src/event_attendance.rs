@@ -179,8 +179,8 @@ pub async fn recap_counts(
               AND w.ends_at BETWEEN NOW() - INTERVAL '1 day' AND NOW() - INTERVAL '15 minutes'
               AND w.starts_at >= w.ends_at - INTERVAL '1 day'
         ), spans AS MATERIALIZED (
-            SELECT s.member_id, s.channel_id, GREATEST(s.joined_at, w.starts_at) AS joined,
-                   LEAST(s.left_at, w.ends_at, (SELECT MIN(stop)
+            SELECT s.member_id, s.channel_id, GREATEST(s.joined_at, w.starts_at - INTERVAL '15 minutes') AS joined,
+                   LEAST(s.left_at, w.ends_at + INTERVAL '15 minutes', (SELECT MIN(stop)
                          FROM unnest(w.capture_stops) AS t(stop) WHERE stop >= s.joined_at)) AS left_at
             FROM recap_window w JOIN event_voice_sessions s ON s.guild_id = w.guild_id
              AND s.event_keys @> ARRAY[w.event_key || '/' || w.event_id || '/' ||
@@ -200,8 +200,7 @@ pub async fn recap_counts(
                          AND joined <= e.occurred_at AND left_at > e.occurred_at)) END
         FROM recap_window w LEFT JOIN LATERAL (
             SELECT COUNT(DISTINCT member_id) FILTER (WHERE joined < left_at) AS attendees
-            FROM spans HAVING w.event_key IS NOT NULL AND COUNT(*) <= 4096
-        ) counts ON TRUE",
+            FROM spans HAVING w.event_key IS NOT NULL AND COUNT(*) <= 4096) counts ON TRUE",
     )
     .bind(guild)
     .bind(event)

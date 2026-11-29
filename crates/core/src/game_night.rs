@@ -25,14 +25,12 @@ pub struct RsvpWebhook {
 impl RsvpWebhook {
     pub fn channel(guild_id: String, event_id: String) -> (Self, mpsc::Receiver<RsvpNotice>) {
         let (sender, receiver) = mpsc::channel(32);
-        (
-            Self {
-                guild_id,
-                event_id,
-                sender,
-            },
-            receiver,
-        )
+        let webhook = Self {
+            guild_id,
+            event_id,
+            sender,
+        };
+        (webhook, receiver)
     }
 
     pub fn changed(&self, record: &RsvpRecord, transition: &RsvpTransition, interaction_id: u64) {
@@ -51,41 +49,5 @@ impl RsvpWebhook {
             }),
             Err(_) => tracing::warn!("game night RSVP notice dropped"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rsvp_queue_refuses_unscoped_full_and_closed() {
-        let (sink, mut receiver) = RsvpWebhook::channel("1".into(), "2".into());
-        let mut record = RsvpRecord {
-            guild_id: "1".into(),
-            event_id: "3".into(),
-            user_id: "4".into(),
-            status: RsvpStatus::Going,
-            responded_at: "fixture".into(),
-        };
-        let transition = RsvpTransition {
-            previous: None,
-            previous_responded_at: None,
-            current: RsvpStatus::Going,
-        };
-        sink.changed(&record, &transition, 0);
-        assert!(receiver.try_recv().is_err());
-        record.event_id = "2".into();
-        for id in 1..=33 {
-            sink.changed(&record, &transition, id);
-        }
-        for id in 1..=32 {
-            let notice = receiver.try_recv().expect("saved transition");
-            assert_eq!(notice.interaction_id, id);
-        }
-        assert!(receiver.try_recv().is_err());
-        receiver.close();
-        sink.changed(&record, &transition, 34);
-        assert!(receiver.try_recv().is_err());
     }
 }

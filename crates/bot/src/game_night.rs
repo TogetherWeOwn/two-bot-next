@@ -75,9 +75,18 @@ impl Config {
 }
 
 type WebhookClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type Job = Result<Option<(String, Value)>, sqlx::Error>;
 
 pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
     let config = Config::read(|name| std::env::var(name).ok())?;
+    Some(spawn(pool, guild_id.to_string(), config).0)
+}
+
+fn spawn(
+    pool: &PgPool,
+    guild: String,
+    config: Config,
+) -> (RsvpWebhook, tokio::task::JoinHandle<()>) {
     let https = HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_only()
@@ -86,10 +95,9 @@ pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
     let client = Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build(https);
-    let guild = guild_id.to_string();
     let (sender, mut receiver) = RsvpWebhook::channel(guild.clone(), config.event.clone());
     let pool = pool.clone();
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_recap = String::new();
@@ -103,30 +111,23 @@ pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
                     tokio::time::timeout(TIMEOUT, recap(&pool, &config, &guild)).await
                 }
             };
-            let Ok(Ok(job)) = job else {
-                tracing::warn!("game night webhook aggregate unavailable");
-                continue;
-            };
-            if let Some((id, payload)) = job.filter(|(id, _)| id != &last_recap) {
-                if !deliver(&client, &config, &id, payload).await {
-                    tracing::warn!("game night webhook delivery failed");
-                } else if id.starts_with("recap:") {
-                    last_recap = id;
+            match job {
+                Ok(Ok(Some((id, payload)))) if id != last_recap => {
+                    if !deliver(&client, &config, &id, payload).await {
+                        tracing::warn!("game night webhook delivery failed");
+                    } else if id.starts_with("recap:") {
+                        last_recap = id;
+                    }
                 }
+                Ok(Ok(_)) => {}
+                _ => tracing::warn!("game night webhook aggregate unavailable"),
             }
         }
     });
-    Some(sender)
+    (sender, worker)
 }
 
-type Job = Option<(String, Value)>;
-
-async fn rsvp(
-    pool: &PgPool,
-    config: &Config,
-    guild: &str,
-    notice: RsvpNotice,
-) -> Result<Job, sqlx::Error> {
+async fn rsvp(pool: &PgPool, config: &Config, guild: &str, notice: RsvpNotice) -> Job {
     let counts: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT COUNT(*) FILTER (WHERE r.status = 'going'),
                 COUNT(*) FILTER (WHERE r.status = 'interested'),
@@ -150,7 +151,7 @@ async fn rsvp(
     }))
 }
 
-async fn recap(pool: &PgPool, config: &Config, guild: &str) -> Result<Job, sqlx::Error> {
+async fn recap(pool: &PgPool, config: &Config, guild: &str) -> Job {
     Ok(two_bot_cutover::event_attendance::recap_counts(
         pool,
         guild,
@@ -189,34 +190,72 @@ async fn deliver(client: &WebhookClient, config: &Config, id: &str, payload: Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use two_bot_core::{RsvpRecord, RsvpStatus, RsvpTransition};
+    use two_bot_testsupport::TestDatabase;
 
     #[test]
-    fn config_fails_closed_and_payload_is_allowlisted() {
-        let mut env = std::collections::HashMap::from([
-            ("GAME_NIGHT_WEBHOOK_URL", "https://n8n.example/hook"),
-            ("GAME_NIGHT_WEBHOOK_KEY", "01234567890123456789012345678901"),
-            ("GAME_NIGHT_EVENT_ID", "200000000000000001"),
-            ("GAME_NIGHT_EVENT_KEY", "fixture"),
-            ("GAME_NIGHT_PUBLIC_TITLE", "Game Night"),
-        ]);
-        assert!(Config::read(|name| env.get(name).map(ToString::to_string)).is_none());
-        env.insert("GAME_NIGHT_WEBHOOK_ENABLED", "1");
-        let config = Config::read(|name| env.get(name).map(ToString::to_string)).expect("enabled");
-        env.remove("GAME_NIGHT_WEBHOOK_KEY");
-        assert!(Config::read(|name| env.get(name).map(ToString::to_string)).is_none());
-        let payload = config.payload(
-            "100",
-            "event.recap",
-            "fixture",
-            "2026-11-29T01:00:00.000Z",
-            json!({"voice_attendees": 2, "voice_sparks": 1}),
+    fn config_fails_closed() {
+        assert!(Config::read(|_| None).is_none());
+        assert!(
+            Config::read(|name| (name == "GAME_NIGHT_WEBHOOK_ENABLED").then(|| "1".into()))
+                .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_aggregates_filter_opt_outs_and_unrelated_rooms() {
+        const GUILD: &str = "100000000000000001";
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable database");
+        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated fixture");
+        let pool = db.pool();
+        sqlx::raw_sql(include_str!("../tests/fixtures/game_night.sql"))
+            .execute(pool)
+            .await
+            .expect("synthetic aggregates");
+        let vars: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/game_night_config.json")).unwrap();
+        let mut config = Config::read(|name| vars[name].as_str().map(str::to_owned)).unwrap();
+        let (webhook, mut inbox) = RsvpWebhook::channel(GUILD.into(), config.event.clone());
+        let mut record = RsvpRecord {
+            guild_id: GUILD.into(),
+            event_id: config.event.clone(),
+            user_id: "3".into(),
+            status: RsvpStatus::Going,
+            responded_at: "fixture".into(),
+        };
+        let transition = RsvpTransition {
+            previous: None,
+            previous_responded_at: None,
+            current: record.status,
+        };
+        webhook.changed(&record, &transition, 0);
+        let notice = inbox.try_recv().unwrap();
+        assert!(rsvp(pool, &config, GUILD, notice).await.unwrap().is_none());
+        record.user_id = "1".into();
+        for id in 1..=33 {
+            webhook.changed(&record, &transition, id);
+        }
+        assert_eq!(inbox.len(), 32);
+        let notice = inbox.try_recv().unwrap();
+        let (id, changed) = rsvp(pool, &config, GUILD, notice).await.unwrap().unwrap();
         assert_eq!(
-            payload,
-            json!({"schema":"game_night.v1","type":"event.recap","id":"fixture",
-            "occurred_at":"2026-11-29T01:00:00.000Z","event":{"guild_id":"100","id":"200000000000000001","title":"Game Night"},
-            "data":{"voice_attendees":2,"voice_sparks":1}})
+            changed,
+            json!({"schema":"game_night.v1","type":"rsvp.changed","id":id,
+            "occurred_at":"fixture","event":{"guild_id":GUILD,"id":"200000000000000001","title":"Game Night"},
+            "data":{"status":"going","counts":{"going":1,"interested":0,"declined":0}}})
         );
+        let (_, summary) = recap(pool, &config, GUILD).await.unwrap().unwrap();
+        assert_eq!(summary["data"]["voice_attendees"], 4);
+        assert_eq!(summary["data"]["voice_sparks"], 1);
+        // A relative URI deterministically fails before making a connection.
+        config.url = Secret::new(Uri::from_static("/fixture"));
+        let (sender, worker) = spawn(pool, GUILD.into(), config);
+        sender.changed(&record, &transition, 34);
+        drop(sender);
+        worker.await.unwrap();
+        db.close().await.unwrap();
     }
 
     #[test]
