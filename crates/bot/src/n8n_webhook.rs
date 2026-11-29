@@ -85,9 +85,10 @@ mod tests {
     use http_body_util::BodyExt;
 
     #[tokio::test]
-    async fn request_signs_the_exact_body_and_scope() {
+    async fn request_signs_the_exact_body_and_scope() -> Result<(), Box<dyn std::error::Error>> {
         let key = "synthetic-test-key-".repeat(2);
-        let target = Destination::parse("https://example.test/hook", key.clone()).unwrap();
+        let target = Destination::parse("https://example.test/hook", key.clone())
+            .ok_or("fixture destination is invalid")?;
         let signers: [(&str, Signer); 2] = [
             ("/game-night/v1", two_bot_core::game_night::sign),
             ("/event-published/v1", two_bot_core::event_social::sign),
@@ -95,17 +96,25 @@ mod tests {
         for (scope, sign) in signers {
             let request = target
                 .request(sign, "event-key", "Hi There".into(), "1795914000")
-                .unwrap();
+                .ok_or("fixture request is invalid")?;
             assert_eq!(request.method(), "POST");
             assert_eq!(request.headers()["idempotency-key"], "event-key");
             assert_eq!(request.headers()["x-two-timestamp"], "1795914000");
-            let header = request.headers()["x-two-signature"].to_str().unwrap();
-            let tag = hex::decode(header.strip_prefix("sha256=").unwrap()).unwrap();
-            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let header = request.headers()["x-two-signature"].to_str()?;
+            let tag = hex::decode(
+                header
+                    .strip_prefix("sha256=")
+                    .ok_or("missing signature prefix")?,
+            )?;
+            let body = request.into_body().collect().await?.to_bytes();
             assert_eq!(body, "Hi There");
             let canonical = format!("POST\n{scope}\n1795914000\nevent-key\ncc6d5896d770101ef0280c943a2d3c3f24cd5b11464a5186daf7a238477162ac");
-            let mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
-            mac.chain_update(canonical).verify_slice(&tag).unwrap();
+            let mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+                .map_err(|_| "fixture HMAC key length")?;
+            mac.chain_update(canonical)
+                .verify_slice(&tag)
+                .map_err(|_| "signature mismatch")?;
         }
+        Ok(())
     }
 }
