@@ -208,6 +208,21 @@ test("remediation-drill switches never reach the Container: Worker-only trigger 
   }
 });
 
+test("event promotion forwards the destination and signing secret together", () => {
+  const url = "TWO_EVENT_SOCIAL_WEBHOOK_URL";
+  const key = "TWO_EVENT_SOCIAL_WEBHOOK_SECRET";
+  const env = { [url]: "https://hooks.example.test/publish", [key]: "fixture".repeat(5) };
+  for (const incomplete of [{}, { [url]: env[url] }, { [key]: env[key] }]) {
+    const vars = containerEnv(incomplete);
+    assert.equal(vars[url], undefined);
+    assert.equal(vars[key], undefined);
+  }
+  assert.deepEqual(forwardedFlagVars(env), {});
+  const vars = containerEnv(env);
+  assert.equal(vars[url], env[url]);
+  assert.equal(vars[key], env[key]);
+});
+
 test("eventsub reconcile inputs and Helix credentials reach the Container on explicit lines while forwarded", () => {
   const env = {
     TWO_EVENTSUB: "1",

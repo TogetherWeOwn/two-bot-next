@@ -90,7 +90,7 @@ mod tests {
         let target = Destination::parse("https://example.test/hook", key.clone()).unwrap();
         let signers: [(&str, Signer); 2] = [
             ("/game-night/v1", two_bot_core::game_night::sign),
-            ("/event-social/v1", two_bot_core::event_social::sign),
+            ("/event-published/v1", two_bot_core::event_social::sign),
         ];
         for (scope, sign) in signers {
             let request = target
