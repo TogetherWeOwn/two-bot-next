@@ -254,6 +254,8 @@ mod tests {
         };
         let make =
             |channel, starter| Beacon::new(channel, starter, "Starter".into(), Duration::ZERO, 1);
+        let [confirmed, rejected, uncertain, absent] =
+            [(); 4].map(|()| rand::random::<std::num::NonZeroU64>().get());
         let revise = |id, closed| CardEdit {
             id,
             text: "Updated",
@@ -267,24 +269,24 @@ mod tests {
 
         assert!(matches!(
             delivery
-                .publish(&scope, 4, &make(10, 20), &[], || false)
+                .publish(&scope, confirmed, &make(10, 20), &[], || false)
                 .await,
             Publication::Declined
         ));
         assert!(posts.try_recv().is_err());
 
         let Publication::Confirmed(mut message) = delivery
-            .publish(&scope, 4, &make(10, 20), &[], || true)
+            .publish(&scope, confirmed, &make(10, 20), &[], || true)
             .await
         else {
             panic!("confirmed receipt");
         };
         let post = posts.try_recv().expect("initial post");
         assert_eq!(post["allowed_mentions"]["roles"], json!(["3"]));
-        assert_eq!(post["nonce"], "4");
+        assert_eq!(post["nonce"], confirmed.to_string());
         assert_eq!(message.message_id, 70);
         assert_eq!(
-            delivery.edit(&mut message, revise(4, false)).await,
+            delivery.edit(&mut message, revise(confirmed, false)).await,
             Settlement::Updated
         );
         let edit = edits.try_recv().expect("edited card");
@@ -295,7 +297,7 @@ mod tests {
                     &mut message,
                     CardEdit {
                         text: "Denied",
-                        ..revise(4, false)
+                        ..revise(confirmed, false)
                     }
                 )
                 .await,
@@ -304,7 +306,7 @@ mod tests {
         assert!(edits.try_recv().is_err());
         assert!(matches!(
             delivery
-                .publish(&scope, 5, &make(10, 20), &[], || true)
+                .publish(&scope, rejected, &make(10, 20), &[], || true)
                 .await,
             Publication::Declined
         ));
@@ -312,7 +314,7 @@ mod tests {
 
         assert!(matches!(
             delivery
-                .publish(&scope, 5, &make(11, 21), &[], || true)
+                .publish(&scope, rejected, &make(11, 21), &[], || true)
                 .await,
             Publication::Declined
         ));
@@ -327,7 +329,7 @@ mod tests {
 
         assert!(matches!(
             delivery
-                .publish(&scope, 6, &make(12, 22), &[], || true)
+                .publish(&scope, uncertain, &make(12, 22), &[], || true)
                 .await,
             Publication::Uncertain
         ));
@@ -344,20 +346,20 @@ mod tests {
                     &mut pending,
                     CardEdit {
                         bot: None,
-                        ..revise(6, true)
+                        ..revise(uncertain, true)
                     }
                 )
                 .await,
             Settlement::Retry
         );
         assert_eq!(
-            delivery.edit(&mut pending, revise(6, true)).await,
+            delivery.edit(&mut pending, revise(uncertain, true)).await,
             Settlement::Retry
         );
         assert!(edits.try_recv().is_err());
         visible.store(true, Ordering::Relaxed);
         assert_eq!(
-            delivery.edit(&mut pending, revise(6, true)).await,
+            delivery.edit(&mut pending, revise(uncertain, true)).await,
             Settlement::Closed
         );
         assert_eq!(pending.message_id, 71);
@@ -367,7 +369,7 @@ mod tests {
             .expect("closed receipt")
             .is_empty());
         assert_eq!(
-            store::reserve(db.pool(), &scope, 7, 13, 23)
+            store::reserve(db.pool(), &scope, absent, 13, 23)
                 .await
                 .expect("unconfirmed reservation"),
             Some(false)
@@ -379,7 +381,7 @@ mod tests {
                     &mut pending,
                     CardEdit {
                         nonce_grace_elapsed: true,
-                        ..revise(7, true)
+                        ..revise(absent, true)
                     }
                 )
                 .await,
