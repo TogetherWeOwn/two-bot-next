@@ -1630,6 +1630,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // reseeded per run, not a second growing retry schedule.
     let reconnect_seed = two_bot_core::jitter_seed();
     let resume_policy = store.resume_policy();
+    let channel_activity = channel_activity.as_ref();
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -1818,7 +1819,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
                         let captured_edit = !duplicate_refused && header.t.is_some_and(|kind|
-                            channel_activity.as_ref().is_some_and(|capture| capture.observe(
+                            channel_activity.is_some_and(|capture| capture.observe(
                                 kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
                             )));
                         let parsed = if duplicate_refused {
