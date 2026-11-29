@@ -53,6 +53,15 @@ predicate and preserves cached audit entries. The write trigger checks all
 four identities for guild suppression in read-committed transactions.
 Identity-free rows still age out and are eligible for guild purge.
 
+Before capture activation, apply the [member identity index](../crates/cutover/migration-candidates/event_store_member_index.sql)
+as a standalone operation under the protected release procedure. Use the
+[interrupted index recovery procedure](migrations.md#migration-risk-lint)
+if the build fails. Keep capture disabled until `pg_index.indisvalid` is
+true for `public.idx_event_store_member_ids`.
+
+The backup restorer refuses archives whose analytics rows conflict with
+their own suppression entries. It rolls back the restore.
+
 ## Operations
 
 ### Lag threshold

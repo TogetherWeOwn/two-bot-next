@@ -151,6 +151,12 @@ async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
         return;
     };
 
+    sqlx::raw_sql(include_str!(
+        "../migration-candidates/event_store_member_index.sql"
+    ))
+    .execute(db.pool())
+    .await
+    .expect("build the capture activation index in the disposable database");
     assert_eq!(insert_capture_fixture(db.pool(), "seed").await, 8);
     let counts = opt_out_member(&db, GUILD, MEMBER, "member:self-serve")
         .await

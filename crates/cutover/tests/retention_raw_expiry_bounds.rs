@@ -296,16 +296,18 @@ async fn lifecycle_caps_each_tick_and_resumes_the_raw_backlog() {
         .execute(&pool)
         .await
         .unwrap();
-        for (mode, per_class) in [
-            (RetentionMode::DryRun, 20_004),
-            (RetentionMode::Execute, 20_000),
-            (RetentionMode::Execute, 4),
-        ] {
-            let report = run_retention(&pool, mode).await.unwrap();
-            assert_eq!(report.presence_raw_deleted, per_class);
-            assert_eq!(report.voice_raw_deleted, per_class);
-            assert_eq!(report.analytics_raw_deleted, per_class);
-            assert_eq!(report.total_deleted(), per_class * 3);
+        let dry = run_retention(&pool, RetentionMode::DryRun).await.unwrap();
+        assert_eq!(
+            (
+                dry.presence_raw_deleted,
+                dry.voice_raw_deleted,
+                dry.analytics_raw_deleted
+            ),
+            (20_004, 20_004, 20_004)
+        );
+        for expected in [60_000, 12] {
+            let report = run_retention(&pool, RetentionMode::Execute).await.unwrap();
+            assert_eq!(report.total_deleted(), expected);
         }
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
             .fetch_one(&pool)

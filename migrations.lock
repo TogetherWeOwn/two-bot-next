@@ -5,14 +5,6 @@
       "sha256": "e9792dd709d7ff2f4b04e5858e4ed97958c2ce7a280c3fcdfa63d3de7aa07197",
       "justification": "Enforce guild-scoped analytics suppression on raw capture writes."
     },
-    "crates/cutover/migrations/0487_event_store_member_index.sql": {
-      "sha256": "750910a21b96b32de0491e9c3858ef0ee8972090cf8f143bd2f6e6198ca58088",
-      "justification": "Bound indexed identity lookup for event-store member purges."
-    },
-    "crates/cutover/migrations/0486_event_store_retention.sql": {
-      "sha256": "6c572360d0cdcbba4e161e4b9d4d7d8a571203b742fee8db108835f2f4da5be8",
-      "justification": "Index the event-time range for default raw capture expiry."
-    },
     "crates/cutover/migrations/0485_internal_supporter_role_sync.sql": {
       "sha256": "765ade34a70a13f53bfe5d0c2c7a4acea2e83848cc0e093c3fc32bb5b46df58a",
       "justification": "Extend the existing durable action receipt allowlist for Supporter role sync."

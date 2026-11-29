@@ -1026,15 +1026,6 @@ async fn count_raw_expiry_class(
     .bind(queued_guilds)
     .bind(eligible_guilds)
     .bind(eligible_users)
-    .bind([
-        &[CAPTURE_PRESENCE],
-        false,
-        &CAPTURE_VOICE,
-        false,
-        CAPTURE_VOICE[1],
-        &[CAPTURE_AUDIT],
-        false,
-    ])
     .fetch_one(&mut **tx)
     .await
 }
@@ -1079,18 +1070,20 @@ pub async fn run_raw_expiry_batch(
     let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
     let analytics_cutoff =
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
-    // All types qualify in the oldest range. The shorter-window branches
-    // use the family index and start after that range to avoid double counts.
-    let candidates = "WITH candidates AS (\
-        (SELECT id, event_time, event_type FROM event_store WHERE event_time <= $9 ORDER BY event_time, id LIMIT $4) \
+    // Jump between distinct families in the existing (event_type, event_time,
+    // id) index. Each family then contributes at most one indexed range page.
+    let candidates = "WITH RECURSIVE families AS (\
+        (SELECT event_type FROM event_store ORDER BY event_type LIMIT 1) \
         UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $5 AND event_time > $9 AND event_time <= $1 ORDER BY event_time, id LIMIT $4) \
-        UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $6 AND event_time > $9 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
-        UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $7 AND event_time > $9 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
-        UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $8 AND event_time > $9 AND event_time <= $3 ORDER BY event_time, id LIMIT $4)\
+        SELECT next.event_type FROM families \
+        CROSS JOIN LATERAL (SELECT event_type FROM event_store \
+            WHERE event_type > families.event_type ORDER BY event_type LIMIT 1) AS next \
+    ), candidates AS (\
+        SELECT page.* FROM families CROSS JOIN LATERAL (\
+            SELECT id, event_time, event_type FROM event_store \
+            WHERE event_type = families.event_type AND event_time <= CASE families.event_type \
+                WHEN $5 THEN $1::timestamptz WHEN $6 THEN $2 WHEN $7 THEN $2 WHEN $8 THEN $3 ELSE $9 END \
+            ORDER BY event_time, id LIMIT $4) AS page\
     )";
     let mut tx = pool.begin().await?;
     let selected: Vec<String> = match mode {
