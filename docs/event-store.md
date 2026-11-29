@@ -30,7 +30,7 @@ must appear in no stored row.
 Interaction capture is observe-only: the bearer token stays in the live
 dispatch for the acknowledgement path and is never stored.
 
-Live member updates are off by default. The configured guild's writer needs
+Live captures are off by default. The configured guild's writer needs
 both `TWO_EVENT_STORE_CAPTURE=1` and `TWO_RETENTION_MODE=execute`. It also
 honors the guild activity switch and individual analytics opt-outs. On a
 member update, `roles` holds sorted `added` and `removed` role-ID arrays.
@@ -38,9 +38,17 @@ An empty legacy-style array signals a missing cache baseline. `premium_since`
 is the current boost's Discord start timestamp, so count distinct start
 timestamps per member rather than counting member-update rows as boosts.
 
+Invite creates and deletes keep a SHA-256 code hash and inviter ID for known,
+non-suppressed inviters. Deletes use the existing guild and channel invite
+baseline. Unknown and opted-out attribution leaves both fields blank. Audit
+entries follow the moderation exception. Invite creates and audit entries use
+their Discord creation time. Other dispatches use receipt time.
+
 Resume-safe redelivery is first-wins: every insert runs
 `ON CONFLICT (dedup_key) DO NOTHING` against the single shared unique index
-on `dedup_key`, so a gateway resume redelivery inserts nothing. Later slices
+on `dedup_key`, so a gateway resume redelivery inserts nothing. This live writer
+keys deliveries by guild, hashed session ID and sequence, and keys audit entries
+by guild and entry ID. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 

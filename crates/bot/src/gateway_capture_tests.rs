@@ -143,3 +143,146 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
     );
     fixture.close().await.expect("close fixture");
 }
+
+#[tokio::test]
+async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var("GITHUB_ACTIONS").is_err(),
+            "CI requires a disposable test database"
+        );
+        return;
+    };
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database");
+    let pool = db.pool();
+    let guild = twilight_model::id::Id::new(GUILD);
+    let store = GatewaySessionStore::new(pool.clone(), guild.to_string(), 1);
+    let pipeline = build_pipeline(vec![], None);
+    let snapshots = pipeline.handlers().store();
+    let code = "invite_sentinel";
+    snapshots.seed_snapshots(
+        GUILD,
+        vec![InviteState {
+            code: code.into(),
+            uses: 0,
+            inviter_id: Some(MEMBER.parse().expect("member ID")),
+            channel_id: Some(300),
+            max_uses: 0,
+            temporary: false,
+        }],
+    );
+    let write = async |sequence, kind: &str, mut payload: Value| {
+        payload["guild_id"] = json!(guild.to_string());
+        let packet = json!({"op": 0, "t":kind, "s":sequence, "d":payload}).to_string();
+        let event = Event::from(
+            twilight_gateway::parse(packet, EventTypeFlags::all())
+                .expect("Discord dispatch shape")
+                .expect("supported dispatch"),
+        );
+        let captured =
+            crate::gateway_capture::translate(guild, &event, pipeline.cache(), snapshots)
+                .expect("allowed event");
+        store
+            .commit_dispatch_with_capture(
+                &GatewaySession {
+                    session_id: "session_sentinel".into(),
+                    sequence,
+                    resume_url: "wss://gateway.discord.gg".into(),
+                    updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+                },
+                Default::default(),
+                None,
+                Some(captured),
+            )
+            .await
+            .expect("capture and checkpoint");
+    };
+    let rows = || {
+        sqlx::query_scalar::<_, Value>("SELECT to_jsonb(e) FROM event_store e ORDER BY id")
+            .fetch_all(pool)
+    };
+    let create = json!({"channel_id":"300", "code":code, "created_at":BOOST,
+        "inviter":{"id":MEMBER,"username":"name_sentinel","discriminator":"0"},
+        "max_age":60,"max_uses":0,"temporary":false,"uses":0});
+    let delete = json!({"channel_id":"300", "code":code});
+    write(1, "INVITE_CREATE", create.clone()).await;
+    write(2, "INVITE_DELETE", delete.clone()).await;
+    write(3, "INVITE_DELETE", json!({"channel_id":"301","code":code})).await;
+    let before = rows().await.expect("invite rows");
+    assert_eq!(before.len(), 3);
+    let hash = before[0]["invite_code_hash"].as_str().expect("invite hash");
+    assert_eq!(hash.len(), 64);
+    for invite in &before[..2] {
+        assert_eq!(invite["invite_code_hash"], hash);
+        assert_eq!(invite["inviter_id"], MEMBER);
+        assert!(!invite.to_string().contains("_sentinel"));
+    }
+    assert_eq!(before[0]["event_time"], "2026-11-29T10:00:00+00:00");
+    opt_out_member(
+        &CutoverDb::from_pool(pool.clone()),
+        &guild.to_string(),
+        MEMBER,
+        "self",
+    )
+    .await
+    .expect("opt out inviter and attendee");
+    write(4, "INVITE_CREATE", create).await;
+    write(5, "INVITE_DELETE", delete).await;
+    let stage = json!({"id":"400","channel_id":"300","privacy_level":2,"topic":"topic_sentinel",
+        "guild_scheduled_event_id":"500"});
+    let scheduled = json!({"id":"500","channel_id":"300","entity_type":1,"status":2,
+        "name":"event_sentinel","description":"description_sentinel","privacy_level":2,
+        "scheduled_start_time":BOOST,"creator_id":MEMBER});
+    let rsvp = json!({"guild_scheduled_event_id":"500","user_id":"201"});
+    for (offset, (kind, payload)) in [
+        ("STAGE_INSTANCE_CREATE", &stage),
+        ("STAGE_INSTANCE_UPDATE", &stage),
+        ("STAGE_INSTANCE_DELETE", &stage),
+        ("GUILD_SCHEDULED_EVENT_CREATE", &scheduled),
+        ("GUILD_SCHEDULED_EVENT_UPDATE", &scheduled),
+        ("GUILD_SCHEDULED_EVENT_DELETE", &scheduled),
+        ("GUILD_SCHEDULED_EVENT_USER_ADD", &rsvp),
+        ("GUILD_SCHEDULED_EVENT_USER_REMOVE", &rsvp),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(6 + offset as u64, kind, payload.clone()).await;
+    }
+    write(
+        14,
+        "GUILD_SCHEDULED_EVENT_USER_ADD",
+        json!({"guild_scheduled_event_id":"500","user_id":MEMBER}),
+    )
+    .await;
+    let audit = json!({"id":"600","action_type":25,"user_id":MEMBER,"target_id":"201","reason":"reason_sentinel"});
+    write(15, "GUILD_AUDIT_LOG_ENTRY_CREATE", audit.clone()).await;
+    write(16, "GUILD_AUDIT_LOG_ENTRY_CREATE", audit).await;
+    let stored = rows().await.expect("lifecycle rows");
+    assert_eq!(stored.len(), 12);
+    assert!(!json!(stored).to_string().contains("_sentinel"));
+    for invite in &stored[..3] {
+        assert!(invite["invite_code_hash"].is_null());
+        assert!(invite["inviter_id"].is_null());
+    }
+    for stage in &stored[3..6] {
+        assert_eq!(stage["stage_instance_id"], "400");
+        assert_eq!(stage["privacy_level"], 2);
+    }
+    for scheduled in &stored[6..9] {
+        assert_eq!(scheduled["scheduled_event_id"], "500");
+        assert_eq!(scheduled["event_status"], 2);
+        assert_eq!(scheduled["entity_type"], 1);
+        assert!(scheduled["user_id"].is_null());
+    }
+    for attendee in &stored[9..11] {
+        assert_eq!(attendee["user_id"], "201");
+    }
+    assert_eq!(stored[11]["actor_id"], MEMBER);
+    assert_eq!(stored[11]["action_type"], 25);
+    assert_eq!(stored[11]["event_time"], "2015-01-01T00:00:00+00:00");
+    db.close().await.expect("close fixture");
+}

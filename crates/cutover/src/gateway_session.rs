@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
@@ -15,6 +16,7 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
 use crate::db::{project_event, FunnelWrite};
+use crate::retention::CAPTURE_AUDIT;
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -24,11 +26,85 @@ pub struct GatewayJob {
 }
 
 /// One allowlisted raw capture, committed with its delivery checkpoint.
+#[derive(Default)]
 pub struct GatewayCapture {
     pub event_type: &'static str,
-    pub user_id: String,
-    pub roles: serde_json::Value,
+    pub user_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub roles: Option<serde_json::Value>,
     pub premium_since: Option<String>,
+    pub invite_code_hash: Option<String>,
+    pub inviter_id: Option<String>,
+    pub stage_instance_id: Option<String>,
+    pub privacy_level: Option<i32>,
+    pub scheduled_event_id: Option<String>,
+    pub event_status: Option<i32>,
+    pub entity_type: Option<i32>,
+    pub audit_log_entry_id: Option<String>,
+    pub action_type: Option<i32>,
+    pub actor_id: Option<String>,
+    pub target_id: Option<String>,
+    pub event_time_ms: Option<i64>,
+}
+
+impl GatewayCapture {
+    async fn insert(
+        mut self,
+        tx: &mut PgConnection,
+        guild: &str,
+        session: &GatewaySession,
+        suppressed: &HashSet<String>,
+    ) -> Result<(), sqlx::Error> {
+        if self
+            .inviter_id
+            .as_ref()
+            .is_some_and(|id| suppressed.contains(id))
+        {
+            self.inviter_id = None;
+            self.invite_code_hash = None;
+        }
+        let key = match &self.audit_log_entry_id {
+            Some(id) => format!("gateway:audit:{guild}:{id}"),
+            None => {
+                let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
+                format!("gateway:{guild}:{session_hash}:{}", session.sequence)
+            }
+        };
+        sqlx::query(
+            "INSERT INTO event_store (
+                event_type, guild_id, user_id, event_time, received_at, dedup_key, roles, premium_since,
+                channel_id, invite_code_hash, inviter_id, stage_instance_id, privacy_level,
+                scheduled_event_id, event_status, entity_type, audit_log_entry_id, action_type,
+                actor_id, target_id)
+             VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000),
+                     to_timestamp($5::double precision / 1000), $6, COALESCE($7, '[]'::jsonb),
+                     $8::text::timestamptz, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+             ON CONFLICT (dedup_key) DO NOTHING",
+        )
+        .bind(self.event_type)
+        .bind(guild)
+        .bind(self.user_id)
+        .bind(self.event_time_ms.unwrap_or(session.updated_at_ms))
+        .bind(session.updated_at_ms)
+        .bind(key)
+        .bind(self.roles.map(sqlx::types::Json))
+        .bind(self.premium_since)
+        .bind(self.channel_id)
+        .bind(self.invite_code_hash)
+        .bind(self.inviter_id)
+        .bind(self.stage_instance_id)
+        .bind(self.privacy_level)
+        .bind(self.scheduled_event_id)
+        .bind(self.event_status)
+        .bind(self.entity_type)
+        .bind(self.audit_log_entry_id)
+        .bind(self.action_type)
+        .bind(self.actor_id)
+        .bind(self.target_id)
+        .execute(tx)
+        .await?;
+        Ok(())
+    }
 }
 
 pub struct ClaimedGatewayJob {
@@ -321,28 +397,17 @@ impl GatewaySessionStore {
             Some(AnalyticsCategory::Voice) => !voice_on,
             None => false,
         };
-        if let Some(capture) =
-            capture.filter(|row| activity_on && !suppressed.contains(&row.user_id))
-        {
-            use sha2::{Digest, Sha256};
-            let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
-            let key = format!("gateway:{}:{session_hash}:{sequence}", self.guild_id);
-            sqlx::query(
-                "INSERT INTO event_store
-                    (event_type, guild_id, user_id, event_time, received_at, dedup_key, roles, premium_since)
-                 VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000),
-                         to_timestamp($4::double precision / 1000), $5, $6, $7::text::timestamptz)
-                 ON CONFLICT (dedup_key) DO NOTHING",
-            )
-            .bind(capture.event_type)
-            .bind(&self.guild_id)
-            .bind(capture.user_id)
-            .bind(session.updated_at_ms)
-            .bind(key)
-            .bind(sqlx::types::Json(capture.roles))
-            .bind(capture.premium_since)
-            .execute(&mut *tx)
-            .await?;
+        if let Some(capture) = capture.filter(|row| {
+            row.event_type == CAPTURE_AUDIT
+                || (activity_on
+                    && row
+                        .user_id
+                        .as_ref()
+                        .is_none_or(|id| !suppressed.contains(id)))
+        }) {
+            capture
+                .insert(&mut tx, &self.guild_id, session, &suppressed)
+                .await?;
         }
         for (guild_id, member_id) in batch.bots {
             if guild_id.to_string() != self.guild_id {

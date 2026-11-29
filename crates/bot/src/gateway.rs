@@ -1169,7 +1169,12 @@ fn apply_dispatch<I: InviteSource>(
         };
         // Capture member state before the cache pipeline mutates it.
         event_capture = dispatch.capture_guild.and_then(|guild| {
-            crate::gateway_capture::translate(guild, &dispatch.event, pipeline.cache())
+            crate::gateway_capture::translate(
+                guild,
+                &dispatch.event,
+                pipeline.cache(),
+                pipeline.handlers().store(),
+            )
         });
         onboarding_job = writer_onboarding
             .as_ref()
@@ -1482,7 +1487,7 @@ pub struct ShardState {
 
 impl ShardState {
     pub fn intents(&self, mut base: Intents) -> Intents {
-        if self.snapshot_owner.is_some() {
+        if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
         base
@@ -2765,11 +2770,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_owner_subscribes_to_scheduled_events() {
+    fn scheduled_event_intent_requires_snapshot_owner_or_capture() {
         let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
         let base = Intents::GUILDS;
         assert_eq!(state.intents(base), base);
         state.snapshot_owner = Some(Arc::new(RwLock::new(LiveGateway::default())));
+        assert_eq!(state.intents(base), base | Intents::GUILD_SCHEDULED_EVENTS);
+        state.snapshot_owner = None;
+        state.capture_guild = Some(twilight_model::id::Id::new(1));
         assert_eq!(state.intents(base), base | Intents::GUILD_SCHEDULED_EVENTS);
     }
 

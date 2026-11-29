@@ -74,6 +74,22 @@ impl GatewayFunnelBuffer {
         );
     }
 
+    /// Resolve a deletion against the witnessed invite in the same channel.
+    pub fn invite_creator(
+        &self,
+        guild: Snowflake,
+        channel: Snowflake,
+        code: &str,
+    ) -> Option<Snowflake> {
+        let snapshots = self.snapshots.lock().expect("snapshot buffer");
+        let invite = snapshots.get(&guild)?.get(code)?;
+        if invite.channel_id == Some(channel) {
+            invite.inviter_id
+        } else {
+            None
+        }
+    }
+
     /// Called only by the serial dispatch worker, after handling one dispatch.
     pub fn take_batch(&self) -> FunnelBatch {
         self.keys.lock().expect("buffer keys").clear();
