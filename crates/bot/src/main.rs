@@ -604,6 +604,22 @@ async fn run(cli_args: &[String]) {
     // service watch: frames the draining writer still applies, and the spans
     // its voice guard closes on exit, must land before that pass.
     let (activity_drained, activity_drain) = tokio::sync::watch::channel(false);
+    let (capture, capture_task) = match (config.guild_id, store.as_ref()) {
+        (Some(guild), Some(db))
+            if two_bot::event_capture::enabled(
+                std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+                std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+            ) =>
+        {
+            let (sender, task) = two_bot::event_capture::Capture::start(
+                guild,
+                db.pool().clone(),
+                activity_drain.clone(),
+            );
+            (Some(sender), Some(task))
+        }
+        _ => (None, None),
+    };
     let (voice, flush_task) =
         match build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain).await {
             Some((sink, flush)) => (Some(sink), Some(flush)),
@@ -978,6 +994,7 @@ async fn run(cli_args: &[String]) {
                     let shard_state = ShardState {
                         readiness: Arc::clone(&state),
                         snapshot_owner: live_snapshot_owner,
+                        capture,
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     // Voice-room game names need GUILD_PRESENCES; record
@@ -1109,7 +1126,11 @@ async fn run(cli_args: &[String]) {
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
     // Same remaining deadline for the game-activity flush released above.
-    join_worker_supervisors(flush_task.into_iter().collect(), &latch_mark).await;
+    join_worker_supervisors(
+        flush_task.into_iter().chain(capture_task).collect(),
+        &latch_mark,
+    )
+    .await;
     if result.is_err() {
         tracing::error!(
             msg = "shutdown_failed",

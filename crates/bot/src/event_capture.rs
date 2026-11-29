@@ -1,0 +1,355 @@
+//! Bounded, best-effort analytics intake. Discord effects and gateway
+//! checkpoints never wait for this writer.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tokio::sync::{mpsc, watch};
+use twilight_model::gateway::{
+    event::Event,
+    presence::{ActivityType, Status},
+};
+use two_bot_core::gateway_session::GatewaySession;
+
+const CAPACITY: usize = 2048;
+const BATCH: usize = 256;
+const CADENCE: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone)]
+pub struct Capture {
+    guild: u64,
+    sender: mpsc::Sender<Row>,
+    dropped: Arc<AtomicU64>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    user_id: String,
+    dedup_key: String,
+    observed_ms: i64,
+    #[serde(flatten)]
+    fields: Fields,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event_type", rename_all = "SCREAMING_SNAKE_CASE")]
+enum Fields {
+    PresenceUpdate {
+        presence_status: Status,
+        activity_type: Option<u8>,
+        application_id: Option<String>,
+    },
+    VoiceStateUpdate {
+        channel_id: Option<String>,
+        mute: bool,
+        deaf: bool,
+        self_mute: bool,
+        self_deaf: bool,
+        self_video: bool,
+        self_stream: bool,
+        suppress: bool,
+    },
+}
+
+pub fn enabled(capture: Option<&str>, retention: Option<&str>) -> bool {
+    capture == Some("1") && retention == Some("execute")
+}
+
+impl Capture {
+    pub fn start(
+        guild: u64,
+        pool: PgPool,
+        drained: watch::Receiver<bool>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(write_loop(pool, guild, receiver, dropped.clone(), drained));
+        (
+            Self {
+                guild,
+                sender,
+                dropped,
+            },
+            task,
+        )
+    }
+
+    pub fn gateway(&self, event: &Event, checkpoint: &GatewaySession) {
+        let (user, fields) = match event {
+            Event::PresenceUpdate(presence) if presence.guild_id.get() == self.guild => {
+                let activity = presence
+                    .activities
+                    .iter()
+                    .find(|activity| activity.kind == ActivityType::Playing)
+                    .or_else(|| {
+                        presence.activities.iter().find(|activity| {
+                            !matches!(
+                                activity.kind,
+                                ActivityType::Custom | ActivityType::Unknown(_)
+                            )
+                        })
+                    });
+                (
+                    presence.user.id().get(),
+                    Fields::PresenceUpdate {
+                        presence_status: presence.status,
+                        activity_type: activity.map(|activity| activity.kind.into()),
+                        application_id: activity
+                            .and_then(|activity| activity.application_id)
+                            .map(|id| id.to_string()),
+                    },
+                )
+            }
+            Event::VoiceStateUpdate(voice)
+                if voice.guild_id.is_some_and(|id| id.get() == self.guild) =>
+            {
+                (
+                    voice.user_id.get(),
+                    Fields::VoiceStateUpdate {
+                        channel_id: voice.channel_id.map(|id| id.to_string()),
+                        mute: voice.mute,
+                        deaf: voice.deaf,
+                        self_mute: voice.self_mute,
+                        self_deaf: voice.self_deaf,
+                        self_video: voice.self_video,
+                        self_stream: voice.self_stream,
+                        suppress: voice.suppress,
+                    },
+                )
+            }
+            _ => return,
+        };
+        let session = hex::encode(Sha256::digest(checkpoint.session_id.as_bytes()));
+        self.enqueue(Row {
+            user_id: user.to_string(),
+            dedup_key: format!(
+                "voice-presence:{}:{session}:{}",
+                self.guild, checkpoint.sequence
+            ),
+            observed_ms: checkpoint.updated_at_ms,
+            fields,
+        });
+    }
+
+    fn enqueue(&self, row: Row) {
+        if self.sender.try_send(row).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn write_loop(
+    pool: PgPool,
+    guild: u64,
+    mut receiver: mpsc::Receiver<Row>,
+    dropped: Arc<AtomicU64>,
+    mut drained: watch::Receiver<bool>,
+) {
+    let guild = guild.to_string();
+    let mut tick = tokio::time::interval(CADENCE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut batch = Vec::with_capacity(BATCH);
+    loop {
+        tokio::select! {
+            biased;
+            _ = drained.wait_for(|closed| *closed) => break,
+            _ = tick.tick() => {
+                while batch.len() < BATCH {
+                    let Ok(row) = receiver.try_recv() else { break };
+                    batch.push(row);
+                }
+                flush(&pool, &guild, &mut batch, &dropped).await;
+            }
+        }
+    }
+    receiver.close();
+    while receiver.recv_many(&mut batch, BATCH).await != 0 {
+        flush(&pool, &guild, &mut batch, &dropped).await;
+    }
+}
+
+async fn flush(pool: &PgPool, guild: &str, batch: &mut Vec<Row>, dropped: &AtomicU64) {
+    let mut lost = dropped.swap(0, Ordering::Relaxed);
+    if !batch.is_empty() {
+        match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, batch)).await {
+            Ok(Ok(Some(lag))) => {
+                two_bot_core::metrics::global().set_event_store_consumer_lag_secs(lag)
+            }
+            Ok(Ok(None)) => {}
+            _ => lost += batch.len() as u64,
+        }
+        batch.clear();
+    }
+    if lost != 0 {
+        tracing::warn!(lost, "voice/presence analytics capture gap");
+    }
+}
+
+async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '3s'")
+        .execute(&mut *tx)
+        .await?;
+    // Order with opt-out before taking the funnel writer's settings lock.
+    // The later INSERT sees fresh receipts even if the table lock waited.
+    sqlx::query("LOCK TABLE event_store IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    two_bot_cutover::privacy::lock_analytics_settings(&mut tx, guild).await?;
+    let lag = sqlx::query_scalar(
+        "WITH inserted AS (
+            INSERT INTO event_store (
+                event_type, guild_id, user_id, dedup_key, event_time,
+                presence_status, activity_type, application_id, channel_id,
+                mute, deaf, self_mute, self_deaf, self_video, self_stream, suppress
+            )
+            SELECT e.event_type, $1, e.user_id, e.dedup_key,
+                to_timestamp(e.observed_ms::double precision / 1000),
+                e.presence_status, e.activity_type, e.application_id, e.channel_id,
+                e.mute, e.deaf, e.self_mute, e.self_deaf, e.self_video, e.self_stream, e.suppress
+            FROM jsonb_to_recordset($2::jsonb) AS e(
+                event_type text, user_id text, dedup_key text, observed_ms bigint,
+                presence_status text, activity_type integer, application_id text, channel_id text,
+                mute boolean, deaf boolean, self_mute boolean, self_deaf boolean,
+                self_video boolean, self_stream boolean, suppress boolean
+            )
+            LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
+            WHERE CASE e.event_type WHEN 'PRESENCE_UPDATE'
+                THEN COALESCE(s.presence_enabled, true)
+                ELSE COALESCE(s.voice_enabled, true) END
+              AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue q WHERE q.guild_id = $1)
+              AND NOT EXISTS (
+                  SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
+                    AND a.member_id = e.user_id
+                    AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000)
+              )
+            ON CONFLICT (dedup_key) DO NOTHING
+            RETURNING received_at, event_time
+        )
+        SELECT max(extract(epoch FROM received_at - event_time))::double precision FROM inserted",
+    )
+    .bind(guild)
+    .bind(sqlx::types::Json(batch))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use two_bot_cutover::{db::CutoverDb, privacy};
+    use two_bot_testsupport::TestDatabase;
+
+    const GUILD: u64 = 100_000_000_000_000_001;
+    const MEMBER: &str = "100000000000000002";
+
+    #[test]
+    fn capture_requires_explicit_gate_and_expiry() {
+        assert!(!enabled(None, Some("execute")));
+        assert!(!enabled(Some("1"), Some("dry-run")));
+        assert!(enabled(Some("1"), Some("execute")));
+    }
+
+    #[tokio::test]
+    async fn dispatch_capture_is_minimal_deduplicated_and_suppressed() {
+        use serde_json::json;
+
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable database URL");
+        let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("disposable database");
+        let db = CutoverDb::from_pool(fixture.pool().clone());
+        let guild = GUILD.to_string();
+        let (sender, mut receiver) = mpsc::channel(3);
+        let capture = Capture {
+            guild: GUILD,
+            sender,
+            dropped: Arc::default(),
+        };
+        let mut cursor = GatewaySession {
+            session_id: "gateway-session-sentinel".into(),
+            sequence: 42,
+            resume_url: String::new(),
+            updated_at_ms: two_bot_core::funnel::now_millis_for_test() - 1000,
+        };
+        let presence = Event::PresenceUpdate(Box::new(serde_json::from_value(json!({
+            "guild_id": guild, "user": {"id": MEMBER}, "status": "online", "client_status": {},
+            "activities": [
+                {"name": "Custom Status", "type": 4, "state": "privacy-sentinel", "created_at": 0},
+                {"name": "activity-sentinel", "type": 0, "application_id": "44", "created_at": 0}
+            ]
+        })).expect("presence")));
+        let voice = Event::VoiceStateUpdate(Box::new(serde_json::from_value(json!({
+            "guild_id": guild, "channel_id": "43", "user_id": MEMBER,
+            "session_id": "voice-session-sentinel", "mute": true, "deaf": false, "self_mute": false,
+            "self_deaf": true, "self_video": false, "self_stream": true, "suppress": false
+        })).expect("voice")));
+        capture.gateway(&Event::Resumed, &cursor);
+        capture.gateway(&presence, &cursor);
+        capture.gateway(&presence, &cursor);
+        cursor.sequence += 1;
+        capture.gateway(&voice, &cursor);
+        capture.gateway(&voice, &cursor);
+        assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
+        let mut rows = Vec::new();
+        assert_eq!(receiver.recv_many(&mut rows, 4).await, 3);
+        let payload = serde_json::to_string(&rows).expect("capture payload");
+        assert!(!payload.contains("sentinel"));
+        let lag = insert(db.pool(), &guild, &rows).await.expect("insert");
+        assert!(lag.is_some_and(|lag| lag > 0.0));
+        let stored: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT to_jsonb(event_store) FROM event_store ORDER BY event_type")
+                .fetch_all(db.pool())
+                .await
+                .expect("stored captures");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0]["presence_status"], "online");
+        assert_eq!(stored[0]["activity_type"], 0);
+        assert_eq!(stored[0]["application_id"], "44");
+        for flag in ["mute", "self_deaf", "self_stream"] {
+            assert_eq!(stored[1][flag], true);
+        }
+
+        privacy::opt_out_member(&db, &guild, MEMBER, "fixture")
+            .await
+            .expect("opt out");
+        assert_eq!(
+            insert(db.pool(), &guild, &rows).await.expect("suppressed"),
+            None
+        );
+        privacy::opt_back_in(&db, &guild, MEMBER)
+            .await
+            .expect("opt in");
+        assert_eq!(
+            insert(db.pool(), &guild, &rows)
+                .await
+                .expect("pre-opt-out rows"),
+            None
+        );
+        cursor.updated_at_ms = two_bot_core::funnel::now_millis_for_test() + 1000;
+        cursor.sequence += 1;
+        privacy::set_analytics_settings(&db, &guild, false, true, true)
+            .await
+            .expect("disable presence");
+        let (close, drained) = watch::channel(false);
+        let (capture, worker) = Capture::start(GUILD, db.pool().clone(), drained);
+        capture.gateway(&presence, &cursor);
+        cursor.sequence += 1;
+        capture.gateway(&voice, &cursor);
+        close.send_replace(true);
+        worker.await.expect("writer drained");
+        let families: Vec<String> = sqlx::query_scalar("SELECT event_type FROM event_store")
+            .fetch_all(db.pool())
+            .await
+            .expect("only allowed family");
+        assert_eq!(families, ["VOICE_STATE_UPDATE"]);
+        fixture.close().await.expect("drop disposable database");
+    }
+}

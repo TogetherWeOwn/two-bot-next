@@ -36,6 +36,17 @@ on `dedup_key`, so a gateway resume redelivery inserts nothing. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+The live voice and presence writer requires `TWO_VOICE_PRESENCE_CAPTURE=1`
+and `TWO_RETENTION_MODE=execute`. It uses the configured guild only.
+Presence still requires the separately enabled `TWO_VOICE_PRESENCE` intent.
+Each presence dispatch contributes one row, preferring a Playing activity,
+then the first other supported non-custom activity. The voice writer keeps
+the channel and flags. Both use a gateway session digest and sequence for
+deduplication. Raw presence rows are internal only.
+
+The writer queues 2,048 rows and drains up to 256 every five seconds
+without blocking gateway reception. Overflow or a failed batch logs a count.
+
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
