@@ -116,6 +116,12 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_REDIRECT_PORT", SettingClass::EnvOnly),
     ("TWO_REDIRECT_TRUSTED_PROXIES", SettingClass::EnvOnly),
     ("DISCORD_API_BASE", SettingClass::EnvOnly),
+    ("GAME_NIGHT_EVENT_ID", SettingClass::EnvOnly),
+    ("GAME_NIGHT_EVENT_KEY", SettingClass::EnvOnly),
+    ("GAME_NIGHT_PUBLIC_TITLE", SettingClass::EnvOnly),
+    ("GAME_NIGHT_WEBHOOK_ENABLED", SettingClass::EnvOnly),
+    ("GAME_NIGHT_WEBHOOK_SECRET", SettingClass::EnvOnly),
+    ("GAME_NIGHT_WEBHOOK_URL", SettingClass::EnvOnly),
     // --- template-assistant endpoint (V12): an OpenAI-compatible base URL
     // --- plus model name and bound credential. Env-only like DISCORD_API_BASE:
     // --- a web form must never redirect the assistant or supply its secret. ---
@@ -1272,6 +1278,12 @@ mod tests {
         "DISCORD_STAGING_BOT_TOKEN",
         "DISCORD_STAGING_GUILD_ID",
         "DISCORD_TOKEN",
+        "GAME_NIGHT_EVENT_ID",
+        "GAME_NIGHT_EVENT_KEY",
+        "GAME_NIGHT_PUBLIC_TITLE",
+        "GAME_NIGHT_WEBHOOK_ENABLED",
+        "GAME_NIGHT_WEBHOOK_SECRET",
+        "GAME_NIGHT_WEBHOOK_URL",
         "TWO_ANTI_NUKE_PROTECTED_USER_IDS",
         "TWO_ANTI_NUKE_SNAPSHOT_PATH",
         "TWO_ANTI_NUKE_TRUSTED_USER_IDS",
@@ -1348,7 +1360,7 @@ mod tests {
             assert_eq!(classify_key(key), Some(SettingClass::EnvOnly), "{key}");
         }
         let expected_total = EXPECTED_HOT.len() + EXPECTED_COLD.len() + EXPECTED_ENV_ONLY.len();
-        assert_eq!(expected_total, 139, "tripwire lists must stay complete");
+        assert_eq!(expected_total, 145, "tripwire lists must stay complete");
         assert_eq!(
             SETTING_CLASSES.len(),
             expected_total,

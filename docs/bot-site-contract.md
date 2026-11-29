@@ -25,10 +25,10 @@ checks current membership and its own leaderboard preference before ranking.
 
 Game activity v1.3 serves fixed names and slugs in `web_v1.guild_game_activity`
 for the site guild. Each metric needs three eligible players. Session counts sum
-hourly fragments over the last 7 or 30 UTC dates. Live counts show the qualifying
-sample for up to 70 minutes or until a newer opt-out. Reconnect requires fresh
-presence. Raid exclusions, departures and known bots apply at sampling. Guild
-settings also apply on read. `last_active_at` is the latest sample's UTC hour.
+hourly fragments over the last 7 or 30 UTC dates. Live counts show the latest
+qualifying sample for up to 70 minutes or until a newer opt-out. Reconnect
+requires fresh presence. Raid exclusions, departures and known bots apply at
+sampling. Guild settings also apply on read. `last_active_at` is the sample's UTC hour.
 
 ## 1. Transport, signing, versioning (carried + pinned)
 

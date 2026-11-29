@@ -481,6 +481,9 @@ async fn execute(
                 }
                 return Err(refusal);
             }
+            if let Some(webhook) = &executor.rsvp_webhook {
+                webhook.changed(&record, &transition, interaction.id.get());
+            }
             // The copy comes from the committed transition alone (first,
             // changed or saved again). Pasted links confirm with the stable
             // numeric identity they normalized to; a first response with a raw

@@ -1,0 +1,29 @@
+{
+  "env": {
+    "GAME_NIGHT_WEBHOOK_ENABLED": "1",
+    "GAME_NIGHT_WEBHOOK_URL": "https://n8n.example/hook",
+    "GAME_NIGHT_WEBHOOK_SECRET": "01234567890123456789012345678901",
+    "GAME_NIGHT_EVENT_ID": "200000000000000001",
+    "GAME_NIGHT_EVENT_KEY": "fixture",
+    "GAME_NIGHT_PUBLIC_TITLE": "Game Night"
+  },
+  "rsvp": {
+    "schema": "game_night.v1",
+    "type": "rsvp.changed",
+    "id": "rsvp:cd2662154e6d76b2b2b92e70c0cac3ccf534f9b74eb5b89819ec509083d00a50",
+    "occurred_at": "fixture",
+    "event": {
+      "guild_id": "100000000000000001",
+      "id": "200000000000000001",
+      "title": "Game Night"
+    },
+    "data": {
+      "status": "going",
+      "counts": {
+        "going": 1,
+        "interested": 0,
+        "declined": 0
+      }
+    }
+  }
+}

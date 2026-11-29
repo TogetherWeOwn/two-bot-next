@@ -57,6 +57,7 @@ mod eventsub_reconcile;
 #[cfg(test)]
 mod fast_burn_page_tests;
 mod feed_jobs;
+mod game_night;
 mod gateway;
 #[cfg(test)]
 mod slow_burn_ticket_tests;
@@ -1177,7 +1178,7 @@ fn build_interaction_runtime(
         two_bot_discord::interactions::InteractionRuntime::with_router(
             router,
             pool.clone(),
-            executor,
+            executor.with_rsvp_webhook(game_night::start(pool, guild_id)),
             0,
             two_bot_core::ClassifierConfig::from_env(),
         )

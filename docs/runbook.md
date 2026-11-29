@@ -3210,6 +3210,14 @@ faithfully. Rollout must stop old blind-replay writers first. Do
 not downgrade to a binary that ignores the fence; retain it when reverting code.
 This is source behavior, not evidence of a migration or live release.
 
+### Game Night n8n webhooks
+
+Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Unset it and restart to stop delivery. Supply `GAME_NIGHT_WEBHOOK_URL` (HTTPS), `GAME_NIGHT_WEBHOOK_SECRET` (a dedicated 32–256 byte key), `GAME_NIGHT_EVENT_ID`, the mapped `GAME_NIGHT_EVENT_KEY`, and `GAME_NIGHT_PUBLIC_TITLE`. Missing or invalid settings leave delivery off. Keep the destination and key private. The production Worker does not forward these settings. Production wiring belongs with the n8n receiver rollout.
+
+Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
+
+The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild ID, event ID, title), and `data`. `rsvp.changed` carries the saved status and aggregate counts. RSVP notices use one delivery attempt and the bounded queue can drop notices. `event.recap` carries the finalized time window and voice attendee and spark counts, which can be null when capture is unavailable. Voice attendees have positive human, non-AFK time within the attendance window including its grace period. Sparks count during the event itself. Recaps retry for up to 24 hours after the event ends.
+
 ## Backup, restore and drill commands
 
 [Backup procedures and formats](backup.md) are the detailed contract. These
