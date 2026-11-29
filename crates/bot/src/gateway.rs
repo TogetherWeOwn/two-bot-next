@@ -1677,6 +1677,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // Put ticks in the same FIFO as gateway evidence. A
                         // queued deafen or AFK move must beat a later flush.
                         let next = tokio::select! {
+                            biased;
                             next = shard.next() => next,
                             _ = seeding_tick.tick(), if voice.is_some() => {
                                 return Ok(Some(ReceivedWork::VoiceSeedingCheckpoint(
