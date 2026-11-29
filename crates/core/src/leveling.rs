@@ -534,7 +534,7 @@ pub fn sparks_leaderboard_reply(entries: &[(String, i64)], season: &str) -> Lead
         content.push_str("\nNo Rooms Sparked have been earned yet.");
     }
     for (index, (member, count)) in entries.iter().enumerate() {
-        let _ = write!(content, "\n**{}**. <@{member}> · **{count}**", index + 1);
+        let _ = write!(content, "\n**{}.** <@{member}> · **{count}**", index + 1);
     }
     LeaderboardReply {
         content,

@@ -24,15 +24,15 @@ pub struct FrozenE2e {
 pub const FROZEN_E2E: &[FrozenE2e] = &[
     FrozenE2e {
         name: "rank",
-        success_shape: "Ephemeral text reply with XP, level and server rank; optional member option echoes that member.",
+        success_shape: "Ephemeral XP rank with optional member and voice progress. Hidden ranks return a private notice.",
         permission_name: "Everyone",
         denials: &[],
     },
     FrozenE2e {
         name: "leaderboard",
-        success_shape: "Public mention-suppressed top-ten reply.",
+        success_shape: "Public mention-suppressed seasonal top ten for XP or Rooms Sparked.",
         permission_name: "Everyone",
-        denials: &[],
+        denials: &["Valid:board:optional,xp|sparks"],
     },
     FrozenE2e {
         name: "help",
@@ -42,10 +42,10 @@ pub const FROZEN_E2E: &[FrozenE2e] = &[
     },
     FrozenE2e {
         name: "privacy",
-        success_shape: "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, and deletion status/receipt reads bind to the authenticated requester and guild.",
+        success_shape: "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, leaderboard opt-out and opt-in set the invoker’s visibility, and deletion status/receipt reads bind to the authenticated requester and guild.",
         permission_name: "Everyone",
         denials: &[
-            "Valid:subcommand:required,opt-out|opt-in|status|delete|deletion-status|deletion-receipt",
+            "Valid:subcommand:required,opt-out|opt-in|status|delete|leaderboard-opt-out|leaderboard-opt-in|deletion-status|deletion-receipt",
             "Valid:request-id:required,max128,deletion-status|deletion-receipt",
         ],
     },

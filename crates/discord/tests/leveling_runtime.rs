@@ -1220,37 +1220,20 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         InteractionData,
     };
     let db = TestDb::new().await;
-    let guild = GUILD.to_string();
-    let member = MEMBER.to_string();
+    use two_bot_core::voice_seeding_store::set_leaderboard_opt_out;
     let at = "2026-11-29T00:00:00.000Z";
-    sqlx::query("INSERT INTO member_voice_seeding_stats
-        (guild_id, member_id, rooms_sparked_lifetime, current_streak_days, best_streak_days, last_qualified_day)
-        VALUES ($1, $2, 3, 2, 2, '2026-11-28')")
-        .bind(&guild).bind(&member).execute(&db.pool).await.unwrap();
-    sqlx::query(
-        "INSERT INTO voice_seeding_daily
-        (guild_id, member_id, utc_day, season_id, sparks_started, qualified_starter_day)
-        VALUES ($1, $2, '2026-11-28', '2026-Q4', 2, true),
-               ($1, $2, '2026-09-28', '2026-Q3', 1, true)",
-    )
-    .bind(&guild)
-    .bind(&member)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    use two_bot_core::voice_seeding_store::{grant_founding_regular, set_leaderboard_opt_out};
-    assert!(grant_founding_regular(&db.pool, GUILD, MEMBER, "fixture")
+    sqlx::raw_sql(include_str!("fixtures/spark_leaderboard.sql"))
+        .execute(&db.pool)
         .await
-        .unwrap());
+        .unwrap();
+    let success = || {
+        [
+            ScriptedResponse::status(204),
+            ScriptedResponse::json(200, json!({"id": "99"})),
+        ]
+    };
     let mock = MockRest::start(
-        (0..6)
-            .flat_map(|_| {
-                [
-                    ScriptedResponse::status(204),
-                    ScriptedResponse::json(200, json!({"id": "99"})),
-                ]
-            })
-            .collect(),
+        (0..6).flat_map(|_| success()).collect(),
         ScriptedResponse::status(500),
     )
     .await;
@@ -1290,7 +1273,7 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         .ends_with("\nRooms Sparked: 3 · 2d streak · Founding Regular"));
     assert_eq!(
         edits[1]["content"],
-        format!("**Rooms Sparked Leaderboard (2026-Q4)**\n**1**. <@{MEMBER}> · **2**")
+        format!("**Rooms Sparked Leaderboard (2026-Q4)**\n**1.** <@{MEMBER}> · **2**")
     );
     assert_eq!(edits[1]["allowed_mentions"]["parse"], json!([]));
     assert_eq!(edits[2]["content"], "This member's rank is private.");
@@ -1299,5 +1282,12 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         "**Rooms Sparked Leaderboard (2026-Q4)**\nNo Rooms Sparked have been earned yet."
     );
     assert_eq!(edits[4..6], edits[..2]);
+    let at = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").unwrap();
+    let (_, _, _, progress) =
+        store::visible_rank(&db.pool, &GUILD.to_string(), &MEMBER.to_string(), at)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(progress.streak_days, 0);
     db.close().await;
 }

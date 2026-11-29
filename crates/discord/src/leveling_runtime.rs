@@ -1008,6 +1008,9 @@ impl LevelingRuntime {
                 &super::interactions::deferred_response(ephemeral),
             )
             .await?;
+        let seeding_visible = guild != two_bot_core::backup::guild_config::LIVE_GUILD_ID
+            || (std::env::var("TWO_VOICE_LOBBY_BEACON_P0").as_deref() == Ok("1")
+                && std::env::var("TWO_RETENTION_MODE").as_deref() == Ok("execute"));
         let content = match read {
             PendingRead::Rank {
                 member_id,
@@ -1019,9 +1022,14 @@ impl LevelingRuntime {
                         return "This member's rank is private.".to_owned();
                     };
                     let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
-                    progress.append_to(&mut content);
+                    if seeding_visible {
+                        progress.append_to(&mut content);
+                    }
                     content
                 }),
+            PendingRead::Leaderboard { sparks: true, .. } if !seeding_visible => {
+                Ok("The Rooms Sparked board is unavailable.".to_owned())
+            }
             PendingRead::Leaderboard {
                 season,
                 sparks: true,

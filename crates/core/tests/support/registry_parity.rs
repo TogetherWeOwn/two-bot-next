@@ -109,21 +109,9 @@ pub fn expected_registry() -> Value {
         .iter_mut()
         .find(|c| c["name"] == "leaderboard")
         .expect("frozen legacy leaderboard");
-    leaderboard["options"] = json!([CommandOption::new(
-        "board",
-        "Choose a seasonal leaderboard.",
-        CommandOptionType::String
-    )
-    .choices(vec![
-        CommandChoice {
-            name: "XP".into(),
-            value: "xp".into()
-        },
-        CommandChoice {
-            name: "Rooms Sparked".into(),
-            value: "sparks".into()
-        },
-    ])]);
+    leaderboard["options"] =
+        serde_json::from_str(include_str!("../fixtures/leaderboard_board_option.json"))
+            .expect("the board selector fixture");
     let rsvp = commands
         .iter_mut()
         .find(|c| c["name"] == "attendance" && c["options"][0]["name"] == "event-id")

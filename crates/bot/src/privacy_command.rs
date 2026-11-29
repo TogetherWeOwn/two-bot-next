@@ -569,6 +569,11 @@ mod tests {
                 hidden,
             );
         }
+        {
+            let replies = replies.lock().expect("leaderboard replies");
+            assert!(replies[10].contains("rank and leaderboard entries are hidden"));
+            assert!(replies[11].contains("leaderboard opt-out is cleared"));
+        }
         // The member cooldown does not apply to assisted operator calls.
         two_bot_cutover::privacy::opt_out_member(&db, &guild, &member, "operator:fixture")
             .await

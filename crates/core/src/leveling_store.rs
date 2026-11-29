@@ -1031,11 +1031,13 @@ pub async fn visible_rank(
     let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
         "WITH hidden AS (
              SELECT member_id FROM member_leaderboard_opt_outs WHERE guild_id = $1
-             UNION SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
-             UNION SELECT member_id FROM member_exclusions WHERE guild_id = $1
          ), visible_levels AS (
-             SELECT l.* FROM member_levels l WHERE l.guild_id = $1
+             SELECT l.member_id, l.xp FROM member_levels l WHERE l.guild_id = $1
                AND NOT EXISTS (SELECT FROM hidden h WHERE h.member_id = l.member_id)
+         ), visibility AS (
+             SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                AND NOT EXISTS (SELECT FROM member_exclusions WHERE guild_id = $1 AND member_id = $2)
+                AS show_seeding
          )
          SELECT COALESCE(m.xp, 0),
                 CASE WHEN m.member_id IS NOT NULL THEN
@@ -1045,11 +1047,11 @@ pub async fn visible_rank(
                 COALESCE(s.rooms_sparked_lifetime, 0),
                 CASE WHEN s.last_qualified_day >= ($3::text::timestamptz AT TIME ZONE 'UTC')::date - 1
                      THEN s.current_streak_days ELSE 0 END,
-                EXISTS (SELECT FROM member_badges
+                show_seeding AND EXISTS (SELECT FROM member_badges
                         WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
-         FROM (SELECT 1) AS one
+         FROM visibility
          LEFT JOIN visible_levels m ON m.member_id = $2
-         LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2
+         LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
          WHERE NOT EXISTS (SELECT FROM hidden WHERE member_id = $2)",
     )
     .bind(guild_id)
@@ -1120,10 +1122,6 @@ pub async fn seasonal_leaderboard(
          WHERE xp.guild_id = $1 AND xp.season_id = $2
            AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
                            WHERE o.guild_id = $1 AND o.member_id = xp.member_id)
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                           WHERE p.guild_id = $1 AND p.member_id = xp.member_id)
-           AND NOT EXISTS (SELECT FROM member_exclusions e
-                           WHERE e.guild_id = $1 AND e.member_id = xp.member_id)
          ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
     )
     .bind(guild_id)
