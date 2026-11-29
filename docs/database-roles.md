@@ -34,8 +34,8 @@ Restricted admission tables
 (`discord_send_admission`, `voice_create_reservations` and
 `live_sequence_watermarks`) grant runtime SELECT, INSERT and UPDATE only,
 with DELETE and TRUNCATE denied.
-Room reservation rows preserve accepted room-create history across rollback,
-deletion and restart. Runtime can settle a hold but cannot erase the history.
+Normal room operations preserve accepted create history across rollback and
+restart. The privacy erasure operation leaves unsettled reservations intact.
 Reader and PUBLIC receive no admission-lane access.
 The verifier requires these three runtime privileges,
 read-only SELECT for the migrator-plan role, and rejects extra erase or public access.
