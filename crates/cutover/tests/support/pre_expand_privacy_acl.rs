@@ -17,6 +17,7 @@ use two_bot_cutover::rollback_candidate::{
     roles_sha256, verify, ArtifactEvidence, CandidatePin, DatabaseEvidence, PrivacyAccess, Refusal,
 };
 use two_bot_cutover::staging_migrate::{manifest_hash, release_verification_sql, Chain, LedgerRow};
+use two_bot_cutover::voice_rooms::PgRoomStore;
 use two_bot_cutover::{member_erasure, staging_migrate::MIGRATOR as CUTOVER};
 use two_bot_testsupport::TestDatabase;
 
@@ -258,8 +259,8 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
              ('100000000000000001','200000000000000001'),
              ('100000000000000001','200000000000000002'),
              ('100000000000000002','200000000000000001');
-         INSERT INTO voice_create_reservations (guild_id, user_id, created_at)
-             SELECT guild_id, member_id, clock_timestamp() FROM members;
+         INSERT INTO voice_create_reservations (guild_id, user_id, created_at, settled_at)
+             SELECT guild_id, member_id, clock_timestamp(), clock_timestamp() FROM members;
          INSERT INTO event_instance_windows
              (guild_id, event_id, instance_starts_at, starts_at, status, observed_at)
          VALUES ('100000000000000001', '300000000000000001',
@@ -426,10 +427,11 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     .execute(&migrator)
     .await
     .unwrap();
+    assert_unsettled_reservations_defer(&runtime).await;
     let receipt = fulfill_user_deletion(&runtime, &request).await.unwrap();
     assert_eq!(receipt.receipt_id, format!("rcpt-{request}"));
     assert!(fulfill_user_deletion(&runtime, &request).await.is_err());
-    assert_counts(&runtime, &[(RECEIPTS, 1), (SESSIONS, 2), (RESERVATIONS, 2)]).await;
+    assert_counts(&runtime, &[(RECEIPTS, 1), (SESSIONS, 2), (RESERVATIONS, 3)]).await;
     assert_eq!(count(&runtime, "SELECT count(*) FROM members WHERE guild_id = '100000000000000002' AND member_id = '200000000000000001'").await, 1);
     request_user_deletion(&runtime, GUILD, "200000000000000003")
         .await
@@ -469,6 +471,47 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     .unwrap();
     assert_counts(&migrator, &[(MEMBERS, 0), (AUDITS, 1), (HISTORY, 0)]).await;
     assert!(candidate_readout(&audit, name).await.roles_match);
+}
+
+async fn assert_unsettled_reservations_defer(runtime: &PgPool) {
+    const CHANNEL: &str = "300000000000000004";
+    sqlx::query(
+        "INSERT INTO voice_create_reservations (id, guild_id, user_id, created_at, channel_id)
+         VALUES ('member-orphan', $1, $3, now(), $4), ('guild-unbound', $2, $3, now(), NULL)",
+    )
+    .bind(GUILD)
+    .bind(OTHER_GUILD)
+    .bind(MEMBER)
+    .bind(CHANNEL)
+    .execute(runtime)
+    .await
+    .unwrap();
+
+    for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+        let report = run_retention(runtime, mode).await.unwrap();
+        assert_eq!(
+            (report.deletions_deferred, report.guild_purges_deferred),
+            (1, 1)
+        );
+        assert_eq!(
+            (report.deletions_completed, report.guild_rows_purged),
+            (0, 0)
+        );
+        assert_counts(runtime, &[(RESERVATIONS, 5), (RECEIPTS, 0), (QUEUE, 1)]).await;
+    }
+    let rooms = PgRoomStore::new(runtime.clone());
+    let orphan = rooms
+        .orphaned_create_channels(GUILD.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        orphan,
+        [("member-orphan".to_owned(), CHANNEL.parse().unwrap())]
+    );
+    // Model confirmed channel absence and a definitively refused create.
+    for id in ["member-orphan", "guild-unbound"] {
+        assert!(rooms.settle_create(id).await.unwrap());
+    }
 }
 
 fn assert_drain_defers(report: &RetentionReport) {

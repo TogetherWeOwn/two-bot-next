@@ -299,12 +299,15 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
     // receipt: removing it could release a block or let a retry
     // re-contain. Only settled incidents are erased.
     ("containment_incidents", "state IN ('containing', 'uncertain')"),
+    // The reservation holds admission capacity and may be the only durable
+    // witness for compensating a Discord channel create after a restart.
+    ("voice_create_reservations", "settled_at IS NULL"),
 ];
 
 /// Shared unresolved replay-guard probe used by both `erase_member` and the
 /// retention user-deletion path. Returns true when any guard fence is
 /// unresolved for (guild, member): in-flight idempotency intents, unsettled
-/// self-role effects/leases, unsettled automod claims, or active containment.
+/// self-role effects/leases, unsettled automod or voice-create claims, or active containment.
 /// Callers must refuse deletion while this returns true, leaving rows untouched.
 pub async fn has_unresolved_guards(
     conn: &mut PgConnection,
@@ -337,7 +340,7 @@ pub async fn has_unresolved_guards(
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.
 /// Returns true when any guard fence is unresolved anywhere in the guild
 /// (any member): in-flight idempotency intents, unsettled self-role
-/// effects/leases, unsettled automod claims, or active containment. The purge
+/// effects/leases, unsettled automod or voice-create claims, or active containment. The purge
 /// path must leave a guarded guild queued with rows untouched until the
 /// guards settle: wiping an in-flight intent row could let a still-pending
 /// request complete and double-apply on gateway retry, or release an active

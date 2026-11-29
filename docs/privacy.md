@@ -25,7 +25,9 @@ are outside this implementation's scope.
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp
   (`voice_create_reservations`, the rolling burst and cooldown history), erased
-  with that member. Erasure removes the tracking rows
+  with that member once settled. Unsettled reservations defer member and guild
+  deletion while voice recovery may still need their channel witness or cap
+  hold. Erasure removes the tracking rows
   only, never the Discord channel. Creator-channel configuration
   (`voice_creators`, including V9 text-channel name/viewer-role settings) and
   companion text-channel records (`voice_text_companions`, Discord channel IDs
