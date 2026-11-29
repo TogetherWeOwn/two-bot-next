@@ -3224,7 +3224,7 @@ Set `TWO_EVENT_SOCIAL_WEBHOOK_URL` (private HTTPS destination) and `TWO_EVENT_SO
 
 Use the Game Night headers and signing rules above with `/event-published/v1` as the signing scope. The JSON contains `type: "event.published"`, `id` and `event`. The event contains `key`, `title`, `description` (up to 280 characters), `starts_at` (UTC ISO 8601), `timezone`, optional `game` and `url` (`https://togetherweown.com/events/<key>`). The source API supplies no `image_url`. Verify that anonymous visitors can open that URL before enabling promotion. The website key is both `id` and `Idempotency-Key`. Edits cannot replace queued copy or create a second delivery.
 
-n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Retries stop when the start time in the queued copy arrives. The ledger keeps the key and clears the expired copy without posting it. Disabling the job pauses pending delivery.
+n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Retries stop when the start time in the queued copy arrives. The ledger keeps the key and clears the expired copy without posting it. Disabling the job pauses pending delivery. Read `/readyz` for the `event_social` job status. Its completed runs use the existing `other` metrics label.
 
 ## Backup, restore and drill commands
 
