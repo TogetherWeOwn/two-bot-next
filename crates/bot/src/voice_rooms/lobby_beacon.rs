@@ -1,0 +1,397 @@
+//! Gateway evidence and single-writer delivery for the configured guild.
+
+use super::*;
+use super::{
+    lobby_beacon_delivery::{BeaconDelivery, CardEdit, Publication, Settlement},
+    lobby_beacon_evidence::{self as evidence, BeaconState, OpenCard},
+};
+use sqlx::PgPool;
+use two_bot_core::{
+    lobby_beacon::{Beacon, Dwell, BEACON_TTL},
+    lobby_beacon_store::{self as store, BeaconSettings, Scope},
+    voice_alias::AliasTable,
+};
+
+const NONCE_GRACE: Duration = Duration::from_secs(30);
+pub struct LobbyBeacons {
+    guild: u64,
+    settings: BeaconSettings,
+    pool: PgPool,
+    clock: tokio::time::Instant,
+    state: Mutex<BeaconState>,
+    executor: two_bot_discord::ActionExecutor,
+    aliases: AliasTable,
+}
+
+impl LobbyBeacons {
+    pub fn new(
+        guild: u64,
+        settings: BeaconSettings,
+        pool: PgPool,
+        executor: two_bot_discord::ActionExecutor,
+        aliases: AliasTable,
+    ) -> Self {
+        Self {
+            guild,
+            settings,
+            pool,
+            clock: tokio::time::Instant::now(),
+            state: Mutex::default(),
+            executor,
+            aliases,
+        }
+    }
+
+    pub async fn restore(&self) -> Result<(), sqlx::Error> {
+        let rows = store::load_open(&self.pool, self.guild).await?;
+        let now = self.now();
+        let mut state = self.state();
+        for row in rows {
+            let age =
+                Duration::from_secs((wall_ms() / 1000).saturating_sub(row.created_unix_seconds));
+            let mut card = Beacon::new(
+                row.channel,
+                row.starter,
+                String::new(),
+                now.saturating_sub(age),
+                row.created_unix_seconds,
+            );
+            card.peak = row.peak;
+            card.sparked = row.sparked;
+            card.close(now);
+            let message = MessageRef {
+                channel_id: row.text_channel,
+                message_id: row.message.unwrap_or(0),
+            };
+            state.cards.insert(
+                row.channel,
+                OpenCard {
+                    id: row.id,
+                    message,
+                    card,
+                    reconcile_after: now + NONCE_GRACE,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn guild(&self) -> u64 {
+        self.guild
+    }
+
+    fn now(&self) -> Duration {
+        BEACON_TTL + self.clock.elapsed()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, BeaconState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn bot_id(&self) -> Option<u64> {
+        let state = self.state();
+        let facts = state.live.as_ref()?.read_state();
+        Some(facts.bot.as_ref()?.member_id)
+    }
+
+    pub fn disconnect(&self) {
+        let mut state = self.state();
+        state.live = None;
+        state.may_send = false;
+        state.dwell.clear();
+    }
+
+    pub fn observe(
+        &self,
+        event: &Event,
+        cache: &DefaultInMemoryCache,
+        live: impl FnOnce() -> Option<LiveGuild>,
+    ) {
+        let guild = self.guild;
+        match event {
+            Event::GuildDelete(deleted) if deleted.id.get() == guild => {
+                self.disconnect();
+                if deleted.unavailable != Some(true) {
+                    for card in self.state().cards.values_mut() {
+                        card.card.close(self.now());
+                    }
+                }
+                return;
+            }
+            Event::Ready(_) => {
+                self.disconnect();
+                return;
+            }
+            Event::VoiceStateUpdate(update) if update.guild_id.map(Id::get) == Some(guild) => {}
+            Event::GuildCreate(create) if create.id().get() == guild => {}
+            Event::GuildUpdate(update) if update.id.get() == guild => {}
+            Event::ChannelUpdate(update) if update.guild_id.map(Id::get) == Some(guild) => {}
+            Event::ChannelDelete(delete) if delete.guild_id.map(Id::get) == Some(guild) => {}
+            Event::RoleUpdate(update) if update.guild_id.get() == guild => {}
+            Event::RoleDelete(delete) if delete.guild_id.get() == guild => {}
+            Event::MemberUpdate(update) if update.guild_id.get() == guild => {}
+            Event::MemberRemove(remove) if remove.guild_id.get() == guild => {}
+            Event::Resumed => {}
+            _ => return,
+        }
+        let Some(live) = live() else {
+            self.disconnect();
+            return;
+        };
+        let Some(sample) = evidence::observe(guild, &self.settings, cache, &live) else {
+            self.disconnect();
+            return;
+        };
+        let mut state = self.state();
+        state.rooms = sample.rooms;
+        state.names = sample.names;
+        state.live = Some(live);
+        state.may_send = sample.may_send;
+        state.refresh(&self.aliases, self.now());
+    }
+
+    pub async fn tick(&self, http: &RoomHttp) {
+        let now = self.now();
+        let (channels, candidate) = {
+            let mut state = self.state();
+            state.refresh(&self.aliases, now);
+            let channels: Vec<_> = state.cards.keys().copied().collect();
+            let candidate = state.candidate(now, self.settings.timing);
+            (channels, candidate)
+        };
+        let delivery = BeaconDelivery {
+            guild: self.guild,
+            pool: &self.pool,
+            http,
+            executor: &self.executor,
+        };
+        for channel in channels {
+            let Some((mut message, id, text, peak, sparked, closed, reconcile_after)) =
+                self.state().cards.get_mut(&channel).and_then(|open| {
+                    open.card.edit(now).map(|text| {
+                        (
+                            open.message,
+                            open.id,
+                            text,
+                            open.card.peak,
+                            open.card.sparked,
+                            open.card.closed.is_some(),
+                            open.reconcile_after,
+                        )
+                    })
+                })
+            else {
+                continue;
+            };
+            let edit = CardEdit {
+                id,
+                text: &text,
+                components: &[],
+                peak,
+                sparked,
+                closed,
+                bot: if message.message_id == 0 {
+                    self.bot_id()
+                } else {
+                    None
+                },
+                nonce_grace_elapsed: now >= reconcile_after,
+            };
+            let settled = delivery.edit(&mut message, edit).await;
+            let mut state = self.state();
+            if settled == Settlement::Closed {
+                state.cards.remove(&channel);
+            } else if let Some(open) = state.cards.get_mut(&channel) {
+                open.message = message;
+                if settled == Settlement::Updated {
+                    open.card.published(text);
+                }
+            }
+        }
+        if let Some((channel, starter, dwell)) = candidate {
+            self.open(&delivery, channel, starter, dwell).await;
+        }
+    }
+
+    async fn open(
+        &self,
+        delivery: &BeaconDelivery<'_>,
+        channel: u64,
+        starter: u64,
+        expected: Dwell,
+    ) {
+        let id = rand::random::<std::num::NonZeroU64>().get();
+        let (dwell, mut card) = {
+            let mut state = self.state();
+            let Some(dwell) = state.dwell.get_mut(&channel).and_then(Option::as_mut) else {
+                return;
+            };
+            if *dwell != expected {
+                return;
+            }
+            dwell.mark_attempted();
+            let dwell = *dwell;
+            let name = state
+                .names
+                .get(&starter)
+                .cloned()
+                .unwrap_or_else(|| "member".to_owned());
+            let mut card = Beacon::new(channel, starter, name, self.now(), wall_ms() / 1000);
+            card.observe(&[starter], state.game(starter, &self.aliases), self.now());
+            (dwell, card)
+        };
+        let scope = Scope {
+            guild: self.guild,
+            text_channel: self.settings.channel,
+            role: self.settings.role,
+            timing: self.settings.timing,
+        };
+        let valid = || {
+            let state = self.state();
+            state.dwell.get(&channel) == Some(&Some(dwell))
+                && state.live.as_ref().is_some_and(|live| {
+                    let facts = live.read_state();
+                    facts.ready && !facts.creator_channels.contains(&channel)
+                })
+        };
+        let message = match delivery.publish(&scope, id, &card, &[], valid).await {
+            Publication::Confirmed(message) => {
+                card.published(card.render());
+                message
+            }
+            Publication::Uncertain => {
+                warn!("lobby beacon delivery outcome unknown");
+                card.close(self.now());
+                MessageRef {
+                    channel_id: self.settings.channel,
+                    message_id: 0,
+                }
+            }
+            Publication::Declined => return,
+        };
+        self.state().cards.insert(
+            channel,
+            OpenCard {
+                id,
+                message,
+                card,
+                reconcile_after: self.now() + NONCE_GRACE,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::sink::{guild_event, ready_event, voice_event};
+    use super::*;
+    use axum::{
+        http::StatusCode,
+        routing::{patch, post},
+        Json, Router,
+    };
+    use twilight_model::gateway::payload::incoming::GuildCreate;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable test database"]
+    async fn worker_posts_updates_and_reconciles_a_restored_card() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .expect("database");
+        sqlx::raw_sql(include_str!(
+            "../../../core/tests/fixtures/lobby_beacon_reservation.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("schema");
+        sqlx::query("UPDATE lobby_beacon_settings SET guild_id='100' WHERE guild_id='1'")
+            .execute(db.pool())
+            .await
+            .expect("test guild");
+        let settings = BeaconSettings::load(db.pool(), 100)
+            .await
+            .expect("settings")
+            .expect("enabled");
+        let app = Router::new()
+            .route(
+                "/api/v10/channels/2/messages",
+                post(|| async { Json(serde_json::json!({"id": "70"})) }),
+            )
+            .route(
+                "/api/v10/channels/2/messages/70",
+                patch(|| async { StatusCode::NO_CONTENT }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let port = listener.local_addr().expect("fixture address").port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let http = RoomHttp::for_loopback_test(port).expect("loopback writer");
+        let executor = two_bot_discord::ActionExecutor::with_proxy(
+            "fixture".into(),
+            Some(format!("http://127.0.0.1:{port}")),
+        )
+        .expect("loopback executor");
+        let mut service = LobbyBeacons::new(
+            100,
+            settings,
+            db.pool().clone(),
+            executor,
+            AliasTable::default(),
+        );
+        let cache = DefaultInMemoryCache::new();
+        let live = LiveGuild::new(service.guild());
+        let ready = ready_event();
+        cache.update(&ready);
+        let Event::GuildCreate(mut event) = guild_event(&[], Permissions::all()) else {
+            unreachable!("guild fixture");
+        };
+        let GuildCreate::Available(guild) = event.as_mut() else {
+            unreachable!("available guild");
+        };
+        let mut role = guild.roles[0].clone();
+        role.id = Id::new(3);
+        role.permissions = Permissions::empty();
+        guild.roles.push(role);
+        let mut text = guild.channels[0].clone();
+        text.id = Id::new(2);
+        text.kind = ChannelType::GuildText;
+        guild.channels.push(text);
+        let observe = |service: &LobbyBeacons, event| {
+            cache.update(&event);
+            service.observe(&event, &cache, || Some(live.clone()));
+        };
+        observe(&service, Event::GuildCreate(event));
+        assert!(live.publish(snapshot_from_cache(&cache, 100).expect("snapshot")));
+        observe(&service, voice_event(20, Some(200)));
+        service.tick(&http).await;
+        assert!(service.state().cards.is_empty());
+        service.clock -= Duration::from_secs(75);
+        service.tick(&http).await;
+        assert_eq!(service.state().cards[&200].message.message_id, 70);
+
+        observe(&service, voice_event(21, Some(200)));
+        service.clock -= Duration::from_secs(10);
+        service.tick(&http).await;
+        let rows = store::load_open(db.pool(), 100)
+            .await
+            .expect("open receipt");
+        assert_eq!((rows[0].message, rows[0].peak), (Some(70), 2));
+        service.state().cards.clear();
+        service.restore().await.expect("restore receipt");
+        assert!(service.state().cards[&200].card.closed.is_some());
+        service.observe(&ready, &cache, || None);
+        assert!(!service.state().may_send);
+        service.clock -= Duration::from_secs(10);
+        service.tick(&http).await;
+        assert!(service.state().cards.is_empty());
+        assert!(store::load_open(db.pool(), 100)
+            .await
+            .expect("closed receipt")
+            .is_empty());
+        server.abort();
+        drop(service);
+        db.close().await.expect("clean up fixture");
+    }
+}
