@@ -1,31 +1,26 @@
 use super::*;
 
-const EVENT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const EVENT: &str = "01H00000000000000000000000";
 
 #[test]
 fn publication_projects_only_public_metadata() {
     let snowflake = 123_456_789_012_345_678_u64.to_string();
-    let event: PublicEvent = serde_json::from_value(json!({
-        "event_key": EVENT, "title": "Co-op Night", "description": format!("Join <@{snowflake}>!"),
-        "starts_at": "2026-12-01T18:30:00-05:00", "timezone": "America/New_York",
-        "game": "Deep Rock Galactic", "status": "published",
-        "discord_event_id": &snowflake, "created_by": &snowflake,
-        "going_count": 12, "location": "Venue only"
-    }))
-    .unwrap();
-    let (id, body) = event.delivery().unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/event_social.json")).unwrap();
+    let mut source = fixture["source"].clone();
+    source["description"] = format!("Join <@{snowflake}>!").into();
+    source["discord_event_id"] = snowflake.clone().into();
+    source["created_by"] = snowflake.clone().into();
+    let event = || serde_json::from_value::<PublicEvent>(source.clone()).unwrap();
+    let (id, body) = event().delivery(0).unwrap();
     assert_eq!(id, EVENT);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        json!({
-            "type": "event.published", "id": EVENT,
-            "event": {
-                "key": EVENT, "title": "Co-op Night", "description": "Join <@[redacted]>!",
-                "starts_at": "2026-12-01T23:30:00.000Z", "timezone": "America/New_York",
-                "game": "Deep Rock Galactic", "url": format!("https://togetherweown.com/events/{EVENT}")
-            }
-        })
+        serde_json::from_str::<Value>(&body).unwrap(),
+        fixture["payload"]
     );
+    let starts_at =
+        parse_iso_millis(fixture["payload"]["event"]["starts_at"].as_str().unwrap()).unwrap();
+    assert!(event().delivery(starts_at).is_none());
     assert_eq!(public_copy(&"é".repeat(281), 280), "é".repeat(280));
     for (key, status) in [
         (snowflake.as_str(), "published"),
@@ -41,7 +36,7 @@ fn publication_projects_only_public_metadata() {
             game: None,
             status: status.into(),
         };
-        assert!(event.delivery().is_none());
+        assert!(event.delivery(0).is_none());
     }
 }
 
@@ -80,54 +75,49 @@ async fn page_delivery_survives_failure_without_reposting_an_edit() {
         .await
         .unwrap();
     let pool = db.pool();
-    let page = |title, page, last_page| {
+    let page = |event, title, page, last_page| {
         serde_json::from_value(json!({
             "page": page, "meta": {"last_page": last_page},
             "data": [{
-                "event_key": EVENT, "title": title, "timezone": "UTC",
+                "event_key": event, "title": title, "timezone": "UTC",
                 "starts_at": "2026-12-01T18:30:00Z", "status": "published"
             }]
         }))
         .unwrap()
     };
-    assert_eq!(
-        enqueue_page(pool, page("Published", 1, 2)).await.unwrap(),
-        2
-    );
-    let expected = page("Published", 1, 2)
-        .data
-        .pop()
-        .unwrap()
-        .delivery()
-        .unwrap();
-    let check_delivery = |id, body| assert_eq!((id, body), expected);
-    assert_eq!(
-        drain(pool, |id, body| {
-            check_delivery(id, body);
+    let other = format!("{}W", &EVENT[..25]);
+    let at_start = parse_iso_millis("2026-12-01T18:30:00Z").unwrap();
+    for (event, retry_at, expected_sends) in [(EVENT, 0, 1), (other.as_str(), at_start, 0)] {
+        let first = || page(event, "Published", 1, 2);
+        assert_eq!(enqueue_page(pool, first(), 0).await.unwrap(), 2);
+        let expected = first().data.pop().unwrap().delivery(0).unwrap();
+        let fails = |id, body| {
+            assert_eq!((id, body), expected);
             std::future::ready(false)
-        })
-        .await,
-        Err(ErrorClass::Rest)
-    );
-
-    assert_eq!(enqueue_page(pool, page("Edited", 2, 2)).await.unwrap(), 1);
-    sqlx::query("UPDATE event_social_deliveries SET next_attempt_at = now()")
-        .execute(pool)
-        .await
-        .unwrap();
-    drain(pool, |id, body| {
-        check_delivery(id, body);
-        std::future::ready(true)
-    })
-    .await
-    .unwrap();
-    let calls = AtomicU16::new(0);
-    drain(pool, |_, _| {
-        calls.fetch_add(1, Ordering::Relaxed);
-        std::future::ready(true)
-    })
-    .await
-    .unwrap();
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+        };
+        assert_eq!(drain(pool, || 0, fails).await, Err(ErrorClass::Rest));
+        assert_eq!(
+            enqueue_page(pool, page(event, "Edited", 2, 2), 0)
+                .await
+                .unwrap(),
+            1
+        );
+        sqlx::query("UPDATE event_social_deliveries SET next_attempt_at = now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        let sends = AtomicU16::new(0);
+        let succeeds = |id, body| {
+            assert_eq!((id, body), expected);
+            sends.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(true)
+        };
+        drain(pool, || retry_at, succeeds).await.unwrap();
+        enqueue_page(pool, page(event, "Edited again", 1, 1), 0)
+            .await
+            .unwrap();
+        drain(pool, || 0, succeeds).await.unwrap();
+        assert_eq!(sends.load(Ordering::Relaxed), expected_sends);
+    }
     db.close().await.unwrap();
 }

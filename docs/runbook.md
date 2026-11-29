@@ -3220,11 +3220,11 @@ The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild
 
 ### Published-event promotion webhook
 
-Set `TWO_EVENT_SOCIAL_WEBHOOK_URL` (private HTTPS destination) and `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` (32–256 byte signing key) at bot startup. Missing or invalid settings disable the job. The job reads the public website calendar API one page per minute. It sees events while the API lists them as published. A publication withdrawn between reads may be missed.
+Set `TWO_EVENT_SOCIAL_WEBHOOK_URL` (private HTTPS destination) and `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` (32–256 byte signing key) at bot startup. Missing or invalid settings disable the job. The job reads the public website calendar API one page per minute. It queues upcoming events while the API lists them as published. A publication withdrawn between reads may be missed.
 
 Use the Game Night headers and signing rules above with `/event-published/v1` as the signing scope. The JSON contains `type: "event.published"`, `id` and `event`. The event contains `key`, `title`, `description` (up to 280 characters), `starts_at` (UTC ISO 8601), `timezone`, optional `game` and `url` (`https://togetherweown.com/events/<key>`). The source API supplies no `image_url`. Verify that anonymous visitors can open that URL before enabling promotion. The website key is both `id` and `Idempotency-Key`. Edits cannot replace queued copy or create a second delivery.
 
-n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Disabling the job pauses pending delivery.
+n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Retries stop when the start time in the queued copy arrives. The ledger keeps the key and clears the expired copy without posting it. Disabling the job pauses pending delivery.
 
 ## Backup, restore and drill commands
 

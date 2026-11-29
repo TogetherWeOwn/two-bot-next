@@ -9,7 +9,7 @@ use std::{
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, header, Request};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use two_bot_core::{
     event_social::sign,
@@ -54,7 +54,7 @@ struct PublicEvent {
 }
 
 impl PublicEvent {
-    fn delivery(self) -> Option<(String, String)> {
+    fn delivery(self, now_ms: i64) -> Option<(String, String)> {
         let Self {
             event_key,
             title,
@@ -79,7 +79,8 @@ impl PublicEvent {
         {
             return None;
         }
-        let starts_at = format_iso_millis(parse_iso_millis(&starts_at)?);
+        let starts_at =
+            format_iso_millis(parse_iso_millis(&starts_at).filter(|start| *start > now_ms)?);
         let title = public_copy(&title, 256);
         if title.is_empty() {
             return None;
@@ -142,7 +143,7 @@ pub fn register(config: &Config) -> Option<Job> {
             Box::pin(async move {
                 let (pool, client, target, next_page) = &*worker;
                 let discovered = discover(client, pool, next_page).await;
-                let delivered = drain(pool, |id, body| async move {
+                let delivered = drain(pool, now_ms, |id, body| async move {
                     target.deliver(client, sign, &id, body).await
                 })
                 .await;
@@ -150,6 +151,10 @@ pub fn register(config: &Config) -> Option<Job> {
             })
         }),
     })
+}
+
+fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 async fn discover(
@@ -180,16 +185,16 @@ async fn discover(
     let page = tokio::time::timeout(TIMEOUT, fetch)
         .await
         .map_err(|_| ErrorClass::Timeout)??;
-    let next = enqueue_page(pool, page).await?;
+    let next = enqueue_page(pool, page, now_ms()).await?;
     next_page.store(next, Ordering::Relaxed);
     Ok(())
 }
 
-async fn enqueue_page(pool: &PgPool, page: PublicPage) -> Result<u16, ErrorClass> {
+async fn enqueue_page(pool: &PgPool, page: PublicPage, now_ms: i64) -> Result<u16, ErrorClass> {
     let publications: Vec<_> = page
         .data
         .into_iter()
-        .filter_map(PublicEvent::delivery)
+        .filter_map(|event| event.delivery(now_ms))
         .collect();
     if !publications.is_empty() {
         store::enqueue(pool, publications)
@@ -205,6 +210,7 @@ async fn enqueue_page(pool: &PgPool, page: PublicPage) -> Result<u16, ErrorClass
 
 async fn drain<F>(
     pool: &PgPool,
+    now_ms: impl Fn() -> i64,
     mut send: impl FnMut(String, String) -> F,
 ) -> Result<(), ErrorClass>
 where
@@ -213,7 +219,12 @@ where
     let pending = store::claim(pool).await.map_err(|_| ErrorClass::Database)?;
     let mut result = Ok(());
     for (id, body) in pending {
-        if send(id.clone(), body).await {
+        let payload: Value = serde_json::from_str(&body).map_err(|_| ErrorClass::Database)?;
+        let starts_at = payload["event"]["starts_at"]
+            .as_str()
+            .and_then(parse_iso_millis)
+            .ok_or(ErrorClass::Database)?;
+        if starts_at <= now_ms() || send(id.clone(), body).await {
             store::acknowledge(pool, &id)
                 .await
                 .map_err(|_| ErrorClass::Database)?;
