@@ -666,14 +666,14 @@ async fn run(cli_args: &[String]) {
             two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
         })
         .unzip();
-    let (voice, flush_task) = build_voice_runtime(
-        &config,
-        VoiceGates::from_env().enabled,
-        activity_drain,
-        capture.clone(),
-    )
-    .await
-    .unzip();
+    let (voice, flush_task) =
+        match build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain).await {
+            Some((sink, flush)) => (Some(sink), Some(flush)),
+            None => (None, None),
+        };
+    if let (Some(voice), Some(capture)) = (&voice, &capture) {
+        voice.set_event_capture(capture.clone());
+    }
 
     // M3.3 reconcile: once at startup plus a bounded interval while
     // `TWO_EVENTSUB` is exactly `1`. The loop shares the bound receiver's

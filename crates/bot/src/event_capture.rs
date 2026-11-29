@@ -59,6 +59,7 @@ enum Fields {
     Room {
         kind: RoomEvent,
         channel_id: String,
+        peak_joiner: Option<u64>,
         occupants: Vec<u64>,
     },
 }
@@ -175,6 +176,7 @@ impl Capture {
         &self,
         room: &VoiceRoom,
         kind: RoomEvent,
+        peak_joiner: Option<u64>,
         occupants: impl IntoIterator<Item = u64>,
     ) {
         if room.guild_id != self.guild {
@@ -199,11 +201,12 @@ impl Capture {
         }
         permit.send(Row {
             user_id: room.original_creator_id.to_string(),
-            observed_ms: two_bot_core::funnel::now_millis_for_test(),
+            observed_ms: (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
             dedup_key,
             fields: Fields::Room {
                 kind,
                 channel_id: channel.to_string(),
+                peak_joiner,
                 occupants,
             },
         });
@@ -346,16 +349,19 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
                 event_type text, user_id text, dedup_key text, observed_ms bigint,
                 presence_status text, activity_type integer, application_id text, channel_id text,
                 mute boolean, deaf boolean, self_mute boolean, self_deaf boolean,
-                self_video boolean, self_stream boolean, suppress boolean, kind text, occupants jsonb
+                self_video boolean, self_stream boolean, suppress boolean, kind text,
+                peak_joiner text, occupants jsonb
             )
             LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
             WHERE CASE e.event_type WHEN 'PRESENCE_UPDATE'
                 THEN COALESCE(s.presence_enabled, true)
                 ELSE COALESCE(s.voice_enabled, true) END
+              AND NOT EXISTS (SELECT 1 FROM privacy_opt_outs o
+                  WHERE o.guild_id = $1 AND o.member_id = e.peak_joiner)
               AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue q WHERE q.guild_id = $1)
               AND NOT EXISTS (
                   SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
-                    AND a.member_id = e.user_id
+                    AND a.member_id IN (e.user_id, e.peak_joiner)
                     AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000)
               )
             ON CONFLICT (dedup_key) DO NOTHING

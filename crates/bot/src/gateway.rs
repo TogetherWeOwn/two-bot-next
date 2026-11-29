@@ -2593,7 +2593,6 @@ pub async fn build_voice_runtime(
     config: &Config,
     voice_enabled: bool,
     drained: tokio::sync::watch::Receiver<bool>,
-    capture: Option<two_bot::event_capture::Capture>,
 ) -> Option<(Arc<dyn VoiceEventSink>, tokio::task::JoinHandle<()>)> {
     if !voice_enabled {
         return None;
@@ -2646,9 +2645,6 @@ pub async fn build_voice_runtime(
                 }
                 None => runtime,
             };
-            if let Some(capture) = capture {
-                runtime.runtime().set_event_capture(capture);
-            }
             info!("voice rooms enabled; gateway sink attached");
             // Hourly guild-aggregate persist for the game-activity collector
             // fed by the presence/voice frames below. The caller latches
@@ -3654,7 +3650,7 @@ mod tests {
     async fn voice_runtime_off_without_gate() {
         let config = voice_config(Some("token"), Some("postgres://localhost/unused"));
         assert!(
-            build_voice_runtime(&config, false, tokio::sync::watch::channel(false).1, None)
+            build_voice_runtime(&config, false, tokio::sync::watch::channel(false).1)
                 .await
                 .is_none()
         );
@@ -3664,7 +3660,7 @@ mod tests {
     async fn voice_runtime_off_without_token() {
         let config = voice_config(None, Some("postgres://localhost/unused"));
         assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1, None)
+            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
                 .await
                 .is_none()
         );
@@ -3674,7 +3670,7 @@ mod tests {
     async fn voice_runtime_off_without_database() {
         let config = voice_config(Some("token"), None);
         assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1, None)
+            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
                 .await
                 .is_none()
         );
@@ -3709,7 +3705,7 @@ mod tests {
         let url = "fixture-invalid-scheme://fixture-user:fixture-db-password@agent-testdb/db";
         let config = voice_config(Some("fixture-discord-token"), Some(url));
         assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1, None)
+            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
                 .await
                 .is_none()
         );

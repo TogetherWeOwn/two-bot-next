@@ -60,8 +60,10 @@ deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 
 The same gate covers the room actor's `room_created`, `room_renamed`, and
 `room_deleted` outcomes. `room_peak` samples the live human occupancy of
 tracked rooms at valid join tickets, up to 256 occupants. It stores a count
-after opt-out filtering. Room names and occupant lists are never stored.
-Room lifecycle rows follow the 30-day voice TTL.
+after filtering opt-outs at capture time. An opted-out join produces no sample.
+Room names and occupant lists are never stored.
+Room lifecycle rows follow the 30-day voice TTL. A rollback to a version that
+classifies these rows as 90-day analytics must preserve the 30-day sweep.
 
 Run `two-bot analytics-rollup <hour|day> <RFC3339 instant>` in an authorized
 operator context with the same gate, `GUILD_ID` and `DATABASE_URL`. It reads

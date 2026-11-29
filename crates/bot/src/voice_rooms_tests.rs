@@ -14112,11 +14112,24 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 1).await;
     worker.live.voice_update(MEMBER, Some(500), Some(false));
-    let arrival = worker
-        .live
-        .voice_update(MEMBER + 1, Some(500), Some(false))
-        .unwrap();
-    worker.capture_room_peak(arrival);
+    for member in [MEMBER + 1, MEMBER + 2] {
+        let ticket = worker
+            .live
+            .voice_update(member, Some(500), Some(false))
+            .unwrap();
+        apply_command(
+            &mut worker,
+            ActorCommand::Join {
+                ticket,
+                display: String::new(),
+                seed: 0,
+                created_at: now_iso(),
+                received: tokio::time::Instant::now(),
+            },
+            2,
+            &ActorInboxBackpressure::default(),
+        );
+    }
     worker.propose_name(500, "room-name-sentinel", 2);
     dispatch(&mut worker, 2).await;
     worker.live.remove_channel(500);
@@ -14140,7 +14153,7 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
             ["room_created", "room_deleted", "room_peak", "room_renamed"]
         );
         assert!(rows.iter().all(|row| row.updates == 1));
-        assert_eq!(rows[2].room_peak, Some(1));
+        assert_eq!(rows[2].room_peak, Some(2));
     }
     sqlx::query("UPDATE event_store SET event_time = now() - interval '31 days'")
         .execute(pool)

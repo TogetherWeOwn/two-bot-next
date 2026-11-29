@@ -5557,7 +5557,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 
     fn capture_room_event(&self, channel: Snowflake, kind: RoomEvent) {
         if let (Some(capture), Some(room)) = (&self.event_capture, self.rooms.get(&channel)) {
-            capture.room(room, kind, []);
+            capture.room(room, kind, None, []);
         }
     }
 
@@ -5575,7 +5575,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 (member.channel_id == Some(room.channel_id) && live.counts_as_human(id, member.bot))
                     .then_some(id)
             });
-            capture.room(room, RoomEvent::Peak, occupants);
+            capture.room(room, RoomEvent::Peak, Some(ticket.member_id), occupants);
         }
     }
 
@@ -7675,6 +7675,7 @@ fn elapsed_ms(now_ms: u64, started: Instant) -> u64 {
 /// complete. Live evidence is published synchronously before actor commands;
 /// network/database writes remain serialized on each guild actor.
 pub trait VoiceEventSink: Send + Sync {
+    fn set_event_capture(&self, _capture: Capture) {}
     /// Share the registry publisher's live identity snapshots before dispatch.
     fn set_command_identities(
         &self,
@@ -8585,11 +8586,6 @@ where
                 two_bot_discord::command_identity::CommandIdentities::default(),
             ),
         }
-    }
-
-    /// Install the shared capture queue before gateway intake starts.
-    pub fn set_event_capture(&self, capture: Capture) {
-        let _ = self.event_capture.set(capture);
     }
 
     fn parse_voice_command(&self, interaction: &Interaction) -> Option<VoiceCommand> {
@@ -16288,6 +16284,10 @@ where
     H: RoomWrites + 'static,
     R: InteractionReplies + 'static,
 {
+    fn set_event_capture(&self, capture: Capture) {
+        let _ = self.runtime.event_capture.set(capture);
+    }
+
     fn set_command_identities(
         &self,
         identities: two_bot_discord::command_identity::CommandIdentities,
