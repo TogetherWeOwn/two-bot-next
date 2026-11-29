@@ -167,12 +167,10 @@ pub async fn recap_counts(
 ) -> Result<Option<RecapCounts>, sqlx::Error> {
     sqlx::query_as(
         "WITH recap_window AS (
-            SELECT w.*, h.event_key, h.capture_stops
+            SELECT w.*, h.capture_stops,
+                   CASE WHEN cardinality(h.capture_stops) <= 4096 THEN h.event_key END AS event_key
             FROM event_instance_windows w JOIN internal_event_keys k USING (guild_id, event_id)
-            LEFT JOIN event_attendance_windows h
-              ON (h.guild_id, h.event_id, h.event_key, h.instance_starts_at) =
-                 (w.guild_id, w.event_id, k.event_key, w.instance_starts_at)
-             AND cardinality(h.capture_stops) <= 4096
+            LEFT JOIN event_attendance_windows h USING (guild_id, event_id, event_key, instance_starts_at)
             WHERE w.guild_id = $1 AND w.event_id = $2 AND k.event_key = $3
               AND w.is_current AND NOT w.identity_ambiguous AND w.revoked_at IS NULL
               AND w.status = 'completed' AND w.starts_at < w.ends_at

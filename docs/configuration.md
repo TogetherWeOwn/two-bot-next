@@ -217,7 +217,7 @@ gates (`feature_commands.rs`), moderation (`moderation.rs`), onboarding
 (`onboarding.rs`), automod (`automod.rs`), scorecard and classifier
 (`community.rs`). An empty ID list never contains a live ID.
 
-Catalog entries: 139.
+Catalog entries: 145.
 
 | Key | Class | Parsed default | Application | Description |
 | --- | --- | --- | --- | --- |
@@ -240,6 +240,12 @@ Catalog entries: 139.
 | `DISCORD_TICKET_STAFF_ROLE_ID` | hot | Not specified in Next | stored, applied live by runtime refresh (reload-report hot) | Staff role used by ticket authorization. |
 | `DISCORD_TOKEN` | env_only | Not rendered (secret) | environment only | Container Discord authentication token; never stored in guild settings. |
 | `DISCORD_VOICE_LOG_CHANNEL_ID` | hot | Not specified in Next | stored, applied live by runtime refresh (reload-report hot) | Destination for voice-session logs. |
+| `GAME_NIGHT_EVENT_ID` | env_only | Not specified in Next | environment only | Discord scheduled event ID in the bot guild. |
+| `GAME_NIGHT_EVENT_KEY` | env_only | Not specified in Next | environment only | Website event key mapped to the configured scheduled event. |
+| `GAME_NIGHT_PUBLIC_TITLE` | env_only | Not specified in Next | environment only | Approved public game or event title included in deliveries. |
+| `GAME_NIGHT_WEBHOOK_ENABLED` | env_only | Not specified in Next | environment only | Set to 1 at boot to enable Game Night webhooks. |
+| `GAME_NIGHT_WEBHOOK_SECRET` | env_only | Not rendered (secret) | environment only | Dedicated HMAC signing secret for Game Night webhooks. |
+| `GAME_NIGHT_WEBHOOK_URL` | env_only | Not specified in Next | environment only | Private HTTPS destination for Game Night webhooks. |
 | `LOG_LEVEL` | cold | Not specified in Next | stored unwired | Container two_bot tracing level when RUST_LOG is unset (info default); RUST_LOG overrides. |
 | `TEMP_VOICE_ENABLED` | cold | Not specified in Next | stored unwired | Legacy temporary-voice enable flag; classification does not imply runtime wiring. |
 | `TWO_ANNOUNCEMENTS` | hot | `false` | stored, applied live by runtime refresh (reload-report hot) | Enable announcement command publication and routing; stored rows apply live to the feed poller and feed/RSVP command dispatch while publication and LFG stay boot-gated. |
@@ -360,11 +366,3 @@ Catalog entries: 139.
 | `TWO_TWITCH_CLIENT_ID` | env_only | Not specified in Next | environment only | Twitch application client id for Helix calls; Operator-provisioned and never dashboard-stored. |
 | `TWO_TWITCH_CLIENT_SECRET` | env_only | Not rendered (secret) | environment only | Twitch application client secret for app-token refresh; Operator-provisioned and never rendered. |
 | `TWO_TWITCH_WEBHOOK_SECRET` | env_only | Not rendered (secret) | environment only | Signing secret for Twitch EventSub deliveries; Operator-provisioned and never rendered. |
-
-### Game Night n8n webhooks
-
-Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Unset it and restart to stop delivery. Supply `GAME_NIGHT_WEBHOOK_URL` (HTTPS), `GAME_NIGHT_WEBHOOK_KEY` (a dedicated 32–256 byte key), `GAME_NIGHT_EVENT_ID`, the mapped `GAME_NIGHT_EVENT_KEY`, and `GAME_NIGHT_PUBLIC_TITLE`. Keep the destination and key private.
-
-Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
-
-The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild ID, event ID, title), and `data`. `rsvp.changed` carries the saved status and aggregate counts. The bounded queue can drop notices. `event.recap` carries the finalized time window and voice attendee and spark counts, which can be null when capture is unavailable. Voice attendees have positive human, non-AFK time within the attendance window including its grace period. Sparks count during the event itself. Recaps retry for up to 24 hours after the event ends.

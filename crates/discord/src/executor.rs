@@ -60,13 +60,13 @@ use twilight_model::id::marker::{
     UserMarker,
 };
 use twilight_model::id::Id;
-use two_bot_core::send_admission::AdmissionPermit;
 use two_bot_core::{
     backoff_ms, classify_kick_status, pace_wait_ms, parse_retry_after_secs, plan_purge,
     retry_after_ms, retry_after_ms_unclamped, utf16_len, ActionOutcome, KickOutcome, KickResult,
     KickStatus, ModerationExecution, PurgeReport, PurgeStopReason, MAX_HTTP_TRIES,
     MAX_RETRY_AFTER_MS, SEND_MESSAGES_BIT,
 };
+use two_bot_core::{game_night::RsvpWebhook, send_admission::AdmissionPermit};
 
 /// Minimum gap between paced requests, ms (legacy `rest.ts` default).
 pub const PACE_INTERVAL_MS: u64 = 110;
@@ -1491,7 +1491,7 @@ struct RewardRole {
 #[derive(Debug, Clone)]
 pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
-    pub(crate) rsvp_webhook: Option<Arc<two_bot_core::game_night::RsvpWebhook>>,
+    pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
 }
 
 #[cfg(test)]
@@ -1653,10 +1653,7 @@ impl ActionExecutor {
     }
 
     #[must_use]
-    pub fn with_rsvp_webhook(
-        mut self,
-        webhook: Option<two_bot_core::game_night::RsvpWebhook>,
-    ) -> Self {
+    pub fn with_rsvp_webhook(mut self, webhook: Option<RsvpWebhook>) -> Self {
         self.rsvp_webhook = webhook.map(Arc::new);
         self
     }
