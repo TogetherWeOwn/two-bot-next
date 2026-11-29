@@ -476,11 +476,14 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     ] {
         as_role(pool, &roles[2], &format!("SELECT * FROM web_v1.{view}")).await?;
     }
-    for view in VOICE_SEEDING_VIEWS {
+    for view in POST_HEAT_VIEWS {
         let query = format!("SELECT * FROM web_v1.{view}");
         as_role(pool, &roles[2], &query).await?;
         denied(pool, &roles[1], &query).await?;
         denied(pool, &roles[3], &query).await?;
+    }
+    for table in ["game_activity_guild_aggregates", "event_store"] {
+        denied(pool, &roles[2], &format!("SELECT * FROM public.{table}")).await?;
     }
     admission_as_runtime(pool, &roles[1]).await?;
     as_role(
@@ -651,7 +654,7 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     // Reconstruct the published 1.1 contract for the historical heat backout.
     sqlx::raw_sql(
         "DROP VIEW web_v1.voice_seeding_leaderboard, web_v1.member_voice_seeding,
-                   web_v1.voice_seeding_guild_summary;
+                   web_v1.voice_seeding_guild_summary, web_v1.guild_game_activity;
          UPDATE web_contract_meta SET contract_version = '1.1' WHERE singleton;",
     )
     .execute(pool)
@@ -659,10 +662,11 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     exercise_voice_heat_backout(pool, roles).await
 }
 
-const VOICE_SEEDING_VIEWS: [&str; 3] = [
+const POST_HEAT_VIEWS: [&str; 4] = [
     "member_voice_seeding",
     "voice_seeding_leaderboard",
     "voice_seeding_guild_summary",
+    "guild_game_activity",
 ];
 
 async fn exercise_voice_heat_backout(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
@@ -670,7 +674,7 @@ async fn exercise_voice_heat_backout(pool: &PgPool, roles: &[String]) -> Result<
     let prior = ROLE_MATRIX
         .lines()
         .filter(|row| {
-            !VOICE_SEEDING_VIEWS
+            !POST_HEAT_VIEWS
                 .into_iter()
                 .chain(["voice_heat"])
                 .any(|view| row.contains(&format!("('web_v1', '{view}', 'view')")))

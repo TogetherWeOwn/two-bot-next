@@ -36,12 +36,12 @@ use super::community_snapshots::{window_bounds, CommunitySnapshot, RaidWindow, R
 use super::funnel::{format_iso_millis, parse_iso_millis};
 use super::scheduled_events::{EventStatus, ScheduledEvent, ScheduledEventsSkip};
 
-/// Migration 0300 seeds 1.0; successful view installation publishes 1.2.
-pub const WEB_CONTRACT_VERSION: &str = "1.2";
+/// Migration 0300 seeds 1.0; successful view installation publishes 1.3.
+pub const WEB_CONTRACT_VERSION: &str = "1.3";
 
 /// Every view in the contract, in `sql/web_v1.sql` order. The website reads
 /// exactly these; a view added here needs a `web_v1` edit, not a migration.
-pub const WEB_CONTRACT_VIEWS: [&str; 14] = [
+pub const WEB_CONTRACT_VIEWS: [&str; 15] = [
     "contract_meta",
     "live_counts",
     "rank_counts",
@@ -56,6 +56,7 @@ pub const WEB_CONTRACT_VIEWS: [&str; 14] = [
     "member_voice_seeding",
     "voice_seeding_leaderboard",
     "voice_seeding_guild_summary",
+    "guild_game_activity",
 ];
 
 /// The `web_v1` contract DDL. `include_str!` (not a runtime file read) so the

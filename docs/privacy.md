@@ -109,9 +109,8 @@ are outside this implementation's scope.
   analytics (`game_activity_guild_aggregates`: per-guild per-game play/in-voice
   millis plus session counts, flushed hourly from the voice runtime's
   in-memory collector) belongs to this class: guild-keyed rows with no member
-  column, gated before every persist by the same per-user opt-out and the
-  presence toggle above, so opted-out members never persist and a disabled
-  guild drains and drops. The gate read and the upsert share one serializing
+  column. Flushes filter opt-outs, raid exclusions, departures and known bots.
+  Disabled guilds drop buffers. The gate read and upsert share one serializing
   transaction holding the suppression table, so an opt-out landing mid-flush
   either filters out of that flush or waits for its commit. The voice toggle
   is independent: with voice off but

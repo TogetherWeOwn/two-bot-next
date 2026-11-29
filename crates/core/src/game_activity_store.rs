@@ -6,7 +6,7 @@
 //! the per-(guild, game) counters, and
 //! [`read_guild_aggregates`] reads a guild's rows back
 //! for the operator trend report. There is deliberately no per-member row,
-//! no per-member reader and no public-surface view: the table carries no
+//! nor a per-member reader. The website view also carries no
 //! member column at all (presence-probe containment precedent).
 //!
 //! Behind the `db` feature so domain unit tests never need a Postgres driver.
