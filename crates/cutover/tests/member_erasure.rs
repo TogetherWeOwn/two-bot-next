@@ -1305,7 +1305,7 @@ async fn voice_seeding_expiry_matches_dry_run_and_keeps_member_aggregates() {
     );
     assert_eq!(snapshot(pool, "voice_spark_events").await.len(), 6);
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
-    assert_eq!(live.total_deleted(), dry.total_deleted());
+    assert_eq!((dry.total_deleted(), live.total_deleted()), (9, 9));
     assert_eq!(
         (live.voice_seeding_detail_expired, live.guild_rows_purged),
         (3, 6)
