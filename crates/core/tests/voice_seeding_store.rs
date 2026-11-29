@@ -7,6 +7,13 @@ const GUILD: u64 = 1_545_644_954_272_137_297;
 const A: u64 = 100_000_000_000_000_001;
 const B: u64 = 100_000_000_000_000_002;
 
+async fn database() -> TestDatabase {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+    TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("create migrated test database")
+}
+
 #[tokio::test]
 async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
 ) -> Result<(), store::LevelingStoreError> {
@@ -14,10 +21,7 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     use two_bot_core::voice_seeding::SparkCandidate;
     use two_bot_core::voice_seeding_store::record_spark;
 
-    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
-    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-        .await
-        .expect("create migrated test database");
+    let fixture = database().await;
     let pool = fixture.pool();
     let execute = |sql: &'static str| raw_sql(sql).execute(pool);
     let day_ms = 86_400_000;
@@ -86,6 +90,59 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     ] {
         assert_eq!(other(spark(B, A + 4, mature)).await?.is_some(), accepted);
     }
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
+) -> Result<(), store::LevelingStoreError> {
+    use two_bot_core::voice_seeding_store::{grant_founding_regular, record_solo, OptOut};
+
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let (guild, member) = (GUILD, A);
+    let midnight = two_bot_core::funnel::now_millis_for_test().div_euclid(86_400_000) as u64
+        * 86_400_000
+        - 86_400_000;
+    let flush = (member, midnight - 1_350_000..midnight + 3_750_000);
+    let amounts: Vec<_> = record_solo(pool, guild, 1, flush.clone(), 60)
+        .await?
+        .into_iter()
+        .map(|award| award.awarded)
+        .collect();
+    assert_eq!(amounts, [40, 120]);
+    assert!(record_solo(pool, guild, 1, flush, 60).await?.is_empty());
+    let capped = record_solo(
+        pool,
+        guild,
+        1,
+        (member, midnight + 3_750_000..midnight + 4_050_000),
+        60,
+    )
+    .await?;
+    assert_eq!(capped[0].awarded, 0);
+    let days: Vec<(i32, i32)> = sqlx::query_as(
+        "SELECT eligible_solo_seconds, solo_xp_awarded FROM voice_seeding_daily ORDER BY utc_day",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(days, [(1350, 40), (4050, 120)]);
+    let streak: (i32, i32) = sqlx::query_as(
+        "SELECT current_streak_days, best_streak_days FROM member_voice_seeding_stats",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(streak, (2, 2));
+    assert!(grant_founding_regular(pool, guild, member, "fixture").await?);
+    assert!(!grant_founding_regular(pool, guild, member, "fixture").await?);
+    assert!(OptOut::Beacon.set(pool, guild, member, true).await?);
+    assert!(OptOut::Beacon.contains(pool, guild, member).await?);
+    assert!(!OptOut::Leaderboard.contains(pool, guild, member).await?);
+    assert!(OptOut::Beacon.set(pool, guild, member, false).await?);
+    assert!(OptOut::Leaderboard.set(pool, guild, member, true).await?);
+    assert!(OptOut::Leaderboard.contains(pool, guild, member).await?);
+    assert!(!OptOut::Beacon.contains(pool, guild, member).await?);
     fixture.close().await.expect("drop test database");
     Ok(())
 }
