@@ -754,7 +754,7 @@ pub fn auth_failure(log_reason: impl Into<String>) -> ActionError {
 /// (TOG-5510), plus `voice.snapshot`, the keyless gateway-cache read. Adding
 /// a verb here without deciding which side of [`NEEDS_IDEMPOTENCY_KEY`] it
 /// falls on is the mistake that set exists to prevent.
-pub const IMPLEMENTED_ACTIONS: [&str; 22] = [
+pub const IMPLEMENTED_ACTIONS: [&str; 23] = [
     "role.assign",
     "guild.add_member",
     "announcement.post",
@@ -777,16 +777,18 @@ pub const IMPLEMENTED_ACTIONS: [&str; 22] = [
     "voice.snapshot",
     "voice.move_member",
     LEADERBOARD_OPT_OUT_ACTION,
+    SUPPORTER_ROLE_SYNC_ACTION,
 ];
 
 pub const LEADERBOARD_OPT_OUT_ACTION: &str = "leaderboard_opt_out";
+pub const SUPPORTER_ROLE_SYNC_ACTION: &str = "supporter_role.sync";
 
 /// Actions where a repeat is not harmless, so the caller must send an
 /// `Idempotency-Key` and the bot must remember the result. A settings write
 /// sits here because two deliveries of the same save are two audit rows and
 /// two version bumps — and a concurrent save landing in between would be
 /// silently reverted by the second delivery.
-pub const NEEDS_IDEMPOTENCY_KEY: [&str; 15] = [
+pub const NEEDS_IDEMPOTENCY_KEY: [&str; 16] = [
     "announcement.post",
     "event.upsert",
     "event.cancel",
@@ -802,6 +804,7 @@ pub const NEEDS_IDEMPOTENCY_KEY: [&str; 15] = [
     "moderation.lockdown",
     "moderation.unlock",
     LEADERBOARD_OPT_OUT_ACTION,
+    SUPPORTER_ROLE_SYNC_ACTION,
 ];
 
 /// Actions that cannot run without the config store wired in. Configured-on
@@ -1092,7 +1095,7 @@ pub fn is_snowflake(value: &str) -> bool {
     (17..=20).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_digit())
 }
 
-pub(crate) fn canonical_snowflake_id(value: &str) -> Option<u64> {
+pub fn canonical_snowflake_id(value: &str) -> Option<u64> {
     if !is_snowflake(value) || value.starts_with('0') {
         return None;
     }

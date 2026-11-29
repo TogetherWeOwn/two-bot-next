@@ -21,6 +21,7 @@ mod drain_shutdown;
 mod leaderboard_opt_out;
 mod receipt_lifecycle;
 mod settings;
+mod supporter_role;
 
 /// Stored `internal_idempotency` receipt row: action, state, response code,
 /// status, resource, affected count, guild, actor, target, resolved role.
@@ -170,6 +171,15 @@ impl ActionEffect for MockEffect {
 }
 
 impl MemberEffect for MockEffect {
+    fn sync_supporter<'a>(
+        &'a self,
+        _: &'a SupporterRoleConfig,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, Result<MemberOutcome, ActionError>> {
+        unreachable!("Supporter tests use the real adapter")
+    }
+
     fn execute_assign<'a>(
         &'a self,
         _: &'a str,

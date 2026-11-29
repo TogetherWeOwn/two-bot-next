@@ -61,17 +61,18 @@ use two_bot_core::{
     custom_command_store,
     custom_commands::reserved_command_names,
     format_iso_millis,
-    internal_action_config::InternalActionConfig,
+    internal_action_config::{InternalActionConfig, SupporterRoleConfig},
     internal_action_store::{
         AuditSubject, DiscordId, EventOutcome, ExecutionClaim, InternalActionStore, InternalClaim,
         InternalStoreError, RequestIdentity, TerminalFailure, TerminalResponse,
     },
     internal_actions::{
-        require_field_str, require_snowflake, unmapped_event_key, validate_announcement,
-        validate_event_input, validate_event_key, validate_idempotency_key, ActionError,
-        AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode, GuildAddMemberRequest,
-        InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult, RoleAssignRequest,
-        TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES, SKEW_SECONDS,
+        canonical_snowflake_id, require_field_str, require_snowflake, unmapped_event_key,
+        validate_announcement, validate_event_input, validate_event_key, validate_idempotency_key,
+        ActionError, AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode,
+        GuildAddMemberRequest, InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult,
+        RoleAssignRequest, TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
+        SKEW_SECONDS, SUPPORTER_ROLE_SYNC_ACTION,
     },
     internal_settings::SettingsCommand,
     member_moderation_store::PgMemberModerationStore,
@@ -132,7 +133,7 @@ fn internal_family(action: ActionLabel) -> &'static str {
             "announcement.post" => "announcement",
             "event.read" | "event.upsert" | "event.cancel" => "event",
             "settings.get" | "settings.set" => "settings",
-            "role.assign" | "guild.add_member" => "membership",
+            "role.assign" | "guild.add_member" | SUPPORTER_ROLE_SYNC_ACTION => "membership",
             "voice.snapshot" | "voice.move_member" => "voice",
             _ if name.starts_with("moderation.") => "moderation",
             _ => "other",
@@ -211,6 +212,12 @@ impl ActionEffect for AnnouncementExecutor {
 /// OAuth token is a per-call argument only: it never enters a struct, an audit
 /// row, a stored receipt, a log, or a `Debug` impl.
 trait MemberEffect: Send + Sync {
+    fn sync_supporter<'a>(
+        &'a self,
+        policy: &'a SupporterRoleConfig,
+        user_id: &'a str,
+        present: bool,
+    ) -> BoxFuture<'a, Result<MemberOutcome, ActionError>>;
     fn execute_assign<'a>(
         &'a self,
         guild_id: &'a str,
@@ -227,6 +234,15 @@ trait MemberEffect: Send + Sync {
 }
 
 impl MemberEffect for ActionExecutor {
+    fn sync_supporter<'a>(
+        &'a self,
+        policy: &'a SupporterRoleConfig,
+        user_id: &'a str,
+        present: bool,
+    ) -> BoxFuture<'a, Result<MemberOutcome, ActionError>> {
+        Box::pin(self.sync_supporter_role(policy, user_id, present))
+    }
+
     fn execute_assign<'a>(
         &'a self,
         guild_id: &'a str,
@@ -1651,6 +1667,9 @@ async fn receive(
     if state.config.leaderboard_opt_out_guild().is_some() {
         flags.enabled.insert(LEADERBOARD_OPT_OUT_ACTION.to_owned());
     }
+    if state.config.supporter_role().is_some() {
+        flags.enabled.insert(SUPPORTER_ROLE_SYNC_ACTION.to_owned());
+    }
     let decision = {
         let mut buckets = state.buckets.lock().expect("buckets lock");
         burned.authorize(&flags, true, true, &mut buckets)
@@ -1803,7 +1822,10 @@ async fn receive(
     // OAuth-backed guild joins share the same nonce/bucket fences above. The
     // durable claim below is the same store the announcement path uses, so
     // audit (`intent`/`terminal`) and replay semantics match.
-    if decision.action == "role.assign" || decision.action == "guild.add_member" {
+    if matches!(
+        decision.action.as_str(),
+        "role.assign" | "guild.add_member" | SUPPORTER_ROLE_SYNC_ACTION
+    ) {
         return execute_member(state, &decision, headers.idempotency, &raw, id, key, action).await;
     }
     // This second fence is explicit: core phase-1 defaults are not capabilities.
@@ -1974,8 +1996,8 @@ async fn read_voice_snapshot(
 /// executor), and replay mapping match the announcement path and the
 /// `execute_stored_member` contract: `1` is the applied effect (`assigned` /
 /// `added`), `0` the idempotent no-op (`already_held` / `already_member`).
-/// Only a definitive Discord rejection finishes as `discord_rejected`; every
-/// other post-claim failure (rate-limit, timeout, transport, identity read)
+/// Definitive Discord and verification refusals are terminal. Other
+/// post-claim failures (rate-limit, timeout, transport, identity read)
 /// retains the claim as `unknown` (`needs_reconciliation`), never releasing or
 /// retrying the mutation. This is deliberately conservative: local admission
 /// refusals also retain rather than release, so a held lane never grants a
@@ -1999,11 +2021,37 @@ async fn execute_member(
     // The `Failure` envelope drops validator text, so untrusted keys and the
     // OAuth token never reach the wire; `AuthDecision`'s `Debug` already hides
     // the body.
-    enum Validated {
+    enum Validated<'a> {
         Assign { discord_id: String, role_id: String },
         Add { discord_id: String },
+        Supporter(&'a SupporterRoleConfig, &'a str, bool),
     }
     let validated = match decision.action.as_str() {
+        SUPPORTER_ROLE_SYNC_ACTION => {
+            let Some(policy) = state.config.supporter_role().filter(|policy| {
+                policy.guild_id == guild_id
+                    && state.config.caller_for(&decision.key_id) == Some(policy.caller.as_str())
+            }) else {
+                return reject(Failure::code(ErrorCode::ActionNotAllowed));
+            };
+            let field = |name| decision.body.get(name).and_then(Value::as_str);
+            let snowflake = |name| field(name).filter(|id| canonical_snowflake_id(id).is_some());
+            let (Some(member), Some(requested_guild), Some(present)) = (
+                snowflake("discord_id"),
+                snowflake("guild_id"),
+                decision.body.get("present").and_then(Value::as_bool),
+            ) else {
+                return reject(Failure::code(ErrorCode::Malformed));
+            };
+            // The legacy signature covers the body, so require a signed copy of the key.
+            if decision.body.len() != 5 || field("intent_id") != Some(idempotency) {
+                return reject(Failure::code(ErrorCode::Malformed));
+            }
+            if requested_guild != policy.guild_id {
+                return reject(Failure::code(ErrorCode::ActionNotAllowed));
+            }
+            Validated::Supporter(policy, member, present)
+        }
         "role.assign" => {
             match RoleAssignRequest::validate(&decision.body, state.config.role_keys()) {
                 Ok(request) => Validated::Assign {
@@ -2032,15 +2080,16 @@ async fn execute_member(
         Validated::Assign {
             discord_id,
             role_id,
-        } => (discord_id.as_str(), Some(role_id.as_str())),
-        Validated::Add { discord_id } => (discord_id.as_str(), None),
+        } => (Some(discord_id.as_str()), Some(role_id.as_str())),
+        Validated::Add { discord_id } => (Some(discord_id.as_str()), None),
+        Validated::Supporter(policy, ..) => (None, Some(policy.supporter_role_id.as_str())),
     };
     let subject = {
         let guild = match DiscordId::new(guild_id) {
             Ok(id) => id,
             Err(_) => return reject(Failure::code(ErrorCode::Internal)),
         };
-        let target = match DiscordId::new(target_id) {
+        let target = match target_id.map(DiscordId::new).transpose() {
             Ok(id) => id,
             Err(_) => return reject(Failure::code(ErrorCode::Internal)),
         };
@@ -2053,7 +2102,7 @@ async fn execute_member(
         };
         AuditSubject {
             guild_id: Some(guild),
-            target_id: Some(target),
+            target_id: target,
             actor_id: None,
             resolved_role_id: role,
         }
@@ -2080,6 +2129,9 @@ async fn execute_member(
     // The claim is committed: every Discord call below runs after it, including
     // the bot-identity read for the hierarchy check.
     let outcome = match validated {
+        Validated::Supporter(policy, member, present) => {
+            state.member.sync_supporter(policy, member, present).await
+        }
         Validated::Assign { .. } => {
             let bot_user_id = match state.member.resolve_bot().await {
                 Ok(id) => id,
@@ -2175,7 +2227,7 @@ async fn execute_member(
         Ok(member_outcome) => {
             let affected = u32::from(matches!(
                 member_outcome,
-                MemberOutcome::Added | MemberOutcome::Assigned
+                MemberOutcome::Added | MemberOutcome::Assigned | MemberOutcome::SupporterChanged
             ));
             let response = TerminalResponse::Success {
                 resource_id: None,
@@ -2190,8 +2242,17 @@ async fn execute_member(
             }
             state.terminal(response, false, id, key.clone(), action)
         }
-        Err(error) if error.code == ErrorCode::DiscordRejected => {
-            let response = TerminalResponse::Failure(TerminalFailure::DiscordRejected);
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::DiscordRejected | ErrorCode::ActionNotAllowed
+            ) =>
+        {
+            let failure = match error.code {
+                ErrorCode::DiscordRejected => TerminalFailure::DiscordRejected,
+                _ => TerminalFailure::ActionNotAllowed,
+            };
+            let response = TerminalResponse::Failure(failure);
             if let Err(finish_error) = state.store.finish(&claim, &response).await {
                 log_terminal_persist_failed(action, "finish", finish_error);
                 mark_unknown_best_effort(&state.store, &claim, action).await;
@@ -3678,6 +3739,8 @@ fn terminal_response(
             ("role.assign", 0) => member_success("already_held", id),
             ("guild.add_member", 1) => member_success("added", id),
             ("guild.add_member", 0) => member_success("already_member", id),
+            (SUPPORTER_ROLE_SYNC_ACTION, 1) => member_success("changed", id),
+            (SUPPORTER_ROLE_SYNC_ACTION, 0) => member_success("unchanged", id),
             _ => Failure::reconciliation().response(id),
         },
         TerminalResponse::Success { .. } => Failure::reconciliation().response(id),

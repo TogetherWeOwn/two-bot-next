@@ -24,7 +24,7 @@ catalogue's broader defaults. Every other verb stays refused by the per-effect
 fences.
 The public health/readiness/metrics router has no action route. The shipped
 Worker exposes only the staging ingress below, dark until separately enabled.
-Its container wiring forwards the default-off staging gates for `voice.move_member` and `leaderboard_opt_out`.
+Its container wiring forwards default-off staging gates for `voice.move_member`, `leaderboard_opt_out` and `supporter_role.sync`.
 Other optional gates and role targets stay absent. The ungated `announcement.post` and
 `event.upsert` paths remain subject to receiver authentication, target validation
 and durable execution fences; this is not evidence that either has run.
@@ -67,6 +67,14 @@ Use canonical Discord ID strings. `guild_id` must match the receiver's `GUILD_ID
 Use `false` to clear this preference. Analytics suppression and member exclusions still apply.
 The result echoes the original `opted_out` boolean. Retry with the same body, key and a fresh signed nonce.
 Committed replays include `Idempotent-Replay: true`. A different valid body with the same caller and key returns `409 version_conflict`.
+
+## Supporter role sync
+
+Sign `{"action":"supporter_role.sync","guild_id":"…","discord_id":"…","intent_id":"…","present":true}` and send the same opaque intent ID in the `Idempotency-Key` header.
+Use `present:false` to revoke. Supply canonical Discord ID strings. The approved caller must check entitlement and serialize updates for each member.
+The bot checks the guild. Grants require live verification, and revokes can remove the role after verification is lost. The result is `{outcome:"unchanged"}` or `{outcome:"changed"}`.
+Grants require an unmanaged role with permissions within the self-role allowlist. Discord enforces its role hierarchy for writes. Audit records omit member IDs.
+Retry identical bytes with the original key and a fresh signed nonce. If the receiver returns `needs_reconciliation`, inspect Discord before creating another intent.
 
 ## Staging ingress (default dark)
 
@@ -156,6 +164,7 @@ only while `TWO_INTERNAL_ACTIONS` is exactly `1`:
 | `TWO_INTERNAL_KEYS` | Worker secret `web-staging:<64 hex>`; never a var, never logged |
 | `TWO_INTERNAL_ALLOW_VOICE_MOVE` | Optional staging Worker secret. Forwarded only as exactly `1` with the private receiver enabled and `TWO_DEPLOY_ENV=staging`. The container repeats those checks at bind. Its wildcard listener also requires the private relay's per-request lease deadline. |
 | `TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT` | Optional staging Worker secret. Forwarded only as exactly `1` with the private receiver enabled and `TWO_DEPLOY_ENV=staging`. An enabled receiver requires a valid `GUILD_ID`. |
+| `TWO_INTERNAL_SUPPORTER_ROLE_SYNC` | Optional staging Worker secret. Unset or `0` is off. Supply `caller:verified-role-id:supporter-role-id` to enable for `GUILD_ID`. The caller must be in `TWO_INTERNAL_CALLERS`, and the two role IDs must be distinct. The Supporter role cannot be in the `role.assign` map. |
 
 `NOT_FORWARDED` in `wrangler/src/container-env.ts` deliberately excludes the
 following. Setting them as Worker secrets cannot change the container's
@@ -627,6 +636,7 @@ Success (`200` only, `result` always an object, no `error` key):
 | voice.move_member | `{outcome, from_channel_id}` for `moved`, `{outcome}` for `already_in_room`, `not_connected`, `not_permitted`, `room_full`, `room_gone` or `bot_not_permitted` | Keyless and limited to the staging guild. Domain refusals have zero affected members. |
 | automations.export/import | command document / `{imported, skipped, conflicts}` | |
 | role.assign / guild.add_member | `{outcome}` | `assigned`/`already_held`, `added`/`already_member` |
+| supporter_role.sync | `{outcome}` | `changed`/`unchanged` |
 | moderation.\* | `{outcome[, affected]}` | |
 
 The website signer derives `discord_id` from the authenticated session and signs it with `channel_id`.
