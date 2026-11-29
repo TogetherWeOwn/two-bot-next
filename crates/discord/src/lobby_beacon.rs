@@ -15,13 +15,14 @@ use two_bot_core::{
 
 const PREFIX: &str = "two:beacon:";
 
-pub fn buttons(id: u64) -> Vec<Component> {
+pub fn buttons(id: u64, allow_opt_in: bool) -> Vec<Component> {
     let components = [
         ("role", "Get / Drop @Voice Open"),
         ("note", "Add Note"),
         ("quiet", "Go Quiet"),
     ]
     .into_iter()
+    .filter(|(action, _)| allow_opt_in || *action != "role")
     .map(|(action, label)| {
         Component::Button(Button {
             id: None,
@@ -203,7 +204,7 @@ mod tests {
     #[test]
     fn card_buttons_and_modal_controls_round_trip() {
         let ids = CommandIdentities::default();
-        let buttons = serde_json::to_value(buttons(15)).expect("buttons");
+        let buttons = serde_json::to_value(buttons(15, true)).expect("buttons");
         for (index, label) in ["Get / Drop @Voice Open", "Add Note", "Go Quiet"]
             .into_iter()
             .enumerate()

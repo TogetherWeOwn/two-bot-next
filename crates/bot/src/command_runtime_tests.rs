@@ -13591,19 +13591,22 @@ async fn epoch_suffixed_voice_join_stays_silent() {
 }
 
 #[tokio::test]
-async fn votekick_ballot_buttons_stay_silent() {
+async fn voice_ballot_and_beacon_buttons_stay_silent() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
     for custom_id in [
         "votekick:7000000111222333444:yes",
         "votekick:7000000111222333444:no",
+        "two:beacon:note:4",
     ] {
         let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
         runtime.on_interaction(&button).await;
     }
     assert!(
         mock.requests().is_empty(),
-        "ballots belong to the voice sink: silence"
+        "voice controls belong to the voice sink"
     );
     mock.shutdown().await;
 }
