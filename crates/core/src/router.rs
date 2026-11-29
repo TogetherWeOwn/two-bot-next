@@ -461,6 +461,7 @@ pub enum ComponentOutcome {
 pub struct InteractionRouter {
     gates: RouterGates,
     staging_automod_preview: OnceLock<()>,
+    lobby_beacon: OnceLock<()>,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -482,6 +483,7 @@ impl InteractionRouter {
         Self {
             gates,
             staging_automod_preview: OnceLock::new(),
+            lobby_beacon: OnceLock::new(),
             handlers: HashMap::new(),
         }
     }
@@ -500,6 +502,13 @@ impl InteractionRouter {
             && automod.admits(Some(STAGING_GUILD_ID))
         {
             let _ = self.staging_automod_preview.set(());
+        }
+    }
+
+    /// Publish and yield the optional beacon controls only with a live sink.
+    pub fn enable_lobby_beacon(&self) {
+        if self.gates.voice {
+            let _ = self.lobby_beacon.set(());
         }
     }
 
@@ -672,6 +681,11 @@ impl InteractionRouter {
         // the publish merge).
         if let Some(outcome) = self.route_builtin(ctx.name, ctx.guild_id, ctx.actor_permissions) {
             return outcome;
+        }
+        if self.lobby_beacon.get().is_some()
+            && crate::commands::LOBBY_BEACON_COMMANDS.contains(&ctx.name)
+        {
+            return SlashOutcome::Ignore;
         }
         // Voice names belong to the bot-crate voice sink, which answers every
         // one exactly once. Yield silently so the shared runtime never adds an
@@ -972,6 +986,9 @@ impl InteractionRouter {
     /// Route one message component by `custom_id` (exact ids, then prefixes).
     #[must_use]
     pub fn route_component(&self, custom_id: &str, guild_id: Option<u64>) -> ComponentOutcome {
+        if self.lobby_beacon.get().is_some() && custom_id.starts_with("two:beacon:") {
+            return ComponentOutcome::Ignore;
+        }
         let handler = if custom_id == GAME_SELECT_ID || custom_id == GAME_PREVIEW_SELECT_ID {
             if !self.gates.onboarding_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
@@ -1083,6 +1100,13 @@ impl InteractionRouter {
         let mut reserved = Self::all_builtin_names();
         if self.gates.voice {
             reserved.extend(voice_command_names().iter().cloned());
+        }
+        if self.lobby_beacon.get().is_some() {
+            reserved.extend(
+                crate::commands::LOBBY_BEACON_COMMANDS
+                    .iter()
+                    .map(ToString::to_string),
+            );
         }
         reserved.insert("templateassistant".to_owned());
         // Dark routed names (see [`DARK_RESERVED_NAMES`]): dispatch shadows
@@ -1225,6 +1249,9 @@ impl InteractionRouter {
             // No assistant push: the name stays reserved (see
             // `reserved_names`) and dispatch keeps shadowing it, so the
             // slice re-activates by publishing again.
+        }
+        if self.lobby_beacon.get().is_some() {
+            extra.push(crate::commands::lobby_beacon_commands());
         }
         // `merge_commands` reserves the active builtins; the router additionally
         // withholds disabled builtin names (same precedence as dispatch) and
@@ -2589,6 +2616,32 @@ mod tests {
         InteractionRouter::new(gates)
             .publish_set(&[])
             .expect("set assembles")
+    }
+
+    #[test]
+    fn lobby_controls_publish_and_yield_only_with_an_enabled_voice_sink() {
+        let disabled = InteractionRouter::new(all_on());
+        disabled.enable_lobby_beacon();
+        let enabled = InteractionRouter::new(voice_on());
+        for router in [&disabled, &enabled] {
+            let names = router.publish_set(&[]).expect("registry");
+            assert!(names.iter().all(|command| {
+                !crate::commands::LOBBY_BEACON_COMMANDS.contains(&command.name.as_str())
+            }));
+        }
+        enabled.enable_lobby_beacon();
+        let names = enabled.publish_set(&[]).expect("registry");
+        for &name in crate::commands::LOBBY_BEACON_COMMANDS {
+            assert!(names.iter().any(|command| command.name == name));
+            assert!(matches!(
+                enabled.route_slash(&ctx(name, Some(GUILD), None)),
+                SlashOutcome::Ignore
+            ));
+        }
+        assert!(matches!(
+            enabled.route_component("two:beacon:quiet:4", Some(GUILD)),
+            ComponentOutcome::Ignore
+        ));
     }
 
     #[test]

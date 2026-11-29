@@ -422,6 +422,10 @@ impl CommandRuntime {
         })
     }
 
+    pub(crate) fn enable_lobby_beacon(&self) {
+        self.interactions.router.enable_lobby_beacon();
+    }
+
     pub(crate) fn set_automod(&self, activation: Arc<crate::automod_gateway::ProductionAutomod>) {
         // Boot attaches AutoMod before the shard can publish. Both READY and
         // custom-command republication use this same router, even if custom

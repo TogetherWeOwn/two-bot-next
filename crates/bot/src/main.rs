@@ -721,6 +721,14 @@ async fn run(cli_args: &[String]) {
                         &activation,
                         voice.is_some(),
                     );
+                    if voice
+                        .as_ref()
+                        .is_some_and(|sink| sink.lobby_beacon_enabled())
+                    {
+                        if let Some(runtime) = &runtime {
+                            runtime.enable_lobby_beacon();
+                        }
+                    }
                     // Ordered RSVP surface over the runtime's governed executor.
                     // `None` whenever the command runtime is parked; the gateway
                     // and funnel still boot.

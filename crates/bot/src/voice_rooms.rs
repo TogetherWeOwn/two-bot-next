@@ -7682,6 +7682,9 @@ pub trait VoiceEventSink: Send + Sync {
     /// A cold RESUME has replayed durably but cannot populate a fresh cache.
     /// The supervisor must IDENTIFY after committing RESUMED, not before replay.
     fn needs_bootstrap(&self, cache: &DefaultInMemoryCache) -> bool;
+    fn lobby_beacon_enabled(&self) -> bool {
+        false
+    }
     /// Start a room vote-kick for a `/kick` the shared router has already
     /// refused for moderation (moderation off, or the invoker lacks Kick
     /// Members). The router is the only answerer of `/kick`; this is its
@@ -16331,6 +16334,10 @@ where
                 .await;
             });
         }
+    }
+
+    fn lobby_beacon_enabled(&self) -> bool {
+        self.lobby_beacon.is_some()
     }
 
     fn disconnect(&self) {
