@@ -40,6 +40,7 @@ impl Default for Timing {
 
 /// One uninterrupted eligible solo stay in a channel. Keep the dwell after
 /// attempting a post so a long-running solo stay cannot post again at TTL.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Dwell {
     starter: u64,
     since: Duration,
@@ -95,12 +96,18 @@ pub fn bounded_note(value: &str) -> Option<Option<String>> {
 /// Neutralize each untrusted field before adding any trusted Discord syntax.
 /// Break role/user/channel and timestamp syntax as well as Markdown.
 fn field(text: &str, limit: usize) -> String {
+    let text: String = truncate(text, limit)
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            ch => (!ch.is_control()).then_some(ch),
+        })
+        .collect();
     let mut result = String::new();
-    for ch in neutralize_mentions(&truncate(text, limit)).chars() {
+    for ch in neutralize_mentions(&text).chars() {
         match ch {
             '<' => result.push_str("<\u{200b}"),
-            '\n' | '\r' | '\t' => result.push(' '),
-            ch if ch.is_control() => {}
             ch => {
                 if "\\`*_{}[]()>#+-.!|~".contains(ch) {
                     result.push('\\');
@@ -149,6 +156,8 @@ impl Beacon {
         }
     }
 
+    /// Feed occupancy changes and periodic samples so a sustained overlap can
+    /// qualify even when the room has no new gateway events.
     pub fn observe(&mut self, humans: &[u64], game: Option<String>, now: Duration) {
         if self.closed.is_some() {
             return;
@@ -193,8 +202,10 @@ impl Beacon {
                 self.channel, self.peak
             );
         }
-        let status = if self.sparked || self.humans > 1 {
+        let status = if self.sparked {
             format!("Room Sparked! · {} in voice", self.humans)
+        } else if self.humans > 1 {
+            format!("Open Lobby · {} in voice", self.humans)
         } else {
             "Open Lobby · Waiting for +1 · 1 in voice".to_owned()
         };
@@ -275,7 +286,7 @@ mod tests {
         assert!(beacon.set_note(3, Some("Ready".into())));
         assert_eq!(beacon.edit(s(84)), None);
         let edit = beacon.edit(s(85)).expect("latest card");
-        assert!(edit.contains("Room Sparked! · 3 in voice"));
+        assert!(edit.contains("Open Lobby · 3 in voice"));
         assert!(edit.contains("Game: Minecraft\nNote: Ready"));
         beacon.published(edit);
         assert!(beacon.edit(s(95)).is_none());
@@ -287,6 +298,7 @@ mod tests {
         beacon.observe(&[3, 5], None, s(409));
         assert!(!beacon.sparked);
         beacon.observe(&[3, 5], None, s(410));
+        assert!(beacon.render().contains("Room Sparked! · 2 in voice"));
         beacon.observe(&[3], None, s(411));
         assert!(beacon.sparked);
         beacon.observe(&[], None, s(430));
@@ -312,7 +324,7 @@ mod tests {
     #[test]
     fn escapes_member_text_and_bounds_optional_controls() {
         let mut beacon = Beacon::new(90, 3, "<@111>*".into(), s(0), 1000);
-        beacon.observe(&[3], Some("@here\n**game** <@&7>".into()), s(0));
+        beacon.observe(&[3], Some("@\0here\n**game** <@&7>".into()), s(0));
         assert!(beacon.set_note(3, bounded_note("[test](https://example.com)").flatten()));
         let card = beacon.render();
         assert!(card.contains("<\u{200b}@111\\>\\*"));
