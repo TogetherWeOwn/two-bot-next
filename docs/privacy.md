@@ -409,8 +409,8 @@ deletion and guild purge. The ceiling is 60,000 rows per tick or 5.76 million
 per day at the scheduled cadence. Dry run reports the full eligible
 backlog, and execute logs `retention_raw_expiry_batch_limit_reached` if
 every batch fills. Failed batches roll back and retry on a later tick.
-Sustained expiry depends on effective drain throughput and database
-availability. The `analytics_raw_deleted` field counts the 90-day class.
+Earlier commits in a failed tick appear in its per-batch logs. The
+`analytics_raw_deleted` field counts the 90-day class.
 
 The guild-scoped erasure manifest covers all four raw identity columns,
 including those on cached audit entries. Anonymous rows expire by age
