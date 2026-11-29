@@ -421,7 +421,7 @@ CROSS JOIN (
 UPDATE web_contract_meta SET contract_version = '1.2'
  WHERE singleton AND contract_version = '1.1';
 
--- Guild game activity contract 1.3 (requires cutover migration 0485).
+-- Guild game activity contract 1.3 (requires cutover migration 0486).
 CREATE OR REPLACE VIEW web_v1.guild_game_activity
 WITH (security_barrier = true) AS
 SELECT catalog.game_slug, catalog.game_name,

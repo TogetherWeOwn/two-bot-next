@@ -1141,8 +1141,7 @@ pub enum PersistOutcome {
 
 const WEB_MIN_COHORT: i32 = 3;
 
-/// The in-memory input identifies distinct contributors to each game.
-/// Publish only Playing cohorts, and discard the contributor keys here.
+/// Count Playing cohorts using distinct in-memory contributors.
 fn web_session_counts<'a>(
     input: &[PresenceDelta],
     sessions: &'a [PlaySession],
@@ -2559,9 +2558,7 @@ mod tests {
         let observed_at = 1_800_000_000_000;
         let collector = GameActivityCollector::new();
         let observe = |guild, member: u64, game| {
-            let update =
-                update(json!([{"name": game, "type": 0, "details": "private-profile-text"}]));
-            let mut delta = presence_delta(&update, observed_at);
+            let mut delta = presence_delta(&update(json!([playing_activity(game)])), observed_at);
             delta.user_key = member.to_string();
             collector.observe_presence(guild, delta);
             collector.observe_join(guild, member, observed_at);
@@ -2579,7 +2576,6 @@ mod tests {
         for guild in [7, 8] {
             flush(guild, observed_at).await.unwrap();
         }
-
         let read = || {
             sqlx::query_scalar::<_, serde_json::Value>(
                 "SELECT to_jsonb(game) FROM web_v1.guild_game_activity game",
