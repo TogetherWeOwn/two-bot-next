@@ -83,6 +83,7 @@ pub mod funnel;
 pub mod game_activity;
 #[cfg(feature = "db")]
 pub mod game_activity_store;
+pub mod game_night;
 pub mod gateway_funnel;
 pub mod gateway_session;
 pub mod giveaway;
