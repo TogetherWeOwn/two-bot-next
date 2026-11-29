@@ -119,6 +119,16 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
     sqlx::query("UPDATE member_season_xp SET decayed_weeks = 1")
         .execute(pool)
         .await?;
+    let seasonal_state = || {
+        sqlx::query_as::<_, (String, i64, time::OffsetDateTime, i32)>(
+            "SELECT season_id, seasonal_xp, updated_at, decayed_weeks FROM member_season_xp
+             WHERE guild_id = $1 AND member_id = $2 ORDER BY season_id",
+        )
+        .bind(guild.to_string())
+        .bind(member.to_string())
+        .fetch_all(pool)
+    };
+    let seasonal_before_cap = seasonal_state().await?;
     let capped = record_solo(
         pool,
         guild,
@@ -128,6 +138,7 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
     )
     .await?;
     assert_eq!(capped[0].awarded, 0);
+    assert_eq!(seasonal_state().await?, seasonal_before_cap);
     let days: Vec<(i32, i32)> = sqlx::query_as(
         "SELECT eligible_solo_seconds, solo_xp_awarded FROM voice_seeding_daily ORDER BY utc_day",
     )
