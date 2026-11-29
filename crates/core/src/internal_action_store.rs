@@ -571,8 +571,7 @@ impl InternalActionStore {
     }
 
     /// Keep the preference, idempotency claim and terminal audit in the same
-    /// transaction. A dropped request leaves either a replayable receipt or
-    /// no write, so a retry with the same key never applies a committed intent twice.
+    /// transaction. A dropped request leaves a replayable receipt or no write.
     /// Returns whether the response is a replay; `None` means key reuse with different bytes.
     pub async fn write_leaderboard_opt_out(
         &self,

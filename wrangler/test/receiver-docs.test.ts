@@ -26,9 +26,10 @@ const headers = {
   [REQUEST_ID_HEADER]: id,
 };
 const voiceMove = "TWO_INTERNAL_ALLOW_VOICE_MOVE";
+const stagingCapabilities = [voiceMove, "TWO_INTERNAL_ALLOW_LEADERBOARD_OPT_OUT"];
 const blocked = Object.entries(NOT_FORWARDED).filter(([key, reason]) =>
   (key.startsWith("TWO_INTERNAL_ALLOW_") || key === "TWO_INTERNAL_ROLE_KEYS") &&
-    key !== voiceMove && !reason.includes("test-only"))
+    !stagingCapabilities.includes(key) && !reason.includes("test-only"))
   .map(([key]) => key);
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -160,7 +161,7 @@ async function observe(t: TestContext): Promise<Evidence> {
   assert.equal(log["log_url"], LOG_QUERY_URL);
   assert.equal(log["request_id"], id);
   return { intake, forwarding, forwardedHeaders: [...checked.headers.keys()], log,
-    env: startupEnv({ TWO_DEPLOY_ENV: "staging", [voiceMove]: "1" }) };
+    env: startupEnv({ TWO_DEPLOY_ENV: "staging", ...Object.fromEntries(stagingCapabilities.map((key) => [key, "1"])) }) };
 }
 
 function conforms(markdown: string, evidence: Evidence): void {
