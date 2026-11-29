@@ -188,7 +188,7 @@ const AUDITS: &str = "SELECT count(*) FROM member_erasure_audit";
 const CAPTURE: &str = "SELECT count(*) FROM event_store WHERE dedup_key = 'fixture'";
 const HISTORY: &str = "SELECT count(*) FROM public.backfill_history_messages";
 const WRITE_HISTORY: &str =
-    "INSERT INTO public.backfill_history_messages VALUES ('10','20','30','2026-01-01T00:00:00Z')";
+    "INSERT INTO public.backfill_history_messages VALUES ('10','20','30',now())";
 const RECEIPTS: &str =
     "SELECT count(*) FROM retention_deletion_requests WHERE receipt_id IS NOT NULL";
 
