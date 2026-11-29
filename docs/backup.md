@@ -387,6 +387,10 @@ The dormant `live_sequence_watermarks` table is also excluded. Restore
 preserves the target's watermark because an archive can predate deltas the
 hub already accepted. Before enabling a producer after database replacement
 or point-in-time recovery, reconcile the durable watermark with the hub.
+Application archive restores preserve the destination's `event_social_deliveries`
+ledger so an older archive cannot rewind accepted publications. For replacement
+databases, restore the ledger from a native database backup and keep the
+receiver's durable idempotency keys available while retrying delivery.
 Replay guards, idempotency records, gateway sessions, lease-bearing durable
 tables and audit history are **not** ephemeral exclusions. Derived `web_v1`
 views contain no independent table data; the website service's own separate

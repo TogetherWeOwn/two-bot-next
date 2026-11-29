@@ -31,9 +31,9 @@ stay unreadable to it, exactly as for runtime and reader.
 
 Existing append-only audit triggers continue to constrain DML after a grant.
 Restricted admission tables
-(`discord_send_admission`, `voice_create_reservations` and
-`live_sequence_watermarks`) grant runtime SELECT, INSERT and UPDATE only,
-with DELETE and TRUNCATE denied.
+(`discord_send_admission`, `voice_create_reservations`,
+`live_sequence_watermarks` and `event_social_deliveries`) grant runtime
+SELECT, INSERT and UPDATE only, with DELETE and TRUNCATE denied.
 Normal room operations preserve accepted create history across rollback and
 restart. The privacy erasure operation leaves unsettled reservations intact.
 Reader and PUBLIC receive no admission-lane access.

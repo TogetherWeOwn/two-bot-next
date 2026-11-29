@@ -1,28 +1,18 @@
 use std::time::Duration;
 
-use http_body_util::Full;
-use hyper::{body::Bytes, header, Request, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
-    rt::TokioExecutor,
-};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tracing::instrument::WithSubscriber;
 use two_bot_core::{
     funnel::format_iso_millis,
     game_night::{sign, RsvpNotice, RsvpWebhook},
     internal_actions::{body_hash, is_snowflake, valid_event_key},
-    Secret,
 };
 use two_bot_cutover::event_attendance::recap_counts;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+use crate::n8n_webhook::{self, Destination, TIMEOUT};
 
 struct Config {
-    url: Secret<Uri>,
-    key: Secret<String>,
+    destination: Destination,
     event: String,
     event_key: String,
     title: String,
@@ -33,19 +23,14 @@ impl Config {
         if get("GAME_NIGHT_WEBHOOK_ENABLED").as_deref() != Some("1") {
             return None;
         }
-        let url = url::Url::parse(&get("GAME_NIGHT_WEBHOOK_URL")?).ok()?;
-        let key = get("GAME_NIGHT_WEBHOOK_SECRET")?;
+        let destination = Destination::parse(
+            &get("GAME_NIGHT_WEBHOOK_URL")?,
+            get("GAME_NIGHT_WEBHOOK_SECRET")?,
+        )?;
         let event = get("GAME_NIGHT_EVENT_ID")?;
         let event_key = get("GAME_NIGHT_EVENT_KEY")?;
         let title = get("GAME_NIGHT_PUBLIC_TITLE")?;
-        if url.as_str().len() > 2048
-            || url.scheme() != "https"
-            || url.domain().is_none()
-            || url.as_str().contains(['?', '#'])
-            || url.authority().contains('@')
-            || !(32..=256).contains(&key.len())
-            || key.trim() != key
-            || !is_snowflake(&event)
+        if !is_snowflake(&event)
             || event.starts_with('0')
             || !valid_event_key(&event_key)
             || title.trim().is_empty()
@@ -55,8 +40,7 @@ impl Config {
             return None;
         }
         Some(Self {
-            url: Secret::new(url.as_str().parse().ok()?),
-            key: Secret::new(key),
+            destination,
             event,
             event_key,
             title,
@@ -73,7 +57,6 @@ impl Config {
     }
 }
 
-type WebhookClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 type Worker = (RsvpWebhook, tokio::task::JoinHandle<()>);
 type Delivery = (String, Value);
 type Job = Result<Option<Delivery>, sqlx::Error>;
@@ -84,14 +67,7 @@ pub fn start(pool: &PgPool, guild_id: u64) -> Option<RsvpWebhook> {
 }
 
 fn spawn(pool: PgPool, guild: String, config: Config) -> Worker {
-    let https = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_only()
-        .enable_http1()
-        .build();
-    let client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build(https);
+    let client = n8n_webhook::client();
     let (sender, mut receiver) = RsvpWebhook::channel(guild.clone(), config.event.clone());
     let worker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -109,7 +85,11 @@ fn spawn(pool: PgPool, guild: String, config: Config) -> Worker {
             };
             match job {
                 Ok(Ok(Some((id, payload)))) if id != last_recap => {
-                    if !deliver(&client, &config, &id, payload).await {
+                    if !config
+                        .destination
+                        .deliver(&client, sign, &id, payload.to_string())
+                        .await
+                    {
                         tracing::warn!("game night webhook delivery failed");
                     } else if id.starts_with("recap:") {
                         last_recap = id;
@@ -157,29 +137,11 @@ async fn recap(pool: &PgPool, config: &Config, guild: &str) -> Job {
     }))
 }
 
-async fn deliver(client: &WebhookClient, config: &Config, id: &str, payload: Value) -> bool {
-    let body = payload.to_string();
-    let at = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
-    let signed = sign(config.key.expose().as_bytes(), &at, id, body.as_bytes());
-    let Ok(request) = Request::post(config.url.expose().clone())
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("idempotency-key", id)
-        .header("x-two-timestamp", at)
-        .header("x-two-signature", signed)
-        .body(Full::new(Bytes::from(body)))
-    else {
-        return false;
-    };
-    matches!(tokio::time::timeout(TIMEOUT, async { client.request(request).await }
-                 .with_subscriber(tracing::Dispatch::none())).await,
-             Ok(Ok(response)) if response.status().is_success())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hmac::{Hmac, KeyInit, Mac};
-    use two_bot_core::{RsvpRecord, RsvpStatus, RsvpTransition};
+    use two_bot_core::{RsvpRecord, RsvpStatus, RsvpTransition, Secret};
     use two_bot_testsupport::TestDatabase;
 
     #[test]
@@ -226,7 +188,7 @@ mod tests {
         let (_, summary) = recap(pool, &config, GUILD).await.unwrap().unwrap();
         assert_eq!(summary["data"]["voice_attendees"], 4);
         assert_eq!(summary["data"]["voice_sparks"], 1);
-        config.url = Secret::new(Uri::from_static("/no-authority"));
+        config.destination.url = Secret::new(hyper::Uri::from_static("/no-authority"));
         let (sender, worker) = spawn(pool.clone(), GUILD.into(), config);
         sender.changed(&record, &transition, 34);
         drop(sender);

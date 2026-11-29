@@ -20,6 +20,7 @@ pub mod db;
 pub mod dedupe;
 pub mod deletion_intake;
 pub mod event_attendance;
+pub mod event_social_store;
 pub mod event_voice;
 pub mod gateway_session;
 pub mod ghost_cleanup;
