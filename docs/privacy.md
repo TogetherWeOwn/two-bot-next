@@ -137,33 +137,25 @@ identity-bearing field require source review and an explicit manifest update.
 
 ## Voice Seeding and lobby cards
 
-These records apply where Voice Seeding and automated lobby cards are enabled.
+Where enabled, `voice_seeding_daily` stores eligible solo seconds, XP and Sparks by UTC day.
+`member_voice_seeding_stats` keeps lifetime Spark and join counts and Lobby Starter streaks.
+`member_badges` keeps Founding Regular badges. `voice_spark_events` records the starter, first joiner,
+pair, room and timing. The bot uses voice state and visible presence without recording audio.
 
-- `voice_seeding_daily` stores each member's eligible solo seconds, voice XP
-  and Spark counts per UTC day. `member_voice_seeding_stats` stores lifetime
-  Rooms Sparked and join counts and Lobby Starter streaks. `member_badges`
-  records the Founding Regular badge earned during the founding window.
-- `voice_spark_events` records the starter, first eligible joiner, pair, room
-  and timing for credit and limits. The bot uses voice state and visible presence without recording audio.
-- `#voice-lobby` cards show the room, starter's display name, visible game and
-  optional note. `lobby_beacons` stores the card state and Discord message
-  reference. Alerts ping the opt-in `@Voice Open` role. Retention prunes closed
-  beacon records and Spark detail after 90 elapsed days. Posted messages stay
-  in Discord, where members can ask a moderator to remove them.
-- `/quiet session` stops cards for the session. `/quiet always` saves the setting
-  in `member_beacon_opt_outs` and `/quiet off` clears it. `/privacy leaderboard-opt-out`
-  hides members on supported boards via `member_leaderboard_opt_outs`.
-  `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking,
-  and Rooms Sparked visibility. Use `/quiet` to control cards.
-- `/privacy delete` erases the member's seeding totals, badges, beacons and
-  preferences in that guild, plus Spark detail for either role, including pair
-  IDs and the deduplication key. The other member keeps their earned totals.
-  Accepting the request closes the member's active card where enabled. Notes
-  on other members' cards follow the card author's lifecycle. After erasure,
-  set preferences again to keep cards or board visibility disabled.
+`#voice-lobby` cards show the room, starter's display name, visible game and optional note. Alerts ping
+the opt-in `@Voice Open` role. `lobby_beacons` stores card state and message references. Closed beacon
+records and Spark detail expire after 90 elapsed days. Moderators can remove posted Discord cards on request.
 
-Individual Voice Seeding data stays in TWO's bot and member-only surfaces,
-outside ad platforms. The public `/join` page uses aggregates.
+`/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
+clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
+boards. `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility.
+
+`/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,
+including pair IDs and the deduplication key. Partners keep earned totals. Accepting the request closes
+the member's active card where enabled. Other cards' notes follow their author's lifecycle. Set preferences
+again after erasure to keep cards or board visibility disabled.
+
+Individual data stays in TWO's bot and member-only surfaces, outside ad platforms. Public `/join` uses aggregates.
 
 ## Member opt-out (per-user, per-guild)
 

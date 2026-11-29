@@ -351,12 +351,10 @@ version membership when checking for 0475.
 
 Older archives without attendance clear both tables in the restore transaction
 without backfill. The migration enables neither capture nor attendance reads.
-Version 18 archives preserve Voice Seeding stats, badges, preferences,
-Spark details and beacon records. Restoring an older archive clears these
-rows. Before reopening a restored service, reapply authorized erasures,
-reconcile visibility preferences and run the configured detail expiry. Use a
-compatible recovery build with migration 0483 and a v18 archive after Voice
-Seeding has collected data. Tombstone `deleted_at` cells must be real dates in
+Version 18 archives preserve Voice Seeding stats, badges, preferences, Spark detail and beacons.
+Older archives clear these rows. Before reopening a restored service, reapply authorized erasures,
+reconcile visibility preferences and run detail expiry. After Voice Seeding collects data, use a
+0483-compatible build and v18 archive. Tombstone `deleted_at` cells must be real dates in
 exact `YYYY-MM-DDTHH:MM:SS.sssZ` form: inspection refuses missing, null,
 non-string or noncanonical values before restore opens a write transaction.
 Rollback-delta import enforces the same rule during parsing and revalidates the
