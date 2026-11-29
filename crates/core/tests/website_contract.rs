@@ -39,6 +39,8 @@ use two_bot_testsupport::{guard_database_url, TestDatabase};
 
 #[path = "website_contract/voice_heat.rs"]
 mod voice_heat;
+#[path = "website_contract/voice_seeding.rs"]
+mod voice_seeding;
 
 const GUILD: &str = "326474832151838730";
 const OBSERVED_AT: &str = "2026-08-25T20:00:00.000Z";
@@ -197,7 +199,7 @@ async fn intervals_are_the_contract_values() {
     assert_eq!(LIVE_COUNTER_INTERVAL_MS, 60_000);
     assert_eq!(RANK_SNAPSHOT_INTERVAL_MS, 600_000);
     assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(WEB_CONTRACT_VIEWS.len(), 11);
+    assert_eq!(WEB_CONTRACT_VIEWS.len(), 14);
 }
 
 #[tokio::test]
@@ -219,7 +221,7 @@ async fn migrations_seed_ladder_version_and_views() {
             .fetch_one(&pool)
             .await
             .expect("meta row");
-    assert_eq!(version, "1.1");
+    assert_eq!(version, "1.2");
     assert_eq!(guild, None);
 
     let views: Vec<String> =
@@ -1426,7 +1428,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
     let fixture = connect().await;
     let pool = fixture.pool().clone();
 
-    assert_eq!(WEB_CONTRACT_VERSION, "1.1");
+    assert_eq!(WEB_CONTRACT_VERSION, "1.2");
     let (version, _guild): (String, Option<String>) =
         sqlx::query_as("SELECT contract_version, guild_id FROM web_contract_meta")
             .fetch_one(&pool)
@@ -1441,7 +1443,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
             .fetch_one(&pool)
             .await
             .expect("contract_meta");
-    assert_eq!(meta, ("1.1".to_owned(), None));
+    assert_eq!(meta, ("1.2".to_owned(), None));
 
     // Exact column shapes in ordinal order. CREATE OR REPLACE VIEW already
     // refuses renames/removes/retypes at deploy time; this pins appends too.
@@ -1484,6 +1486,22 @@ async fn contract_meta_pins_version_and_view_shapes() {
             &["member_id", "milestone", "occurred_at", "detail"],
         ),
         (
+            "member_voice_seeding",
+            &[
+                "member_id",
+                "season_id",
+                "rooms_sparked_season",
+                "rooms_sparked_lifetime",
+                "sparks_joined_lifetime",
+                "solo_seed_days_season",
+                "current_streak_days",
+                "best_streak_days",
+                "is_founding_regular",
+                "lobby_starter_tier",
+                "updated_at",
+            ],
+        ),
+        (
             "members",
             &[
                 "member_id",
@@ -1523,6 +1541,21 @@ async fn contract_meta_pins_version_and_view_shapes() {
                 "coverage",
                 "measured_through",
                 "source",
+            ],
+        ),
+        (
+            "voice_seeding_guild_summary",
+            &["active_open_lobbies", "rooms_sparked_30d", "updated_at"],
+        ),
+        (
+            "voice_seeding_leaderboard",
+            &[
+                "season_id",
+                "member_id",
+                "rooms_sparked",
+                "solo_seed_days",
+                "current_streak_days",
+                "is_founding_regular",
             ],
         ),
     ];
@@ -1605,7 +1638,7 @@ async fn cutover_view_publication_is_atomic_guarded_and_idempotent() {
         .await
         .unwrap();
     let pool = fixture.pool();
-    sqlx::query("ALTER TABLE voice_heat_hours RENAME TO displaced_contract_dependency")
+    sqlx::query("ALTER TABLE voice_spark_events RENAME TO displaced_contract_dependency")
         .execute(pool)
         .await
         .unwrap();
@@ -1620,13 +1653,31 @@ async fn cutover_view_publication_is_atomic_guarded_and_idempotent() {
         .unwrap();
     assert!(!partial_schema);
     assert_eq!(recorded_contract_version(pool).await, "1.0");
-    sqlx::query("ALTER TABLE displaced_contract_dependency RENAME TO voice_heat_hours")
+    sqlx::query("ALTER TABLE displaced_contract_dependency RENAME TO voice_spark_events")
         .execute(pool)
         .await
         .unwrap();
+    sqlx::raw_sql(include_str!("../../store/sql/web_v1.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded_contract_version(pool).await, "1.1");
+    const VIEW_DEFINITIONS: &str =
+        "SELECT viewname, definition FROM pg_views WHERE schemaname = 'web_v1' ORDER BY 1";
+    let prior: Vec<(String, String)> = sqlx::query_as(VIEW_DEFINITIONS)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(prior.len(), 11);
     for _ in 0..2 {
         apply_web_contract(pool).await.unwrap();
         assert_eq!(recorded_contract_version(pool).await, WEB_CONTRACT_VERSION);
+        let installed: Vec<(String, String)> = sqlx::query_as(VIEW_DEFINITIONS)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(installed.len(), 14);
+        assert!(prior.iter().all(|view| installed.contains(view)));
     }
     sqlx::query("UPDATE web_contract_meta SET contract_version = '2.0'")
         .execute(pool)

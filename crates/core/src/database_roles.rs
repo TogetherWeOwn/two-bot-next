@@ -237,22 +237,19 @@ mod tests {
             views.sort();
             views
         }
-        // Two appliers ship the contract: the core applier applies
-        // `sql/web_v1.sql`, the store applier embeds
-        // `crates/store/sql/web_v1.sql` (`Store::connect`). A view reverted
-        // in one copy only must fail here, with no database.
+        // The standalone Store chain shares 1.1. Only the cutover chain
+        // has migration 0483 and can install the 1.2 extension.
         let root_sql = include_str!("../../../sql/web_v1.sql");
         let store_sql = include_str!("../../store/sql/web_v1.sql");
+        let (shared_sql, _) = root_sql
+            .split_once("-- Voice Seeding contract 1.2")
+            .expect("voice seeding extension");
         let heat = "CREATE OR REPLACE VIEW web_v1.voice_heat AS";
         let [root_heat, store_heat] =
-            [root_sql, store_sql].map(|sql| sql.split_once(heat).expect("voice heat suffix").1);
-        assert_eq!(root_heat, store_heat, "voice heat publication drifted");
+            [shared_sql, store_sql].map(|sql| sql.split_once(heat).expect("voice heat suffix").1);
+        assert_eq!(root_heat.trim_end(), store_heat.trim_end());
+        assert_eq!(contract_views(store_sql), contract_views(shared_sql));
         let root_views = contract_views(root_sql);
-        let store_views = contract_views(store_sql);
-        assert_eq!(
-            store_views, root_views,
-            "store-embedded web_v1 copy drifted from sql/web_v1.sql"
-        );
         for name in &root_views {
             assert!(MATRIX.contains(&format!("'web_v1', '{name}', 'view'")));
         }

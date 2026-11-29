@@ -1588,7 +1588,7 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         "SELECT human_member_count FROM guild_counters WHERE guild_id = '100000000000000001'";
 
     // A migrated singleton alone is not an installed contract. Restore also
-    // accepts a pre-heat target; bring its table back before installing 1.1.
+    // accepts a pre-heat target; bring its table back before installing 1.2.
     assert!(restore(pool, &old).await.unwrap().ok);
     let unpublished: String = sqlx::query_scalar("SELECT contract_version FROM web_contract_meta")
         .fetch_one(pool)
@@ -1601,9 +1601,9 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         .unwrap();
     two_bot_core::apply_web_contract(pool).await.unwrap();
     for (path, installed) in [
-        (&old, "1.1"),
+        (&old, "1.2"),
         (&old, "2.0"),
-        (&current, "1.1"),
+        (&current, "1.2"),
         (&current, "2.0"),
     ] {
         sqlx::query(
