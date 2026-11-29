@@ -52,3 +52,8 @@ the beacon tables and an enabled `lobby_beacon_settings` row for the guild. Use
 a dedicated text channel and a zero-permission opt-in role the bot can mention.
 Restart to load settings. `TWO_VOICE_PRESENCE` supplies game names when Discord
 shares them.
+
+The starter can add or clear the card's note with `/lobby-note`. The `/quiet`
+command dismisses the active card and suppresses automatic cards for the current
+stay. Use `/quiet always` to save the preference and `/quiet off` to clear it.
+Members can use **Get / Drop @Voice Open** on an active card to manage role pings.

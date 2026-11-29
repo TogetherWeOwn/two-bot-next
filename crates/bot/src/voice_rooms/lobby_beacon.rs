@@ -27,6 +27,7 @@ pub struct LobbyBeacons {
     pool: PgPool,
     clock: tokio::time::Instant,
     state: Mutex<BeaconState>,
+    role_writes: tokio::sync::Mutex<()>,
     name_policy: Arc<AutomodPolicy>,
     executor: two_bot_discord::ActionExecutor,
     aliases: AliasTable,
@@ -91,6 +92,7 @@ impl LobbyBeacons {
             pool,
             clock: tokio::time::Instant::now(),
             state: Mutex::default(),
+            role_writes: tokio::sync::Mutex::new(()),
             name_policy: Arc::default(),
             executor,
             aliases,
@@ -242,7 +244,7 @@ impl LobbyBeacons {
             else {
                 continue;
             };
-            let components = if closed { vec![] } else { buttons(id, false) };
+            let components = if closed { vec![] } else { buttons(id, true) };
             let edit = CardEdit {
                 id,
                 text: &text,
@@ -314,7 +316,7 @@ impl LobbyBeacons {
                     facts.ready && !facts.creator_channels.contains(&channel)
                 })
         };
-        let components = buttons(id, false);
+        let components = buttons(id, true);
         let message = match delivery
             .publish(&scope, id, &card, &components, valid)
             .await

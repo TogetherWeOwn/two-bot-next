@@ -1,5 +1,8 @@
 use super::*;
-use two_bot_core::lobby_beacon::Quiet;
+use two_bot_core::{
+    lobby_beacon::Quiet,
+    self_roles::{PanelMode, SelfRoleOption, SelfRolePanel},
+};
 use two_bot_discord::lobby_beacon::{decode, modal, Action};
 
 const UNAVAILABLE: &str = "That lobby control is no longer available.";
@@ -11,9 +14,7 @@ impl LobbyBeacons {
         identities: &two_bot_discord::command_identity::CommandIdentities,
         admission: &ResponderAdmission,
     ) -> bool {
-        if interaction.kind == InteractionType::ApplicationCommand
-            || interaction.guild_id.map(Id::get) != Some(self.guild)
-        {
+        if interaction.guild_id.map(Id::get) != Some(self.guild) {
             return false;
         }
         let Some((id, action)) = decode(interaction, identities) else {
@@ -42,8 +43,10 @@ impl LobbyBeacons {
             else {
                 return;
             };
-            let source = || id.is_none_or(|id| service.authorized(&interaction, id, member, bot));
-            let authorized = source();
+            let source = |starter| {
+                id.is_none_or(|id| service.authorized(&interaction, id, member, bot, starter))
+            };
+            let authorized = source(!matches!(action, Action::Role));
             if let (Some(id), Action::Modal { quiet }) = (id, &action) {
                 let response = authorized
                     .then(|| modal(id, *quiet))
@@ -70,11 +73,11 @@ impl LobbyBeacons {
             {
                 return;
             }
-            let reply = if authorized && source() {
+            let reply = if authorized && source(!matches!(action, Action::Role)) {
                 match action {
                     Action::Quiet(mode) => service.quiet(member, mode).await,
                     Action::Note(note) => service.note(member, id, note),
-                    Action::Role => UNAVAILABLE,
+                    Action::Role => service.toggle(&interaction, id, member, bot).await,
                     _ => "Choose session, always or off. Lobby notes can be up to 140 characters.",
                 }
             } else {
@@ -113,7 +116,14 @@ impl LobbyBeacons {
         }
     }
 
-    fn authorized(&self, interaction: &Interaction, id: u64, member: u64, bot: u64) -> bool {
+    fn authorized(
+        &self,
+        interaction: &Interaction,
+        id: u64,
+        member: u64,
+        bot: u64,
+        starter_only: bool,
+    ) -> bool {
         let Some(message) = interaction.message.as_ref() else {
             return false;
         };
@@ -124,7 +134,7 @@ impl LobbyBeacons {
             open.id == id
                 && open.message.message_id == message.id.get()
                 && open.card.closed.is_none()
-                && open.card.starter == member
+                && (!starter_only || open.card.starter == member)
         })
     }
 
@@ -169,15 +179,84 @@ impl LobbyBeacons {
             }
         }
     }
+
+    async fn toggle(
+        &self,
+        interaction: &Interaction,
+        id: Option<u64>,
+        member: u64,
+        bot: u64,
+    ) -> &'static str {
+        let (Some(id), Some(message)) = (id, interaction.message.as_ref()) else {
+            return UNAVAILABLE;
+        };
+        let Ok(_slot) = self.role_writes.try_lock() else {
+            return "A role change is in progress. Try again shortly.";
+        };
+        let guild = self.guild.to_string();
+        let user = member.to_string();
+        let role = self.settings.role.to_string();
+        let Ok(snapshot) = self
+            .executor
+            .fetch_self_role_snapshot(&guild, &user, &bot.to_string())
+            .await
+        else {
+            return UNAVAILABLE;
+        };
+        let panel = SelfRolePanel {
+            id: "lobby-beacon".to_owned(),
+            channel_id: self.settings.channel.to_string(),
+            message_id: message.id.to_string(),
+            mode: PanelMode::Button,
+            exclusive: false,
+            color: false,
+            options: vec![SelfRoleOption {
+                key: "voice-open".to_owned(),
+                label: "Voice Open".to_owned(),
+                role_id: role.clone(),
+                permissions: "0".to_owned(),
+                emoji: None,
+                description: None,
+            }],
+        };
+        if snapshot.member_is_bot
+            || snapshot.channels.iter().any(|channel| {
+                channel.overwrites.iter().any(|overwrite| {
+                    overwrite.kind == 0 && overwrite.id == role && overwrite.allow != 0
+                })
+            })
+            || snapshot
+                .validate(&guild, &panel, std::slice::from_ref(&role))
+                .is_some()
+        {
+            return UNAVAILABLE;
+        }
+        let add = !snapshot.member_role_ids.contains(&role);
+        let still_open = || async { Ok(self.authorized(interaction, id, member, bot, false)) };
+        match self
+            .executor
+            .self_role_step(&guild, &user, &role, add, still_open)
+            .await
+        {
+            Ok(exchange) if exchange.result.is_ok() && add => "You’ll receive Voice Open pings.",
+            Ok(exchange) if exchange.result.is_ok() => "You’ve dropped Voice Open pings.",
+            _ => "I couldn’t confirm the role change.",
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{http::StatusCode, routing::post, Json, Router};
+    use axum::{
+        extract::{Path, Request},
+        http::{Method, StatusCode},
+        routing::get,
+        Json, Router,
+    };
     use serde_json::{json, Value};
 
-    fn note_button(source: u64) -> Interaction {
+    fn control(action: &str, kind: u8, member: u64, source: u64, data: Value) -> Interaction {
         let message = json!({
             "id": source.to_string(), "channel_id": "2", "type": 0,
             "author": {"id": "999", "username": "Owen", "discriminator": "0", "bot": true},
@@ -185,12 +264,16 @@ mod tests {
             "mention_roles": [], "mentions": [], "pinned": false, "tts": false,
             "timestamp": "2026-11-29T00:00:00.000000+00:00",
         });
+        let data = if kind == 3 {
+            json!({"custom_id": action, "component_type": 2})
+        } else {
+            json!({"id": "12", "type": 1, "name": action, "options": data})
+        };
         serde_json::from_value(json!({
-            "id": "10", "application_id": "999", "guild_id": "100", "type": 3,
+            "id": "10", "application_id": "999", "guild_id": "100", "type": kind,
             "token": "fixture", "attachment_size_limit": 10485760, "entitlements": [],
-            "authorizing_integration_owners": {}, "message": message,
-            "data": {"custom_id": "two:beacon:note:4", "component_type": 2},
-            "member": {"user": {"id": "20", "username": "Member", "discriminator": "0"},
+            "authorizing_integration_owners": {}, "message": message, "data": data,
+            "member": {"user": {"id": member.to_string(), "username": "Member", "discriminator": "0"},
                        "roles": [], "deaf": false, "mute": false, "flags": 0,
                        "joined_at": "2026-11-29T00:00:00.000000+00:00"},
         }))
@@ -199,7 +282,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable test database"]
-    async fn controls_scope_notes_and_quiet_to_the_active_card() {
+    async fn controls_scope_notes_quiet_and_role_changes_to_the_active_card() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
             .await
@@ -210,17 +293,37 @@ mod tests {
         .execute(db.pool())
         .await
         .expect("fixture schema");
+
         let (request_tx, mut requests) = tokio::sync::mpsc::channel(8);
-        let app = Router::new().route(
-            "/api/v10/interactions/10/fixture/callback",
-            post(move |Json(body): Json<Value>| {
+        let app = Router::new()
+            .route("/api/v10/guilds/100/members/{id}", get(|Path(id): Path<String>| async move {
+                if id == "999" {
+                    Json(json!({"user": {"id": id, "bot": true}, "roles": ["8"]}))
+                } else {
+                    Json(json!({"user": {"id": id}, "roles": []}))
+                }
+            }))
+            .route("/api/v10/guilds/100/roles", get(|| async {
+                Json(json!([
+                    {"id":"100","permissions":"1024","position":0,"managed":false,"color":0},
+                    {"id":"3","permissions":"0","position":2,"managed":false,"color":0},
+                    {"id":"8","permissions":"268435456","position":10,"managed":true,"color":0}
+                ]))
+            }))
+            .route("/api/v10/guilds/100/channels", get(|| async {
+                Json(json!([{"id":"2","guild_id":"100","name":"voice-lobby","permission_overwrites":[]}]))
+            }))
+            .fallback(move |request: Request| {
                 let request_tx = request_tx.clone();
                 async move {
-                    request_tx.try_send(body).expect("record modal callback");
+                    let (parts, body) = request.into_parts();
+                    let path = parts.uri.path().to_owned();
+                    let bytes = axum::body::to_bytes(body, 4096).await.expect("fixture body");
+                    let value = serde_json::from_slice::<Value>(&bytes).ok();
+                    request_tx.try_send((parts.method, path, value)).expect("record request");
                     StatusCode::NO_CONTENT
                 }
-            }),
-        );
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listen");
@@ -255,6 +358,7 @@ mod tests {
             )
             .expect("loopback control executor"),
             aliases: AliasTable::from_entries([] as [(&str, &str); 0]).expect("empty aliases"),
+            role_writes: tokio::sync::Mutex::new(()),
             name_policy: Arc::new(AutomodPolicy::default()),
         });
         service.state().cards.insert(
@@ -269,25 +373,56 @@ mod tests {
                 reconcile_after: service.now(),
             },
         );
-        let button = note_button(70);
-        assert!(!service.authorized(&button, 4, 30, 999));
-        assert!(!service.authorized(&note_button(71), 4, 20, 999));
+        let role = control("two:beacon:role:4", 3, 30, 70, Value::Null);
+        let wrong_source = control("two:beacon:role:4", 3, 30, 71, Value::Null);
+        assert!(service.authorized(&role, 4, 30, 999, false));
+        assert!(!service.authorized(&role, 4, 30, 999, true));
+        assert!(!service.authorized(&wrong_source, 4, 30, 999, false));
+        assert_eq!(
+            service.toggle(&role, Some(4), 30, 999).await,
+            "You’ll receive Voice Open pings."
+        );
+        let (method, path, _) = requests.try_recv().expect("role write");
+        assert_eq!(method, Method::PUT);
+        assert_eq!(path, "/api/v10/guilds/100/members/30/roles/3");
+
         assert_eq!(
             service.note(30, Some(4), Some("spoofed".into())),
             UNAVAILABLE
         );
         let admission = ResponderAdmission::new();
         let identities = two_bot_discord::command_identity::CommandIdentities::default();
-        assert!(service.dispatch(&button, &identities, &admission));
-        let response = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+        let note_button = control("two:beacon:note:4", 3, 20, 70, Value::Null);
+        assert!(service.dispatch(&note_button, &identities, &admission));
+        let (method, _, modal) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
             .await
-            .expect("modal callback deadline")
+            .expect("modal deadline")
             .expect("modal callback");
-        assert_eq!(response["data"]["custom_id"], "two:beacon:note-submit:4");
+        assert_eq!(method, Method::POST);
         assert_eq!(
-            service.note(20, Some(4), Some("Looking for company".into())),
-            "Lobby note updated."
+            modal.expect("modal payload")["data"]["custom_id"],
+            "two:beacon:note-submit:4"
         );
+        let note = control(
+            "lobby-note",
+            2,
+            20,
+            70,
+            json!([{"name": "text", "type": 3, "value": "Looking for company"}]),
+        );
+        assert!(service.dispatch(&note, &identities, &admission));
+        let reply = async {
+            let (method, path, _) = requests.recv().await.expect("acknowledgment");
+            assert_eq!(method, Method::POST);
+            assert!(path.ends_with("/interactions/10/fixture/callback"));
+            let (method, _, mut response) = requests.recv().await.expect("reply");
+            assert_eq!(method, Method::PATCH);
+            let response = response.take().expect("ephemeral note receipt");
+            assert_eq!(response["content"], "Lobby note updated.");
+        };
+        tokio::time::timeout(Duration::from_secs(3), reply)
+            .await
+            .expect("note response deadline");
         assert!(service.state().cards[&200]
             .card
             .render()
@@ -298,7 +433,7 @@ mod tests {
         );
         assert_eq!(service.state().quiet.get(&20), Some(&200));
         assert!(service.state().cards[&200].card.closed.is_some());
-        assert!(!service.authorized(&button, 4, 20, 999));
+        assert!(!service.authorized(&role, 4, 30, 999, false));
         assert_eq!(
             service.quiet(20, Quiet::Always).await,
             "Automatic lobby cards are off for you."
