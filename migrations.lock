@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0486_web_game_activity.sql": {
+      "sha256": "14efcf27a5690d3a613acd833364bf2691a9d2938555e5574c221b88885fd336",
+      "justification": "Store bounded anonymous recent game activity on the existing guild aggregate."
+    },
     "crates/cutover/migrations/0485_internal_supporter_role_sync.sql": {
       "sha256": "765ade34a70a13f53bfe5d0c2c7a4acea2e83848cc0e093c3fc32bb5b46df58a",
       "justification": "Extend the existing durable action receipt allowlist for Supporter role sync."

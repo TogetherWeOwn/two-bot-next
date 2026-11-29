@@ -199,7 +199,7 @@ async fn intervals_are_the_contract_values() {
     assert_eq!(LIVE_COUNTER_INTERVAL_MS, 60_000);
     assert_eq!(RANK_SNAPSHOT_INTERVAL_MS, 600_000);
     assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(WEB_CONTRACT_VIEWS.len(), 14);
+    assert_eq!(WEB_CONTRACT_VIEWS.len(), 15);
 }
 
 #[tokio::test]
@@ -221,7 +221,7 @@ async fn migrations_seed_ladder_version_and_views() {
             .fetch_one(&pool)
             .await
             .expect("meta row");
-    assert_eq!(version, "1.2");
+    assert_eq!(version, "1.3");
     assert_eq!(guild, None);
 
     let views: Vec<String> =
@@ -1428,7 +1428,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
     let fixture = connect().await;
     let pool = fixture.pool().clone();
 
-    assert_eq!(WEB_CONTRACT_VERSION, "1.2");
+    assert_eq!(WEB_CONTRACT_VERSION, "1.3");
     let (version, _guild): (String, Option<String>) =
         sqlx::query_as("SELECT contract_version, guild_id FROM web_contract_meta")
             .fetch_one(&pool)
@@ -1443,7 +1443,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
             .fetch_one(&pool)
             .await
             .expect("contract_meta");
-    assert_eq!(meta, ("1.2".to_owned(), None));
+    assert_eq!(meta, ("1.3".to_owned(), None));
 
     // Exact column shapes in ordinal order. CREATE OR REPLACE VIEW already
     // refuses renames/removes/retypes at deploy time; this pins appends too.
@@ -1458,6 +1458,7 @@ async fn contract_meta_pins_version_and_view_shapes() {
     for (view, col) in &cols {
         by_view.entry(view.as_str()).or_default().push(col.as_str());
     }
+    assert_eq!(by_view.remove("guild_game_activity").unwrap().len(), 7);
     let expected: &[(&str, &[&str])] = &[
         ("contract_meta", &["contract_version", "guild_id"]),
         ("funnel_by_source", &["day", "source", "joins"]),
@@ -1676,7 +1677,7 @@ async fn cutover_view_publication_is_atomic_guarded_and_idempotent() {
             .fetch_all(pool)
             .await
             .unwrap();
-        assert_eq!(installed.len(), 14);
+        assert_eq!(installed.len(), WEB_CONTRACT_VIEWS.len());
         assert!(prior.iter().all(|view| installed.contains(view)));
     }
     sqlx::query("UPDATE web_contract_meta SET contract_version = '2.0'")

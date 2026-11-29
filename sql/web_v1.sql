@@ -420,3 +420,50 @@ CROSS JOIN (
 -- Publish only after all three views exist. Newer and unknown versions persist.
 UPDATE web_contract_meta SET contract_version = '1.2'
  WHERE singleton AND contract_version = '1.1';
+
+-- Guild game activity contract 1.3 (requires cutover migration 0486).
+CREATE OR REPLACE VIEW web_v1.guild_game_activity
+WITH (security_barrier = true) AS
+SELECT catalog.game_slug, catalog.game_name,
+       CASE WHEN sample.fresh THEN g.web_active_presence END AS active_presence_count,
+       CASE WHEN sample.fresh AND coalesce(settings.voice_enabled, true)
+            THEN g.web_active_voice END AS active_voice_count,
+       recent.session_count_7d, recent.session_count_30d,
+       web_v1._iso(date_trunc('hour', g.web_sample_at, 'UTC')) AS last_active_at
+FROM web_contract_meta cm
+JOIN game_activity_guild_aggregates g ON g.guild_id = cm.guild_id
+-- Keep both public strings fixed. Discord activity labels can be arbitrary.
+JOIN (VALUES
+  ('Apex Legends', 'apex-legends', 'Apex Legends'),
+  ('Counter-Strike 2', 'counter-strike-2', 'Counter-Strike 2'),
+  ('Fortnite', 'fortnite', 'Fortnite'),
+  ('League of Legends', 'league-of-legends', 'League of Legends'),
+  ('Minecraft', 'minecraft', 'Minecraft'),
+  ('Rocket League', 'rocket-league', 'Rocket League'),
+  ('VALORANT', 'valorant', 'Valorant'),
+  ('War Thunder', 'war-thunder', 'War Thunder')
+) catalog(discord_title, game_slug, game_name) ON catalog.discord_title = g.game
+LEFT JOIN guild_analytics_settings settings ON settings.guild_id = cm.guild_id
+CROSS JOIN LATERAL (
+  SELECT g.web_sample_at >= statement_timestamp() - interval '70 minutes'
+         AND NOT EXISTS (
+           SELECT 1 FROM privacy_opt_outs p
+           WHERE p.guild_id = cm.guild_id AND p.opted_out_at > g.web_sample_at
+           UNION ALL
+           SELECT 1 FROM privacy_opt_out_audit a
+           WHERE a.guild_id = cm.guild_id AND a.opted_out_at > g.web_sample_at
+         ) AS fresh,
+         (statement_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS today
+) sample
+CROSS JOIN LATERAL (
+  SELECT coalesce(sum(value::bigint) FILTER (WHERE key::integer >= sample.today - 6), 0)::bigint AS session_count_7d,
+         coalesce(sum(value::bigint), 0)::bigint AS session_count_30d
+  FROM jsonb_each_text(g.web_sessions_by_day)
+  WHERE key::integer BETWEEN sample.today - 29 AND sample.today
+) recent
+WHERE cm.singleton AND coalesce(settings.presence_enabled, true)
+  AND g.web_sample_at <= statement_timestamp()
+  AND (recent.session_count_30d > 0 OR (sample.fresh AND g.web_active_presence IS NOT NULL));
+
+UPDATE web_contract_meta SET contract_version = '1.3'
+ WHERE singleton AND contract_version = '1.2';
