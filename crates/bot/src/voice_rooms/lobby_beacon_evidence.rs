@@ -2,6 +2,7 @@
 
 use super::*;
 use two_bot_core::{
+    lobby_beacon::{Beacon, Dwell, Timing, BEACON_TTL},
     lobby_beacon_store::BeaconSettings,
     voice_alias::{resolve_game, AliasTable},
 };
@@ -123,12 +124,79 @@ fn public_voice(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bool 
         .is_some_and(|p| p.contains(access))
 }
 
+#[derive(Default)]
+pub struct BeaconState {
+    pub rooms: HashMap<u64, ObservedRoom>,
+    pub names: HashMap<u64, String>,
+    pub dwell: HashMap<u64, Option<Dwell>>,
+    pub cards: HashMap<u64, OpenCard>,
+    pub live: Option<LiveGuild>,
+    pub may_send: bool,
+}
+
+pub struct OpenCard {
+    pub id: u64,
+    pub message: MessageRef,
+    pub card: Beacon,
+    pub reconcile_after: Duration,
+}
+
+impl BeaconState {
+    pub fn game(&self, member: u64, aliases: &AliasTable) -> Option<String> {
+        visible_game(self.live.as_ref()?, member, aliases)
+    }
+
+    pub fn refresh(&mut self, aliases: &AliasTable, now: Duration) {
+        let connected = self.live.is_some();
+        self.dwell
+            .retain(|channel, _| self.rooms.contains_key(channel));
+        for (&channel, room) in &self.rooms {
+            let starter = room.starter.filter(|_| {
+                self.may_send && room.public && !room.unknown && room.occupants.len() == 1
+            });
+            Dwell::observe(self.dwell.entry(channel).or_default(), starter, now);
+        }
+        for (&channel, open) in &mut self.cards {
+            if now.saturating_sub(open.card.started) >= BEACON_TTL {
+                open.card.close(now);
+            }
+            if !connected {
+                continue;
+            }
+            let Some(room) = self.rooms.get(&channel).filter(|room| room.public) else {
+                open.card.close(now);
+                continue;
+            };
+            let game = self
+                .live
+                .as_ref()
+                .filter(|_| room.occupants.contains(&open.card.starter))
+                .and_then(|live| visible_game(live, open.card.starter, aliases));
+            if !room.unknown || !room.occupants.is_empty() {
+                open.card.observe(&room.occupants, game, now);
+            }
+        }
+    }
+
+    pub fn candidate(&self, now: Duration, timing: Timing) -> Option<(u64, u64, Dwell)> {
+        self.dwell.iter().find_map(|(&channel, dwell)| {
+            let dwell = (*dwell)?;
+            let starter = dwell.due(now, timing)?;
+            (!self.cards.contains_key(&channel)
+                && !self
+                    .cards
+                    .values()
+                    .any(|entry| entry.card.starter == starter))
+            .then_some((channel, starter, dwell))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::sink::{guild_event, ready_event, voice_event};
     use super::*;
     use twilight_model::gateway::payload::incoming::GuildCreate;
-    use two_bot_core::lobby_beacon::Timing;
 
     #[test]
     fn sample_requires_ready_public_voice_and_safe_mention_destination() {
@@ -236,5 +304,70 @@ mod tests {
         );
         live.set_presence(20, MemberPresence::default());
         assert_eq!(visible_game(&live, 20, &aliases), None);
+    }
+
+    #[test]
+    fn dwell_tracks_gateway_eligibility_and_game_uses_visible_presence() {
+        let time = Duration::from_secs;
+        let aliases = AliasTable::from_entries([("Minecraft Java", "Minecraft")]).expect("alias");
+        let live = LiveGuild::new(1);
+        let mut state = BeaconState {
+            may_send: true,
+            live: Some(live.clone()),
+            ..BeaconState::default()
+        };
+        let room = |occupants, starter, public| ObservedRoom {
+            occupants,
+            starter,
+            public,
+            ..ObservedRoom::default()
+        };
+        let due = |state: &BeaconState, now| {
+            state
+                .candidate(time(now), Timing::default())
+                .map(|(_, starter, _)| starter)
+        };
+        state.rooms.insert(2, room(vec![3], Some(3), true));
+        state.refresh(&aliases, time(0));
+        assert_eq!(due(&state, 74), None);
+        assert_eq!(due(&state, 75), Some(3));
+        state.cards.insert(
+            2,
+            OpenCard {
+                id: 4,
+                message: MessageRef {
+                    channel_id: 5,
+                    message_id: 6,
+                },
+                card: Beacon::new(2, 3, "Starter".into(), time(75), 1),
+                reconcile_after: time(105),
+            },
+        );
+        assert_eq!(due(&state, 75), None);
+        state.refresh(&aliases, time(75));
+        assert!(state.cards[&2].card.closed.is_none());
+        for interrupted in [
+            room(vec![3, 4], Some(3), true),
+            room(vec![3], None, true),
+            room(vec![3], Some(3), false),
+        ] {
+            state.rooms.insert(2, interrupted);
+            state.refresh(&aliases, time(74));
+            assert_eq!(due(&state, 200), None);
+        }
+        state.rooms.clear();
+        state.refresh(&aliases, time(201));
+        assert!(!state.dwell.contains_key(&2));
+        assert!(state.cards[&2].card.closed.is_some());
+        live.set_presence(
+            3,
+            MemberPresence {
+                game: Some("Minecraft Java".into()),
+                ..MemberPresence::default()
+            },
+        );
+        assert_eq!(state.game(3, &aliases).as_deref(), Some("Minecraft"));
+        live.set_presence(3, MemberPresence::default());
+        assert_eq!(state.game(3, &aliases), None);
     }
 }
