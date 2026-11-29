@@ -55,7 +55,7 @@ Identity-free rows still age out and are eligible for guild purge.
 
 Before capture activation, apply the [member identity index](../crates/cutover/migration-candidates/event_store_member_index.sql)
 as a standalone operation under the protected release procedure. Use the
-[interrupted index recovery procedure](migrations.md#migration-risk-lint)
+[interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule)
 if the build fails. Keep capture disabled until `pg_index.indisvalid` is
 true for `public.idx_event_store_member_ids`.
 
