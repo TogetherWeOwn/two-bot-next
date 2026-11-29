@@ -22,7 +22,7 @@ must appear in no stored row.
 | Member add/remove/update | Membership deltas only: `premium_since`, `nick_changed` flag, role-id list | Bio, about, username, nickname |
 | Presence | Status and activity-TYPE enums plus application id | Custom-status text; activity name, details, state, URL, emoji |
 | Voice state/server | Channel/session ids plus mute, deaf, self-mute, self-deaf, self-video, self-stream and suppress flags | Audio, transcripts, voice tokens, endpoints |
-| Message update/delete + reactions | Channel/message ids plus emoji id/name reference (a unicode reaction persists as a codepoint reference such as `U+1F44D`, never as text) | Content, embeds, attachments, username |
+| Message update/delete + reactions | Channel/message IDs for updates and deletes. Live reactions keep channel and reactor IDs. | Content, embeds, attachments, username |
 | Thread lifecycle + member deltas | Thread/parent ids plus archived, locked and invitable flags | Thread name, topic, message body, username |
 | Invite + scheduled-event | Invite-code hash and entity-type enums | Raw invite code (in no column, including `dedup_key`), description, name, location, username |
 | Stage + interaction-observe + audit-log | Privacy-level, interaction-type and action-type enums | Topic, bearer token, change detail, options, reason |
@@ -35,6 +35,15 @@ Resume-safe redelivery is first-wins: every insert runs
 on `dedup_key`, so a gateway resume redelivery inserts nothing. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
+
+## Live channel activity
+
+`TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` enables capture for the configured guild.
+The worker batches up to 128 rows from a 2,048-row queue without waiting in the gateway.
+Queue overflow and failed writes increment `two_bot_db_errors_total{op="other"}`.
+The capture uses no message-content intent. Reactions retain the channel and
+reactor IDs only. Edits and deletes without a supplied actor use a retained
+same-guild create record. Events that cannot be attributed are skipped.
 
 ## Retention and erasure wiring
 

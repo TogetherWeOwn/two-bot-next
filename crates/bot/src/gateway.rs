@@ -350,6 +350,7 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
 struct Header {
     op: u8,
     s: Option<u64>,
+    t: Option<two_bot::channel_activity::Kind>,
 }
 #[derive(serde::Deserialize)]
 struct HelloPacket {
@@ -1464,6 +1465,7 @@ async fn disconnect_live(live: Option<&RwLock<LiveGateway>>) {
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
+    pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 
 impl ShardState {
@@ -1480,6 +1482,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
         Self {
             readiness,
             snapshot_owner: None,
+            channel_activity: None,
         }
     }
 }
@@ -1518,6 +1521,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let ShardState {
         readiness: state,
         snapshot_owner: live,
+        channel_activity,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -1813,12 +1817,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             None
                         };
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
+                        let captured_edit = !duplicate_refused && header.t.is_some_and(|kind|
+                            channel_activity.as_ref().is_some_and(|capture| capture.observe(
+                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
+                            )));
                         let parsed = if duplicate_refused {
                             None
                         } else {
                             match twilight_gateway::parse(text, EventTypeFlags::all()) {
                                 Ok(parsed) => parsed,
-                                Err(_) if edit.is_some() => None,
+                                Err(_) if edit.is_some() || captured_edit => None,
                                 Err(_) => return Err(sqlx::Error::InvalidArgument("gateway dispatch parse failed".into())),
                             }
                         };

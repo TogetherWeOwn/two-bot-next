@@ -1,0 +1,348 @@
+//! Guild-scoped metadata capture over the existing event-store privacy fence.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{types::Json, PgPool};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use twilight_model::{
+    id::{marker::GenericMarker, Id},
+    util::Timestamp,
+};
+use two_bot_cutover::retention::ANALYTICS_RAW_RETENTION_DAYS;
+
+type Snowflake = Id<GenericMarker>;
+const QUEUE: usize = 2_048;
+const BATCH: usize = 128;
+const MAX_THREADS: usize = 1_000;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Kind {
+    MessageCreate,
+    MessageUpdate,
+    MessageDelete,
+    MessageReactionAdd,
+    MessageReactionRemove,
+    ThreadCreate,
+    ThreadUpdate,
+    ThreadDelete,
+    ThreadListSync,
+    ThreadMemberUpdate,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    d: T,
+}
+
+#[derive(Deserialize)]
+struct ListSync {
+    guild_id: Snowflake,
+    threads: Vec<Metadata>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    id: Snowflake,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ThreadState {
+    archived: Option<bool>,
+    locked: Option<bool>,
+    invitable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    guild_id: Option<Snowflake>,
+    id: Option<Snowflake>,
+    channel_id: Option<Snowflake>,
+    parent_id: Option<Snowflake>,
+    owner_id: Option<Snowflake>,
+    author: Option<Author>,
+    user_id: Option<Snowflake>,
+    timestamp: Option<Timestamp>,
+    thread_metadata: Option<ThreadState>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    event_type: Kind,
+    channel_id: Snowflake,
+    message_id: Option<Snowflake>,
+    thread_id: Option<Snowflake>,
+    parent_id: Option<Snowflake>,
+    user_id: Option<Snowflake>,
+    event_us: i64,
+    dedup_key: String,
+    #[serde(flatten)]
+    state: Option<ThreadState>,
+}
+
+pub struct Capture {
+    guild: Snowflake,
+    sender: mpsc::Sender<Row>,
+}
+
+pub struct Activity {
+    pool: PgPool,
+    guild: Snowflake,
+}
+
+impl Activity {
+    pub fn new(pool: PgPool, guild: u64, flag: Option<&str>) -> Option<Self> {
+        if flag != Some("1") {
+            return None;
+        }
+        Some(Self {
+            pool,
+            guild: Snowflake::new_checked(guild)?,
+        })
+    }
+
+    pub fn start(self) -> (Capture, tokio::task::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        let task = tokio::spawn(write_batches(self.pool, self.guild.to_string(), receiver));
+        (
+            Capture {
+                guild: self.guild,
+                sender,
+            },
+            task,
+        )
+    }
+}
+
+impl Capture {
+    /// Returns whether a valid guild-scoped partial edit was recognized, even
+    /// when the analytics queue is full. Twilight requires a complete message.
+    pub fn observe(
+        &self,
+        kind: Kind,
+        text: &str,
+        session: &str,
+        sequence: u64,
+        at_ms: i64,
+    ) -> bool {
+        let Some(rows) = project(self.guild, kind, text, session, sequence, at_ms) else {
+            return false;
+        };
+        if let Ok(permits) = self.sender.try_reserve_many(rows.len()) {
+            for (row, permit) in rows.zip(permits) {
+                permit.send(row);
+            }
+        } else {
+            two_bot_core::metrics::global().db_error("other");
+        }
+        kind == Kind::MessageUpdate
+    }
+}
+
+fn project(
+    guild: Snowflake,
+    kind: Kind,
+    text: &str,
+    session: &str,
+    sequence: u64,
+    at_ms: i64,
+) -> Option<std::vec::IntoIter<Row>> {
+    if kind == Kind::Other {
+        return None;
+    }
+    // Discord reuses sequence numbers across sessions. Keep only a digest of
+    // the opaque session ID. A row ID distinguishes fan-out within a dispatch.
+    let session = Sha256::digest(session.as_bytes());
+    let delivery = format!("activity:dispatch:{guild}:{session:x}:{sequence}");
+    let rows = if kind == Kind::ThreadListSync {
+        let Envelope { d }: Envelope<ListSync> = serde_json::from_str(text).ok()?;
+        if d.guild_id != guild || d.threads.len() > MAX_THREADS {
+            return None;
+        }
+        d.threads
+            .into_iter()
+            .filter(|thread| thread.guild_id.is_none_or(|id| id == guild))
+            .filter_map(|thread| row(guild, kind, thread, &delivery, at_ms))
+            .collect()
+    } else {
+        let Envelope { d }: Envelope<Metadata> = serde_json::from_str(text).ok()?;
+        if d.guild_id != Some(guild) {
+            return None;
+        }
+        vec![row(guild, kind, d, &delivery, at_ms)?]
+    };
+    Some(rows.into_iter())
+}
+
+fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) -> Option<Row> {
+    use Kind::*;
+    let (channel, message, thread, user) = match kind {
+        MessageCreate => (d.channel_id?, d.id, None, Some(d.author.as_ref()?.id)),
+        MessageUpdate | MessageDelete => (d.channel_id?, Some(d.id?), None, d.author.map(|a| a.id)),
+        // Omit target message, its author and the emoji. Only the reacting
+        // member is needed to enforce analytics opt-out and erasure.
+        MessageReactionAdd | MessageReactionRemove => (d.channel_id?, None, None, Some(d.user_id?)),
+        ThreadCreate | ThreadUpdate | ThreadListSync => (d.id?, None, d.id, Some(d.owner_id?)),
+        ThreadDelete => (d.id?, None, d.id, None),
+        ThreadMemberUpdate => (d.id?, None, d.id, Some(d.user_id?)),
+        Other => return None,
+    };
+    let event_us = if kind == MessageCreate {
+        d.timestamp?.as_micros()
+    } else {
+        at_ms * 1_000
+    };
+    let dedup_key = match kind {
+        MessageCreate => format!("activity:message:{guild}:{channel}:{}", message?),
+        ThreadCreate => format!("activity:thread:{guild}:{channel}"),
+        ThreadListSync => format!("{delivery}:{channel}"),
+        _ => delivery.to_owned(),
+    };
+    Some(Row {
+        event_type: kind,
+        channel_id: channel,
+        message_id: message,
+        thread_id: thread,
+        parent_id: thread.and(d.parent_id),
+        user_id: user,
+        event_us,
+        dedup_key,
+        state: d.thread_metadata.filter(|_| thread.is_some()),
+    })
+}
+
+async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver<Row>) {
+    let mut rows = Vec::with_capacity(BATCH);
+    while receiver.recv_many(&mut rows, BATCH).await != 0 {
+        let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            two_bot_core::metrics::global().db_error("other");
+        }
+        rows.clear();
+    }
+}
+
+async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH batch AS (
+           SELECT *, to_timestamp(event_us / 1000000.0) AS event_time
+           FROM jsonb_to_recordset($1) AS r(event_type text, channel_id text, message_id text,
+                thread_id text, parent_id text, user_id text, event_us bigint, dedup_key text,
+                archived boolean, locked boolean, invitable boolean)
+         ), recent AS (
+           SELECT *, CASE WHEN user_id IS NULL THEN CASE
+             WHEN message_id IS NOT NULL THEN 'activity:message:' || $2 || ':' || channel_id || ':' || message_id
+             WHEN event_type = 'THREAD_DELETE' THEN 'activity:thread:' || $2 || ':' || channel_id
+           END END AS origin
+           FROM batch WHERE event_time >= statement_timestamp() - $3 * interval '24 hours'
+         ), attributed AS (
+           SELECT b.*, COALESCE(b.user_id, stored.user_id, arrived.user_id) AS member
+           FROM recent b
+           LEFT JOIN event_store stored ON stored.dedup_key = b.origin
+           LEFT JOIN LATERAL (SELECT user_id FROM recent a WHERE a.dedup_key = b.origin
+                              LIMIT 1) arrived ON stored.user_id IS NULL
+         )
+         INSERT INTO event_store (event_type, guild_id, channel_id, message_id, thread_id,
+                                  parent_id, user_id, event_time, dedup_key, archived, locked, invitable)
+         SELECT event_type, $2, channel_id, message_id, thread_id, parent_id, member,
+                event_time, dedup_key, archived, locked, invitable
+         FROM attributed WHERE member IS NOT NULL
+         ON CONFLICT (dedup_key) DO NOTHING",
+    )
+    .bind(Json(rows))
+    .bind(guild)
+    .bind(f64::from(ANALYTICS_RAW_RETENTION_DAYS))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use two_bot_cutover::{privacy::opt_out_member, CutoverDb};
+
+    const GUILD: &str = "100000000000000001";
+    const USER: &str = "200000000000000001";
+
+    fn packet(extra: Value) -> String {
+        let mut data = json!({"guild_id": GUILD, "id": "3", "channel_id": "4",
+            "content": "never-store-this", "message_author_id": "9"});
+        data.as_object_mut()
+            .unwrap()
+            .append(&mut extra.as_object().unwrap().clone());
+        json!({"d": data}).to_string()
+    }
+
+    #[tokio::test]
+    async fn live_writer_follows_dedup_opt_out_and_expiry() {
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .unwrap();
+        let check = tokio::spawn(exercise(db.pool().clone())).await;
+        db.close().await.unwrap();
+        check.unwrap();
+    }
+
+    async fn exercise(pool: PgPool) {
+        let guild = GUILD.parse().unwrap();
+        assert!(Activity::new(pool.clone(), guild, None).is_none());
+        assert!(Activity::new(pool.clone(), guild, Some("true")).is_none());
+        let start = || Activity::new(pool.clone(), guild, Some("1")).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let at = now.unix_timestamp() * 1_000;
+        let frames: Vec<(Kind, Value)> =
+            serde_json::from_str(include_str!("../tests/fixtures/channel_activity.json")).unwrap();
+        for opted_out in [false, true] {
+            let (capture, worker) = start().start();
+            for (index, (kind, data)) in frames.iter().enumerate() {
+                let mut data = data.clone();
+                if *kind == Kind::MessageCreate && data.get("timestamp").is_none() {
+                    data["timestamp"] = json!(now
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap());
+                }
+                let seq = index as u64 + 20 * u64::from(opted_out);
+                let text = packet(data);
+                for _ in 0..2 {
+                    let partial = capture.observe(*kind, &text, "secret-session", seq, at);
+                    assert!(partial == (*kind == Kind::MessageUpdate));
+                }
+            }
+            drop(capture);
+            worker.await.unwrap();
+            let counts: Vec<(String, i64)> = sqlx::query_as("SELECT channel_id, count(*) FROM event_store GROUP BY channel_id ORDER BY channel_id")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(
+                counts,
+                if opted_out {
+                    vec![]
+                } else {
+                    vec![("3".to_owned(), 5), ("4".to_owned(), 5)]
+                }
+            );
+            let invalid: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store e WHERE
+                to_jsonb(e)::text LIKE '%never-store-this%' OR dedup_key LIKE '%secret-session%'
+                OR event_time < now() - interval '90 days'
+                OR (user_id IS NULL AND (thread_id IS NOT NULL OR message_id IS NOT NULL))
+                OR (event_type LIKE 'MESSAGE_REACTION_%' AND (message_id IS NOT NULL OR target_id IS NOT NULL))")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(invalid, 0);
+            if !opted_out {
+                opt_out_member(&CutoverDb::from_pool(pool.clone()), GUILD, USER, "fixture")
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
