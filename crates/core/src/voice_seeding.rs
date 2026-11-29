@@ -46,11 +46,15 @@ pub struct Member {
 }
 
 impl Room {
-    /// Manual status, missing presence and self-mute leave eligibility unchanged.
-    pub fn eligible(self, member: Member) -> bool {
+    pub fn is_open(self) -> bool {
         matches!(self.kind, Some(ChannelKind::Voice | ChannelKind::Stage))
             && !(self.is_afk || self.is_creator || self.private || self.entry_denied)
             && self.user_limit != Some(1)
+    }
+
+    /// Manual status, missing presence and self-mute leave eligibility unchanged.
+    pub fn eligible(self, member: Member) -> bool {
+        self.is_open()
             && !(member.is_bot || member.pending || member.self_deaf || member.deaf)
             && (self.kind != Some(ChannelKind::Stage) || !member.suppress)
     }

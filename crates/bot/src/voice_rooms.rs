@@ -7685,6 +7685,7 @@ pub trait VoiceEventSink: Send + Sync {
     fn lobby_beacon_enabled(&self) -> bool {
         false
     }
+    fn dismiss_member_beacons(&self, _guild: u64, _member: u64) {}
     /// Start a room vote-kick for a `/kick` the shared router has already
     /// refused for moderation (moderation off, or the invoker lacks Kick
     /// Members). The router is the only answerer of `/kick`; this is its
@@ -16338,6 +16339,16 @@ where
 
     fn lobby_beacon_enabled(&self) -> bool {
         self.lobby_beacon.is_some()
+    }
+
+    fn dismiss_member_beacons(&self, guild: u64, member: u64) {
+        if let Some(beacon) = self
+            .lobby_beacon
+            .as_ref()
+            .filter(|beacon| beacon.guild() == guild)
+        {
+            beacon.dismiss_member(member);
+        }
     }
 
     fn disconnect(&self) {

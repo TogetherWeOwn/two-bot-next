@@ -176,6 +176,7 @@ impl InteractionHandler for SliceHandler {
 /// `/kick` answered by the router alone.
 pub type VoiceKickVote =
     Arc<dyn Fn(Interaction) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> + Send + Sync>;
+pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
 /// consuming interaction acknowledgement capacity. No queued/spawned waiters.
@@ -324,6 +325,7 @@ pub struct CommandRuntime {
     /// answerer of `/kick`: moderation first, then this delegate for room
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
+    voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -418,6 +420,7 @@ impl CommandRuntime {
             registry_synced: tokio::sync::Mutex::new(false),
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
+            voice_beacons: Mutex::new(None),
             live_override: Mutex::new(None),
         })
     }
@@ -971,6 +974,10 @@ impl CommandRuntime {
     /// Called once from `main`; the `None` default keeps router behavior.
     pub fn set_voice_kick_vote(&self, vote: VoiceKickVote) {
         *self.voice_kick_vote.lock().expect("voice vote lock") = Some(vote);
+    }
+
+    pub fn set_voice_beacon_dismissal(&self, dismiss: Arc<DismissMemberBeacon>) {
+        *self.voice_beacons.lock().expect("voice beacon lock") = Some(dismiss);
     }
 
     #[cfg(test)]
@@ -1839,8 +1846,18 @@ impl CommandRuntime {
         }
         match name.as_str() {
             "privacy" => {
-                crate::privacy_command::privacy_command(&self.pool, &self.executor, interaction)
-                    .await;
+                let voice = self
+                    .voice_beacons
+                    .lock()
+                    .expect("voice beacon lock")
+                    .clone();
+                crate::privacy_command::privacy_command(
+                    &self.pool,
+                    &self.executor,
+                    interaction,
+                    voice.as_deref(),
+                )
+                .await;
             }
             "game-mix" => {
                 let guild_id = self.guild_id.to_string();

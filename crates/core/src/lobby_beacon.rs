@@ -185,6 +185,13 @@ impl Beacon {
         self.closed.get_or_insert(now);
     }
 
+    /// Remove personal card text at the next delivery opportunity, even if
+    /// a normal occupancy edit was just attempted.
+    pub fn close_for_privacy(&mut self, now: Duration) {
+        self.close(now);
+        self.last_attempt = now.saturating_sub(EDIT_INTERVAL);
+    }
+
     pub fn set_note(&mut self, member: u64, note: Option<String>) -> bool {
         if self.starter != member || self.closed.is_some() {
             return false;
