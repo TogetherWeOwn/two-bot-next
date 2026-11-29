@@ -13,17 +13,12 @@ const DAY_MS: u64 = 86_400_000;
 // Leave one day of headroom inside the 90-day detail horizon so even an
 // accepted late Spark has its whole UTC day and its cooldown history available.
 const REPLAY_HORIZON_MS: u64 = 89 * DAY_MS;
-
-#[derive(Default, sqlx::FromRow)]
-struct Daily {
-    spark_count: i32,
-    qualified_starter_day: bool,
-}
+// The gateway and Postgres can disagree at the instant a Spark matures.
+const FUTURE_SKEW_MS: u64 = 30_000;
 
 async fn begin_credit(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // Take write locks in the same table order as member erasure and
-    // retention before acquiring advisory or row locks.
+    // Take table locks in erasure order before advisory or row locks.
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
                     voice_seeding_daily, voice_spark_events, xp_awards IN ROW EXCLUSIVE MODE",
@@ -39,7 +34,7 @@ async fn recent(tx: &mut Transaction<'_, Postgres>, at: u64) -> Result<bool, sql
             .fetch_one(&mut **tx)
             .await?;
     let now = now as u64;
-    Ok((now.saturating_sub(REPLAY_HORIZON_MS)..=now).contains(&at))
+    Ok((now.saturating_sub(REPLAY_HORIZON_MS)..=now.saturating_add(FUTURE_SKEW_MS)).contains(&at))
 }
 
 async fn daily(
@@ -47,7 +42,7 @@ async fn daily(
     guild: &str,
     member: &str,
     day: Date,
-) -> Result<Daily, sqlx::Error> {
+) -> Result<(i32, bool), sqlx::Error> {
     Ok(sqlx::query_as(
         "SELECT sparks_started + sparks_joined AS spark_count, qualified_starter_day
          FROM voice_seeding_daily WHERE guild_id = $1 AND member_id = $2 AND utc_day = $3",
@@ -102,7 +97,6 @@ pub async fn record_spark(
     for member in [low, high] {
         lock_member_row(&mut tx, &guild, &member.to_string()).await?;
     }
-    // A replay cannot recreate a Spark after its idempotency row expires.
     if !recent(&mut tx, at_ms).await? {
         return Ok(None);
     }
@@ -116,14 +110,11 @@ pub async fn record_spark(
     .bind(high.to_string())
     .fetch_optional(&mut *tx)
     .await?;
-    let starter_day = daily(&mut tx, &guild, &starter, at.date()).await?;
-    let joiner_day = daily(&mut tx, &guild, &joiner, at.date()).await?;
+    let (starter_count, starter_qualified) = daily(&mut tx, &guild, &starter, at.date()).await?;
+    let (joiner_count, _) = daily(&mut tx, &guild, &joiner, at.date()).await?;
     let Some([starter_credit, joiner_credit]) = candidate.awards(
         last_pair.map(|ms| ms as u64),
-        [
-            starter_day.spark_count as u64,
-            joiner_day.spark_count as u64,
-        ],
+        [starter_count as u64, joiner_count as u64],
     ) else {
         return Ok(None);
     };
@@ -178,10 +169,8 @@ pub async fn record_spark(
     else {
         return Ok(None);
     };
-    for (member, started) in [(&starter, true), (&joiner, false)] {
-        count_spark(&mut tx, &guild, member, at, &season, started).await?;
-    }
-    if !starter_day.qualified_starter_day {
+    count_spark(&mut tx, &guild, &starter, &joiner, at.date(), &season).await?;
+    if !starter_qualified {
         refresh_streak(&mut tx, &guild, &starter).await?;
     }
     tx.commit().await?;
@@ -191,18 +180,17 @@ pub async fn record_spark(
 async fn count_spark(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
-    member: &str,
-    at: OffsetDateTime,
+    starter: &str,
+    joiner: &str,
+    day: Date,
     season: &str,
-    started: bool,
 ) -> Result<(), sqlx::Error> {
-    let starts = i32::from(started);
-    let joins = i32::from(!started);
     sqlx::query(
-        "WITH daily_credit AS (
+        "WITH credit(member_id, started, joined, qualified) AS (VALUES ($2, 1, 0, true), ($3, 0, 1, false)),
+         daily_credit AS (
            INSERT INTO voice_seeding_daily
              (guild_id, member_id, utc_day, season_id, sparks_started, sparks_joined, qualified_starter_day)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           SELECT $1, member_id, $4, $5, started, joined, qualified FROM credit
            ON CONFLICT (guild_id, member_id, utc_day) DO UPDATE SET
              sparks_started = voice_seeding_daily.sparks_started + EXCLUDED.sparks_started,
              sparks_joined = voice_seeding_daily.sparks_joined + EXCLUDED.sparks_joined,
@@ -210,19 +198,17 @@ async fn count_spark(
              updated_at = now()
          )
          INSERT INTO member_voice_seeding_stats (guild_id, member_id, rooms_sparked_lifetime, sparks_joined_lifetime)
-         VALUES ($1, $2, $5, $6)
+         SELECT $1, member_id, started, joined FROM credit
          ON CONFLICT (guild_id, member_id) DO UPDATE SET
            rooms_sparked_lifetime = member_voice_seeding_stats.rooms_sparked_lifetime + EXCLUDED.rooms_sparked_lifetime,
            sparks_joined_lifetime = member_voice_seeding_stats.sparks_joined_lifetime + EXCLUDED.sparks_joined_lifetime,
            updated_at = now()",
     )
     .bind(guild)
-    .bind(member)
-    .bind(at.date())
+    .bind(starter)
+    .bind(joiner)
+    .bind(day)
     .bind(season)
-    .bind(starts)
-    .bind(joins)
-    .bind(started)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -248,7 +234,7 @@ async fn refresh_streak(
          ORDER BY last_day DESC LIMIT 1
          ON CONFLICT (guild_id, member_id) DO UPDATE SET
            current_streak_days = EXCLUDED.current_streak_days,
-           best_streak_days = EXCLUDED.best_streak_days,
+           best_streak_days = GREATEST(member_voice_seeding_stats.best_streak_days, EXCLUDED.best_streak_days),
            last_qualified_day = EXCLUDED.last_qualified_day,
            updated_at = now()",
     )

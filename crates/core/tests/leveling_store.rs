@@ -786,11 +786,13 @@ async fn short_attempt_completes_on_single_connection_pool(
 #[tokio::test]
 async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
 ) -> Result<(), store::LevelingStoreError> {
+    use sqlx::raw_sql;
     use two_bot_core::voice_seeding::SparkCandidate;
     use two_bot_core::voice_seeding_store::record_spark;
 
     let fixture = database().await;
     let pool = fixture.pool();
+    let execute = |sql: &'static str| raw_sql(sql).execute(pool);
     let guild = GUILD.parse().unwrap();
     let a = A.parse().unwrap();
     let b = B.parse().unwrap();
@@ -806,15 +808,7 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     };
     let first = spark(a, b, midnight - 60_000);
     let reversed = spark(b, a, midnight - 60_000);
-    sqlx::query(
-        "INSERT INTO member_levels (guild_id, member_id, xp, imported_xp, updated_at)
-                 VALUES ($1, $2, $3, $3, now())",
-    )
-    .bind(GUILD)
-    .bind(B)
-    .bind(MAX_STORED_XP as i64)
-    .execute(pool)
-    .await?;
+    execute(include_str!("fixtures/spark_ceiling.sql")).await?;
     assert!(award(1, first).await?.is_none());
     let leaked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM voice_spark_events UNION ALL SELECT 1 FROM voice_seeding_daily
@@ -823,9 +817,7 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     ).fetch_one(pool).await?;
     assert!(!leaked);
     assert_eq!(store::profile(pool, GUILD, A).await?.voice_xp, 0);
-    sqlx::query("DELETE FROM member_levels")
-        .execute(pool)
-        .await?;
+    execute("DELETE FROM member_levels").await?;
 
     let (one, two) = tokio::join!(award(1, first), award(2, reversed),);
     let (one, two) = (one?, two?);
@@ -834,9 +826,8 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     assert_eq!([winner[0].awarded, winner[1].awarded], [75, 50]);
     assert!(award(1, first).await?.is_none());
     assert!(award(2, spark(b, a, midnight + 60_000)).await?.is_none());
-    assert!(award(2, spark(b, a, midnight + 14_340_000))
-        .await?
-        .is_some());
+    let accepted = spark(b, a, midnight + 14_340_000);
+    assert!(award(2, accepted).await?.is_some());
 
     let time = midnight + 18_000_000;
     let (c, d, e) = tokio::join!(
@@ -854,6 +845,29 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     .fetch_one(pool)
     .await?;
     assert_eq!(totals, (4, 500, 500, 500));
+    let other = |candidate| record_spark(pool, guild + 1, 2, candidate);
+    let mut short = accepted;
+    short.solo_eligible_since_ms += 1;
+    assert!(other(short).await?.is_none());
+    assert!(other(accepted).await?.is_some());
+    assert!(other(spark(b, a + 2, midnight - 2 * day_ms))
+        .await?
+        .is_some());
+    execute(include_str!("fixtures/spark_gap.sql")).await?;
+    assert!(other(spark(b, a + 3, midnight - day_ms)).await?.is_some());
+    execute(include_str!("fixtures/spark_bridge.sql")).await?;
+    let now = sqlx::query_scalar::<_, i64>(
+        "SELECT floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
+    )
+    .fetch_one(pool)
+    .await? as u64;
+    for (mature, accepted) in [
+        (now - 90 * day_ms, false),
+        (now + 120_000, false),
+        (now + 10_000, true),
+    ] {
+        assert_eq!(other(spark(b, a + 4, mature)).await?.is_some(), accepted);
+    }
     fixture.close().await.expect("drop test database");
     Ok(())
 }
