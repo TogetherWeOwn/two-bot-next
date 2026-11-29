@@ -78,7 +78,7 @@
     {
       "table": "voice_spark_events",
       "columns": ["starter_id", "joiner_id", "pair_low_id", "pair_high_id", "idempotency_key"],
-      "predicate": "guild_id = $1 AND (starter_id = $2 OR joiner_id = $2)"
+      "predicate": "guild_id = $1 AND (starter_id = $2 OR joiner_id = $2 OR pair_low_id = $2 OR pair_high_id = $2 OR split_part(idempotency_key, ':', 3) = $2 OR split_part(idempotency_key, ':', 4) = $2)"
     },
     {
       "table": "member_voice_seeding_stats",
