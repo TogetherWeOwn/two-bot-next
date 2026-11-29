@@ -14138,7 +14138,7 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
         );
     }
     worker.propose_name(500, "room-name-sentinel", 2);
-    dispatch(&mut worker, 2).await;
+    while worker.dispatch_one(2).await {}
     worker.live.remove_channel(500);
     worker.reconcile();
     dispatch(&mut worker, 3).await;
