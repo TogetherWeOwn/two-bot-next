@@ -24,7 +24,7 @@ async fn supporter_role_sync_authorizes_and_converges_with_private_audit() {
         ok(json!({"id":SUPPORTER,"managed":false,"permissions":"0"})),
         changed(),
         ok(json!({"roles":[VERIFIED,SUPPORTER]})),
-        ok(json!({"roles":[VERIFIED,SUPPORTER]})),
+        ok(json!({"roles":[SUPPORTER]})),
         changed(),
         ok(json!({"roles":[VERIFIED]})),
     ])

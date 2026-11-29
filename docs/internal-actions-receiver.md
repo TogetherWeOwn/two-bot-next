@@ -72,7 +72,7 @@ Committed replays include `Idempotent-Replay: true`. A different valid body with
 
 Sign `{"action":"supporter_role.sync","guild_id":"…","discord_id":"…","intent_id":"…","present":true}` and send the same opaque intent ID in the `Idempotency-Key` header.
 Use `present:false` to revoke. Supply canonical Discord ID strings. The approved caller must check entitlement and serialize updates for each member.
-The bot checks the configured guild and the member's live verification role. It returns `{outcome:"unchanged"}` for an already-correct role or `{outcome:"changed"}` after one role-specific write.
+The bot checks the guild. Grants require live verification, and revokes can remove the role after verification is lost. The result is `{outcome:"unchanged"}` or `{outcome:"changed"}`.
 Grants require an unmanaged role with permissions within the self-role allowlist. Discord enforces its role hierarchy for writes. Audit records omit member IDs.
 Retry identical bytes with the original key and a fresh signed nonce. If the receiver returns `needs_reconciliation`, inspect Discord before creating another intent.
 

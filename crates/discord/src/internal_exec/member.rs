@@ -492,7 +492,7 @@ impl ActionExecutor {
         Ok(MemberOutcome::Assigned)
     }
 
-    /// Converge only the configured role after a fresh verified-member read.
+    /// Converge only the configured role. Grants require live verification.
     pub async fn sync_supporter_role(
         &self,
         policy: &SupporterRoleConfig,
@@ -520,7 +520,7 @@ impl ActionExecutor {
         if roles.iter().any(|id| canonical_snowflake_id(id).is_none()) {
             return Err(unreadable());
         }
-        if !roles.contains(&policy.verified_role_id) {
+        if present && !roles.contains(&policy.verified_role_id) {
             return Err(ActionError::new(
                 ErrorCode::ActionNotAllowed,
                 "The member is not verified",
