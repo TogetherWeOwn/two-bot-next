@@ -2559,6 +2559,14 @@ pub async fn build_voice_runtime(
         crate::settings_jobs::live()
     }) {
         Ok(runtime) => {
+            let runtime = match config.guild_id {
+                Some(guild) => {
+                    runtime
+                        .with_lobby_beacon(db.pool().clone(), guild, token)
+                        .await
+                }
+                None => runtime,
+            };
             info!("voice rooms enabled; gateway sink attached");
             // Hourly guild-aggregate persist for the game-activity collector
             // fed by the presence/voice frames below. The caller latches

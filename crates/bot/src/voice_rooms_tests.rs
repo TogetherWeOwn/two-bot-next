@@ -1,6 +1,56 @@
 #![cfg(test)]
 
 use super::*;
+
+#[tokio::test]
+#[ignore = "requires a disposable test database"]
+async fn production_responder_attaches_beacons_only_with_activation_and_schema() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated fixture database");
+    let pool = db.pool();
+    let runtime =
+        build_production_runtime("fixture", pool.clone(), AutomodPolicy::default(), || None)
+            .expect("voice responder");
+    let enabled = |key: &str| match key {
+        "TWO_VOICE_LOBBY_BEACON_P0" => Some("1".to_owned()),
+        "TWO_RETENTION_MODE" => Some("execute".to_owned()),
+        _ => None,
+    };
+    let runtime = runtime
+        .install_lobby_beacon(pool.clone(), 1, "fixture", enabled)
+        .await;
+    assert!(
+        runtime.lobby_beacon.is_none(),
+        "missing settings keeps the sink parked"
+    );
+    sqlx::raw_sql(include_str!(
+        "../tests/fixtures/lobby_beacon_installation.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("installed fixture schema and settings");
+
+    let runtime = runtime
+        .install_lobby_beacon(pool.clone(), 1, "fixture", |_| None)
+        .await;
+    assert!(runtime.lobby_beacon.is_none(), "activation is explicit");
+    let runtime = runtime
+        .install_lobby_beacon(pool.clone(), 1, "fixture", enabled)
+        .await;
+    assert_eq!(
+        runtime.lobby_beacon.as_ref().map(|beacon| beacon.guild()),
+        Some(1)
+    );
+    let cache = DefaultInMemoryCache::new();
+    runtime.handle_received(&Event::Resumed, &cache, tokio::time::Instant::now());
+    runtime.disconnect();
+    runtime.disconnect_from_drop();
+    drop(runtime);
+    db.close().await.expect("clean up fixture");
+}
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
