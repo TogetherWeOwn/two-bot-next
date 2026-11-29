@@ -40,7 +40,7 @@ mod support;
 use support::{insert_capture, snapshot, with_database, GUILD_A, GUILD_B};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use twilight_model::gateway::event::EventType as Dispatch;
-use two_bot_cutover::retention::{run_raw_expiry_batch, RetentionMode};
+use two_bot_cutover::retention::{run_raw_expiry_batch, run_retention, RetentionMode};
 
 fn instant(text: &str) -> OffsetDateTime {
     OffsetDateTime::parse(text, &Rfc3339).expect("fixed RFC3339 fixture instant")
@@ -158,7 +158,7 @@ async fn global_row_budget_drains_backlog_in_bounded_catch_up_batches() {
             Dispatch::MessageCreate,
             GUILD_B,
             "keep-unrelated",
-            at - Duration::days(90),
+            at - Duration::days(89),
             at,
         )
         .await;
@@ -243,6 +243,75 @@ async fn zero_budget_or_nonpositive_horizon_is_refused_without_writes() {
             );
             assert_eq!(snapshot(&pool).await, before);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn analytics_default_cutoff_is_inclusive_and_uses_event_time() {
+    with_database(|pool| async move {
+        let at = instant("2026-10-13T12:00:00Z");
+        let deadline = at + Duration::seconds(60);
+        let cutoff = deadline - Duration::days(90);
+        for (kind, key, event_time) in [
+            (Dispatch::MessageCreate, "at-cutoff", cutoff),
+            (Dispatch::MemberUpdate, "older", cutoff - Duration::days(1)),
+            (
+                Dispatch::ThreadCreate,
+                "just-newer",
+                cutoff + Duration::microseconds(1),
+            ),
+        ] {
+            insert_capture(&pool, kind, GUILD_A, key, event_time, at).await;
+        }
+        for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+            let report = run_raw_expiry_batch(&pool, mode, at, deadline, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                (report.analytics_raw_deleted, report.total_deleted()),
+                (2, 2)
+            );
+        }
+        let survivors: Vec<String> = sqlx::query_scalar("SELECT dedup_key FROM event_store")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(survivors, ["just-newer"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lifecycle_caps_each_tick_and_resumes_the_raw_backlog() {
+    with_database(|pool| async move {
+        sqlx::query(
+            "INSERT INTO event_store (event_type, event_time, guild_id, dedup_key)
+             SELECT CASE n % 3 WHEN 0 THEN 'PRESENCE_UPDATE'
+                               WHEN 1 THEN 'MESSAGE_CREATE' ELSE 'VOICE_STATE_UPDATE' END,
+                    now() - interval '91 days', $1, 'raw-backlog-' || n
+             FROM generate_series(1, 60012) n",
+        )
+        .bind(GUILD_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (mode, per_class) in [
+            (RetentionMode::DryRun, 20_004),
+            (RetentionMode::Execute, 20_000),
+            (RetentionMode::Execute, 4),
+        ] {
+            let report = run_retention(&pool, mode).await.unwrap();
+            assert_eq!(report.presence_raw_deleted, per_class);
+            assert_eq!(report.voice_raw_deleted, per_class);
+            assert_eq!(report.analytics_raw_deleted, per_class);
+            assert_eq!(report.total_deleted(), per_class * 3);
+        }
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
     })
     .await;
 }

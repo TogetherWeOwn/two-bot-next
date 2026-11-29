@@ -32,21 +32,10 @@
 //!   `event_type` — the producer's real `voice_session_start` /
 //!   `voice_session_end` values plus the historical `voice_session_started` /
 //!   `voice_session_ended` spellings already stored — and `event_store`
-//!   capture rows. In `event_store`, exactly three families carry an
-//!   age-based TTL, selected by `event_time` (the persisted event/observation
-//!   instant), never `received_at`, so a recent backfill/replay insertion
-//!   does not extend old data's lifetime: `PRESENCE_UPDATE`,
-//!   `VOICE_STATE_UPDATE` and `VOICE_SERVER_UPDATE` at 30 days, and the
-//!   cached Discord audit entries (`GUILD_AUDIT_LOG_ENTRY_CREATE`) at 45
-//!   days. Every other `event_store` family has no age TTL here and is
-//!   removed per-user via the erasure plan and per-guild via the guild
-//!   purge below. Capture/backfill writers stay insert-only; this expiry is
-//!   the one narrow, documented retention exception to the capture's
-//!   append-only shape (`event_store` is an ordinary table with no
-//!   append-only trigger, and no trigger is disabled, grant widened or
-//!   table truncated to make expiry work). Production activation of the
-//!   executing mode remains gated on independent security validation of
-//!   that exception; the supervised job's default stays dry run.
+//!   capture rows. `event_store` expires by `event_time`: presence/voice
+//!   at 30 days, cached Discord audit entries at 45 days, and all other
+//!   captures at 90 days. A replay or backfill cannot extend a row's life
+//!   through `received_at`. The supervised job defaults to dry run.
 //! * Guild purges cover every guild-keyed erasure-plan table (plus
 //!   `presence_probe`) and leave `retention_deletion_requests` to the receipt
 //!   path, so a pending deletion for a departed guild still completes with a
@@ -96,12 +85,16 @@ const ATTENDANCE_SESSION_RETENTION_DAYS: i32 = 90;
 const VOICE_SEEDING_DETAIL_RETENTION_DAYS: i32 = 90;
 /// Audit-log cache rows older than this expire.
 pub const AUDIT_CACHE_RETENTION_DAYS: i32 = 45;
+/// Default maximum age for raw event-store analytics metadata.
+const ANALYTICS_RAW_RETENTION_DAYS: i32 = 90;
 /// User deletion requests complete well inside this many hours.
 pub const DELETION_SLA_HOURS: i64 = 72;
 /// Retention job cadence and raw-expiry maximum-age headroom.
 pub const RETENTION_CADENCE_SECONDS: u64 = 900;
 /// Maximum raw event-store rows selected by one expiry statement.
-const MAX_RAW_EXPIRY_ROWS_PER_BATCH: u32 = 1_000;
+const MAX_RAW_EXPIRY_ROWS_PER_BATCH: u32 = 10_000;
+/// Six separate transactions per tick give 5.76M rows/day at a 15-minute cadence.
+const MAX_RAW_EXPIRY_BATCHES_PER_RUN: usize = 6;
 
 /// Voice-session `events.event_type` values the time window selects: the
 /// producer's real funnel values plus the historical spellings already
@@ -126,7 +119,7 @@ pub enum RetentionMode {
 }
 
 /// Per-class metrics for one retention run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionReport {
     /// Raw presence rows deleted (older than 30 days): `presence_probe`
     /// rows plus `event_store` `PRESENCE_UPDATE` captures by `event_time`.
@@ -142,6 +135,8 @@ pub struct RetentionReport {
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
     pub audit_cache_deleted: u64,
+    /// Remaining raw event-store captures older than 90 days by `event_time`.
+    pub analytics_raw_deleted: u64,
     /// Delivered `stream_live_claims` go-live fences deleted (stamped
     /// earlier than [`DELIVERED_DEDUP_RETENTION_DAYS`] ago). Only delivered
     /// rows are eligible: never-started and started-but-ambiguous rows stay
@@ -218,8 +213,16 @@ impl RetentionReport {
             + self.attendance_raw_deleted
             + self.voice_seeding_detail_expired
             + self.audit_cache_deleted
+            + self.analytics_raw_deleted
             + self.stream_live_delivered_expired
             + self.guild_rows_purged
+    }
+
+    fn add_raw_expiry(&mut self, raw: Self) {
+        self.presence_raw_deleted += raw.presence_raw_deleted;
+        self.voice_raw_deleted += raw.voice_raw_deleted;
+        self.audit_cache_deleted += raw.audit_cache_deleted;
+        self.analytics_raw_deleted += raw.analytics_raw_deleted;
     }
 }
 
@@ -299,10 +302,10 @@ impl RetentionFailure {
 }
 
 /// Run the retention job: apply rolling-window deletes, pending user-deletion
-/// completion, and the guild-purge drain, then attempt one globally capped raw
-/// event-store batch. Dry run reports the full raw-expiry backlog and changes
+/// completion, and the guild-purge drain, then drain bounded raw
+/// event-store batches. Dry run reports the full raw-expiry backlog and changes
 /// nothing. Execute runs raw expiry only after core retention succeeds. The core
-/// transaction commits separately from the raw batch; raw-stage failure is
+/// transaction commits before the raw batches; raw-stage failure is
 /// logged and returned as a `RetentionFailure` (step plus fixed cause token)
 /// for the scheduler to map to `ErrorClass::Database` and retry next cadence,
 /// while already committed core work remains complete. User-deletion
@@ -349,35 +352,13 @@ async fn run_retention_inner(
         if mode == RetentionMode::DryRun {
             count_raw_expiry_candidates(pool, next_sweep_deadline).await
         } else {
-            let batch = run_raw_expiry_batch(
-                pool,
-                mode,
-                at,
-                next_sweep_deadline,
-                MAX_RAW_EXPIRY_ROWS_PER_BATCH,
-            )
-            .await?;
-            if batch.total_deleted() > 0 {
-                tracing::info!(
-                    message = "retention_raw_expiry_committed",
-                    mode = ?mode,
-                    presence_raw_deleted = batch.presence_raw_deleted,
-                    voice_raw_deleted = batch.voice_raw_deleted,
-                    audit_cache_deleted = batch.audit_cache_deleted,
-                    "raw retention batch committed",
-                );
-            }
-            Ok(batch)
+            drain_raw_expiry(pool, at, next_sweep_deadline).await
         }
     };
 
     let (mut report, raw_result) = run_retention_stages(core, raw_expiry).await?;
     match raw_result {
-        Ok(raw_expiry) => {
-            report.presence_raw_deleted += raw_expiry.presence_raw_deleted;
-            report.voice_raw_deleted += raw_expiry.voice_raw_deleted;
-            report.audit_cache_deleted += raw_expiry.audit_cache_deleted;
-        }
+        Ok(raw_expiry) => report.add_raw_expiry(raw_expiry),
         Err(error) => {
             if mode == RetentionMode::Execute {
                 *active_step = RetentionStep::Expiry;
@@ -396,6 +377,7 @@ async fn run_retention_inner(
                 attendance_raw_deleted = report.attendance_raw_deleted,
                 voice_seeding_detail_expired = report.voice_seeding_detail_expired,
                 audit_cache_deleted = report.audit_cache_deleted,
+                analytics_raw_deleted = report.analytics_raw_deleted,
                 stream_live_delivered_expired = report.stream_live_delivered_expired,
                 guild_rows_purged = report.guild_rows_purged,
                 guild_purges_failed = report.guild_purges_failed,
@@ -413,6 +395,46 @@ async fn run_retention_inner(
         }
     }
     report.duration_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
+}
+
+async fn drain_raw_expiry(
+    pool: &PgPool,
+    at: OffsetDateTime,
+    deadline: OffsetDateTime,
+) -> Result<RetentionReport, sqlx::Error> {
+    let mut report = RetentionReport::default();
+    for _ in 0..MAX_RAW_EXPIRY_BATCHES_PER_RUN {
+        let batch = run_raw_expiry_batch(
+            pool,
+            RetentionMode::Execute,
+            at,
+            deadline,
+            MAX_RAW_EXPIRY_ROWS_PER_BATCH,
+        )
+        .await?;
+        let deleted = batch.total_deleted();
+        if deleted > 0 {
+            tracing::info!(
+                message = "retention_raw_expiry_committed",
+                mode = ?RetentionMode::Execute,
+                presence_raw_deleted = batch.presence_raw_deleted,
+                voice_raw_deleted = batch.voice_raw_deleted,
+                audit_cache_deleted = batch.audit_cache_deleted,
+                analytics_raw_deleted = batch.analytics_raw_deleted,
+                "raw retention batch committed",
+            );
+        }
+        report.add_raw_expiry(batch);
+        if deleted < u64::from(MAX_RAW_EXPIRY_ROWS_PER_BATCH) {
+            return Ok(report);
+        }
+    }
+    tracing::warn!(
+        message = "retention_raw_expiry_batch_limit_reached",
+        rows_deleted = report.total_deleted(),
+        "raw expiry reached its per-run limit",
+    );
     Ok(report)
 }
 
@@ -567,6 +589,7 @@ async fn run_retention_core(
                 attendance_raw_deleted: attendance as u64,
                 voice_seeding_detail_expired,
                 audit_cache_deleted: audit,
+                analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
                 guild_rows_purged: guild_rows,
                 // The dry run reports what the live run will delete: guarded
@@ -797,6 +820,7 @@ async fn run_retention_core(
                 attendance_raw_deleted: attendance,
                 voice_seeding_detail_expired,
                 audit_cache_deleted: audit,
+                analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
                 guild_rows_purged: guild_rows,
                 guild_purges_failed: guild_failed,
@@ -836,12 +860,12 @@ async fn retention_coverage_gaps(
 }
 
 /// Count the full bounded-policy backlog for the lifecycle's dry-run report.
-/// Execute deletes at most one capped batch of this eligible set per run; the
+/// Execute drains a bounded portion of this eligible set per run; the
 /// read-only projection must not report only the first batch as the total
 /// would-delete count.
 ///
 /// Execute stages run time-window, then eligible user deletions, then guild
-/// purges, and only then the capped raw batch (see [`run_retention`] and
+/// purges, and only then the capped raw batches (see [`run_retention`] and
 /// [`run_retention_stages`]). The dry-run count therefore excludes rows those
 /// preceding stages would already delete, mirroring the dry-run core: captures
 /// matching an eligible (guard-clear, schema-covered) pending deletion settle
@@ -904,25 +928,18 @@ async fn count_raw_expiry_candidates(
         .collect();
     let presence = count_raw_expiry_class(
         &mut tx,
-        CAPTURE_PRESENCE,
+        &[CAPTURE_PRESENCE],
+        false,
         presence_cutoff,
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
     )
     .await?;
-    let voice_state = count_raw_expiry_class(
+    let voice = count_raw_expiry_class(
         &mut tx,
-        CAPTURE_VOICE[0],
-        voice_cutoff,
-        &queued_unguarded,
-        &eligible_guilds,
-        &eligible_users,
-    )
-    .await?;
-    let voice_server = count_raw_expiry_class(
-        &mut tx,
-        CAPTURE_VOICE[1],
+        &CAPTURE_VOICE,
+        false,
         voice_cutoff,
         &queued_unguarded,
         &eligible_guilds,
@@ -931,14 +948,29 @@ async fn count_raw_expiry_candidates(
     .await?;
     let audit = count_raw_expiry_class(
         &mut tx,
-        CAPTURE_AUDIT,
+        &[CAPTURE_AUDIT],
+        false,
         audit_cutoff,
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
     )
     .await?;
-    let voice = voice_state + voice_server;
+    let analytics = count_raw_expiry_class(
+        &mut tx,
+        &[
+            CAPTURE_PRESENCE,
+            CAPTURE_VOICE[0],
+            CAPTURE_VOICE[1],
+            CAPTURE_AUDIT,
+        ],
+        true,
+        next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS)),
+        &queued_unguarded,
+        &eligible_guilds,
+        &eligible_users,
+    )
+    .await?;
     tx.commit().await?;
     Ok(RetentionReport {
         presence_raw_deleted: presence as u64,
@@ -946,6 +978,7 @@ async fn count_raw_expiry_candidates(
         attendance_raw_deleted: 0,
         voice_seeding_detail_expired: 0,
         audit_cache_deleted: audit as u64,
+        analytics_raw_deleted: analytics as u64,
         stream_live_delivered_expired: 0,
         guild_rows_purged: 0,
         guild_purges_failed: 0,
@@ -962,15 +995,22 @@ async fn count_raw_expiry_candidates(
 
 async fn count_raw_expiry_class(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    event_type: &str,
+    event_types: &[&str],
+    exclude_types: bool,
     cutoff: OffsetDateTime,
     queued_guilds: &[String],
     eligible_guilds: &[String],
     eligible_users: &[String],
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+    let type_filter = if exclude_types {
+        "event_type <> ALL($1)"
+    } else {
+        "event_type = ANY($1)"
+    };
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM event_store
-         WHERE event_type = $1 AND event_time <= $2
+         WHERE {type_filter}
+           AND event_time <= $2
            AND guild_id <> ALL($3::text[])
            AND NOT EXISTS (
                SELECT 1 FROM unnest($4::text[], $5::text[]) AS eligible(guild_id, user_id)
@@ -980,24 +1020,33 @@ async fn count_raw_expiry_class(
                    OR event_store.user_id = eligible.user_id
                    OR event_store.inviter_id = eligible.user_id)
            )",
-    )
-    .bind(event_type)
+    )))
+    .bind(event_types)
     .bind(cutoff)
-    .bind(queued_guilds.to_vec())
-    .bind(eligible_guilds.to_vec())
-    .bind(eligible_users.to_vec())
+    .bind(queued_guilds)
+    .bind(eligible_guilds)
+    .bind(eligible_users)
+    .bind([
+        &[CAPTURE_PRESENCE],
+        false,
+        &CAPTURE_VOICE,
+        false,
+        CAPTURE_VOICE[1],
+        &[CAPTURE_AUDIT],
+        false,
+    ])
     .fetch_one(&mut **tx)
     .await
 }
 
 /// One bounded batch of raw `event_store` expiry for the existing retention
-/// lifecycle: at most `max_rows` rows across the presence, voice and
-/// audit-cache classes combined (oldest `event_time` first), in a single
+/// lifecycle: at most `max_rows` rows across the presence, voice,
+/// audit-cache and analytics classes combined (oldest `event_time` first), in a single
 /// transaction that either commits every reported row or none.
 ///
 /// Cutoff semantics give the maximum-age bound its cadence headroom: a row
 /// is eligible when `event_time <= next_sweep_deadline - retention_window`
-/// (30 days for presence/voice, 45 for the audit cache), compared as UTC
+/// (30 days for presence/voice, 45 for the audit cache, 90 otherwise), compared as UTC
 /// instants with equality inclusive, so a row that would cross its maximum
 /// age before the next scheduled sweep is removed by this one. Selection
 /// is by `event_time` only; `received_at` never extends a row's lifetime.
@@ -1007,14 +1056,9 @@ async fn count_raw_expiry_class(
 ///
 /// A caller that needs to drain a backlog may repeat calls until one reports
 /// fewer than `max_rows` rows; each call commits at most one batch. The
-/// production lifecycle intentionally runs one batch per cadence so overdue
-/// user deletions and guild purges still run when raw captures accumulate.
-/// The lifecycle owner supplies the deadline from its real cadence (no second
-/// scheduler lives here). Dry run reports at most one batch, not the full
-/// backlog; the `run_retention` lifecycle dry run reports the full count.
-/// Dry run writes nothing. Only the three raw-capture classes are reported; every
-/// other report field is zero because guild purges and user deletions stay
-/// with [`run_retention`].
+/// lifecycle drains a bounded number of batches after the deletion queues.
+/// The single-batch dry run gives a bounded preview. The lifecycle dry run
+/// reports the full eligible backlog.
 pub async fn run_raw_expiry_batch(
     pool: &PgPool,
     mode: RetentionMode,
@@ -1033,17 +1077,20 @@ pub async fn run_raw_expiry_batch(
         next_sweep_deadline - Duration::days(i64::from(PRESENCE_RAW_RETENTION_DAYS));
     let voice_cutoff = next_sweep_deadline - Duration::days(i64::from(VOICE_RAW_RETENTION_DAYS));
     let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
-    // Restrict each branch by its indexed event_type before applying the
-    // timestamp range. A single OR predicate on event_time walks the entire
-    // event_time index through non-expiring families on every cadence.
+    let analytics_cutoff =
+        next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
+    // All types qualify in the oldest range. The shorter-window branches
+    // use the family index and start after that range to avoid double counts.
     let candidates = "WITH candidates AS (\
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $5 AND event_time <= $1 ORDER BY event_time, id LIMIT $4) \
+        (SELECT id, event_time, event_type FROM event_store WHERE event_time <= $9 ORDER BY event_time, id LIMIT $4) \
         UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $6 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
+        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $5 AND event_time > $9 AND event_time <= $1 ORDER BY event_time, id LIMIT $4) \
         UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $7 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
+        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $6 AND event_time > $9 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
         UNION ALL \
-        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $8 AND event_time <= $3 ORDER BY event_time, id LIMIT $4)\
+        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $7 AND event_time > $9 AND event_time <= $2 ORDER BY event_time, id LIMIT $4) \
+        UNION ALL \
+        (SELECT id, event_time, event_type FROM event_store WHERE event_type = $8 AND event_time > $9 AND event_time <= $3 ORDER BY event_time, id LIMIT $4)\
     )";
     let mut tx = pool.begin().await?;
     let selected: Vec<String> = match mode {
@@ -1062,6 +1109,7 @@ pub async fn run_raw_expiry_batch(
             .bind(CAPTURE_VOICE[0])
             .bind(CAPTURE_VOICE[1])
             .bind(CAPTURE_AUDIT)
+            .bind(analytics_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1083,28 +1131,15 @@ pub async fn run_raw_expiry_batch(
             .bind(CAPTURE_VOICE[0])
             .bind(CAPTURE_VOICE[1])
             .bind(CAPTURE_AUDIT)
+            .bind(analytics_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }
     };
     tx.commit().await?;
     let mut report = RetentionReport {
-        presence_raw_deleted: 0,
-        voice_raw_deleted: 0,
-        attendance_raw_deleted: 0,
-        voice_seeding_detail_expired: 0,
-        audit_cache_deleted: 0,
-        stream_live_delivered_expired: 0,
-        guild_rows_purged: 0,
-        guild_purges_failed: 0,
-        guild_purges_deferred: 0,
-        guild_purges_deferred_oldest_secs: 0,
-        deletions_completed: 0,
-        deletions_deferred: 0,
-        schema_gap_deferrals: 0,
-        deletions_overdue: 0,
-        pending_truncated: false,
         duration_ms: started.elapsed().as_millis() as u64,
+        ..RetentionReport::default()
     };
     for event_type in &selected {
         if event_type == CAPTURE_PRESENCE {
@@ -1113,6 +1148,8 @@ pub async fn run_raw_expiry_batch(
             report.voice_raw_deleted += 1;
         } else if event_type == CAPTURE_AUDIT {
             report.audit_cache_deleted += 1;
+        } else {
+            report.analytics_raw_deleted += 1;
         }
     }
     Ok(report)
@@ -1813,24 +1850,7 @@ mod retention_stage_order_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn empty_report() -> RetentionReport {
-        RetentionReport {
-            presence_raw_deleted: 0,
-            voice_raw_deleted: 0,
-            attendance_raw_deleted: 0,
-            voice_seeding_detail_expired: 0,
-            audit_cache_deleted: 0,
-            stream_live_delivered_expired: 0,
-            guild_rows_purged: 0,
-            guild_purges_failed: 0,
-            guild_purges_deferred: 0,
-            guild_purges_deferred_oldest_secs: 0,
-            deletions_completed: 0,
-            deletions_deferred: 0,
-            schema_gap_deferrals: 0,
-            deletions_overdue: 0,
-            pending_truncated: false,
-            duration_ms: 0,
-        }
+        RetentionReport::default()
     }
 
     #[tokio::test]
@@ -1954,6 +1974,7 @@ mod ledger_tests {
             attendance_raw_deleted: attendance,
             voice_seeding_detail_expired: 0,
             audit_cache_deleted: audit,
+            analytics_raw_deleted: 0,
             stream_live_delivered_expired: live_expired,
             guild_rows_purged: guild_rows,
             guild_purges_failed: failed,

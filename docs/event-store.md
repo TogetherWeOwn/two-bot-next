@@ -40,16 +40,12 @@ adding a second unique constraint.
 
 ## Retention and erasure wiring
 
-The existing supervised retention job applies age expiry only to the raw
-presence/voice capture families and cached Discord audit entries described in
-[privacy.md](privacy.md#retention-and-explicit-exceptions). It selects by
-`event_time`, runs deletes only in `execute` mode, and processes one globally
-capped batch per cadence. The job defaults to dry-run; its report shows the full
-eligible backlog, while an execute run deletes at most 1,000 rows. Cutoff
-headroom and the limits of the batch guarantee are documented in the privacy
-policy section. This does not add age expiry to other `event_store` families,
-which remain until authorized erasure or per-guild purge. Do not claim a
-30/90-day TTL for those unrelated families.
+The supervised retention job uses `event_time` for every family.
+Presence and voice captures expire at 30 days, cached Discord audit entries
+at 45 days, and remaining captures at 90 days. Execute drains up to six
+10,000-row batches per 15-minute tick. The default dry run reports the full
+eligible backlog. See [privacy.md](privacy.md#retention-and-explicit-exceptions)
+for cutoff headroom, metrics and the per-run limit.
 
 The per-user purge path is the existing member-erasure procedure in
 [privacy.md](privacy.md#procedure): each landing slice registers an

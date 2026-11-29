@@ -394,34 +394,29 @@ skip the insert while the guild is live (replaying it would queue a live guild
 for the next `execute` run). Run the default dry run first and confirm the
 guild is still gone before executing.
 
-The append-only event-store capture (`event_store`) carries one narrow,
-documented retention exception: the same retention job expires its raw
-presence and voice captures (`PRESENCE_UPDATE`, `VOICE_STATE_UPDATE`,
-`VOICE_SERVER_UPDATE`) at 30 days and its cached Discord audit entries
-(`GUILD_AUDIT_LOG_ENTRY_CREATE`) at 45 days, selected by `event_time`
-(never the insertion time, so a backfill or replay cannot extend old
-data's lifetime) and only in `execute` mode. For these event-store captures,
-the 15-minute supervised retention lifecycle reserves one cadence as cutoff
-headroom and selects rows at or before `next_sweep_deadline - retention_window`
-(inclusive UTC instant),
-so those captures can expire up to 15 minutes before their nominal maximum age.
-Each run commits at most one globally capped batch of 1,000 rows across all
-three capture classes, ordered by oldest `event_time`; later runs continue the
-backlog, allowing user-deletion and guild-purge work to proceed each cadence.
-Dry-run reports the full eligible capture backlog, not just one batch. If a
-batch times out, that batch rolls back; batches committed by earlier runs stay
-committed, and the remaining backlog is retried on a later cadence. This is not
-a claim that an arbitrarily large or
-continuously growing backlog can be drained within one cadence; steady-state
-expiry depends on the supervised job keeping up with arrivals. Capture writers
-stay insert-only and no other `event_store` family has an age TTL; those rows
-persist until erasure. The per-user purge path is this procedure plus one manifest entry per
-landing slice, deleting by guild plus user; rows without a user id purge per
-guild (and per message or thread where the columns exist) instead. The
-capture fence is ids, timestamps and enums only: no message bodies and no
-custom free text are ever stored. See the
-[event-store wiring note](event-store.md) for the per-slice fence table,
-the backfill-no-replay rule and the read-only staging verify steps.
+The retention job expires raw `event_store` captures by the source
+`event_time`. Presence and voice captures (`PRESENCE_UPDATE`,
+`VOICE_STATE_UPDATE`, `VOICE_SERVER_UPDATE`) expire at 30 days. Cached
+Discord audit entries (`GUILD_AUDIT_LOG_ENTRY_CREATE`) expire at 45 days.
+All remaining families expire at 90 days. The 15-minute lifecycle selects
+rows at or before `next_sweep_deadline - retention_window` (inclusive UTC),
+so a row can expire up to one cadence early. Insertion time cannot extend
+the window.
+
+Execute drains up to six independently committed batches of 10,000 rows
+per tick across all classes, oldest `event_time` first, after member
+deletion and guild purge. The ceiling is 60,000 rows per tick or 5.76 million
+per day at the scheduled cadence. Dry run reports the full eligible
+backlog, and execute logs `retention_raw_expiry_batch_limit_reached` if
+every batch fills. Failed batches roll back and retry on a later tick.
+Sustained expiry depends on effective drain throughput and database
+availability. The `analytics_raw_deleted` field counts the 90-day class.
+
+The guild-scoped erasure manifest covers all four raw identity columns,
+including those on cached audit entries. Anonymous rows expire by age
+and can also be purged for a departed guild. Capture stores IDs, timestamps
+and enums. See the [event-store wiring note](event-store.md) for each
+slice's data limits and backfill rules.
 
 The manifest explicitly retains these control-plane records:
 
