@@ -1,8 +1,8 @@
 -- Print-only operator plan. Apply after bot migrations and sql/web_v1.sql.
 -- NOLOGIN groups only: passwords and login membership are provisioned separately.
 -- Rendered by `two-bot db roles plan [--phase full|bootstrap]`. The bootstrap
--- phase skips relations and sequences absent from the database; functions stay
--- strict in both phases. The full (default) phase raises on any absent object.
+-- phase skips missing relations and can precede the event-store privacy trigger.
+-- The full (default) phase raises on any absent object.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 

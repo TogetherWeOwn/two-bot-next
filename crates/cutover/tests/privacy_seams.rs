@@ -607,7 +607,7 @@ async fn concurrent_write_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        4,
+        5,
         "racing opt-out reports all purge tables"
     );
 
@@ -739,7 +739,7 @@ async fn concurrent_fact_write_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        4,
+        5,
         "racing opt-out reports all purge tables"
     );
 
@@ -804,7 +804,7 @@ async fn concurrent_gateway_batch_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        4,
+        5,
         "racing opt-out reports all purge tables"
     );
 
@@ -861,7 +861,7 @@ async fn concurrent_counter_write_during_opt_out_never_attributing() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        4,
+        5,
         "racing opt-out reports all purge tables"
     );
 
@@ -890,7 +890,7 @@ async fn concurrent_counter_write_during_opt_out_never_attributing() {
 /// lands after the purge — so a single iteration pins the lock with no
 /// timing dependence. Each test below covers one lock site added for the
 /// opt-out; deleting its `LOCK TABLE` turns the final assertion red.
-const OPT_OUT_LOCK_SQL: &str = "LOCK TABLE community_facts, events, invite_snapshots, members, privacy_opt_outs, privacy_opt_out_audit IN SHARE ROW EXCLUSIVE MODE";
+const OPT_OUT_LOCK_SQL: &str = "LOCK TABLE community_facts, event_store, events, invite_snapshots, members, privacy_opt_outs, privacy_opt_out_audit IN SHARE ROW EXCLUSIVE MODE";
 
 async fn hold_opt_out_open<'a>(
     pool: &'a sqlx::PgPool,

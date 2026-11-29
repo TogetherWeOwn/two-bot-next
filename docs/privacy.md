@@ -165,12 +165,14 @@ Individual data stays in TWO's bot and member-only surfaces, outside ad platform
 (guild) at a time. Opting out in guild A changes nothing in guild B.
 When your opt-out runs, the bot:
 
-1. Deletes your event-store rows for that guild: your `events` rows
+1. Deletes analytics records that identify you in that guild: your `events` rows
    (including rows that merely mention your ID in serialized metadata, with
    the same guild+identity matching as member erasure), your `members`
    projection row, any invite-snapshot rows attributing invites to you, and
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
+   It also deletes raw `event_store` analytics captures that name you as
+   the user, actor, target or inviter.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -179,7 +181,10 @@ When your opt-out runs, the bot:
    (message facts follow the activity switch, voice facts the voice switch,
    join/rules facts are suppression-only), invite-attribution writes
    (invite use counts keep counting, with the inviter field blanked), and
-   the standalone capture's counter baseline. A join attributed to your
+   the standalone capture's counter baseline. The raw `event_store` write
+   guard drops attributed analytics rows for the suppressed pair, including
+   replayed or backfilled writes. Cached Discord audit entries retain their
+   separate safety purpose. A join attributed to your
    invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
 3. Writes exactly one audit receipt: the guild/member scope plus the
@@ -255,10 +260,10 @@ in `STAGING_PRIVACY_VERIFY_EXPECTED_HOST`. The role holds column-limited
 statement timeout after a `current_user`/`current_database()` identity
 probe.
 
-The six equality-count queries project `COUNT(*)` only. Two sweep queries
-apply the reviewed `member_erasure` manifest predicates for `events` and
-`community_facts` (the only purge tables matching beyond direct ownership)
-restricted to non-owned rows, and likewise project only counts: a zero
+The six equality-count queries project `COUNT(*)` only. Disposable database
+tests verify the `event_store` purge separately from this staging read. Two
+sweep queries apply the reviewed `member_erasure` manifest predicates for
+`events` and `community_facts` to non-owned rows, and likewise project only counts: a zero
 sweep proves the purge touches only directly owned rows. One capped receipt
 query returns actor labels plus `opted_out_at` (at most 10 rows plus an
 overflow witness; the receipt count stays exact). Every count above

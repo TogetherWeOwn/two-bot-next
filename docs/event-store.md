@@ -47,15 +47,20 @@ at 45 days, and remaining captures at 90 days. Execute drains up to six
 eligible backlog. See [privacy.md](privacy.md#retention-and-explicit-exceptions)
 for cutoff headroom, metrics and the per-run limit.
 
-The per-user purge path is the existing member-erasure procedure in
-[privacy.md](privacy.md#procedure): each landing slice registers an
-`event_store` manifest entry that deletes by guild plus user, and the
-schema-coverage tripwire refuses an identity-bearing column with no
-manifest entry. Rows that carry no user id need a different key: bulk-delete
-fan-out rows and thread-lifecycle rows purge per guild (and per message or
-per thread where the columns exist) as plain operator `DELETE`s, not through
-the member manifest. Until a slice's registration lands, erasing a subject
-with that slice's rows needs a reviewed manifest update first.
+Member erasure matches `guild_id` and any of `user_id`, `actor_id`,
+`target_id` or `inviter_id`. Analytics opt-out uses the same identity
+predicate and preserves cached audit entries. The write trigger checks all
+four identities for guild suppression in read-committed transactions.
+Identity-free rows still age out and are eligible for guild purge.
+
+Before capture activation, apply the [member identity index](../crates/cutover/migration-candidates/event_store_member_index.sql)
+as a standalone operation under the protected release procedure. Use the
+[interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule)
+if the build fails. Keep capture disabled until `pg_index.indisvalid` is
+true for `public.idx_event_store_member_ids`.
+
+The backup restorer refuses archives whose analytics rows conflict with
+their own suppression entries. It rolls back the restore.
 
 ## Operations
 

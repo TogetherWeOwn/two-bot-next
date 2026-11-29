@@ -508,15 +508,16 @@ async fn triggers(pool: &PgPool) -> Vec<(String, String, String, String)> {
     .unwrap()
 }
 
-/// Migrated settings triggers. Restore suspends only the two guards; the CAS
+/// Migrated application triggers. Restore suspends only the two settings guards; the CAS
 /// allocator stays enabled so restored rows receive fresh tokens.
-fn assert_settings_triggers(triggers: &[(String, String, String, String)]) {
+fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
     assert_eq!(
         triggers
             .iter()
             .map(|(table, name, _, _)| (table.as_str(), name.as_str()))
             .collect::<Vec<_>>(),
         vec![
+            ("event_store", "trg_event_store_check_opt_out"),
             ("guild_settings", "trg_guild_settings_revision"),
             ("guild_settings", "trg_guild_settings_version"),
             (
@@ -524,7 +525,7 @@ fn assert_settings_triggers(triggers: &[(String, String, String, String)]) {
                 "trg_guild_settings_audit_append_only"
             ),
         ],
-        "every migrated settings trigger exists"
+        "every migrated application trigger exists"
     );
 }
 
@@ -1125,7 +1126,7 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         "schema_migrations".to_owned(),
     ];
     let guard_before = triggers(pool).await;
-    assert_settings_triggers(&guard_before);
+    assert_restore_triggers(&guard_before);
     assert_guards_work(pool).await;
     let directory = ArchiveDirectory::new();
     let original = directory.path("complete.ndjson.gz");
@@ -2297,6 +2298,31 @@ async fn restore_never_reissues_values_handed_out_before_their_rows_were_deleted
     );
     fresh.close().await.unwrap();
     target.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_refuses_an_archive_with_suppressed_event_store_captures() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let directory = ArchiveDirectory::new();
+    let mut contents = current_archive(pool, &directory).await;
+    contents.buffers.get_mut("event_store").unwrap()[0].extend([
+        ("guild_id".to_owned(), json!("100000000000000001")),
+        ("user_id".to_owned(), json!("100000000000000005")),
+        ("event_type".to_owned(), json!("MESSAGE_CREATE")),
+    ]);
+    let path = directory.path("suppressed-capture.ndjson.gz");
+    write_archive(&path, &contents);
+    forget_moderation_history(pool).await;
+    let covered = ["event_store".to_owned(), "privacy_opt_outs".to_owned()];
+    let before = snapshot(pool, &covered).await;
+    assert!(matches!(
+        restore(pool, &path).await,
+        Err(DbDumpError::Refused(reason)) if reason.contains("suppressed members")
+    ));
+    assert_eq!(snapshot(pool, &covered).await, before);
     db.close().await.unwrap();
 }
 

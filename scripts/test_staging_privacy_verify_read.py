@@ -272,11 +272,15 @@ class ManifestConformanceTests(unittest.TestCase):
     def squashed(text):
         return re.sub(r"\s+", " ", text).strip()
 
-    def test_the_count_tables_are_the_purge_tables_plus_suppression_and_receipt(self):
+    def test_count_tables_match_the_purge_tables_in_the_staging_grant(self):
         service = (ROOT / "crates/cutover/src/privacy.rs").read_text()
         match = re.search(r"PURGE_TABLES[^=]*=\s*\[(.*?)\];", service, re.DOTALL)
         self.assertIsNotNone(match, "privacy.rs must keep its PURGE_TABLES const")
         purged = re.findall(r'"([a-z_]+)"', match.group(1))
+        # event_store is covered by the disposable privacy service tests.
+        # This fixture reader's existing column grant covers six tables.
+        self.assertIn("event_store", purged)
+        purged.remove("event_store")
         self.assertEqual(list(reader.COUNT_TABLES),
                          purged + ["privacy_opt_outs", "privacy_opt_out_audit"])
 

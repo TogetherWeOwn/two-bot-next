@@ -755,7 +755,12 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             for param in params {
                 query = query.bind(param);
             }
-            query.execute(&mut *tx).await?;
+            let written = query.execute(&mut *tx).await?.rows_affected();
+            if table.name == "event_store" && written != page.len() as u64 {
+                return Err(DbDumpError::Refused(
+                    "archive has event-store captures for suppressed members".into(),
+                ));
+            }
         }
     }
 

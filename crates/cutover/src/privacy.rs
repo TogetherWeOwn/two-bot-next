@@ -5,7 +5,8 @@
 //! only — `events` (with the reviewed `member_erasure` predicate, so rows
 //! that merely mention the snowflake in serialized metadata go too),
 //! the `members` projection row, `invite_snapshots` rows attributing
-//! invites to them, and `community_facts` rows (actor, metadata,
+//! invites to them, analytics captures in `event_store`, and
+//! `community_facts` rows (actor, metadata,
 //! source-event and idempotency matches from the same reviewed plan) —
 //! then installs the `(guild_id, member_id)` suppression
 //! row that makes every gated write seam drop future per-user persistence
@@ -36,12 +37,19 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::db::CutoverDb;
 use crate::member_erasure::{plan, TableCount};
+use crate::retention::CAPTURE_AUDIT;
 
 /// The event-store tables an opt-out purges, in count/delete order.
 /// `community_facts` joins the set so an opted-out member's message, voice
 /// and join facts leave with the funnel rows; its predicate is the reviewed
 /// erasure-plan entry for that table.
-const PURGE_TABLES: [&str; 4] = ["events", "members", "invite_snapshots", "community_facts"];
+const PURGE_TABLES: [&str; 5] = [
+    "events",
+    "members",
+    "invite_snapshots",
+    "community_facts",
+    "event_store",
+];
 
 fn valid_identity(guild: &str, member: &str) -> bool {
     crate::is_snowflake(guild)
@@ -118,6 +126,11 @@ async fn begin_member_change<'a>(
     member: &str,
 ) -> Result<Transaction<'a, Postgres>, sqlx::Error> {
     let mut tx = db.pool().begin().await?;
+    // Counts taken after the purge lock must see writes that committed while
+    // this transaction was waiting for it.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut *tx)
         .await?;
@@ -168,8 +181,8 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
-    // The purge reuses the reviewed erasure predicates verbatim so the
-    // guild+identity matching cannot drift from the manifest.
+    // Share the guild/identity matching with erasure. Cached Discord audit
+    // entries remain available for moderation on analytics opt-out.
     let reviewed = plan();
     let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
     for table in PURGE_TABLES {
@@ -179,7 +192,12 @@ async fn opt_out(
                 "opt-out purge table missing from erasure plan".into(),
             ));
         };
-        predicates.push((table, entry.predicate.clone()));
+        let predicate = if table == "event_store" {
+            format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate)
+        } else {
+            entry.predicate.clone()
+        };
+        predicates.push((table, predicate));
     }
     let mut tx = begin_member_change(db, guild, member).await?;
     let suppressed: bool = sqlx::query_scalar(SUPPRESSED_SQL)
