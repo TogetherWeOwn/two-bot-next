@@ -1,5 +1,5 @@
 {
-  "settings": {
+  "env": {
     "GAME_NIGHT_WEBHOOK_ENABLED": "1",
     "GAME_NIGHT_WEBHOOK_URL": "https://n8n.example/hook",
     "GAME_NIGHT_WEBHOOK_SECRET": "01234567890123456789012345678901",

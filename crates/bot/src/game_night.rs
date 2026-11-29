@@ -178,6 +178,7 @@ async fn deliver(client: &WebhookClient, config: &Config, id: &str, payload: Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, KeyInit, Mac};
     use two_bot_core::{RsvpRecord, RsvpStatus, RsvpTransition};
     use two_bot_testsupport::TestDatabase;
 
@@ -192,16 +193,13 @@ mod tests {
     async fn webhook_aggregates_filter_opt_outs_and_unrelated_rooms() {
         const GUILD: &str = "100000000000000001";
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable database");
-        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-            .await
-            .expect("migrated fixture");
+        let migrator = sqlx::migrate!("../cutover/migrations");
+        let db = TestDatabase::create(&url, &migrator).await.unwrap();
         let pool = db.pool();
         let fixture = include_str!("../tests/fixtures/game_night.sql");
         sqlx::raw_sql(fixture).execute(pool).await.unwrap();
-        let vars: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/game_night_config.json")).unwrap();
-        let mut config =
-            Config::read(|name| vars["settings"][name].as_str().map(str::to_owned)).unwrap();
+        let vars: Value = serde_json::from_str(include_str!("../tests/fixtures/n8n.json")).unwrap();
+        let mut config = Config::read(|key| vars["env"][key].as_str().map(str::to_owned)).unwrap();
         let (webhook, mut inbox) = RsvpWebhook::channel(GUILD.into(), config.event.clone());
         let mut record = RsvpRecord {
             guild_id: GUILD.into(),
@@ -215,16 +213,15 @@ mod tests {
             previous_responded_at: None,
             current: record.status,
         };
+        let read = |notice| rsvp(pool, &config, GUILD, notice);
         webhook.changed(&record, &transition, 0);
-        let notice = inbox.try_recv().unwrap();
-        assert!(rsvp(pool, &config, GUILD, notice).await.unwrap().is_none());
+        assert!(read(inbox.try_recv().unwrap()).await.unwrap().is_none());
         record.user_id = "1".into();
         for id in 1..=33 {
             webhook.changed(&record, &transition, id);
         }
         assert_eq!(inbox.len(), 32);
-        let notice = inbox.try_recv().unwrap();
-        let (_, changed) = rsvp(pool, &config, GUILD, notice).await.unwrap().unwrap();
+        let (_, changed) = read(inbox.try_recv().unwrap()).await.unwrap().unwrap();
         assert_eq!(changed, vars["rsvp"]);
         let (_, summary) = recap(pool, &config, GUILD).await.unwrap().unwrap();
         assert_eq!(summary["data"]["voice_attendees"], 4);
@@ -239,9 +236,12 @@ mod tests {
 
     #[test]
     fn signs_exact_body_bytes() {
-        assert_eq!(
-            sign(&[0x0b; 20], "1795914000", "rsvp:fixture", b"Hi There"),
-            "sha256=2d8f3b7fbd961ada5ca760dfbccb7d267be19c03ce775641e8dd141b85b78448"
-        );
+        let key = rand::random::<[u8; 32]>();
+        let id = rand::random::<u64>().to_string();
+        let canonical = format!("POST\n/game-night/v1\n1795914000\n{id}\ncc6d5896d770101ef0280c943a2d3c3f24cd5b11464a5186daf7a238477162ac");
+        let mac = Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+        let signed = sign(&key, "1795914000", &id, b"Hi There");
+        let tag = hex::decode(signed.strip_prefix("sha256=").unwrap()).unwrap();
+        mac.chain_update(canonical).verify_slice(&tag).unwrap();
     }
 }
