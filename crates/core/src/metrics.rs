@@ -119,6 +119,7 @@ pub const JOBS: &[&str] = &[
     "counter",
     "rank",
     "scheduled_events",
+    "event_social",
     "settings",
     "presence_probe",
     "community_scorecard",
@@ -162,7 +163,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 126 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 133 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,

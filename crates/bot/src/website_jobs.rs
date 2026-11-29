@@ -412,6 +412,7 @@ pub async fn serve(
     if let Some(service) = self_roles {
         registered.push(service.recovery_job());
     }
+    registered.extend(crate::event_social::register(config));
     let status = prepare_job_statuses(&registered, &parked, &shutdown).await?;
     let public = server::serve(listener, gateway, status.clone(), shutdown.clone());
     let http = async {
@@ -534,6 +535,12 @@ async fn registered_statuses(
         .chain([crate::lfg_jobs::NAME])
         .chain([crate::retention_jobs::NAME, heat::NAME])
         .collect();
+    if registered
+        .iter()
+        .any(|job| job.name == crate::event_social::NAME)
+    {
+        names.push(crate::event_social::NAME);
+    }
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);
     }

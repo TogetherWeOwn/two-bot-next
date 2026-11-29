@@ -166,7 +166,7 @@ Worker authentication gate and 64 KiB scrape cap intact.
 
 The supervisor records all three job metrics centrally after each completed
 attempt. Individual periodic jobs need no instrumentation. The current scheduled
-labels are `counter`, `rank`, `scheduled_events`, `presence_probe`,
+labels are `counter`, `rank`, `scheduled_events`, `event_social`, `presence_probe`,
 `community_scorecard`, `inactivity`, `audit_retry`, `self_role_recovery`, `feeds`,
 `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `settings` and `scheduled_messages`
 (the two 15 s tickers). The community, audit, recovery, feed, unban-sweep,
@@ -319,7 +319,7 @@ as dynamic labels.
   `two_bot_job_last_success_timestamp_seconds{job}` and
   `two_bot_job_consecutive_failures{job}` — `job` is one of
   `invite_snapshot`, `session_checkpoint`, `counter`, `rank`,
-  `scheduled_events`, `settings`, `presence_probe`, `community_scorecard`,
+  `scheduled_events`, `event_social`, `settings`, `presence_probe`, `community_scorecard`,
   `inactivity`, `audit_retry`, `scheduled_messages`, `feeds`, `self_role_recovery`,
   `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `other`; `outcome` is `success` or `failure`.
   `session_checkpoint` records successful durable gateway commits; zero means
@@ -333,7 +333,7 @@ as dynamic labels.
 - `two_bot_job_last_error_class{job,class}` — `job` uses the list above;
   `class` is one of `database`, `rest`, `configuration`, `timeout`, `panic`,
   `feed` or `recovery_required` (the fixed `ErrorClass` variants). Each of the
-  18 jobs has one series per class (126 total); exactly the latest failure's class
+  19 jobs has one series per class (133 total); exactly the latest failure's class
   is `1`, and every class is `0` before a failure or after success. Unknown job
   names fold into `other`; class labels are fixed enum names, never error text.
 - `two_bot_voice_operations_total{op,outcome}` — `op` is `create`, `move`
