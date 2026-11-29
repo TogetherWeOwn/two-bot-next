@@ -87,7 +87,7 @@ async fn seed_capture_windows(pool: &PgPool) {
             Dispatch::MessageCreate,
             guild,
             &format!("{prefix}-unrelated"),
-            received - Duration::days(90),
+            received - Duration::days(89),
             received,
         )
         .await;
