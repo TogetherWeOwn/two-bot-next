@@ -373,8 +373,10 @@ queue bound to a gateway session) and `automation_command_registry_resync`
 the complete custom-command set on boot regardless). `voice_heat_hours` is
 also excluded: it is derived calibration, not source data. Restore clears it
 in the same transaction without `CASCADE` if the table exists, and skips it
-on older targets. A failed restore leaves it unchanged. The store chain's `rollback_journal` and
-`rollback_watermarks` are excluded too: the journal is append-only
+on older targets. A failed restore leaves it unchanged. Restore also clears
+`backfill_metadata_daily_counts` and its `history-metadata:` cursors together
+so an authorized historical import can rebuild a consistent window. The store
+chain's `rollback_journal` and `rollback_watermarks` are excluded too: the journal is append-only
 cutover evidence (the `PgFunnelStore` funnel append and the production
 gateway batch writer in `crates/cutover/src/gateway_session.rs` journal each
 `events` insert inside the primary transaction under a savepoint best-effort

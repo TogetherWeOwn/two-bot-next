@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {
+      "sha256": "f19b0d0c8cbd7dbc2ffd8b5c53de88586fd4f24cdaa3d9b2538def687056428a",
+      "justification": "Store anonymous UTC-day channel counts from bounded historical message backfill."
+    },
     "crates/store/migrations/0490_retire_history_writes.sql": {
       "sha256": "6bd8226a4b688075bd807af833edd4c4bb6f4282edda95cce0412a5e0fba6662",
       "justification": "Reject runtime writes to the legacy author history table while retaining restore access."

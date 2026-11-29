@@ -47,7 +47,7 @@ pub enum DbDumpError {
 }
 
 /// Derived tables omitted from archives but cleared along with restored data.
-const CLEARED_EXCLUDED_TABLES: &[&str] = &["voice_heat_hours"];
+const CLEARED_EXCLUDED_TABLES: &[&str] = &["voice_heat_hours", "backfill_metadata_daily_counts"];
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -622,6 +622,11 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
+    if cleared_tables.contains(&"backfill_metadata_daily_counts") {
+        sqlx::query("DELETE FROM backfill_cursors WHERE starts_with(family, 'history-metadata:')")
+            .execute(&mut *tx)
+            .await?;
+    }
     // Cooldowns are intentionally not archived; discard stale target throttles.
     if !columns_of(&mut tx, "xp_cooldowns").await?.is_empty() {
         sqlx::query("TRUNCATE xp_cooldowns")
