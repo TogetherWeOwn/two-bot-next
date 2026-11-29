@@ -604,22 +604,19 @@ async fn run(cli_args: &[String]) {
     // service watch: frames the draining writer still applies, and the spans
     // its voice guard closes on exit, must land before that pass.
     let (activity_drained, activity_drain) = tokio::sync::watch::channel(false);
-    let (capture, capture_task) = match (config.guild_id, store.as_ref()) {
-        (Some(guild), Some(db))
-            if two_bot::event_capture::enabled(
+    let (capture, capture_task) = config
+        .guild_id
+        .zip(store.as_ref())
+        .filter(|_| {
+            two_bot::event_capture::enabled(
                 std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
                 std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
-            ) =>
-        {
-            let (sender, task) = two_bot::event_capture::Capture::start(
-                guild,
-                db.pool().clone(),
-                activity_drain.clone(),
-            );
-            (Some(sender), Some(task))
-        }
-        _ => (None, None),
-    };
+            )
+        })
+        .map(|(guild, db)| {
+            two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
+        })
+        .unzip();
     let (voice, flush_task) =
         match build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain).await {
             Some((sink, flush)) => (Some(sink), Some(flush)),
