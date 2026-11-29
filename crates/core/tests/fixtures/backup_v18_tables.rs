@@ -1,0 +1,9 @@
+&[
+    "voice_seeding_daily",
+    "voice_spark_events",
+    "member_voice_seeding_stats",
+    "member_badges",
+    "lobby_beacons",
+    "member_beacon_opt_outs",
+    "member_leaderboard_opt_outs",
+]

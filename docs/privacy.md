@@ -144,11 +144,13 @@ pair, room and timing. The bot uses voice state and visible presence without rec
 
 `#voice-lobby` cards show the room, starter's display name, visible game and optional note. Alerts ping
 the opt-in `@Voice Open` role. `lobby_beacons` stores card state and message references. Closed beacon
-records and Spark detail expire after 90 elapsed days. Moderators can remove posted Discord cards on request.
+records and Spark detail expire after 90 elapsed days. Posted cards stay in Discord, where moderators
+can remove them on request.
 
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards. `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility.
+Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,
 including pair IDs and the deduplication key. Partners keep earned totals. Accepting the request closes

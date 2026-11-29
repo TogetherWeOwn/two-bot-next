@@ -1737,18 +1737,7 @@ mod tests {
         (15, &["giveaways", "giveaway_entries", "giveaway_draws"]),
         (16, &["event_instance_windows"]),
         (17, &["event_attendance_windows", "event_voice_sessions"]),
-        (
-            18,
-            &[
-                "voice_seeding_daily",
-                "voice_spark_events",
-                "member_voice_seeding_stats",
-                "member_badges",
-                "lobby_beacons",
-                "member_beacon_opt_outs",
-                "member_leaderboard_opt_outs",
-            ],
-        ),
+        (18, include!("../../tests/fixtures/backup_v18_tables.rs")),
     ];
 
     fn fixture_tables_after(version: u64) -> impl Iterator<Item = &'static str> {

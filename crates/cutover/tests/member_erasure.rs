@@ -1272,20 +1272,11 @@ async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
     assert_eq!(erasure.deletions_completed, 1);
     for table in tables {
         let rows = snapshot(pool, table).await;
-        assert_eq!(rows.len(), 2, "{table}");
-        assert_eq!(
-            rows.iter().filter(|row| row.contains(USER)).count(),
-            1,
-            "{table}"
-        );
+        let (subject, other): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.contains(USER));
+        assert_eq!((subject.len(), other.len()), (1, 1), "{table}");
+        assert!(subject[0].contains("1545644954272137298"), "{table}");
         assert!(
-            rows.iter()
-                .any(|row| row.contains("1545644954272137298") && row.contains(USER)),
-            "{table}"
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.contains(GUILD) && row.contains(OTHER)),
+            other[0].contains(GUILD) && other[0].contains(OTHER),
             "{table}"
         );
     }
