@@ -5,6 +5,7 @@ use sqlx::{
     Postgres, Transaction,
 };
 use two_bot_core::backup::dump::{dump, restore};
+use two_bot_core::backup::DUMP_VERSION;
 use two_bot_core::database_roles::{plan_for_phase, verification_sql, Phase};
 use two_bot_cutover::legacy_verify::read_only_transaction;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -15,7 +16,7 @@ use two_bot_cutover::retention::{
 use two_bot_cutover::rollback_candidate::{
     roles_sha256, verify, ArtifactEvidence, CandidatePin, DatabaseEvidence, PrivacyAccess, Refusal,
 };
-use two_bot_cutover::staging_migrate::{manifest_hash, Chain, LedgerRow};
+use two_bot_cutover::staging_migrate::{manifest_hash, release_verification_sql, Chain, LedgerRow};
 use two_bot_cutover::{member_erasure, staging_migrate::MIGRATOR as CUTOVER};
 use two_bot_testsupport::TestDatabase;
 
@@ -191,7 +192,7 @@ const RECEIPTS: &str =
     "SELECT count(*) FROM retention_deletion_requests WHERE receipt_id IS NOT NULL";
 
 #[tokio::test]
-async fn runtime_privacy_boundaries_across_0480_and_v17_restore() {
+async fn runtime_privacy_boundaries_across_0480_and_current_restore() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
     let db = TestDatabase::create(&url, &through(&CUTOVER, 473))
         .await
@@ -296,19 +297,29 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         let error = sqlx::query(query).execute(&runtime).await.unwrap_err();
         assert_sqlstate(&error, "42501");
     }
-    assert_runtime_refusal(&runtime, &request, "42501").await;
+    // A newer erasure plan also requires tables introduced after this
+    // deliberately partial migration. Missing relations fail before ACLs.
+    let partial_state = if CUTOVER.iter().any(|m| m.version > 482) {
+        "42P01"
+    } else {
+        "42501"
+    };
+    assert_runtime_refusal(&runtime, &request, partial_state).await;
     let result = run_retention(&runtime, RetentionMode::Execute).await;
     let err = result.unwrap_err();
     assert_eq!((err.step().as_str(), err.cause()), ("expiry", "database"));
     assert_preserved(&runtime).await;
-    CUTOVER.run(&migrator).await.unwrap();
-    two_bot_store::migrate(&migrator).await.unwrap();
+    through(&CUTOVER, 482).run(&migrator).await.unwrap();
+    let mut release_store = through(&two_bot_store::MIGRATOR, 478);
+    release_store.dangerous_set_table_name(two_bot_store::TABLE_NAME);
+    release_store.run(&migrator).await.unwrap();
     two_bot_core::apply_web_contract(&migrator).await.unwrap();
-    let before_grants = candidate_readout(&audit, name).await;
     let mut grants = pool.begin().await.unwrap();
-    install_roles(&mut grants, name, Phase::Full).await.unwrap();
+    install_roles(&mut grants, name, Phase::Bootstrap)
+        .await
+        .unwrap();
     grants.commit().await.unwrap();
-    let applied = candidate_readout(&audit, name).await;
+    let applied = candidate_readout_with_sql(&audit, name, release_verification_sql()).await;
     assert!(applied.roles_match);
     let fence = recovery_fence(&runtime).await;
     let migration_fence: String = sqlx::query_scalar(
@@ -338,6 +349,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     CUTOVER.run(&migrator).await.unwrap();
     two_bot_store::migrate(&migrator).await.unwrap();
     two_bot_core::apply_web_contract(&migrator).await.unwrap();
+    let before_grants = candidate_readout(&audit, name).await;
     let mut grants = pool.begin().await.unwrap();
     install_roles(&mut grants, name, Phase::Full).await.unwrap();
     grants.commit().await.unwrap();
@@ -367,7 +379,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     .execute(&runtime)
     .await
     .unwrap();
-    restore_v17(&migrator, name).await;
+    restore_current_archive(&migrator, name).await;
     assert_eq!(count(&migrator, HISTORY).await, 0);
     assert!(!erase_member(&migrator, GUILD, MEMBER, ErasureMode::DryRun)
         .await
@@ -382,7 +394,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     assert_eq!(count(&migrator, AUDITS).await, 0);
     assert_unverifiable_history(pool, &migrator, name, &request).await;
     verify_rollback_candidate(&audit, &migrator, name, &before_grants).await;
-    restore_v17(&migrator, name).await;
+    restore_current_archive(&migrator, name).await;
     assert_counts(&migrator, &[(HISTORY, 1), (AUDITS, 0)]).await;
     assert_history_defers(&migrator, &request).await;
     for mode in [
@@ -735,6 +747,14 @@ impl CandidateReadout {
 }
 
 async fn candidate_readout(audit: &PgPool, name: &str) -> CandidateReadout {
+    candidate_readout_with_sql(audit, name, verification_sql()).await
+}
+
+async fn candidate_readout_with_sql(
+    audit: &PgPool,
+    name: &str,
+    verifier: String,
+) -> CandidateReadout {
     let mut conn = audit.acquire().await.unwrap();
     let mut tx = read_only_transaction(&mut conn).await.unwrap();
     sqlx::raw_sql(
@@ -750,14 +770,12 @@ async fn candidate_readout(audit: &PgPool, name: &str) -> CandidateReadout {
         .await
         .unwrap();
     assert_eq!(role, format!("{name}_r"));
-    let roles_match = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(scope_roles(
-        &verification_sql(),
-        name,
-    )))
-    .fetch_optional(&mut *tx)
-    .await
-    .unwrap()
-    .is_none();
+    let roles_match =
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(scope_roles(&verifier, name)))
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap()
+            .is_none();
     let cutover = candidate_ledger(&mut tx,
         "SELECT version, description, success, encode(checksum, 'hex') FROM public._sqlx_migrations ORDER BY version"
     ).await;
@@ -942,13 +960,13 @@ async fn assert_counts(pool: &PgPool, expected: &[(&'static str, i64)]) {
     }
 }
 
-async fn restore_v17(migrator: &PgPool, name: &str) {
+async fn restore_current_archive(migrator: &PgPool, name: &str) {
     let dir = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
         .or_else(|| std::env::var_os("RUNNER_TEMP"))
         .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
         .join(name);
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("privacy-v17.ndjson.gz");
+    let path = dir.join("privacy-current.ndjson.gz");
     let result = async {
         let manifest = dump(migrator, &path).await?;
         sqlx::raw_sql("DELETE FROM event_voice_sessions; DELETE FROM event_attendance_windows")
@@ -959,7 +977,7 @@ async fn restore_v17(migrator: &PgPool, name: &str) {
     }
     .await;
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(result.unwrap(), (17, true));
+    assert_eq!(result.unwrap(), (DUMP_VERSION, true));
     let tail = |chain: &Migrator| chain.iter().next_back().unwrap().version;
     assert_ledgers(migrator, tail(&CUTOVER), tail(&two_bot_store::MIGRATOR)).await;
 }

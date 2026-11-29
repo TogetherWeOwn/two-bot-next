@@ -692,11 +692,12 @@ async fn seed_release_pre(
 
     let mut pre = Vec::new();
     let mut expanded = Vec::new();
-    for (chain, limit) in [(Chain::Cutover, 473), (Chain::Store, 465)] {
+    for (chain, limit, release_tip) in [(Chain::Cutover, 473, 482), (Chain::Store, 465, 478)] {
         let source = chain.migrator()?;
         expanded.push(
             source
                 .iter()
+                .filter(|m| m.version <= release_tip)
                 .map(|m| LedgerRow {
                     version: m.version,
                     description: m.description.to_string(),
@@ -987,7 +988,24 @@ async fn release_schema_is_atomic_across_migrations_contract_and_grants() -> Tes
         .await;
     assert_eq!(code, 0, "{stderr}");
     let plan: Value = serde_json::from_str(&plan)?;
-    assert_eq!(plan["attendance_fence_sha256"], expected_fence);
+    let expected_pending: Vec<_> = [479, 480, 481, 482]
+        .into_iter()
+        .chain(
+            two_bot_cutover::staging_migrate::MIGRATOR
+                .iter()
+                .filter(|m| m.version > 482)
+                .map(|m| m.version),
+        )
+        .collect();
+    assert_eq!(plan["pending_before"], json!(expected_pending));
+    if expected_pending.len() == 4 {
+        assert_eq!(plan["attendance_fence_sha256"], expected_fence);
+    } else {
+        assert!(
+            plan.get("attendance_fence_sha256").is_none(),
+            "a later pending migration must not join the protected recovery bundle"
+        );
+    }
     let classify_retained =
         |fence| classify_interrupted_release(&pool, &expanded[0], &expanded[1], fence);
     let wrong = "0".repeat(64);
