@@ -490,7 +490,8 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
          VALUES ('role-probe', '1', '2', now()); \
          SELECT id FROM public.voice_create_reservations WHERE id = 'role-probe'; \
          UPDATE public.voice_create_reservations SET channel_id = '3', settled_at = now() \
-         WHERE id = 'role-probe'",
+         WHERE id = 'role-probe'; \
+         DELETE FROM public.voice_create_reservations WHERE guild_id = '1' AND user_id = '2'",
     )
     .await?;
     as_role(
@@ -504,8 +505,10 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     for sql in [
         "DELETE FROM public.discord_send_admission",
         "TRUNCATE public.discord_send_admission",
-        "DELETE FROM public.voice_create_reservations",
         "TRUNCATE public.voice_create_reservations",
+        "INSERT INTO public.backfill_history_messages VALUES ('1','2','3',now())",
+        "UPDATE public.backfill_history_messages SET author_id = '4'",
+        "TRUNCATE public.backfill_history_messages",
         "DELETE FROM public.live_sequence_watermarks",
         "TRUNCATE public.live_sequence_watermarks",
         "CREATE TABLE public.runtime_probe (id int)",
@@ -582,8 +585,10 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
          format!("GRANT UPDATE ON public.discord_send_admission TO {runtime}")),
         (format!("GRANT DELETE ON public.discord_send_admission TO {runtime}"),
          format!("REVOKE DELETE ON public.discord_send_admission FROM {runtime}")),
-        (format!("GRANT DELETE ON public.voice_create_reservations TO {runtime}"),
-         format!("REVOKE DELETE ON public.voice_create_reservations FROM {runtime}")),
+        (format!("REVOKE DELETE ON public.voice_create_reservations FROM {runtime}"),
+         format!("GRANT DELETE ON public.voice_create_reservations TO {runtime}")),
+        (format!("GRANT INSERT ON public.backfill_history_messages TO {runtime}"),
+         format!("REVOKE INSERT ON public.backfill_history_messages FROM {runtime}")),
         ("GRANT SELECT ON public.voice_create_reservations TO PUBLIC".to_owned(),
          "REVOKE SELECT ON public.voice_create_reservations FROM PUBLIC".to_owned()),
         (format!("GRANT TRUNCATE ON public.discord_send_admission TO {runtime}"),

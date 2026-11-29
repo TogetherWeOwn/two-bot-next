@@ -12,7 +12,7 @@ holds no membership path into the migrator group.
 | Group | Database | Bot schema | Bot tables | Sequences | `web_v1` |
 | --- | --- | --- | --- | --- | --- |
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
-| `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
+| `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only; retired history: SELECT, DELETE | USAGE, SELECT; no UPDATE | No access |
 | `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
 | `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on bot tables, admission lanes and SQLx ledger; no DML | No access | USAGE; no view or function access |
 
@@ -30,17 +30,19 @@ privileges, so a plan run can never change data or schema. Migrator-only tables
 stay unreadable to it, exactly as for runtime and reader.
 
 Existing append-only audit triggers continue to constrain DML after a grant.
-Restricted admission tables
-(`discord_send_admission`, `voice_create_reservations` and
-`live_sequence_watermarks`) grant runtime SELECT, INSERT and UPDATE only,
-with DELETE and TRUNCATE denied.
-Room reservation rows preserve accepted room-create history across rollback,
-deletion and restart. Runtime can settle a hold but cannot erase the history.
-Reader and PUBLIC receive no admission-lane access.
-The verifier requires these three runtime privileges,
-read-only SELECT for the migrator-plan role, and rejects extra erase or public access.
-Member erasure is the operator-only path that writes the migrator-only audit
-table, so it deletes reservation rows as the migrator, never as runtime.
+The restricted admission tables `discord_send_admission` and
+`live_sequence_watermarks` grant runtime SELECT, INSERT and UPDATE.
+`voice_create_reservations` also grants DELETE for the scheduled member
+deletion and guild purge. Normal room creation and settlement preserve
+the admission history. All three deny runtime TRUNCATE, web reader and
+PUBLIC access. The read-only migrator group has SELECT.
+
+The retired `backfill_history_messages` table grants runtime SELECT and
+DELETE so emptiness can be proved under a writer-excluding SHARE lock.
+Runtime INSERT, UPDATE and TRUNCATE are denied. The `0489` migration
+updates existing scoped roles. Bootstrap preserves historical grants on schemas before the privacy
+trigger. The full plan reconciles current privileges and the role verifier
+checks the applied grants.
 
 `voice_heat_hours` is a migrator-owned `retained_aggregate`. The role plan
 lets runtime select, insert and delete hourly rows for immutable flushes and

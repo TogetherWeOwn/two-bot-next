@@ -290,13 +290,26 @@ The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling nominal windows when invoked: raw presence/voice rows use a
 30-day window and the audit-log cache uses 45 days. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
-guards. The runtime lacks reservation DELETE, so both drains keep work queued
-and report overdue requests. Standalone erasure needs migrator-only audit access.
-Store's history backfill records author IDs without a guild key. Both drains
-and standalone erasure require proof that the Store 0409 history table is
-empty. Execute checks the table under a writer-excluding lock held through
-commit. Dry run uses a read-only snapshot. Populated or unverifiable history
-defers the drains, and independent age-based expiry continues.
+guards. Migration `0489` and the role plan grant the runtime DELETE on
+`voice_create_reservations`. A missing grant keeps both drains queued and
+overdue requests visible. Standalone erasure needs migrator-only audit access.
+
+Store migration `0409` created `backfill_history_messages` with author IDs
+and no guild key. The table is retired and must stay empty. The legacy
+writer refuses writes and the runtime role cannot insert or update rows.
+Do not populate it without a guild key and a reviewed erasure plan. Both
+drains and standalone erasure require proof that it is empty. Execute
+holds a writer-excluding lock through commit and dry run uses a read-only
+snapshot. Populated or unverifiable history defers the drains while
+independent age expiry continues.
+
+A future bounded history catch-up must route metadata up to 90 days old
+through guild-scoped `event_store`, subject to its expiry, opt-out and
+erasure rules. History older than 90 days may contribute directly to
+anonymous daily counts by channel, with no persisted author ID or
+per-message row. Capture and catch-up require separate default-off
+environment gates until Privacy Policy v10 is live.
+
 Raw event attendance sessions expire strictly more than 90 elapsed days
 (2,160 hours) after `joined_at`, whether open or closed. Member erasure removes
 only that member's sessions in the requested guild. Attendance window records

@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0489_privacy_drain_grants.sql": {
+      "sha256": "799627df8f08385fe59df61b74ff0359b2434022032402de67ee2726aefb8149",
+      "justification": "Authorize runtime reservation erasure and retire legacy identity writes."
+    },
     "crates/cutover/migrations/0488_event_store_opt_out.sql": {
       "sha256": "e9792dd709d7ff2f4b04e5858e4ed97958c2ce7a280c3fcdfa63d3de7aa07197",
       "justification": "Enforce guild-scoped analytics suppression on raw capture writes."

@@ -845,8 +845,8 @@ async fn retention_coverage_gaps(
     let mut gaps =
         crate::member_erasure::privacy_coverage_gaps(tx, matches!(mode, RetentionMode::DryRun))
             .await?;
-    // The role matrix deliberately withholds DELETE on this admission
-    // table. Keep both drains queued and let independent expiry proceed.
+    // An unapplied grant defers both privacy drains while independent age
+    // expiry continues.
     if gaps.is_empty()
         && !sqlx::query_scalar::<_, bool>(
             "SELECT pg_catalog.has_table_privilege('voice_create_reservations', 'DELETE')",

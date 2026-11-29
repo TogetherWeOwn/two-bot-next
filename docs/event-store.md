@@ -5,8 +5,9 @@ Read the status line first: the capture slices land incrementally, and each
 landing slice registers its columns across the migration lock, the database
 role matrix, the backup inventory, the member-erasure plan and the docs.
 Until a slice's registration lands, this note describes the wired end-state
-each slice must reach, not current `main`. It changes no behavior, installs
-no retention policy and grants no operator command. The privacy dispositions
+each slice must reach. Live capture and bounded history catch-up require
+separate default-off environment flags and Privacy Policy v10 activation.
+The privacy dispositions
 live in [privacy.md](privacy.md); the operator responses live in the
 [operations runbook](runbook.md#event-store-capture-gaps-and-lag).
 
@@ -85,7 +86,11 @@ the gap.
 
 ### Backfill-no-replay rule
 
-Store writes are insert-only. A backfill or repair run may only insert rows
+Store writes are insert-only. Catch-up up to 90 days old must use
+guild-scoped `event_store` metadata. For older history, aggregate directly
+into anonymous daily counts per channel with zero stored author IDs and no
+per-message rows. The retired `backfill_history_messages` table must stay
+empty. A backfill or repair run may only insert capture rows
 with fresh `dedup_key` values; it must never `UPDATE` or `DELETE` existing
 rows (history is not rewritten) and must never replay an uncertain Discord
 effect. A capture row proves observation, not that a Discord mutation

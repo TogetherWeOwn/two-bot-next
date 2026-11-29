@@ -394,6 +394,19 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     assert_counts(&runtime, &[(SESSIONS, 3), (WINDOWS, 2)]).await;
     assert_eq!(count(&migrator, AUDITS).await, 0);
     assert_hidden_schema_and_replay_refusals(&runtime, &migrator, &request).await;
+    let error = sqlx::query(WRITE_HISTORY)
+        .execute(&runtime)
+        .await
+        .unwrap_err();
+    assert_sqlstate(&error, "42501");
+    // Model a grant missing on an upgraded installation. The scheduler
+    // must keep both queues until the scoped ACL has been repaired.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE DELETE ON public.voice_create_reservations FROM {name}_b"
+    )))
+    .execute(&migrator)
+    .await
+    .unwrap();
     assert_runtime_refusal(&runtime, &request, "42501").await;
     for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
         let report = run_retention(&runtime, mode).await.unwrap();
@@ -407,15 +420,21 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         .execute(&migrator)
         .await
         .unwrap();
-    let receipt = fulfill_user_deletion(&migrator, &request).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT DELETE ON public.voice_create_reservations TO {name}_b"
+    )))
+    .execute(&migrator)
+    .await
+    .unwrap();
+    let receipt = fulfill_user_deletion(&runtime, &request).await.unwrap();
     assert_eq!(receipt.receipt_id, format!("rcpt-{request}"));
-    assert!(fulfill_user_deletion(&migrator, &request).await.is_err());
+    assert!(fulfill_user_deletion(&runtime, &request).await.is_err());
     assert_counts(&runtime, &[(RECEIPTS, 1), (SESSIONS, 2), (RESERVATIONS, 2)]).await;
     assert_eq!(count(&runtime, "SELECT count(*) FROM members WHERE guild_id = '100000000000000002' AND member_id = '200000000000000001'").await, 1);
     request_user_deletion(&runtime, GUILD, "200000000000000003")
         .await
         .unwrap();
-    let drained = run_retention(&migrator, RetentionMode::Execute)
+    let drained = run_retention(&runtime, RetentionMode::Execute)
         .await
         .unwrap();
     assert_eq!(drained.deletions_completed, 1);
@@ -432,7 +451,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     assert_counts(&runtime, &[(WINDOWS, 1), (RESERVATIONS, 1), (QUEUE, 0)]).await;
     assert_eq!(count(&runtime, MEMBERS).await, 1);
     assert_eq!(count(&runtime, "SELECT count(*) FROM moderation_idempotency WHERE state = 'done' AND outcome = 'operator_released'").await, 2);
-    let repeat = run_retention(&migrator, RetentionMode::Execute)
+    let repeat = run_retention(&runtime, RetentionMode::Execute)
         .await
         .unwrap();
     assert_eq!(
