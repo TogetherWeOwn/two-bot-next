@@ -35,6 +35,14 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     execute(include_str!("fixtures/spark_ceiling.sql")).await?;
     assert!(award(1, first).await?.is_none());
     execute(include_str!("fixtures/spark_rollback.sql")).await?;
+    sqlx::query(include_str!("fixtures/spark_seasonal_ceiling.sql"))
+        .bind(two_bot_core::leveling::season_id_for_ms(
+            first.matured_at_ms() as i64,
+        ))
+        .execute(pool)
+        .await?;
+    assert!(award(1, first).await?.is_none());
+    execute(include_str!("fixtures/spark_seasonal_rollback.sql")).await?;
 
     let (one, two) = tokio::join!(award(1, first), award(2, reversed),);
     let (one, two) = (one?, two?);
@@ -53,15 +61,7 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
         award(5, spark(A, B + 3, time)),
     );
     assert_eq!([c?, d?, e?].iter().flatten().count(), 2);
-    let totals: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM voice_spark_events),
-                (SELECT sum(voice_xp)::bigint FROM member_levels),
-                (SELECT sum(seasonal_xp)::bigint FROM member_season_xp),
-                (SELECT sum(xp) FROM xp_awards WHERE source = 'voice_spark')",
-    )
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(totals, (4, 500, 500, 500));
+    execute(include_str!("fixtures/spark_totals.sql")).await?;
     let other = |candidate| record_spark(pool, GUILD + 1, 2, candidate);
     let mut short = accepted;
     short.solo_eligible_since_ms += 1;
