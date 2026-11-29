@@ -48,7 +48,7 @@ const GUILD_ONLY_REPLY: &str = "This command only works in a server.";
 
 const UNKNOWN_MEMBER_REPLY: &str = "Could not identify you for this server; try again.";
 
-const USAGE_REPLY: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
+const USAGE_REPLY: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy leaderboard-opt-out`, `/privacy leaderboard-opt-in`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
 
 /// Purge cooldown for member self-serve: a pair with a purge receipt younger
 /// than this window gets the cooldown reply instead of a fresh locking
@@ -97,6 +97,8 @@ fn opt_out_reply(outcome: &OptOutOutcome) -> &'static str {
 pub(crate) enum PrivacyAction {
     OptOut,
     OptIn,
+    LeaderboardOptOut,
+    LeaderboardOptIn,
     Status,
     DeletionRequest,
     DeletionStatus,
@@ -155,6 +157,8 @@ pub(crate) fn privacy_action(interaction: &Interaction) -> PrivacyAction {
     match only.name.as_str() {
         "opt-out" if children.is_empty() => PrivacyAction::OptOut,
         "opt-in" if children.is_empty() => PrivacyAction::OptIn,
+        "leaderboard-opt-out" if children.is_empty() => PrivacyAction::LeaderboardOptOut,
+        "leaderboard-opt-in" if children.is_empty() => PrivacyAction::LeaderboardOptIn,
         "status" if children.is_empty() => PrivacyAction::Status,
         "delete" if children.is_empty() => PrivacyAction::DeletionRequest,
         "deletion-status" if nested_request_id(children).is_some() => PrivacyAction::DeletionStatus,
@@ -218,19 +222,34 @@ pub(crate) async fn privacy_command(
     executor: &ActionExecutor,
     interaction: &Interaction,
 ) {
-    let Some(guild_id) = interaction.guild_id.map(|id| id.get().to_string()) else {
+    let Some(guild) = interaction.guild_id.map(|id| id.get()) else {
         finish(executor, interaction, GUILD_ONLY_REPLY).await;
         return;
     };
-    let member = actor_id(interaction);
-    if member.is_empty() {
+    let Ok(member_id) = actor_id(interaction).parse::<u64>() else {
         finish(executor, interaction, UNKNOWN_MEMBER_REPLY).await;
         return;
-    }
+    };
+    let guild_id = guild.to_string();
+    let member = member_id.to_string();
     // Borrow the runtime pool for one service call: no new connections, no
     // migrations, no fallback credential — exactly the pool the gateway runs.
     let db = CutoverDb::from_pool(pool.clone());
     match privacy_action(interaction) {
+        action @ (PrivacyAction::LeaderboardOptOut | PrivacyAction::LeaderboardOptIn) => {
+            let hidden = action == PrivacyAction::LeaderboardOptOut;
+            let reply = match two_bot_core::voice_seeding_store::set_leaderboard_opt_out(
+                pool, guild, member_id, hidden,
+            ).await {
+                Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
+                Ok(_) => "Your leaderboard opt-out is cleared for this server. Analytics privacy settings still apply.",
+                Err(err) => {
+                    tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
+                    STORE_FAILURE_REPLY
+                }
+            };
+            finish(executor, interaction, reply).await;
+        }
         PrivacyAction::OptOut => {
             // The service checks suppression and cooldown under the same
             // pair lock as opt-in, before taking any purge table locks.
@@ -536,6 +555,24 @@ mod tests {
             let replies = replies.lock().expect("read replies");
             assert!(replies[8].starts_with("Analytics persistence is back on"));
             assert_eq!(replies[9], OPT_OUT_COOLDOWN_REPLY);
+        }
+        use two_bot_core::voice_seeding_store::leaderboard_opted_out;
+        for (tap, action, hidden) in [
+            (10, "leaderboard-opt-out", true),
+            (11, "leaderboard-opt-in", false),
+        ] {
+            privacy_command(db.pool(), &executor, &interaction(tap, action)).await;
+            assert_eq!(
+                leaderboard_opted_out(db.pool(), GUILD, MEMBER)
+                    .await
+                    .expect("leaderboard preference"),
+                hidden,
+            );
+        }
+        {
+            let replies = replies.lock().expect("leaderboard replies");
+            assert!(replies[10].contains("rank and leaderboard entries are hidden"));
+            assert!(replies[11].contains("leaderboard opt-out is cleared"));
         }
         // The member cooldown does not apply to assisted operator calls.
         two_bot_cutover::privacy::opt_out_member(&db, &guild, &member, "operator:fixture")

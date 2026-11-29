@@ -336,7 +336,13 @@ pub fn core_commands() -> Vec<CommandDefinition> {
         CommandDefinition::new("rank", "Show your XP, level and server rank.").options(vec![
             CommandOption::new("member", "Show another member.", CommandOptionType::User),
         ]),
-        CommandDefinition::new("leaderboard", "Show the server XP leaderboard."),
+        CommandDefinition::new("leaderboard", "Show the server XP leaderboard.").options(vec![
+            CommandOption::new("board", "Choose a seasonal leaderboard.", CommandOptionType::String)
+                .choices(vec![
+                    CommandChoice { name: "XP".into(), value: "xp".into() },
+                    CommandChoice { name: "Rooms Sparked".into(), value: "sparks".into() },
+                ]),
+        ]),
         CommandDefinition::new("help", HELP_DESCRIPTION)
             .options(vec![
                 CommandOption::new(
@@ -377,6 +383,16 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             CommandOption::new(
                 "delete",
                 "Request deletion of your stored data for this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
+                "leaderboard-opt-out",
+                "Hide your rank and leaderboard entries for this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
+                "leaderboard-opt-in",
+                "Allow your rank and leaderboard entries for this server.",
                 CommandOptionType::SubCommand,
             ),
             CommandOption::new(

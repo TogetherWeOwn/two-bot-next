@@ -20,7 +20,7 @@ const SELF: u64 = 100000000000000453;
 const OTHER: u64 = 100000000000000454;
 const REQUEST: &str = "del-0123456789abcdef";
 const HOSTILE: &str = "hostile-receipt-@everyone-<@123456789012345678>";
-const CORRECTION: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
+const CORRECTION: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy leaderboard-opt-out`, `/privacy leaderboard-opt-in`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
 const STORE_FAILURE: &str = "Privacy command failed; try again.";
 const ACTIONS: [&str; 6] = [
     "opt-out",

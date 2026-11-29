@@ -1211,3 +1211,83 @@ async fn acknowledged_store_failure_reports_the_store_error_when_the_completion_
     );
     mock.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable test database"]
+async fn spark_board_and_rank_apply_visibility_before_rendering() {
+    use twilight_model::application::interaction::{
+        application_command::{CommandDataOption, CommandOptionValue},
+        InteractionData,
+    };
+    let db = TestDb::new().await;
+    use two_bot_core::voice_seeding_store::set_leaderboard_opt_out;
+    let at = "2026-11-29T00:00:00.000Z";
+    sqlx::raw_sql(include_str!("fixtures/spark_leaderboard.sql"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let success = || {
+        [
+            ScriptedResponse::status(204),
+            ScriptedResponse::json(200, json!({"id": "99"})),
+        ]
+    };
+    let mock = MockRest::start(
+        (0..6).flat_map(|_| success()).collect(),
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let runtime = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
+    let rank = interaction("rank", false);
+    let mut board = interaction("leaderboard", false);
+    let Some(InteractionData::ApplicationCommand(options)) = &mut board.data else {
+        unreachable!("board command fixture");
+    };
+    options.options.push(CommandDataOption {
+        name: "board".to_owned(),
+        value: CommandOptionValue::String("sparks".to_owned()),
+    });
+    for hidden in [false, true, false] {
+        set_leaderboard_opt_out(&db.pool, GUILD, MEMBER, hidden)
+            .await
+            .unwrap();
+        runtime
+            .handle_interaction_at(&rank, HandlerId::Rank, at)
+            .await
+            .unwrap();
+        runtime
+            .handle_interaction_at(&board, HandlerId::Leaderboard, at)
+            .await
+            .unwrap();
+    }
+    let edits: Vec<Value> = mock
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(edits.len(), 6);
+    assert!(edits[0]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("\nRooms Sparked: 3 · 2d streak · Founding Regular"));
+    assert_eq!(
+        edits[1]["content"],
+        format!("**Rooms Sparked Leaderboard (2026-Q4)**\n**1.** <@{MEMBER}> · **2**")
+    );
+    assert_eq!(edits[1]["allowed_mentions"]["parse"], json!([]));
+    assert_eq!(edits[2]["content"], "This member's rank is private.");
+    assert_eq!(
+        edits[3]["content"],
+        "**Rooms Sparked Leaderboard (2026-Q4)**\nNo Rooms Sparked have been earned yet."
+    );
+    assert_eq!(edits[4..6], edits[..2]);
+    let at = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").unwrap();
+    let (_, _, _, progress) =
+        store::visible_rank(&db.pool, &GUILD.to_string(), &MEMBER.to_string(), at)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(progress.streak_days, 0);
+    db.close().await;
+}

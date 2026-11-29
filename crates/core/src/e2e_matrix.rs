@@ -136,7 +136,7 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             0,
             "Everyone",
             "Rank",
-            "Ephemeral text reply with XP, level and server rank; optional member option echoes that member.",
+            "Ephemeral XP rank with optional member and voice progress. Hidden ranks return a private notice.",
             &[],
         ),
         row(
@@ -146,8 +146,8 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             0,
             "Everyone",
             "Leaderboard",
-            "Public mention-suppressed top-ten reply.",
-            &[],
+            "Public mention-suppressed seasonal top ten for XP or Rooms Sparked.",
+            &["Valid:board:optional,xp|sparks"],
         ),
         row(
             "help",
@@ -166,9 +166,9 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             0,
             "Everyone",
             "Privacy",
-            "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, and deletion status/receipt reads bind to the authenticated requester and guild.",
+            "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, leaderboard opt-out and opt-in set the invoker’s visibility, and deletion status/receipt reads bind to the authenticated requester and guild.",
             &[
-                "Valid:subcommand:required,opt-out|opt-in|status|delete|deletion-status|deletion-receipt",
+                "Valid:subcommand:required,opt-out|opt-in|status|delete|leaderboard-opt-out|leaderboard-opt-in|deletion-status|deletion-receipt",
                 "Valid:request-id:required,max128,deletion-status|deletion-receipt",
             ],
         ),

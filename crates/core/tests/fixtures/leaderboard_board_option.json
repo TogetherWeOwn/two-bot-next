@@ -1,0 +1,11 @@
+[
+  {
+    "name": "board",
+    "description": "Choose a seasonal leaderboard.",
+    "type": 3,
+    "choices": [
+      {"name": "XP", "value": "xp"},
+      {"name": "Rooms Sparked", "value": "sparks"}
+    ]
+  }
+]
