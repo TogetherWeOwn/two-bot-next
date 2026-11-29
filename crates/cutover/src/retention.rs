@@ -2181,6 +2181,24 @@ mod ledger_tests {
         );
         assert_eq!(attendance_days, ATTENDANCE_SESSION_RETENTION_DAYS);
 
+        let seeding_exclusions = [
+            (
+                "voice_spark_events",
+                "occurred_at < now() - make_interval(hours => $4 * 24)",
+            ),
+            (
+                "lobby_beacons",
+                "status = 'closed' AND closed_at < now() - make_interval(hours => $4 * 24)",
+            ),
+        ];
+        for (table, predicate) in seeding_exclusions {
+            assert_eq!(
+                guild_projection_time_exclusions(table, 4),
+                [(predicate.to_owned(), 90)],
+                "{table}"
+            );
+        }
+
         let mut without_exclusion: Vec<String> = crate::member_erasure::plan()
             .tables
             .iter()
@@ -2191,7 +2209,10 @@ mod ledger_tests {
             if matches!(
                 table.as_str(),
                 "events" | "operational_audit_log" | "event_voice_sessions"
-            ) {
+            ) || seeding_exclusions
+                .iter()
+                .any(|(target, _)| *target == table.as_str())
+            {
                 continue;
             }
             assert!(
