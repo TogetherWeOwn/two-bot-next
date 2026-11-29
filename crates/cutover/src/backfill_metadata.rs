@@ -83,11 +83,11 @@ impl HistoryChannel {
         )
         .execute(&mut *tx)
         .await?;
-        // Same lock order as opt-out. Take both before the suppression read,
-        // including pages that only increment anonymous counts.
+        // Match opt-out's lock order before reading either suppression table.
         sqlx::raw_sql(
-            "LOCK TABLE public.event_store, public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
-                       LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
+            "LOCK TABLE public.event_store, public.privacy_opt_out_audit,
+                        public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
+             LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
         )
         .execute(&mut *tx)
         .await?;
@@ -138,6 +138,8 @@ const WRITE_PAGE_SQL: &str = "
     ), eligible AS (
         SELECT * FROM timed WHERE NOT EXISTS (
             SELECT FROM public.privacy_opt_outs p WHERE p.guild_id = $1 AND p.member_id = author_id
+        ) AND NOT EXISTS (
+            SELECT FROM public.privacy_opt_out_audit a WHERE a.guild_id = $1 AND a.member_id = author_id
         ) AND NOT EXISTS (
             SELECT FROM public.retention_deletion_requests d WHERE d.guild_id = $1 AND d.user_id = author_id
               AND (d.status = 'pending' OR event_time <= d.completed_at)

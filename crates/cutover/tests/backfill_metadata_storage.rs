@@ -3,7 +3,9 @@ use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError},
     date_to_snowflake,
+    privacy::{opt_back_in, opt_out_member},
     staging_migrate::MIGRATOR,
+    CutoverDb,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -22,31 +24,40 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     let db = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
     let pool = db.pool();
     let scope = HistoryChannel {
-        guild: Id::new(10),
+        guild: Id::new(10_000_000_000_000_010),
         channel: Id::new(20),
     };
+    let guild = scope.guild.to_string();
+    let opted_back_in = 10_000_000_000_000_044_u64;
+    let member = opted_back_in.to_string();
+    let service = CutoverDb::from_pool(pool.clone());
+    opt_out_member(&service, &guild, &member, "operator")
+        .await
+        .unwrap();
+    assert!(opt_back_in(&service, &guild, &member).await.unwrap());
     let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
         .fetch_one(pool)
         .await
         .unwrap();
     let fresh = now - Duration::days(89);
     let old = now - Duration::days(91);
-    sqlx::query(
-        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('10','30'), ('11','40')",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1,'30'), ('11','40')")
+        .bind(&guild)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO retention_deletion_requests
             (request_id, guild_id, user_id, status, completed_at, receipt_id)
-         VALUES ('completed', '10', '42', 'completed', now(), 'receipt'),
-                ('pending', '10', '43', 'pending', NULL, NULL)",
+         VALUES ('completed', $1, '42', 'completed', now(), 'receipt'),
+                ('pending', $1, '43', 'pending', NULL, NULL)",
     )
+    .bind(&guild)
     .execute(pool)
     .await
     .unwrap();
     let page = [
+        message(fresh, 7, Some(opted_back_in)),
         message(fresh, 6, Some(42)),
         message(fresh, 5, Some(43)),
         message(fresh, 4, Some(40)),
@@ -57,11 +68,12 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(old, 8, Some(30)),
         message(old, 7, Some(42)),
         message(old, 6, Some(43)),
+        message(old, 5, Some(opted_back_in)),
     ];
     // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
-                 VALUES ('MESSAGE_CREATE', '10', '20', $1, '41', $2, 'MESSAGE_CREATE:' || $1)")
-        .bind(page[5].id.to_string()).bind(fresh).execute(pool).await.unwrap();
+                 VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'MESSAGE_CREATE:' || $1)")
+        .bind(page[6].id.to_string()).bind(fresh).bind(&guild).execute(pool).await.unwrap();
     assert!(matches!(
         scope.record_page(pool, None, &[]).await,
         Err(HistoryError::Invalid)
@@ -86,9 +98,15 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
             .await
             .unwrap();
     assert_eq!(authors, ["40", "41"]);
+    let old_count: i64 =
+        sqlx::query_scalar("SELECT message_count FROM backfill_metadata_daily_counts")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(old_count, 1);
 
     let older_page = [
-        message(old, 5, Some(40)),
+        message(old, 4, Some(40)),
         message(now - Duration::days(366), 1, Some(40)),
     ];
     // Force an overflow in the derived write and verify that the cursor rolls back.
@@ -112,6 +130,6 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     .fetch_all(pool)
     .await
     .unwrap();
-    assert_eq!(counts, [("10".into(), "20".into(), old.date(), 2)]);
+    assert_eq!(counts, [(guild, "20".into(), old.date(), 2)]);
     db.close().await.unwrap();
 }
