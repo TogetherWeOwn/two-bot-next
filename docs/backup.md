@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v17** (including durable voice-create reservations, the retention
+write **v18** (including durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -203,7 +203,7 @@ frozen **v3**, pre-reservation **v4**, pre-v6-tables **v5**, pre-seasonal **v6**
 pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
-pre-attendance **v16**. Other versions refuse.
+pre-attendance **v16** and pre-Voice Seeding **v17**. Other versions refuse.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -289,9 +289,10 @@ instead of inventing holders; older readable archives that omit the table
 retain their versioned clearing behavior.
 `OPTIONAL_LEGACY_TABLES` is empty: the coverage
 test fails if a covered table is not migrated. A dump from a fresh Rust schema
-has 110 table entries. A missing current table refuses a dump/restore: migrate
+has 117 table entries. A missing current table refuses a dump/restore: migrate
 the target first.
 All v3–v16 archives may also omit the attendance tables (`V17_ADDED_TABLES`).
+All v3–v17 archives may omit the Voice Seeding tables (`V18_ADDED_TABLES`).
 Each readable version requires its historical inventory and waives only
 versioned additions introduced later:
 
@@ -310,7 +311,8 @@ versioned additions introduced later:
 | v14 | `V15_ADDED_TABLES`: `giveaways`, `giveaway_entries`, `giveaway_draws`, `V16_ADDED_TABLES` (event instance windows) |
 | v15 | `V16_ADDED_TABLES`: `event_instance_windows` |
 | v16 | No additional omissions |
-| v17 | None: the full current inventory is required |
+| v17 | No additional omissions |
+| v18 | Full current inventory required |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
@@ -349,7 +351,10 @@ version membership when checking for 0475.
 
 Older archives without attendance clear both tables in the restore transaction
 without backfill. The migration enables neither capture nor attendance reads.
-Current v17 archives require the full inventory. Tombstone `deleted_at` cells must be real dates in
+Version 18 archives preserve Voice Seeding stats, badges, preferences, Spark detail and beacons.
+Older archives clear these rows. Before reopening a restored service, reapply authorized erasures,
+reconcile visibility preferences and run detail expiry. After Voice Seeding collects data, use a
+0483-compatible build and v18 archive. Tombstone `deleted_at` cells must be real dates in
 exact `YYYY-MM-DDTHH:MM:SS.sssZ` form: inspection refuses missing, null,
 non-string or noncanonical values before restore opens a write transaction.
 Rollback-delta import enforces the same rule during parsing and revalidates the

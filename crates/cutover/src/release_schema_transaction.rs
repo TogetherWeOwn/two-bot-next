@@ -55,7 +55,7 @@ pub(super) fn source_is_release(cutover: &Migrator, store: &Migrator) -> bool {
 
 // Scope historical operations to their release inventory. An applied later
 // version remains visible in the ledger and reconcile rejects it.
-fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
+pub(super) fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
     let source = chain.migrator().map_err(RunError::Refused)?;
     Ok(Migrator::with_migrations(
         source

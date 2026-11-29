@@ -1247,3 +1247,38 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
     assert_eq!(audit_count(db.pool()).await, 1);
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!("fixtures/voice_seeding_erasure.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let tables = [
+        "voice_seeding_daily",
+        "voice_spark_events",
+        "member_voice_seeding_stats",
+        "member_badges",
+        "lobby_beacons",
+        "member_beacon_opt_outs",
+        "member_leaderboard_opt_outs",
+    ];
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    let erasure = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(erasure.deletions_completed, 1);
+    for table in tables {
+        let rows = snapshot(pool, table).await;
+        let (subject, other): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.contains(USER));
+        assert_eq!((subject.len(), other.len()), (1, 1), "{table}");
+        assert!(subject[0].contains("1545644954272137298"), "{table}");
+        assert!(
+            other[0].contains(GUILD) && other[0].contains(OTHER),
+            "{table}"
+        );
+    }
+    db.close().await.unwrap();
+}

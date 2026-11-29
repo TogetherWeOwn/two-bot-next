@@ -126,6 +126,10 @@ pub fn is_identity_column(column: &str) -> bool {
                 | "opener_id"
                 | "requester_id"
                 | "holder_id"
+                | "starter_id"
+                | "joiner_id"
+                | "pair_low_id"
+                | "pair_high_id"
         )
 }
 

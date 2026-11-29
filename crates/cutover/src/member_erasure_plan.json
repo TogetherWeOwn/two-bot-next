@@ -71,6 +71,41 @@
       "predicate": "guild_id = $1 AND member_id = $2"
     },
     {
+      "table": "voice_seeding_daily",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
+      "table": "voice_spark_events",
+      "columns": ["starter_id", "joiner_id", "pair_low_id", "pair_high_id", "idempotency_key"],
+      "predicate": "guild_id = $1 AND (starter_id = $2 OR joiner_id = $2 OR pair_low_id = $2 OR pair_high_id = $2 OR idempotency_key ~ ('(^|[^0-9])' || $2 || '([^0-9]|$)'))"
+    },
+    {
+      "table": "member_voice_seeding_stats",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
+      "table": "member_badges",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
+      "table": "lobby_beacons",
+      "columns": ["starter_id"],
+      "predicate": "guild_id = $1 AND starter_id = $2"
+    },
+    {
+      "table": "member_beacon_opt_outs",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
+      "table": "member_leaderboard_opt_outs",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
       "table": "xp_cooldowns",
       "columns": ["member_id"],
       "predicate": "guild_id = $1 AND member_id = $2"

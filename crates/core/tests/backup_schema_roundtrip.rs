@@ -21,7 +21,7 @@ use two_bot_core::backup::dump::{dump, restore, DbDumpError};
 use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
     DumpTableInfo, SequenceMark, DESTINATION_OWNED_COLUMNS, DUMP_TABLES, DUMP_VERSION,
-    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES,
+    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES,
 };
 use two_bot_core::realtime_wire::{watermark, Id};
 use two_bot_core::voice_access::{
@@ -234,11 +234,14 @@ async fn pre_attendance_archive(pool: &PgPool, directory: &ArchiveDirectory) -> 
     let mut contents = current_archive(pool, directory).await;
     assert_eq!(contents.manifest.version, DUMP_VERSION);
     omit_populated_newer_tables(&mut contents, &ATTENDANCE_TABLES);
+    omit_populated_newer_tables(&mut contents, V18_ADDED_TABLES);
     contents
 }
 
 fn pre_attendance_missing_tables(contents: &DumpContents) -> Vec<&'static str> {
     let mut missing = contents.manifest.missing_tables();
+    assert!(missing.ends_with(V18_ADDED_TABLES));
+    missing.truncate(missing.len() - V18_ADDED_TABLES.len());
     assert!(missing.ends_with(&ATTENDANCE_TABLES));
     missing.truncate(missing.len() - ATTENDANCE_TABLES.len());
     missing
@@ -251,6 +254,12 @@ async fn seed(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("seed every active migrated backup table with valid rows");
+    sqlx::raw_sql(include_str!(
+        "../../cutover/tests/fixtures/voice_seeding_erasure.sql"
+    ))
+    .execute(pool)
+    .await
+    .expect("seed voice seeding rewards, details and preferences");
     sqlx::raw_sql(
         "CREATE TABLE schema_migrations (id TEXT PRIMARY KEY); \
          INSERT INTO schema_migrations VALUES ('legacy-ledger-diagnostic'), ('target-ledger'); \
@@ -823,6 +832,7 @@ async fn assert_default_inserts(
         ("privacy_opt_out_audit", "id", "INSERT INTO privacy_opt_out_audit (guild_id, member_id) VALUES ('100000000000000001', '100000000000000002') RETURNING id"),
         ("event_store", "id", "INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key, presence_status, activity_type) VALUES ('PRESENCE_UPDATE', '100000000000000001', 'post-restore-member', now(), 'post-restore:event-store', 'online', 0) RETURNING id"),
         ("event_voice_sessions", "id", "INSERT INTO event_voice_sessions (guild_id, member_id, channel_id, joined_at) VALUES ('100000000000000001', '100000000000000002', '100000000000000003', now()) RETURNING id"),
+        ("voice_spark_events", "id", "INSERT INTO voice_spark_events (idempotency_key, guild_id, season_id, channel_id, starter_id, joiner_id, pair_low_id, pair_high_id, solo_wait_seconds, overlap_seconds, starter_xp, joiner_xp, occurred_at) VALUES ('post-restore:spark', '100000000000000001', '2026-Q4', '100000000000000003', '100000000000000002', '100000000000000003', '100000000000000002', '100000000000000003', 120, 300, 75, 50, now()) RETURNING id"),
     ];
     let cases: BTreeSet<(String, String)> = inserts
         .iter()
@@ -1537,7 +1547,7 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
     .await
     .unwrap();
     let directory = ArchiveDirectory::new();
-    let current = directory.path("contract-v17.ndjson.gz");
+    let current = directory.path("contract-v18.ndjson.gz");
     dump(source.pool(), &current).await.unwrap();
     let contents = inspect(&current).unwrap();
     assert_eq!(
@@ -3201,7 +3211,10 @@ async fn v16_archive_restores_instance_windows_and_clears_attendance() {
         return;
     };
     let pool = db.pool();
-    let attendance = ATTENDANCE_TABLES;
+    let attendance: Vec<_> = ATTENDANCE_TABLES
+        .into_iter()
+        .chain(V18_ADDED_TABLES.iter().copied())
+        .collect();
     assert_newer_tables_cleared(pool, &attendance, 16).await;
     seed(pool).await;
     let last_session: i64 = sqlx::query_scalar("SELECT MAX(id) FROM event_voice_sessions")
@@ -3349,8 +3362,8 @@ fn remove_recovery_boundary(snapshot: &mut Snapshot) {
 }
 
 #[tokio::test]
-async fn pre_0475_v17_archive_and_migration_fence_event_instance_windows() {
-    // Build the pre-0475 schema and ledger so the real v17 writer reads both
+async fn pre_0475_current_archive_and_migration_fence_event_instance_windows() {
+    // Build the pre-0475 schema and ledger so the current writer reads both
     // from PostgreSQL.
     let migrations = Migrator::with_migrations(
         CUTOVER_MIGRATIONS
@@ -3371,17 +3384,17 @@ async fn pre_0475_v17_archive_and_migration_fence_event_instance_windows() {
         .collect();
     let before = snapshot(pool, &names).await;
     let directory = ArchiveDirectory::new();
-    let path = directory.path("released-v17-before-0475.ndjson.gz");
+    let path = directory.path("current-before-0475.ndjson.gz");
     dump(pool, &path).await.unwrap();
     let old = inspect(&path).unwrap();
-    assert_eq!(old.manifest.version, 17);
+    assert_eq!(old.manifest.version, DUMP_VERSION);
     assert!(old.manifest.cutover_migrations.contains(&480));
     assert!(old.manifest.missing_tables().is_empty());
     assert_archive_omits_recovery_boundary(&old);
     for name in ATTENDANCE_TABLES {
         assert!(
             !old.buffers[name].is_empty(),
-            "v17 fixture must populate {name}"
+            "current fixture must populate {name}"
         );
     }
 
@@ -3448,11 +3461,14 @@ async fn v15_archive_restores_and_clears_newer_event_instance_windows_without_ba
     let directory = ArchiveDirectory::new();
     let mut old = current_archive(pool, &directory).await;
     assert_eq!(old.manifest.version, DUMP_VERSION);
-    let newer = [
+    let newer: Vec<_> = [
         "event_instance_windows",
         "event_attendance_windows",
         "event_voice_sessions",
-    ];
+    ]
+    .into_iter()
+    .chain(V18_ADDED_TABLES.iter().copied())
+    .collect();
     assert_eq!(old.buffers["event_instance_windows"].len(), 2);
     omit_populated_newer_tables(&mut old, &newer);
     old.manifest.version = 15;

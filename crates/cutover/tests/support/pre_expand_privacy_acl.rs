@@ -297,14 +297,8 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         let error = sqlx::query(query).execute(&runtime).await.unwrap_err();
         assert_sqlstate(&error, "42501");
     }
-    // A newer erasure plan also requires tables introduced after this
-    // deliberately partial migration. Missing relations fail before ACLs.
-    let partial_state = if CUTOVER.iter().any(|m| m.version > 482) {
-        "42P01"
-    } else {
-        "42501"
-    };
-    assert_runtime_refusal(&runtime, &request, partial_state).await;
+    // The sorted lock encounters the ungranted attendance table first.
+    assert_runtime_refusal(&runtime, &request, "42501").await;
     let result = run_retention(&runtime, RetentionMode::Execute).await;
     let err = result.unwrap_err();
     assert_eq!((err.step().as_str(), err.cause()), ("expiry", "database"));
@@ -354,20 +348,6 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     install_roles(&mut grants, name, Phase::Full).await.unwrap();
     grants.commit().await.unwrap();
     assert_eq!(recovery_fence(&runtime).await, fence);
-    // Sequence advances survive rollback. Check the called flag first, while
-    // the value is still 1, then check an advanced value with the flag unset.
-    assert_undo_refused(
-        &migrator,
-        "SELECT nextval('public.event_voice_sessions_id_seq')",
-        "new schema contains evidence",
-    )
-    .await;
-    assert_undo_refused(
-        &migrator,
-        "SELECT setval('public.event_voice_sessions_id_seq', 2, false)",
-        "new schema contains evidence",
-    )
-    .await;
     sqlx::raw_sql(
         "INSERT INTO event_attendance_windows
              (guild_id, event_key, event_id, instance_starts_at, starts_at, ends_at)
@@ -659,6 +639,10 @@ async fn exercise_schema_undo(migrator: &PgPool) {
         "INSERT INTO event_voice_sessions (id, guild_id, member_id, channel_id, joined_at)
          VALUES (1, '1', '2', '3', now())",
         "INSERT INTO live_sequence_watermarks (guild_id, seq) VALUES ('1', 1)",
+        // RESTART is transactional, so each probe leaves the sequence untouched.
+        "ALTER SEQUENCE public.event_voice_sessions_id_seq RESTART WITH 1;
+         SELECT nextval('public.event_voice_sessions_id_seq')",
+        "ALTER SEQUENCE public.event_voice_sessions_id_seq RESTART WITH 2",
     ] {
         assert_undo_refused(migrator, seed, "new schema contains evidence").await;
     }

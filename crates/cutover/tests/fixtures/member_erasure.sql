@@ -4,6 +4,7 @@ DO $$
 DECLARE
   g TEXT;
   u TEXT;
+  spark_partner CONSTANT TEXT := '123456789012345680';
   k TEXT;
   intent BIGINT;
   -- Raw presence captures expire after 30 days (PRESENCE_RAW_RETENTION_DAYS),
@@ -42,6 +43,23 @@ BEGIN
         VALUES (g, u, 'message', 15, now());
       INSERT INTO xp_cooldowns (guild_id, member_id, source, last_awarded_at)
         VALUES (g, u, 'message', now());
+      INSERT INTO voice_seeding_daily
+        (guild_id, member_id, utc_day, season_id, sparks_started, qualified_starter_day)
+        VALUES (g, u, DATE '2026-11-28', '2026-Q4', 1, true);
+      INSERT INTO voice_spark_events
+        (guild_id, season_id, channel_id, starter_id, joiner_id, pair_low_id, pair_high_id,
+         idempotency_key, solo_wait_seconds, overlap_seconds, starter_xp, joiner_xp, occurred_at)
+        VALUES (g, '2026-Q4', '101', u, spark_partner, u, spark_partner,
+          u || ':101:' || spark_partner || ':1000', 120, 300, 75, 50, now());
+      INSERT INTO member_voice_seeding_stats (guild_id, member_id, rooms_sparked_lifetime)
+        VALUES (g, u, 1);
+      INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)
+        VALUES (g, u, 'founding_regular', 'fixture');
+      INSERT INTO lobby_beacons
+        (id, guild_id, voice_channel_id, text_channel_id, message_id, starter_id, status, closed_at)
+        VALUES (k, g, '101', '102', k, u, 'closed', now());
+      INSERT INTO member_beacon_opt_outs (guild_id, member_id) VALUES (g, u);
+      INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES (g, u);
       INSERT INTO moderation_audit
         (request_id, guild_id, actor_id, action, target_id, reason, outcome, idempotency_key, metadata_json, created_at)
         VALUES (k, g, u, 'warn', u, 'fixture', 'ok', k, '{}', '2026-10-01T00:00:00Z');

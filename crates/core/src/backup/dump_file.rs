@@ -219,6 +219,14 @@ pub const DUMP_TABLES: &[&str] = &[
     "event_instance_windows",
     "event_attendance_windows",
     "event_voice_sessions",
+    // V18: keep earned state, both visibility preferences and their detail.
+    "voice_seeding_daily",
+    "voice_spark_events",
+    "member_voice_seeding_stats",
+    "member_badges",
+    "lobby_beacons",
+    "member_beacon_opt_outs",
+    "member_leaderboard_opt_outs",
 ];
 
 /// Tables first covered by v5. A v4 archive predates them and need not declare
@@ -328,6 +336,17 @@ pub const V16_ADDED_TABLES: &[&str] = &["event_instance_windows"];
 /// v16 and earlier may omit attendance; restore clears rather than infers it.
 pub const V17_ADDED_TABLES: &[&str] = &["event_attendance_windows", "event_voice_sessions"];
 
+/// v17 and earlier predate Voice Seeding storage.
+pub const V18_ADDED_TABLES: &[&str] = &[
+    "voice_seeding_daily",
+    "voice_spark_events",
+    "member_voice_seeding_stats",
+    "member_badges",
+    "lobby_beacons",
+    "member_beacon_opt_outs",
+    "member_leaderboard_opt_outs",
+];
+
 /// Covered tables not created by the current cutover migration set, if any.
 /// Keep legacy data when such tables exist, but do not require nonexistent
 /// legacy subsystems. A table created by migrations must leave this list
@@ -415,8 +434,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v17 coverage; the reader also accepts historical v3–v16 archives.
-pub const DUMP_VERSION: u32 = 17;
+/// Write complete v18 coverage; the reader also accepts historical v3–v17 archives.
+pub const DUMP_VERSION: u32 = 18;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -1009,10 +1028,11 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     && version != 14
                     && version != 15
                     && version != 16
+                    && version != 17
                     && version != u64::from(DUMP_VERSION)
                 {
                     return Err(refuse(format!(
-                        "dump version {version}, this build reads 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 and {DUMP_VERSION}"
+                        "dump version {version}, this build reads 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 and {DUMP_VERSION}"
                     )));
                 }
                 retain_within_cap(&mut retained, &obj, limits.retained)?;
@@ -1327,17 +1347,18 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
 }
 
 // Historical inventories are pinned by fixtures. Each old version waives
-// only tables first covered by a later version. New v17 archives require
+// only tables first covered by a later version. New v18 archives require
 // the full inventory, including both guild counters (0441/0442/0446/0447),
 // the epoch-claim guard (0450/0451), the delete tombstones (0452/0453),
 // the token registry (0456/0457), the event voice pair (0455) and
 // the starboard tables (0458/0459) and giveaways (0460/0461),
-// the event instance windows (0472) and the attendance tables (0480).
+// the event instance windows (0472), attendance (0480) and Voice Seeding (0483).
 fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
     DUMP_TABLES
         .iter()
         .copied()
         .enumerate()
+        .filter(|(_, name)| !matches!(version, Some(3..=17)) || !V18_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=16)) || !V17_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=15)) || !V16_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=14)) || !V15_ADDED_TABLES.contains(name))
@@ -1716,6 +1737,7 @@ mod tests {
         (15, &["giveaways", "giveaway_entries", "giveaway_draws"]),
         (16, &["event_instance_windows"]),
         (17, &["event_attendance_windows", "event_voice_sessions"]),
+        (18, include!("../../tests/fixtures/backup_v18_tables.rs")),
     ];
 
     fn fixture_tables_after(version: u64) -> impl Iterator<Item = &'static str> {
@@ -2381,6 +2403,7 @@ mod tests {
             (15, V15_ADDED_TABLES),
             (16, V16_ADDED_TABLES),
             (17, V17_ADDED_TABLES),
+            (18, V18_ADDED_TABLES),
         ] {
             for table in tables {
                 let mut objs = empty_dump();
@@ -2557,7 +2580,7 @@ mod tests {
         );
         // The same inventory at the current version refuses: new archives must
         // cover the event store.
-        assert_eq!(DUMP_VERSION, 17);
+        assert_eq!(DUMP_VERSION, 18);
         let mut current = v5;
         current["version"] = serde_json::json!(DUMP_VERSION);
         assert!(validate_manifest(&current)
@@ -3226,12 +3249,12 @@ mod tests {
         assert_eq!(released_without_voice, FROZEN_V12_TABLES);
         assert_eq!(
             DUMP_TABLES.len(),
-            110,
-            "released 108 plus the two attendance tables"
+            117,
+            "released v17 inventory plus the seven Voice Seeding tables"
         );
         assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
         assert_eq!(
-            &DUMP_TABLES[101..],
+            &DUMP_TABLES[101..110],
             [
                 "starboard_config",
                 "starboard_starrers",
@@ -3682,7 +3705,7 @@ mod tests {
         let message = inspect_bytes(&gzip_lines(&future)).unwrap_err().to_string();
         assert!(
             message.contains(&format!(
-                "reads 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 and {DUMP_VERSION}"
+                "reads 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 and {DUMP_VERSION}"
             )),
             "unknown versions are refused with the readable list: {message}"
         );

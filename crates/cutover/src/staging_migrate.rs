@@ -1466,7 +1466,7 @@ fn project_release_ledger(
 /// before calling this entry point with the existing production binding.
 #[doc(hidden)]
 pub async fn run_release_inverse(req: &Request, fence_sha256: &str) -> Result<Value, RunError> {
-    run_release_recovery(req, Some(fence_sha256)).await
+    run_release_recovery(req, Some(fence_sha256), Chain::migrator).await
 }
 
 /// Classify under the production apply binding. The caller authenticates
@@ -1476,12 +1476,13 @@ pub async fn run_release_classification(req: &Request) -> Result<Value, RunError
     if req.target != Target::Production || !req.apply {
         return refuse("release classification requires the production apply binding");
     }
-    run_release_recovery(req, None).await
+    run_release_recovery(req, None, Chain::migrator).await
 }
 
 async fn run_release_recovery(
     req: &Request,
     fence_sha256: Option<&str>,
+    source: fn(Chain) -> Result<Migrator, String>,
 ) -> Result<Value, RunError> {
     validate_request(req)?;
     if req.target != Target::Production
@@ -1501,8 +1502,8 @@ async fn run_release_recovery(
     if !release_pending(&cutover_pending, &store_pending) {
         return refuse("release inverse pending lists do not match the protected bundle");
     }
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let cutover = source(Chain::Cutover).map_err(RunError::Refused)?;
+    let store = source(Chain::Store).map_err(RunError::Refused)?;
     if !source_is_release(&cutover, &store) {
         return refuse("release inverse requires the protected bundle source");
     }
@@ -2290,11 +2291,15 @@ mod tests {
 
     #[tokio::test]
     async fn release_inverse_checks_both_plan_projections_before_using_binding() {
+        let source =
+            |chain| release_schema_transaction::release_migrator(chain).map_err(|e| e.to_string());
         let sha = "a".repeat(40);
         let fence = "b".repeat(64);
         let cutover_pending = [475, 479, 480, 481, 482];
-        let store = Chain::Store.migrator().unwrap();
+        let cutover = source(Chain::Cutover).unwrap();
+        let store = source(Chain::Store).unwrap();
         let mut req = bound_production_apply(&cutover_pending, &sha);
+        req.plan_manifest_sha256 = Some(manifest_hash(&sha, &cutover_pending, &cutover));
         req.expected_store_pending = Some("478".to_owned());
         req.store_plan_manifest_sha256 = Some(manifest_hash(&sha, &[478], &store));
         // Use a binding that cannot connect under either TLS policy. With
@@ -2313,11 +2318,11 @@ mod tests {
         let plan = json!({
             "plan_manifest_sha256": req.plan_manifest_sha256,
             "store_plan_manifest_sha256": req.store_plan_manifest_sha256,
-            "ledger_before": baseline(&MIGRATOR, &cutover_pending),
+            "ledger_before": baseline(&cutover, &cutover_pending),
             "ledger_store_before": baseline(&store, &[478]),
         });
         let projected =
-            project_release_ledger(&plan["ledger_before"], &cutover_pending, &MIGRATOR).unwrap();
+            project_release_ledger(&plan["ledger_before"], &cutover_pending, &cutover).unwrap();
         assert_eq!(projected[0].description, "historical ledger description");
         assert_eq!(
             projected
@@ -2348,9 +2353,9 @@ mod tests {
         ] {
             let path = temp_manifest(&plan.to_string());
             req.plan_manifest_path = Some(path.to_str().unwrap().to_owned());
-            let result = run_release_inverse(&req, stamp).await;
+            let result = run_release_recovery(&req, Some(stamp), source).await;
             if stamp == &fence {
-                let classification = run_release_classification(&req).await;
+                let classification = run_release_recovery(&req, None, source).await;
                 assert_eq!(classification.unwrap_err().to_string(), refusal);
             }
             std::fs::remove_file(path).unwrap();
