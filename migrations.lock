@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0485_internal_supporter_role_sync.sql": {
+      "sha256": "765ade34a70a13f53bfe5d0c2c7a4acea2e83848cc0e093c3fc32bb5b46df58a",
+      "justification": "Extend the existing durable action receipt allowlist for Supporter role sync."
+    },
     "crates/cutover/migrations/0484_internal_leaderboard_opt_out.sql": {
       "sha256": "08144d0808b382764baea5a8cac7d858d820e261eb376a94dc4f97351b6341a3",
       "justification": "Expand the internal action receipt allowlist for atomic leaderboard preference writes."

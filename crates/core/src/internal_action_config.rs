@@ -23,6 +23,15 @@ pub struct InternalActionConfig {
     role_keys: HashMap<String, String>,
     live_snapshot_key: Option<SigningKey>,
     leaderboard_opt_out_guild: Option<u64>,
+    supporter_role: Option<SupporterRoleConfig>,
+}
+
+/// Environment-pinned authority for the Supporter role hook.
+pub struct SupporterRoleConfig {
+    pub guild_id: String,
+    pub supporter_role_id: String,
+    pub verified_role_id: String,
+    pub caller: String,
 }
 
 impl std::fmt::Debug for InternalActionConfig {
@@ -240,6 +249,41 @@ impl InternalActionConfig {
             None
         };
 
+        let invalid_supporter = || {
+            invalid(
+                "TWO_INTERNAL_SUPPORTER_ROLE_SYNC",
+                "expected caller:verified-role-id:supporter-role-id for distinct allowed roles",
+            )
+        };
+        let supporter_role = match lookup("TWO_INTERNAL_SUPPORTER_ROLE_SYNC").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("0") => None,
+            Ok(spec) => {
+                let parts: Vec<_> = spec.split(':').collect();
+                let [caller, verified, supporter] = parts.as_slice() else {
+                    return Err(invalid_supporter());
+                };
+                let guild_id = required(&mut lookup, "GUILD_ID")?;
+                if [guild_id.as_str(), verified, supporter]
+                    .iter()
+                    .any(|id| canonical_snowflake_id(id).is_none())
+                    || guild_id == *verified
+                    || guild_id == *supporter
+                    || verified == supporter
+                    || role_keys.values().any(|id| id.as_str() == *supporter)
+                    || !callers.values().any(|name| name.as_str() == *caller)
+                {
+                    return Err(invalid_supporter());
+                }
+                Some(SupporterRoleConfig {
+                    guild_id,
+                    supporter_role_id: (*supporter).to_owned(),
+                    verified_role_id: (*verified).to_owned(),
+                    caller: (*caller).to_owned(),
+                })
+            }
+            Err(_) => return Err(invalid_supporter()),
+        };
+
         Ok(Some(Self {
             listen_addr,
             keys: KeyRing::new(keys),
@@ -248,6 +292,7 @@ impl InternalActionConfig {
             role_keys,
             live_snapshot_key,
             leaderboard_opt_out_guild,
+            supporter_role,
         }))
     }
 
@@ -285,6 +330,11 @@ impl InternalActionConfig {
     #[must_use]
     pub fn leaderboard_opt_out_guild(&self) -> Option<u64> {
         self.leaderboard_opt_out_guild
+    }
+
+    #[must_use]
+    pub fn supporter_role(&self) -> Option<&SupporterRoleConfig> {
+        self.supporter_role.as_ref()
     }
 }
 
