@@ -25,15 +25,13 @@ checks current membership and its own leaderboard preference before ranking.
 
 Game activity v1.3 adds `web_v1.guild_game_activity` for the configured site
 guild. Look up a supported game by `game_slug`. The view serves fixed game
-names and slugs, with one row per game that has reportable activity in the
-last 30 UTC calendar dates including today. The 7- and 30-day counts sum
-session fragments from hourly flushes with at least three distinct eligible
-players of that game. `last_active_at` is the latest qualifying sample time
-rounded down to the hour in UTC. Presence and voice counts describe that
-sample and are null below three, after 65 minutes, or after a newer opt-out.
-Guild presence settings hide the view's rows. Guild voice settings hide the
-voice count. Opt-outs, raid exclusions and known bots are filtered before
-sampling. Historical cohort counts reflect eligibility when recorded.
+names and slugs. Session counts sum qualifying hourly fragments from the
+last 7 or 30 UTC dates, including today. Presence and voice counts describe
+the latest sample and null out after 70 minutes or a newer opt-out.
+Each metric requires three distinct eligible players. Opt-outs, raid
+exclusions, known bots and guild analytics settings apply when sampled.
+Historical counts reflect eligibility when recorded. `last_active_at` is
+the latest qualifying sample rounded down to the UTC hour.
 
 ## 1. Transport, signing, versioning (carried + pinned)
 

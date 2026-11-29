@@ -445,7 +445,7 @@ JOIN (VALUES
 ) catalog(discord_title, game_slug, game_name) ON catalog.discord_title = g.game
 LEFT JOIN guild_analytics_settings settings ON settings.guild_id = cm.guild_id
 CROSS JOIN LATERAL (
-  SELECT g.web_sample_at >= now() - interval '65 minutes'
+  SELECT g.web_sample_at >= statement_timestamp() - interval '70 minutes'
          AND NOT EXISTS (
            SELECT 1 FROM privacy_opt_outs p
            WHERE p.guild_id = cm.guild_id AND p.opted_out_at > g.web_sample_at
@@ -453,7 +453,7 @@ CROSS JOIN LATERAL (
            SELECT 1 FROM privacy_opt_out_audit a
            WHERE a.guild_id = cm.guild_id AND a.opted_out_at > g.web_sample_at
          ) AS fresh,
-         (now() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS today
+         (statement_timestamp() AT TIME ZONE 'UTC')::date - DATE '1970-01-01' AS today
 ) sample
 CROSS JOIN LATERAL (
   SELECT coalesce(sum(value::bigint) FILTER (WHERE key::integer >= sample.today - 6), 0)::bigint AS session_count_7d,
@@ -462,7 +462,8 @@ CROSS JOIN LATERAL (
   WHERE key::integer BETWEEN sample.today - 29 AND sample.today
 ) recent
 WHERE cm.singleton AND coalesce(settings.presence_enabled, true)
-  AND g.web_sample_at <= now() AND recent.session_count_30d > 0;
+  AND g.web_sample_at <= statement_timestamp()
+  AND (recent.session_count_30d > 0 OR (sample.fresh AND g.web_active_presence IS NOT NULL));
 
 UPDATE web_contract_meta SET contract_version = '1.3'
  WHERE singleton AND contract_version = '1.2';
