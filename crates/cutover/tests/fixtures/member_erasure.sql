@@ -50,7 +50,7 @@ BEGIN
         (guild_id, season_id, channel_id, starter_id, joiner_id, pair_low_id, pair_high_id,
          idempotency_key, solo_wait_seconds, overlap_seconds, starter_xp, joiner_xp, occurred_at)
         VALUES (g, '2026-Q4', '101', u, spark_partner, u, spark_partner,
-          g || ':101:' || u || ':' || spark_partner || ':1000', 120, 300, 75, 50, now());
+          u || ':101:' || spark_partner || ':1000', 120, 300, 75, 50, now());
       INSERT INTO member_voice_seeding_stats (guild_id, member_id, rooms_sparked_lifetime)
         VALUES (g, u, 1);
       INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)

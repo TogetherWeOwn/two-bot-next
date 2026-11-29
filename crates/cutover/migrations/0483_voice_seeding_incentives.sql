@@ -30,7 +30,7 @@ CREATE INDEX voice_seeding_daily_qualified_idx
 
 CREATE TABLE voice_spark_events (
     id BIGSERIAL PRIMARY KEY,
-    idempotency_key TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL,
     guild_id TEXT NOT NULL,
     season_id TEXT NOT NULL,
     channel_id TEXT NOT NULL,
@@ -44,6 +44,7 @@ CREATE TABLE voice_spark_events (
     joiner_xp INTEGER NOT NULL CHECK (joiner_xp >= 0),
     occurred_at TIMESTAMPTZ NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (guild_id, idempotency_key),
     CHECK ((length(pair_low_id), pair_low_id COLLATE "C")
         < (length(pair_high_id), pair_high_id COLLATE "C")),
     CHECK ((starter_id = pair_low_id AND joiner_id = pair_high_id)

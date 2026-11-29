@@ -143,9 +143,8 @@ These records apply where Voice Seeding and automated lobby cards are enabled.
   and Spark counts per UTC day. `member_voice_seeding_stats` stores lifetime
   Rooms Sparked and join counts and Lobby Starter streaks. `member_badges`
   records the Founding Regular badge earned during the founding window.
-- `voice_spark_events` records the starter, first eligible joiner, pair, channel
-  and timing for credit and limits. The bot uses voice state and visible
-  presence signals without collecting voice audio.
+- `voice_spark_events` records the starter, first eligible joiner, pair, room
+  and timing for credit and limits. The bot uses voice state and visible presence without recording audio.
 - `#voice-lobby` cards show the room, starter's display name, visible game and
   optional note. `lobby_beacons` stores the card state and Discord message
   reference. Alerts ping the opt-in `@Voice Open` role. Retention prunes closed
@@ -159,8 +158,9 @@ These records apply where Voice Seeding and automated lobby cards are enabled.
 - `/privacy delete` erases the member's seeding totals, badges, beacons and
   preferences in that guild, plus Spark detail for either role, including pair
   IDs and the deduplication key. The other member keeps their earned totals.
-  Accepting the request closes an active card where enabled. Preferences can be
-  set again after erasure. Suppression and receipts follow the rules below.
+  Accepting the request closes the member's active card where enabled. Notes
+  on other members' cards follow the card author's lifecycle. After erasure,
+  set preferences again to keep cards or board visibility disabled.
 
 Individual Voice Seeding data stays in TWO's bot and member-only surfaces,
 outside ad platforms. The public `/join` page uses aggregates.

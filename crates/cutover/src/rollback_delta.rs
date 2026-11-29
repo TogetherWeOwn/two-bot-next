@@ -199,11 +199,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "member_leaderboard_opt_outs", measure: TableMeasure::Columns(&["opted_out_at"]) },
     TableSpec { table: "member_levels", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_ranks", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },
     // Seasonal projection (migrations 0100/0101): award upserts move
     // updated_at and reset the decayed_weeks watermark; decay rewrites
     // seasonal_xp/decayed_weeks but leaves an occurred_at-stamped decay row
     // in xp_awards, mirroring the member_levels lifetime path.
-    TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_season_xp", measure: TableMeasure::Columns(&["updated_at"]) },
     // Pure projection: any milestone/activity write must move the maximum.
     TableSpec {
@@ -369,10 +369,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         table: "voice_access_controls",
         measure: TableMeasure::Unmeasurable("mutable per-guild settings row with no timestamp column; no member IDs", DISPOSITION_ACCEPT_WITH_REASON),
     },
-    // Append-only vote-kick audit rows (migration 0417); `occurred_at` is the
-    // event time, written once per row.
     TableSpec { table: "voice_seeding_daily", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "voice_spark_events", measure: TableMeasure::Columns(&["recorded_at"]) },
+    // Append-only vote-kick audit rows (migration 0417); `occurred_at` is the
+    // event time, written once per row.
     TableSpec { table: "voice_vote_kick_audit", measure: TableMeasure::Columns(&["occurred_at"]) },
     TableSpec {
         table: "web_contract_meta",
