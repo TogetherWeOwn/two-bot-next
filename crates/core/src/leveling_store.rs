@@ -331,7 +331,7 @@ async fn upsert_seasonal(
          ON CONFLICT (guild_id, season_id, member_id) DO UPDATE SET
            seasonal_xp = member_season_xp.seasonal_xp + excluded.seasonal_xp,
            updated_at = GREATEST(member_season_xp.updated_at, excluded.updated_at),
-           decayed_weeks = 0
+           decayed_weeks = CASE WHEN excluded.updated_at > member_season_xp.updated_at THEN 0 ELSE member_season_xp.decayed_weeks END
          WHERE member_season_xp.seasonal_xp <= $6",
     )
     .bind(guild_id)

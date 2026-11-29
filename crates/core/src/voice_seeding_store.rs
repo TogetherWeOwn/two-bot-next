@@ -117,7 +117,8 @@ pub async fn record_spark(
     ) else {
         return Ok(None);
     };
-    let season = season_id_for_ms(at_ms as i64);
+    let at_ms = at_ms as i64;
+    let season = season_id_for_ms(at_ms);
     let inserted = sqlx::query(
         "INSERT INTO voice_spark_events
            (idempotency_key, guild_id, season_id, channel_id, starter_id, joiner_id,
@@ -144,27 +145,18 @@ pub async fn record_spark(
     if inserted.rows_affected() == 0 {
         return Ok(None);
     }
-    let Some(starter_award) = credit_voice_seeding(
-        &mut tx,
-        &guild,
-        &starter,
-        &channel,
-        at_ms as i64,
-        starter_credit,
-    )
-    .await?
+    // Match the seasonal decay worker's member_id order while returning by role.
+    let roles = [(&starter, starter_credit), (&joiner, joiner_credit)];
+    let first = usize::from(joiner < starter);
+    let (member, credit) = roles[first];
+    let Some(first_award) =
+        credit_voice_seeding(&mut tx, &guild, member, &channel, at_ms, credit).await?
     else {
         return Ok(None);
     };
-    let Some(joiner_award) = credit_voice_seeding(
-        &mut tx,
-        &guild,
-        &joiner,
-        &channel,
-        at_ms as i64,
-        joiner_credit,
-    )
-    .await?
+    let (member, credit) = roles[1 - first];
+    let Some(second_award) =
+        credit_voice_seeding(&mut tx, &guild, member, &channel, at_ms, credit).await?
     else {
         return Ok(None);
     };
@@ -173,7 +165,9 @@ pub async fn record_spark(
         refresh_streak(&mut tx, &guild, &starter).await?;
     }
     tx.commit().await?;
-    Ok(Some([starter_award, joiner_award]))
+    let mut awards = [first_award, second_award];
+    awards.swap(0, first);
+    Ok(Some(awards))
 }
 
 async fn count_spark(

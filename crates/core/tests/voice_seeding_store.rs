@@ -66,7 +66,8 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
     let mut short = accepted;
     short.solo_eligible_since_ms += 1;
     assert!(other(short).await?.is_none());
-    assert!(other(accepted).await?.is_some());
+    let reversed = other(accepted).await?.expect("credit in the other guild");
+    assert_eq!(reversed.map(|award| award.awarded), [75, 50]);
     assert!(other(spark(B, A + 2, midnight - 2 * day_ms))
         .await?
         .is_some());

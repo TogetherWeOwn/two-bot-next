@@ -22,3 +22,9 @@ $$;
 -- Simulate an earlier lifetime streak whose detail is no longer available.
 UPDATE member_voice_seeding_stats SET best_streak_days = 9
 WHERE guild_id = '1545644954272137298' AND member_id = '100000000000000002';
+
+-- Pin the decay watermark even if the two qualified days straddle a season.
+UPDATE member_season_xp SET decayed_weeks = 1,
+  updated_at = (SELECT max(utc_day) + interval '6 hours' FROM voice_seeding_daily
+                WHERE guild_id = '1545644954272137298' AND member_id = '100000000000000002')
+WHERE guild_id = '1545644954272137298' AND member_id = '100000000000000002';
