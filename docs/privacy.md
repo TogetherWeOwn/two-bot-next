@@ -261,10 +261,10 @@ in `STAGING_PRIVACY_VERIFY_EXPECTED_HOST`. The role holds column-limited
 statement timeout after a `current_user`/`current_database()` identity
 probe.
 
-The six equality-count queries project `COUNT(*)` only. Two sweep queries
-apply the reviewed `member_erasure` manifest predicates for `events` and
-`community_facts` (the only purge tables matching beyond direct ownership)
-restricted to non-owned rows, and likewise project only counts: a zero
+The six equality-count queries project `COUNT(*)` only. Disposable database
+tests verify the `event_store` purge separately from this staging read. Two
+sweep queries apply the reviewed `member_erasure` manifest predicates for
+`events` and `community_facts` to non-owned rows, and likewise project only counts: a zero
 sweep proves the purge touches only directly owned rows. One capped receipt
 query returns actor labels plus `opted_out_at` (at most 10 rows plus an
 overflow witness; the receipt count stays exact). Every count above
