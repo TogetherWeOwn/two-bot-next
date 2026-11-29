@@ -288,6 +288,41 @@ pub const PERM_MANAGE_CHANNELS: u64 = 16;
 pub const PERM_MANAGE_GUILD: u64 = 32;
 pub const PERM_MANAGE_EVENTS: u64 = 8589934592;
 
+pub const LOBBY_BEACON_COMMANDS: &[&str] = &["quiet", "lobby-note"];
+
+pub fn lobby_beacon_commands() -> Vec<CommandDefinition> {
+    vec![
+        CommandDefinition::new(
+            "quiet",
+            "Choose when the bot can announce your voice lobby.",
+        )
+        .options(vec![CommandOption::new(
+            "mode",
+            "How long to go quiet.",
+            CommandOptionType::String,
+        )
+        .choices(
+            ["session", "always", "off"]
+                .into_iter()
+                .map(|mode| CommandChoice {
+                    name: mode.to_owned(),
+                    value: mode.to_owned(),
+                })
+                .collect(),
+        )]),
+        CommandDefinition::new(
+            "lobby-note",
+            "Add or clear the note on your voice lobby card.",
+        )
+        .options(vec![CommandOption::new(
+            "text",
+            "Leave empty to clear your note.",
+            CommandOptionType::String,
+        )
+        .max_length(crate::lobby_beacon::MAX_NOTE_LENGTH as u32)]),
+    ]
+}
+
 /// Always-published core commands (two-bot `CORE_COMMAND_DATA` = leveling,
 /// plus the Next-only `/help` discovery surface — legacy has no help command,
 /// see the `help` row in the registry golden exceptions — plus the Next-only
