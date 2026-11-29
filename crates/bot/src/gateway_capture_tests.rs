@@ -6,7 +6,7 @@ use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
 
 const GUILD: u64 = 100_000_000_000_000_001;
 const MEMBER: &str = "200000000000000001";
-const BOOST: &str = "2026-11-29T10:00:00Z";
+const BOOST: &str = "2026-11-29T10:00:00+00:00";
 
 #[test]
 fn capture_requires_explicit_enable_and_executing_retention() {
@@ -32,7 +32,7 @@ fn member_payload(roles: &[&str]) -> Value {
         "roles": roles,
         "user": {"id": MEMBER, "username": "user_sentinel", "discriminator": "0"},
         "nick": "nick_sentinel",
-        "joined_at": "2026-11-01T10:00:00Z",
+        "joined_at": "2026-11-01T10:00:00+00:00",
         "flags": 0,
         "deaf": false,
         "mute": false,
