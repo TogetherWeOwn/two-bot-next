@@ -12,6 +12,7 @@ use two_bot_core::{
     lobby_beacon_store::{self as store, BeaconSettings, Scope},
     voice_alias::AliasTable,
 };
+use two_bot_discord::lobby_beacon::buttons;
 
 const NONCE_GRACE: Duration = Duration::from_secs(30);
 const P0_KEY: &str = "TWO_VOICE_LOBBY_BEACON_P0";
@@ -197,11 +198,10 @@ impl LobbyBeacons {
             return;
         };
         let mut state = self.state();
-        let locations = sample.locations;
         state
             .quiet
-            .retain(|member, channel| locations.get(member) == Some(channel));
-        state.locations = locations;
+            .retain(|member, channel| sample.locations.get(member) == Some(channel));
+        state.locations = sample.locations;
         state.rooms = sample.rooms;
         state.names = sample.names;
         state.live = Some(live);
@@ -242,9 +242,7 @@ impl LobbyBeacons {
             else {
                 continue;
             };
-            let components = (!closed)
-                .then(|| two_bot_discord::lobby_beacon::buttons(id, false))
-                .unwrap_or_default();
+            let components = if closed { vec![] } else { buttons(id, false) };
             let edit = CardEdit {
                 id,
                 text: &text,
@@ -316,7 +314,7 @@ impl LobbyBeacons {
                     facts.ready && !facts.creator_channels.contains(&channel)
                 })
         };
-        let components = two_bot_discord::lobby_beacon::buttons(id, false);
+        let components = buttons(id, false);
         let message = match delivery
             .publish(&scope, id, &card, &components, valid)
             .await
