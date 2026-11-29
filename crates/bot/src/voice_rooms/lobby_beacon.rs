@@ -220,7 +220,7 @@ impl LobbyBeacons {
         starter: u64,
         expected: Dwell,
     ) {
-        let id = rand::random::<u64>().max(1);
+        let id = rand::random::<std::num::NonZeroU64>().get();
         let (dwell, mut card) = {
             let mut state = self.state();
             let Some(dwell) = state.dwell.get_mut(&channel).and_then(Option::as_mut) else {
