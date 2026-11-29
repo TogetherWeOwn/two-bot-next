@@ -1323,6 +1323,8 @@ impl CommandRuntime {
     /// not merely unserved. Voice-owned controls belong to the voice sink,
     /// which answers each exactly once; bot authors stay silent.
     async fn answer_stale_control(&self, interaction: &Interaction, routed: &RoutedInteraction) {
+        use two_bot_discord::lobby_beacon::decode;
+
         let custom_id = match routed {
             RoutedInteraction::Component {
                 custom_id,
@@ -1335,10 +1337,10 @@ impl CommandRuntime {
             } => custom_id,
             _ => return,
         };
-        // Ownership is the sink's own predicate: bare `two:voice:` ids,
-        // epoch-suffixed runtime join buttons, and `votekick:` ballots. A bare
-        // prefix never claims ownership on its own.
-        if voice_claims_custom_id(custom_id) {
+        if voice_claims_custom_id(custom_id)
+            || (self.interactions.router.gates().voice
+                && decode(interaction, &self.executor.command_identities()).is_some())
+        {
             return;
         }
         if author_is_bot(interaction) {

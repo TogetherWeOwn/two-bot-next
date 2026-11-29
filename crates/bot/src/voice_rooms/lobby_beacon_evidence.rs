@@ -126,6 +126,8 @@ fn public_voice(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bool 
 
 #[derive(Default)]
 pub struct BeaconState {
+    pub locations: HashMap<u64, u64>,
+    pub quiet: HashMap<u64, u64>,
     pub rooms: HashMap<u64, ObservedRoom>,
     pub names: HashMap<u64, String>,
     pub dwell: HashMap<u64, Option<Dwell>>,
@@ -151,8 +153,12 @@ impl BeaconState {
         self.dwell
             .retain(|channel, _| self.rooms.contains_key(channel));
         for (&channel, room) in &self.rooms {
-            let starter = room.starter.filter(|_| {
-                self.may_send && room.public && !room.unknown && room.occupants.len() == 1
+            let starter = room.starter.filter(|member| {
+                self.may_send
+                    && room.public
+                    && !room.unknown
+                    && room.occupants.len() == 1
+                    && !self.quiet.contains_key(member)
             });
             Dwell::observe(self.dwell.entry(channel).or_default(), starter, now);
         }

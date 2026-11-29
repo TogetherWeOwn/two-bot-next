@@ -10871,7 +10871,14 @@ impl VoiceResponder<PgRoomStore, RoomHttp, RoomHttp> {
     ) -> Self {
         self.lobby_beacon = tokio::time::timeout(
             Duration::from_secs(5),
-            lobby_beacon::LobbyBeacons::boot(pool, guild, token, Arc::clone(&self.replies), get),
+            lobby_beacon::LobbyBeacons::boot(
+                pool,
+                guild,
+                token,
+                Arc::clone(&self.replies),
+                Arc::clone(&self.runtime.name_policy),
+                get,
+            ),
         )
         .await
         .ok()
@@ -16258,6 +16265,13 @@ where
                     .live_actor(beacon.guild())
                     .map(|actor| actor.live)
             });
+            if let Event::InteractionCreate(created) = event {
+                if let Ok(identities) = self.runtime.command_identities.read() {
+                    if beacon.dispatch(&created.0, &identities, &self.admission) {
+                        return;
+                    }
+                }
+            }
         }
         if let Event::InteractionCreate(created) = event {
             let command = self.runtime.parse_voice_command(&created.0);

@@ -1,4 +1,5 @@
 //! Gateway evidence and single-writer delivery for the configured guild.
+mod controls;
 
 use super::*;
 use super::{
@@ -25,6 +26,7 @@ pub struct LobbyBeacons {
     pool: PgPool,
     clock: tokio::time::Instant,
     state: Mutex<BeaconState>,
+    name_policy: Arc<AutomodPolicy>,
     executor: two_bot_discord::ActionExecutor,
     aliases: AliasTable,
 }
@@ -35,6 +37,7 @@ impl LobbyBeacons {
         guild: u64,
         token: &str,
         http: Arc<RoomHttp>,
+        name_policy: Arc<AutomodPolicy>,
         get: impl Fn(&str) -> Option<String>,
     ) -> Option<Arc<Self>> {
         let p0 = get(P0_KEY);
@@ -57,7 +60,9 @@ impl LobbyBeacons {
             Arc::new(admission),
         )
         .ok()?;
-        let service = Arc::new(Self::new(guild, settings, pool, executor, aliases));
+        let mut service = Self::new(guild, settings, pool, executor, aliases);
+        service.name_policy = name_policy;
+        let service = Arc::new(service);
         service.restore().await.ok()?;
         let weak = Arc::downgrade(&service);
         tokio::spawn(async move {
@@ -85,6 +90,7 @@ impl LobbyBeacons {
             pool,
             clock: tokio::time::Instant::now(),
             state: Mutex::default(),
+            name_policy: Arc::default(),
             executor,
             aliases,
         }
@@ -191,6 +197,11 @@ impl LobbyBeacons {
             return;
         };
         let mut state = self.state();
+        let locations = sample.locations;
+        state
+            .quiet
+            .retain(|member, channel| locations.get(member) == Some(channel));
+        state.locations = locations;
         state.rooms = sample.rooms;
         state.names = sample.names;
         state.live = Some(live);
@@ -231,10 +242,13 @@ impl LobbyBeacons {
             else {
                 continue;
             };
+            let components = (!closed)
+                .then(|| two_bot_discord::lobby_beacon::buttons(id, false))
+                .unwrap_or_default();
             let edit = CardEdit {
                 id,
                 text: &text,
-                components: &[],
+                components: &components,
                 peak,
                 sparked,
                 closed,
@@ -302,7 +316,11 @@ impl LobbyBeacons {
                     facts.ready && !facts.creator_channels.contains(&channel)
                 })
         };
-        let message = match delivery.publish(&scope, id, &card, &[], valid).await {
+        let components = two_bot_discord::lobby_beacon::buttons(id, false);
+        let message = match delivery
+            .publish(&scope, id, &card, &components, valid)
+            .await
+        {
             Publication::Confirmed(message) => {
                 card.published(card.render());
                 message
@@ -317,7 +335,11 @@ impl LobbyBeacons {
             }
             Publication::Declined => return,
         };
-        self.state().cards.insert(
+        let mut state = self.state();
+        if state.quiet.contains_key(&starter) {
+            card.close(self.now());
+        }
+        state.cards.insert(
             channel,
             OpenCard {
                 id,
