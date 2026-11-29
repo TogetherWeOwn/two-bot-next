@@ -40,9 +40,9 @@ PUBLIC access. The read-only migrator group has SELECT.
 The retired `backfill_history_messages` table grants runtime SELECT and
 DELETE so emptiness can be proved under a writer-excluding SHARE lock.
 Runtime INSERT, UPDATE and TRUNCATE are denied. The `0489` migration
-updates existing scoped roles. Bootstrap preserves historical grants on schemas before the privacy
-trigger. The full plan reconciles current privileges and the role verifier
-checks the applied grants.
+updates existing scoped roles. Bootstrap preserves historical grants on
+schemas before the privacy trigger. The full plan reconciles current
+privileges and the role verifier checks the applied grants.
 
 `voice_heat_hours` is a migrator-owned `retained_aggregate`. The role plan
 lets runtime select, insert and delete hourly rows for immutable flushes and
@@ -200,9 +200,9 @@ the end, which covers the usable self-grant that `CREATE ROLE` adds when the
 identity's `createrole_self_grant` setting is non-empty (PostgreSQL 16+); that
 row is never one the operator put there. Memberships the same setting adds in
 the runtime, web reader and read-only migrator groups are outside this rule and
-are not touched. The bootstrap render differs from
-the default (`full`) render only by the skip lines; neither render contains a
-password or a login grant.
+are not touched. Bootstrap skips absent objects and retains the historical
+reservation and history privileges before the privacy trigger. Both phases
+produce SQL without passwords or login grants.
 
 `plan` prints SQL without opening a connection, reading a database URL or executing
 anything. There is deliberately **no apply subcommand or --apply flag**. This is
@@ -223,11 +223,10 @@ never returns PASS. Verification checks missing groups/objects, group attributes
 and memberships, database/schema privileges, ownership/object kinds, effective
 table/column/sequence/function privileges (including PUBLIC), grant options, parsed
 boolean view invoker settings and unsafe future grants. Explicit grants cover the
-reviewed matrix's ordinary bot tables, restricted admission lanes, migration
-ledgers, migrator-only tables, sequences, web views and functions (trigger helpers
-and `web_v1` helpers). The read-only migrator group additionally reads the ordinary tables,
-the admission lanes and the ledger; it reads no migrator-only table, sequence,
-view or function. This includes
+reviewed matrix's ordinary bot tables, restricted admission lanes, retired
+history, migration ledgers, migrator-only tables, sequences, web views and
+functions. The read-only migrator group reads ordinary tables, admission lanes,
+retired history and the migration ledgers. This includes
 `gateway_onboarding_jobs` and its sequence: the DML-only gateway must recover and
 write this queue, while the web reader must not access it. A detached SERIAL
 sequence remains required even after `OWNED BY NONE`. New relations/sequences need

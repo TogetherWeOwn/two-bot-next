@@ -309,8 +309,9 @@ A future bounded history catch-up must route metadata up to 90 days old
 through guild-scoped `event_store`, subject to its expiry, opt-out and
 erasure rules. History older than 90 days may contribute directly to
 anonymous daily counts by channel, with no persisted author ID or
-per-message row. Capture and catch-up require separate default-off
-environment gates until Privacy Policy v10 is live.
+per-message row. Future capture and catch-up implementations require
+separate default-off environment gates. Enable them only after Privacy
+Policy v10 is live.
 
 Raw event attendance sessions expire strictly more than 90 elapsed days
 (2,160 hours) after `joined_at`, whether open or closed. Member erasure removes
