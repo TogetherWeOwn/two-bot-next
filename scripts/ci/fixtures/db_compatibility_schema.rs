@@ -25,7 +25,7 @@ async fn migrate(url: &str) -> Result<(), sqlx::Error> {
     assert_eq!(role, "two_bot_migrator");
     db::migrate_pool(conn.pool()).await?;
     two_bot_store::migrate(conn.pool()).await?;
-    two_bot_store::apply_web_contract(conn.pool()).await?;
+    two_bot_core::apply_web_contract(conn.pool()).await?;
     conn.close().await;
     Ok(())
 }
