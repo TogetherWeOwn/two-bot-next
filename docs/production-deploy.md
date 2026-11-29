@@ -380,6 +380,19 @@ or clearing `PRODUCTION_AUTO_PROMOTE_DISABLED` is an operator action
 (record the effective-setting readback and the `updated_at` timestamp);
 code alone does not flip the live setting.
 
+### Voice Seeding activation
+
+Before enabling Lobby Starter, Rooms Sparked, or automated `#voice-lobby`
+cards in production, verify that Privacy Policy Version 9 is live at
+[togetherweown.com/privacy](https://togetherweown.com/privacy) and
+[`/privacy.md`](https://togetherweown.com/privacy.md). Confirm that the serving
+production revision includes all five merged bot slices and runs with
+`TWO_RETENTION_MODE=execute`. Verify the effective mode with a successful
+production Workers Logs `retention_run` event showing `mode=Execute` for that
+same revision.
+The approved rollout uses the published policy without a Discord
+`#announcements` post.
+
 ## Restore evidence for release approval
 
 When the [production release gate](../CONTRIBUTING.md#production-release-gate)

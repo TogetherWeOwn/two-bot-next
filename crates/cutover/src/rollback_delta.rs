@@ -200,10 +200,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "member_levels", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_ranks", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Seasonal projection (migrations 0100/0101): award upserts move
-    // updated_at and reset the decayed_weeks watermark; decay rewrites
-    // seasonal_xp/decayed_weeks but leaves an occurred_at-stamped decay row
-    // in xp_awards, mirroring the member_levels lifetime path.
+    // Newer awards advance updated_at and reset the decay watermark.
+    // Late Spark credits are visible through the Spark event recorded_at
+    // and seeding counters. Decay writes its own occurred_at in xp_awards.
     TableSpec { table: "member_season_xp", measure: TableMeasure::Columns(&["updated_at"]) },
     // Pure projection: any milestone/activity write must move the maximum.
     TableSpec {

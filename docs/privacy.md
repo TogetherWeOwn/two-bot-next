@@ -297,6 +297,13 @@ only that member's sessions in the requested guild. Attendance window records
 have no age-based expiry; a guild purge removes both its sessions and windows.
 This lifecycle support does not enable attendance capture or reads.
 
+The Voice Seeding retention sweep prunes Spark detail strictly more than 90
+elapsed days after the Spark occurred. Closed beacon records expire strictly
+more than 90 elapsed days after closure. Open beacons and daily and lifetime aggregates
+remain available, as do earned badges, subject to member erasure and guild
+purge. The `voice_seeding_detail_expired` counter reports the combined detail
+rows in dry-run and execute modes.
+
 Long-term aggregates (counts, streaks) are not purged by age except for game
 activity and hourly voice heat. Game-activity guild aggregates
 (`game_activity_guild_aggregates`) expire by `updated_at` age on

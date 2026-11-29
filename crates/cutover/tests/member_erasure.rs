@@ -1282,3 +1282,46 @@ async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn voice_seeding_expiry_matches_dry_run_and_keeps_member_aggregates() {
+    use two_bot_cutover::retention::{handle_guild_delete, run_retention, RetentionMode};
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!("fixtures/voice_seeding_erasure.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE voice_spark_events SET occurred_at = now() - interval '91 days' WHERE idempotency_key = 'foreign'")
+        .execute(pool).await.unwrap();
+    assert!(handle_guild_delete(pool, "1545644954272137298", None)
+        .await
+        .unwrap());
+    let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
+    assert_eq!(
+        (dry.voice_seeding_detail_expired, dry.guild_rows_purged),
+        (3, 6)
+    );
+    assert_eq!(snapshot(pool, "voice_spark_events").await.len(), 6);
+    let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!((dry.total_deleted(), live.total_deleted()), (9, 9));
+    assert_eq!(
+        (live.voice_seeding_detail_expired, live.guild_rows_purged),
+        (3, 6)
+    );
+    for (table, expected) in [
+        ("voice_spark_events", 4),
+        ("lobby_beacons", 2),
+        ("voice_seeding_daily", 2),
+        ("member_voice_seeding_stats", 2),
+        ("member_badges", 2),
+    ] {
+        assert_eq!(snapshot(pool, table).await.len(), expected, "{table}");
+    }
+    assert!(snapshot(pool, "lobby_beacons")
+        .await
+        .iter()
+        .any(|row| row.contains("\"status\": \"open\"")));
+    db.close().await.unwrap();
+}
