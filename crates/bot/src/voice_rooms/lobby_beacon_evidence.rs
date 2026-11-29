@@ -322,15 +322,27 @@ mod tests {
             public,
             ..ObservedRoom::default()
         };
-        let due = |state: &BeaconState, now| {
-            state
-                .candidate(time(now), Timing::default())
-                .map(|(_, starter, _)| starter)
-        };
+        let due =
+            |state: &BeaconState, now| state.candidate(time(now), Timing::default()).is_some();
+        for (index, interrupted) in [
+            room(vec![3, 4], Some(3), true),
+            room(vec![3], None, true),
+            room(vec![3], Some(3), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = index as u64 * 200;
+            state.rooms.insert(2, room(vec![3], Some(3), true));
+            state.refresh(&aliases, time(start));
+            assert!(!due(&state, start + 74));
+            assert!(due(&state, start + 75));
+            state.rooms.insert(2, interrupted);
+            state.refresh(&aliases, time(start + 76));
+            assert!(!due(&state, start + 199));
+        }
         state.rooms.insert(2, room(vec![3], Some(3), true));
-        state.refresh(&aliases, time(0));
-        assert_eq!(due(&state, 74), None);
-        assert_eq!(due(&state, 75), Some(3));
+        state.refresh(&aliases, time(600));
         state.cards.insert(
             2,
             OpenCard {
@@ -339,24 +351,15 @@ mod tests {
                     channel_id: 5,
                     message_id: 6,
                 },
-                card: Beacon::new(2, 3, "Starter".into(), time(75), 1),
-                reconcile_after: time(105),
+                card: Beacon::new(2, 3, "Starter".into(), time(675), 1),
+                reconcile_after: time(705),
             },
         );
-        assert_eq!(due(&state, 75), None);
-        state.refresh(&aliases, time(75));
+        assert!(!due(&state, 675));
+        state.refresh(&aliases, time(675));
         assert!(state.cards[&2].card.closed.is_none());
-        for interrupted in [
-            room(vec![3, 4], Some(3), true),
-            room(vec![3], None, true),
-            room(vec![3], Some(3), false),
-        ] {
-            state.rooms.insert(2, interrupted);
-            state.refresh(&aliases, time(74));
-            assert_eq!(due(&state, 200), None);
-        }
         state.rooms.clear();
-        state.refresh(&aliases, time(201));
+        state.refresh(&aliases, time(676));
         assert!(!state.dwell.contains_key(&2));
         assert!(state.cards[&2].card.closed.is_some());
         live.set_presence(
