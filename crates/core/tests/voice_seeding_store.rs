@@ -213,7 +213,6 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
 async fn analytics_opt_out_suppresses_solo_and_either_spark_role() {
     use two_bot_core::voice_seeding::SparkCandidate;
     use two_bot_core::voice_seeding_store::Credit;
-
     let fixture = database().await;
     let pool = fixture.pool();
     let now = two_bot_core::funnel::now_millis_for_test() as u64;
