@@ -183,7 +183,7 @@ mod tests {
             "author": {"id": "999", "username": "Owen", "discriminator": "0", "bot": true},
             "content": "Lobby", "attachments": [], "embeds": [], "mention_everyone": false,
             "mention_roles": [], "mentions": [], "pinned": false, "tts": false,
-            "timestamp": "2026-11-29T00:00:00Z",
+            "timestamp": "2026-11-29T00:00:00.000000+00:00",
         });
         serde_json::from_value(json!({
             "id": "10", "application_id": "999", "guild_id": "100", "type": 3,
@@ -192,7 +192,7 @@ mod tests {
             "data": {"custom_id": "two:beacon:note:4", "component_type": 2},
             "member": {"user": {"id": "20", "username": "Member", "discriminator": "0"},
                        "roles": [], "deaf": false, "mute": false, "flags": 0,
-                       "joined_at": "2026-11-29T00:00:00Z"},
+                       "joined_at": "2026-11-29T00:00:00.000000+00:00"},
         }))
         .expect("wire control")
     }
