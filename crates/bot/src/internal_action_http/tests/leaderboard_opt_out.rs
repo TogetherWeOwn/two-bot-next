@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::*;
 use two_bot_core::voice_seeding_store::leaderboard_opted_out;
 

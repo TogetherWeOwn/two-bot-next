@@ -65,7 +65,6 @@ runtime credential.
 Send a signed `POST /internal/actions` with `Idempotency-Key` and `{"action":"leaderboard_opt_out","guild_id":"…","discord_id":"…","opted_out":true}`.
 Use canonical Discord ID strings. `guild_id` must match the receiver's `GUILD_ID`, and `discord_id` must identify the member authenticated by the signing caller.
 Use `false` to clear this preference. Analytics suppression and member exclusions still apply.
-
 The result echoes the original `opted_out` boolean. Retry with the same body, key and a fresh signed nonce.
 Committed replays include `Idempotent-Replay: true`. A different valid body with the same caller and key returns `409 version_conflict`.
 
