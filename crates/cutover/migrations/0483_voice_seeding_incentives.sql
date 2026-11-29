@@ -43,6 +43,7 @@ CREATE TABLE voice_spark_events (
     starter_xp INTEGER NOT NULL CHECK (starter_xp >= 0),
     joiner_xp INTEGER NOT NULL CHECK (joiner_xp >= 0),
     occurred_at TIMESTAMPTZ NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CHECK ((length(pair_low_id), pair_low_id COLLATE "C")
         < (length(pair_high_id), pair_high_id COLLATE "C")),
     CHECK ((starter_id = pair_low_id AND joiner_id = pair_high_id)
@@ -93,6 +94,7 @@ CREATE TABLE lobby_beacons (
     sparked BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     closed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CHECK ((status = 'closed') = (closed_at IS NOT NULL)),
     CHECK (closed_at >= created_at)
 );

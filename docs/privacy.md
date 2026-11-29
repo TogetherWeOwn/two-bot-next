@@ -153,7 +153,8 @@ Seeding and automated lobby cards are enabled.
   Live updates reflect occupancy and closure. The bot stores the card state
   and Discord message reference in `lobby_beacons`. Alerts use the opt-in
   `@Voice Open` role. Closed card records expire from the bot database after
-  90 elapsed days. Discord retains posted messages under its own controls.
+  90 elapsed days. Posted messages stay in Discord. Members can ask a
+  server moderator to remove a posted card.
 - `/quiet session` stops automated cards for the current session.
   `/quiet always` persists the preference in `member_beacon_opt_outs`;
   `/quiet off` clears it. `/privacy leaderboard-opt-out` hides the member from
@@ -168,6 +169,8 @@ Seeding and automated lobby cards are enabled.
   earned totals stay with that participant. The existing analytics-suppression
   tombstone and erasure receipts follow their own rules below. Guild members
   can reapply their beacon and leaderboard preferences after erasure.
+  Where the card runtime is enabled, accepting a delete request closes an
+  active card. Database erasure cannot remove a message already posted.
 
 Member-identifying Voice Seeding data stays in TWO's bot and member-only
 surfaces. The public `/join` page uses aggregates and ad platforms receive
@@ -310,13 +313,6 @@ Raw event attendance sessions expire strictly more than 90 elapsed days
 only that member's sessions in the requested guild. Attendance window records
 have no age-based expiry; a guild purge removes both its sessions and windows.
 This lifecycle support does not enable attendance capture or reads.
-
-The Voice Seeding retention sweep prunes detailed Spark events strictly more
-than 90 elapsed days after credit and closed beacon records strictly more than
-90 elapsed days after closure. Open beacons and daily and lifetime aggregates
-remain available, as do earned badges, subject to member erasure and guild
-purge. The `voice_seeding_detail_expired` counter reports the combined detail
-rows in dry-run and execute modes.
 
 Long-term aggregates (counts, streaks) are not purged by age except for game
 activity and hourly voice heat. Game-activity guild aggregates
