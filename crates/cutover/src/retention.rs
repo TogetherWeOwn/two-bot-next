@@ -86,7 +86,7 @@ const VOICE_SEEDING_DETAIL_RETENTION_DAYS: i32 = 90;
 /// Audit-log cache rows older than this expire.
 pub const AUDIT_CACHE_RETENTION_DAYS: i32 = 45;
 /// Default maximum age for raw event-store analytics metadata.
-const ANALYTICS_RAW_RETENTION_DAYS: i32 = 90;
+pub const ANALYTICS_RAW_RETENTION_DAYS: i32 = 90;
 /// User deletion requests complete well inside this many hours.
 pub const DELETION_SLA_HOURS: i64 = 72;
 /// Retention job cadence and raw-expiry maximum-age headroom.
