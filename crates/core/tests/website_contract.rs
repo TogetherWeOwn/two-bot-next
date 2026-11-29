@@ -1677,7 +1677,7 @@ async fn cutover_view_publication_is_atomic_guarded_and_idempotent() {
             .fetch_all(pool)
             .await
             .unwrap();
-        assert_eq!(installed.len(), 14);
+        assert_eq!(installed.len(), WEB_CONTRACT_VIEWS.len());
         assert!(prior.iter().all(|view| installed.contains(view)));
     }
     sqlx::query("UPDATE web_contract_meta SET contract_version = '2.0'")
