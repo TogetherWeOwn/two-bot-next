@@ -11,14 +11,10 @@
 //! * [`history_messages_path`] — the paged path builder. It clamps `limit`
 //!   into Discord's 1-100 range and admits exactly one cursor shape per read,
 //!   so the wire proof in `backfill_history.rs` and this builder agree.
-//! * [`put_backfill_history_message`] / [`record_backfill_history_count`] —
-//!   metadata-only persistence over byte-identical SQL to the acceptance
-//!   target. Resume checkpoints the floor id under family `history` via the
-//!   slice-2 [`crate::backfill_cursors`] store (0408).
-//!
-//! Privacy fence (hard, same as event-store S1): rows carry ids, timestamps
-//! and counts only. No message-body column exists; a write naming one fails
-//! at the database level (the acceptance tripwire).
+//! * [`record_backfill_history_count`] maintains the legacy channel total.
+//!   Author-attributed history is retired. Recent history requires the
+//!   guild-scoped event store. Older history uses anonymous daily/channel
+//!   counts. Resume checkpoints belong in [`crate::backfill_cursors`].
 //!
 //! Endpoint facts verified 2026-10-12 (no numbers from memory):
 //! `GET /channels/{channel.id}/messages`, `limit` 1-100 (default 50),
@@ -29,12 +25,6 @@
 //! (<https://docs.discord.com/developers/topics/rate-limits>).
 
 use sqlx::{Pool, Postgres};
-
-/// Upsert SQL, byte-for-byte the acceptance target's `PUT_HISTORY_MESSAGE_SQL`.
-const PUT_MESSAGE_SQL: &str = "INSERT INTO backfill_history_messages
-    (message_id, channel_id, author_id, sent_at)
-    VALUES ($1, $2, $3, $4::timestamptz)
-    ON CONFLICT (message_id) DO NOTHING";
 
 /// Count SQL, byte-for-byte the acceptance target's `RECORD_HISTORY_COUNT_SQL`.
 const RECORD_COUNT_SQL: &str = "INSERT INTO backfill_history_counts
@@ -127,34 +117,18 @@ pub fn history_messages_path(
     Ok(path)
 }
 
-/// Persist one fetched message as metadata only: ids plus the send timestamp.
-/// `ON CONFLICT DO NOTHING` keeps re-fetched pages idempotent without moving
-/// an existing row. Refuses blank ids before any SQL.
+/// Reject writes to the retired 0409 table. The old signature has no guild
+/// scope, so it cannot apply erasure or opt-out to a captured author.
 pub async fn put_backfill_history_message(
-    pool: &Pool<Postgres>,
-    message_id: &str,
-    channel_id: &str,
-    author_id: &str,
-    sent_at: &str,
+    _pool: &Pool<Postgres>,
+    _message_id: &str,
+    _channel_id: &str,
+    _author_id: &str,
+    _sent_at: &str,
 ) -> Result<(), BackfillHistoryError> {
-    if message_id.is_empty() || channel_id.is_empty() || author_id.is_empty() {
-        return Err(BackfillHistoryError::Invalid(
-            "message, channel and author ids must be non-empty",
-        ));
-    }
-    if sent_at.is_empty() {
-        return Err(BackfillHistoryError::Invalid(
-            "sent_at must be a non-empty timestamptz",
-        ));
-    }
-    sqlx::query(PUT_MESSAGE_SQL)
-        .bind(message_id)
-        .bind(channel_id)
-        .bind(author_id)
-        .bind(sent_at)
-        .execute(pool)
-        .await?;
-    Ok(())
+    Err(BackfillHistoryError::Invalid(
+        "author-attributed history storage is retired",
+    ))
 }
 
 /// Refresh the per-channel aggregate count. Refuses blank channels and
@@ -216,14 +190,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn retired_writer_refuses_before_connecting() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let result =
+            put_backfill_history_message(&pool, "1", "2", "3", "2026-10-13T12:00:00Z").await;
+        assert!(matches!(
+            result,
+            Err(BackfillHistoryError::Invalid(
+                "author-attributed history storage is retired"
+            ))
+        ));
+    }
+
     #[test]
-    fn wrapper_sql_matches_the_acceptance_target_byte_for_byte() {
-        // The acceptance target inlines these literals; the wrappers must agree
-        // byte for byte so the two can never drift apart.
-        assert_eq!(
-            PUT_MESSAGE_SQL,
-            "INSERT INTO backfill_history_messages\n    (message_id, channel_id, author_id, sent_at)\n    VALUES ($1, $2, $3, $4::timestamptz)\n    ON CONFLICT (message_id) DO NOTHING"
-        );
+    fn count_sql_matches_the_acceptance_target_byte_for_byte() {
         assert_eq!(
             RECORD_COUNT_SQL,
             "INSERT INTO backfill_history_counts\n    (channel_id, message_count, updated_at)\n    VALUES ($1, $2, now())\n    ON CONFLICT (channel_id) DO UPDATE\n      SET message_count = excluded.message_count, updated_at = now()"

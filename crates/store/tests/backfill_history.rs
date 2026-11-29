@@ -1,21 +1,11 @@
 //! Backfill channel-history metadata catch-up acceptance (TOG-22950, paired failing tests for TOG-22942).
 //!
-//! Test files ONLY: this target compiles green but each test FAILS until the
-//! builder lands the history store (currently: `relation
-//! "backfill_history_messages" does not exist`). The build card implements:
+//! Disposable legacy fixtures exercise the Store 0409 schema, history
+//! pagination and cursor replay. The fixtures use direct SQL to model old
+//! data. The retired application writer refuses author-attributed history.
+//! The legacy tables remain readable for inspection and recovery.
 //!
-//! * a `backfill_history_messages` table holding per-message metadata ONLY
-//!   (`message_id` PK, `channel_id`, `author_id`, `sent_at`; no body column),
-//!   plus a `backfill_history_counts` aggregate (`channel_id` PK,
-//!   `message_count`, `updated_at`), applied from the store migration chain so
-//!   [`migrate`] creates both;
-//! * small `two_bot_store::backfill_history` wrappers (suggested:
-//!   `put_backfill_history_message`, `record_backfill_history_count`) over the
-//!   exact SQL below, so the wrappers and these tests agree byte for byte;
-//! * resume via the slice-2 `backfill_cursors` table, family `history`
-//!   (same upsert/read SQL as `backfill_cursors.rs`, so the slices agree).
-//!
-//! What the tests prove (TOG-22852 AC1/AC2/AC4 for the history family):
+//! What the tests prove:
 //!
 //! 1. history pagination with limit 1-100 and before/after/around cursors
 //!    reaches the wire through the paced executor;
@@ -61,10 +51,8 @@ use two_bot_discord::{
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
 
-// ── Builder contract: exact SQL the wrappers must use ────────────────────
-// Mirrors the builder's `put_backfill_history_message`: one row per message,
-// ids plus send timestamp only. `ON CONFLICT DO NOTHING` keeps re-fetched
-// pages idempotent without moving an existing row.
+// Historical fixture insert for pre-retirement data. Use only in this
+// disposable fixture, with no production writer or runtime privileges.
 const PUT_HISTORY_MESSAGE_SQL: &str = "INSERT INTO backfill_history_messages
     (message_id, channel_id, author_id, sent_at)
     VALUES ($1, $2, $3, $4::timestamptz)

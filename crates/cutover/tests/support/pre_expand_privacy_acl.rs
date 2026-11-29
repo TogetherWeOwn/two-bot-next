@@ -17,6 +17,7 @@ use two_bot_cutover::rollback_candidate::{
     roles_sha256, verify, ArtifactEvidence, CandidatePin, DatabaseEvidence, PrivacyAccess, Refusal,
 };
 use two_bot_cutover::staging_migrate::{manifest_hash, release_verification_sql, Chain, LedgerRow};
+use two_bot_cutover::voice_rooms::PgRoomStore;
 use two_bot_cutover::{member_erasure, staging_migrate::MIGRATOR as CUTOVER};
 use two_bot_testsupport::TestDatabase;
 
@@ -258,8 +259,8 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
              ('100000000000000001','200000000000000001'),
              ('100000000000000001','200000000000000002'),
              ('100000000000000002','200000000000000001');
-         INSERT INTO voice_create_reservations (guild_id, user_id, created_at)
-             SELECT guild_id, member_id, clock_timestamp() FROM members;
+         INSERT INTO voice_create_reservations (guild_id, user_id, created_at, settled_at)
+             SELECT guild_id, member_id, clock_timestamp(), clock_timestamp() FROM members;
          INSERT INTO event_instance_windows
              (guild_id, event_id, instance_starts_at, starts_at, status, observed_at)
          VALUES ('100000000000000001', '300000000000000001',
@@ -394,6 +395,19 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     assert_counts(&runtime, &[(SESSIONS, 3), (WINDOWS, 2)]).await;
     assert_eq!(count(&migrator, AUDITS).await, 0);
     assert_hidden_schema_and_replay_refusals(&runtime, &migrator, &request).await;
+    let error = sqlx::query(WRITE_HISTORY)
+        .execute(&runtime)
+        .await
+        .unwrap_err();
+    assert_sqlstate(&error, "42501");
+    // Model a grant missing on an upgraded installation. The scheduler
+    // must keep both queues until the scoped ACL has been repaired.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "REVOKE INSERT ON public.voice_create_reservation_deletions FROM {name}_b"
+    )))
+    .execute(&migrator)
+    .await
+    .unwrap();
     assert_runtime_refusal(&runtime, &request, "42501").await;
     for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
         let report = run_retention(&runtime, mode).await.unwrap();
@@ -407,15 +421,22 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         .execute(&migrator)
         .await
         .unwrap();
-    let receipt = fulfill_user_deletion(&migrator, &request).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT INSERT ON public.voice_create_reservation_deletions TO {name}_b"
+    )))
+    .execute(&migrator)
+    .await
+    .unwrap();
+    assert_unsettled_reservations_defer(&runtime).await;
+    let receipt = fulfill_user_deletion(&runtime, &request).await.unwrap();
     assert_eq!(receipt.receipt_id, format!("rcpt-{request}"));
-    assert!(fulfill_user_deletion(&migrator, &request).await.is_err());
-    assert_counts(&runtime, &[(RECEIPTS, 1), (SESSIONS, 2), (RESERVATIONS, 2)]).await;
+    assert!(fulfill_user_deletion(&runtime, &request).await.is_err());
+    assert_counts(&runtime, &[(RECEIPTS, 1), (SESSIONS, 2), (RESERVATIONS, 3)]).await;
     assert_eq!(count(&runtime, "SELECT count(*) FROM members WHERE guild_id = '100000000000000002' AND member_id = '200000000000000001'").await, 1);
     request_user_deletion(&runtime, GUILD, "200000000000000003")
         .await
         .unwrap();
-    let drained = run_retention(&migrator, RetentionMode::Execute)
+    let drained = run_retention(&runtime, RetentionMode::Execute)
         .await
         .unwrap();
     assert_eq!(drained.deletions_completed, 1);
@@ -432,7 +453,7 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     assert_counts(&runtime, &[(WINDOWS, 1), (RESERVATIONS, 1), (QUEUE, 0)]).await;
     assert_eq!(count(&runtime, MEMBERS).await, 1);
     assert_eq!(count(&runtime, "SELECT count(*) FROM moderation_idempotency WHERE state = 'done' AND outcome = 'operator_released'").await, 2);
-    let repeat = run_retention(&migrator, RetentionMode::Execute)
+    let repeat = run_retention(&runtime, RetentionMode::Execute)
         .await
         .unwrap();
     assert_eq!(
@@ -450,6 +471,71 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     .unwrap();
     assert_counts(&migrator, &[(MEMBERS, 0), (AUDITS, 1), (HISTORY, 0)]).await;
     assert!(candidate_readout(&audit, name).await.roles_match);
+}
+
+async fn assert_unsettled_reservations_defer(runtime: &PgPool) {
+    const CHANNEL: &str = "300000000000000004";
+    sqlx::query(
+        "INSERT INTO voice_create_reservations (id, guild_id, user_id, created_at, channel_id)
+         VALUES ('member-orphan', $1, $3, now(), $4), ('guild-unbound', $2, $3, now(), NULL)",
+    )
+    .bind(GUILD)
+    .bind(OTHER_GUILD)
+    .bind(MEMBER)
+    .bind(CHANNEL)
+    .execute(runtime)
+    .await
+    .unwrap();
+
+    let mut tx = runtime.begin().await.unwrap();
+    require_denied(
+        &mut tx,
+        "DELETE FROM voice_create_reservations WHERE id = 'member-orphan'",
+    )
+    .await
+    .unwrap();
+    let ignored: Option<String> = sqlx::query_scalar(
+        "INSERT INTO voice_create_reservation_deletions VALUES ('member-orphan') RETURNING id",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(ignored, None);
+    assert_eq!(
+        count(
+            &mut *tx,
+            "SELECT count(*) FROM voice_create_reservation_deletions"
+        )
+        .await,
+        0
+    );
+    tx.rollback().await.unwrap();
+
+    for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+        let report = run_retention(runtime, mode).await.unwrap();
+        assert_eq!(
+            (report.deletions_deferred, report.guild_purges_deferred),
+            (1, 1)
+        );
+        assert_eq!(
+            (report.deletions_completed, report.guild_rows_purged),
+            (0, 0)
+        );
+        assert_counts(runtime, &[(RESERVATIONS, 5), (RECEIPTS, 0), (QUEUE, 1)]).await;
+    }
+    let rooms = PgRoomStore::new(runtime.clone());
+    let orphan = rooms
+        .orphaned_create_channels(GUILD.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        orphan,
+        [("member-orphan".to_owned(), CHANNEL.parse::<u64>().unwrap())]
+    );
+    // Model confirmed channel absence and a definitively refused create.
+    for id in ["member-orphan", "guild-unbound"] {
+        assert!(rooms.settle_create(id).await.unwrap());
+    }
 }
 
 fn assert_drain_defers(report: &RetentionReport) {

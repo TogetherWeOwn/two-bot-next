@@ -25,7 +25,9 @@ are outside this implementation's scope.
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp
   (`voice_create_reservations`, the rolling burst and cooldown history), erased
-  with that member. Erasure removes the tracking rows
+  with that member once settled. Unsettled reservations defer member and guild
+  deletion while voice recovery may still need their channel witness or cap
+  hold. Erasure removes the tracking rows
   only, never the Discord channel. Creator-channel configuration
   (`voice_creators`, including V9 text-channel name/viewer-role settings) and
   companion text-channel records (`voice_text_companions`, Discord channel IDs
@@ -289,13 +291,28 @@ The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling nominal windows when invoked: raw presence/voice rows use a
 30-day window and the audit-log cache uses 45 days. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
-guards. The runtime lacks reservation DELETE, so both drains keep work queued
-and report overdue requests. Standalone erasure needs migrator-only audit access.
-Store's history backfill records author IDs without a guild key. Both drains
-and standalone erasure require proof that the Store 0409 history table is
-empty. Execute checks the table under a writer-excluding lock held through
-commit. Dry run uses a read-only snapshot. Populated or unverifiable history
-defers the drains, and independent age-based expiry continues.
+guards. Migration `0489` gives the runtime a settled-only deletion operation
+while preserving the reservation ACL used by the prior release. A missing
+operation or grant keeps both drains queued. Standalone erasure needs
+migrator-only audit access.
+
+Store migration `0409` created `backfill_history_messages` with author IDs
+and no guild key. The table is retired and must stay empty. The legacy
+writer and the `0490` statement trigger refuse runtime writes.
+Do not populate it without a guild key and a reviewed erasure plan. Both
+drains and standalone erasure require proof that it is empty. Execute
+holds a writer-excluding lock through commit and dry run uses a read-only
+snapshot. Populated or unverifiable history defers the drains while
+independent age expiry continues.
+
+A future bounded history catch-up must route metadata up to 90 days old
+through guild-scoped `event_store`, subject to its expiry, opt-out and
+erasure rules. History older than 90 days may contribute directly to
+anonymous daily counts by channel, with no persisted author ID or
+per-message row. Future capture and catch-up implementations require
+separate default-off environment gates. Enable them only after Privacy
+Policy v10 is live.
+
 Raw event attendance sessions expire strictly more than 90 elapsed days
 (2,160 hours) after `joined_at`, whether open or closed. Member erasure removes
 only that member's sessions in the requested guild. Attendance window records

@@ -34,13 +34,17 @@ Restricted admission tables
 (`discord_send_admission`, `voice_create_reservations` and
 `live_sequence_watermarks`) grant runtime SELECT, INSERT and UPDATE only,
 with DELETE and TRUNCATE denied.
-Room reservation rows preserve accepted room-create history across rollback,
-deletion and restart. Runtime can settle a hold but cannot erase the history.
+Normal room operations preserve accepted create history across rollback and
+restart. The privacy erasure operation leaves unsettled reservations intact.
 Reader and PUBLIC receive no admission-lane access.
 The verifier requires these three runtime privileges,
 read-only SELECT for the migrator-plan role, and rejects extra erase or public access.
-Member erasure is the operator-only path that writes the migrator-only audit
-table, so it deletes reservation rows as the migrator, never as runtime.
+Standalone member erasure uses the migrator-only audit table. Scheduled
+retention erases settled reservations through the empty
+`voice_create_reservation_deletions` relation. Its INSERT rule runs the
+settled-only DELETE as the relation owner, preserving the runtime's direct
+admission grants. The legacy `backfill_history_messages` statement trigger
+refuses non-owner writes, while preserving the ACL and owner recovery path.
 
 `voice_heat_hours` is a migrator-owned `retained_aggregate`. The role plan
 lets runtime select, insert and delete hourly rows for immutable flushes and
@@ -198,9 +202,9 @@ the end, which covers the usable self-grant that `CREATE ROLE` adds when the
 identity's `createrole_self_grant` setting is non-empty (PostgreSQL 16+); that
 row is never one the operator put there. Memberships the same setting adds in
 the runtime, web reader and read-only migrator groups are outside this rule and
-are not touched. The bootstrap render differs from
-the default (`full`) render only by the skip lines; neither render contains a
-password or a login grant.
+are not touched. Bootstrap skips absent relations and the two privacy
+trigger functions before their migrations. Neither phase contains passwords
+or login grants.
 
 `plan` prints SQL without opening a connection, reading a database URL or executing
 anything. There is deliberately **no apply subcommand or --apply flag**. This is

@@ -845,11 +845,12 @@ async fn retention_coverage_gaps(
     let mut gaps =
         crate::member_erasure::privacy_coverage_gaps(tx, matches!(mode, RetentionMode::DryRun))
             .await?;
-    // The role matrix deliberately withholds DELETE on this admission
-    // table. Keep both drains queued and let independent expiry proceed.
+    // An unapplied grant defers both privacy drains while independent age
+    // expiry continues.
     if gaps.is_empty()
         && !sqlx::query_scalar::<_, bool>(
-            "SELECT pg_catalog.has_table_privilege('voice_create_reservations', 'DELETE')",
+            "SELECT COALESCE(pg_catalog.has_table_privilege(
+                 to_regclass('public.voice_create_reservation_deletions'), 'INSERT'), false)",
         )
         .fetch_one(&mut **tx)
         .await?
@@ -1327,6 +1328,10 @@ async fn complete_request(
         if entry.table == "retention_deletion_requests" {
             continue;
         }
+        if entry.table == "voice_create_reservations" {
+            erase_voice_reservations(tx, guild_id, Some(user_id)).await?;
+            continue;
+        }
         // Table names and predicates come from the reviewed embedded plan,
         // never caller input; predicates bind $1 = guild, $2 = member.
         let sql = format!("DELETE FROM {} WHERE {}", entry.table, entry.predicate);
@@ -1352,6 +1357,43 @@ async fn complete_request(
         ));
     };
     Ok((receipt_id, requested_at_unix, completed_at_unix))
+}
+
+// Migrations preserve the admission ACL. INSERT on the erasure relation
+// deletes only settled reservations and returns one row per deletion.
+// Both callers hold the base table lock and have checked the replay guards.
+async fn erase_voice_reservations(
+    conn: &mut sqlx::PgConnection,
+    guild: &str,
+    member: Option<&str>,
+) -> Result<u64, sqlx::Error> {
+    const SCOPE: &str = "guild_id = $1 AND ($2::text IS NULL OR user_id = $2)";
+    let mut deleted = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO voice_create_reservation_deletions (id)
+         SELECT id FROM voice_create_reservations WHERE {SCOPE} RETURNING true"
+    )))
+    .bind(guild)
+    .bind(member)
+    .fetch(&mut *conn);
+    let mut count = 0;
+    while let Some(row) = std::future::poll_fn(|cx| deleted.as_mut().poll_next(cx)).await {
+        row?;
+        count += 1;
+    }
+    drop(deleted);
+    let remaining = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM voice_create_reservations WHERE {SCOPE})"
+    )))
+    .bind(guild)
+    .bind(member)
+    .fetch_one(conn)
+    .await?;
+    if remaining {
+        return Err(sqlx::Error::InvalidArgument(
+            "voice-create reservation erasure incomplete".into(),
+        ));
+    }
+    Ok(count)
 }
 
 // Non-member event authority is not part of member erasure. A guild purge
@@ -1564,6 +1606,10 @@ async fn purge_guild(
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {
+            continue;
+        }
+        if entry.table == "voice_create_reservations" {
+            purged += erase_voice_reservations(tx, guild_id, None).await?;
             continue;
         }
         // Table names come from the reviewed embedded plan, never caller input.

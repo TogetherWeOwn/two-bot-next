@@ -71,6 +71,10 @@ CREATE_TABLE = re.compile(
     r"\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMPORARY|TEMP|UNLOGGED|FOREIGN)\s+)?TABLE\b",
     re.IGNORECASE,
 )
+STATIC_TRIGGER = re.compile(
+    r"(?:^|; )CREATE TRIGGER [a-z_0-9]+ BEFORE INSERT OR UPDATE ON [a-z_0-9]+ "
+    r"FOR EACH STATEMENT (EXECUTE) FUNCTION [a-z_0-9]+\(\);", re.IGNORECASE,
+)
 BARE_TABLE = re.compile(
     r"\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z_0-9]*)\s*\(", re.IGNORECASE
 )
@@ -104,9 +108,12 @@ def migration_inventory(name, sql):
             raise ValueError(f"{name}: reference must follow locked registry")
         references.append({"migration": name, "table": "admin_api_token_authority_contract"})
     # Existing timestamp conversions dynamically ALTER tables, never create
-    # them. Every other EXECUTE must be the explicitly accounted reference;
+    # them. Other EXECUTE tokens must be static trigger syntax or the reference;
     # concatenated templates/SQL variables cannot silently escape CREATE scans.
+    static_calls = {trigger.start(1) for trigger in STATIC_TRIGGER.finditer(text)}
     for execute in re.finditer(r"\bEXECUTE\b", text, re.IGNORECASE):
+        if execute.start() in static_calls:
+            continue
         if start != -1 and start <= execute.start() < start + len(contract):
             continue
         if not any(text[execute.start():].startswith(alter) for alter in LEGACY_ALTERS):
@@ -192,6 +199,7 @@ class InventoryControls(unittest.TestCase):
             "EXECUTE 'create table public.unknown_fixture (id TEXT)';",
             "EXECUTE format('CREATE ' || 'TABLE %I (id TEXT)', table_name);",
             "EXECUTE statement_from_variable;",
+            "EXECUTE FUNCTION hidden();",
             "EXECUTE format('ALTER TABLE %I ADD COLUMN id TEXT; CREATE ' || 'TABLE hidden (id TEXT)', table_name);",
         ):
             with self.subTest(ddl=ddl), self.assertRaisesRegex(ValueError, "unknown/malformed"):

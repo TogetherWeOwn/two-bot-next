@@ -509,6 +509,8 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         "TRUNCATE public.discord_send_admission",
         "DELETE FROM public.voice_create_reservations",
         "TRUNCATE public.voice_create_reservations",
+        "INSERT INTO public.backfill_history_messages VALUES ('1','2','3',now())",
+        "UPDATE public.backfill_history_messages SET author_id = '4'",
         "DELETE FROM public.live_sequence_watermarks",
         "TRUNCATE public.live_sequence_watermarks",
         "CREATE TABLE public.runtime_probe (id int)",

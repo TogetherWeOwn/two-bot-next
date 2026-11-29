@@ -314,6 +314,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     // Capture both accepted creates and post-baseline bindings/rollbacks of
     // reservations created before the baseline (migration 0422).
     TableSpec { table: "voice_create_reservations", measure: TableMeasure::Columns(&["created_at", "settled_at"]) },
+    TableSpec {
+        table: "voice_create_reservation_deletions",
+        measure: TableMeasure::Unmeasurable("settled reservation erasure operation persists no rows", DISPOSITION_ACCEPT_WITH_REASON),
+    },
     TableSpec { table: "voice_owner_grants", measure: TableMeasure::Columns(&["touched_at"]) },
     // Same insert-once shape as voice_rooms (PgRoomStore::add_companion never
     // overwrites the creation snapshot).
