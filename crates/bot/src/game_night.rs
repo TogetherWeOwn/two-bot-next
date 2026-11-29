@@ -229,8 +229,7 @@ mod tests {
         let (_, summary) = recap(pool, &config, GUILD).await.unwrap().unwrap();
         assert_eq!(summary["data"]["voice_attendees"], 4);
         assert_eq!(summary["data"]["voice_sparks"], 1);
-        // A relative URI deterministically fails before making a connection.
-        config.url = Secret::new(Uri::from_static("/fixture"));
+        config.url = Secret::new(Uri::from_static("/no-authority"));
         let (sender, worker) = spawn(pool.clone(), GUILD.into(), config);
         sender.changed(&record, &transition, 34);
         drop(sender);
