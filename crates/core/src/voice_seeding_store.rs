@@ -392,65 +392,43 @@ pub async fn grant_founding_regular(
     Ok(result.rows_affected() == 1)
 }
 
-/// Independent visibility preferences for automated cards and leaderboards.
-#[derive(Clone, Copy)]
-pub enum OptOut {
-    Beacon,
-    Leaderboard,
+/// Read the member's leaderboard preference. Readers also apply analytics
+/// suppression and member exclusions.
+pub async fn leaderboard_opted_out(
+    pool: &PgPool,
+    guild: u64,
+    member: u64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+    )
+    .bind(guild.to_string())
+    .bind(member.to_string())
+    .fetch_one(pool)
+    .await
 }
 
-impl OptOut {
-    fn table(self) -> &'static str {
-        match self {
-            Self::Beacon => "member_beacon_opt_outs",
-            Self::Leaderboard => "member_leaderboard_opt_outs",
-        }
+/// Set or clear the leaderboard preference and report whether it changed.
+pub async fn set_leaderboard_opt_out(
+    pool: &PgPool,
+    guild: u64,
+    member: u64,
+    opted_out: bool,
+) -> Result<bool, sqlx::Error> {
+    if guild == 0 || member == 0 {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid leaderboard opt-out scope".into(),
+        ));
     }
-
-    /// Read this preference for a guild member. Leaderboard readers must also
-    /// apply analytics suppression and member exclusions.
-    pub async fn contains(
-        self,
-        pool: &PgPool,
-        guild: u64,
-        member: u64,
-    ) -> Result<bool, sqlx::Error> {
-        let table = self.table();
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT FROM {table} WHERE guild_id = $1 AND member_id = $2)"
-        )))
+    let statement = if opted_out {
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2"
+    };
+    let result = sqlx::query(statement)
         .bind(guild.to_string())
         .bind(member.to_string())
-        .fetch_one(pool)
-        .await
-    }
-
-    /// Set or clear this preference. Returns whether the stored state changed.
-    pub async fn set(
-        self,
-        pool: &PgPool,
-        guild: u64,
-        member: u64,
-        opted_out: bool,
-    ) -> Result<bool, sqlx::Error> {
-        if guild == 0 || member == 0 {
-            return Err(sqlx::Error::InvalidArgument(
-                "invalid voice seeding opt-out scope".into(),
-            ));
-        }
-        let table = self.table();
-        let statement = if opted_out {
-            format!(
-                "INSERT INTO {table} (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
-            )
-        } else {
-            format!("DELETE FROM {table} WHERE guild_id = $1 AND member_id = $2")
-        };
-        let result = sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(guild.to_string())
-            .bind(member.to_string())
-            .execute(pool)
-            .await?;
-        Ok(result.rows_affected() == 1)
-    }
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }

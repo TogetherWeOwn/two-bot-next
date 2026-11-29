@@ -97,7 +97,10 @@ async fn spark_pair_and_member_caps_serialize_with_atomic_leveling(
 #[tokio::test]
 async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
 ) -> Result<(), store::LevelingStoreError> {
-    use two_bot_core::voice_seeding_store::{grant_founding_regular, record_solo, OptOut};
+    use two_bot_core::lobby_beacon_store::set_permanent_quiet;
+    use two_bot_core::voice_seeding_store::{
+        grant_founding_regular, leaderboard_opted_out, record_solo, set_leaderboard_opt_out,
+    };
 
     let fixture = database().await;
     let pool = fixture.pool();
@@ -148,13 +151,22 @@ async fn solo_flush_is_capped_idempotent_and_split_at_utc_midnight(
 
     assert!(grant_founding_regular(pool, guild, member, "fixture").await?);
     assert!(!grant_founding_regular(pool, guild, member, "fixture").await?);
-    assert!(OptOut::Beacon.set(pool, guild, member, true).await?);
-    assert!(OptOut::Beacon.contains(pool, guild, member).await?);
-    assert!(!OptOut::Leaderboard.contains(pool, guild, member).await?);
-    assert!(OptOut::Beacon.set(pool, guild, member, false).await?);
-    assert!(OptOut::Leaderboard.set(pool, guild, member, true).await?);
-    assert!(OptOut::Leaderboard.contains(pool, guild, member).await?);
-    assert!(!OptOut::Beacon.contains(pool, guild, member).await?);
+    let beacon_quiet = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM member_beacon_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+        )
+        .bind(guild.to_string())
+        .bind(member.to_string())
+        .fetch_one(pool)
+    };
+    set_permanent_quiet(pool, guild, member, true).await?;
+    assert!(beacon_quiet().await?);
+    assert!(!leaderboard_opted_out(pool, guild, member).await?);
+    set_permanent_quiet(pool, guild, member, false).await?;
+    assert!(set_leaderboard_opt_out(pool, guild, member, true).await?);
+    assert!(leaderboard_opted_out(pool, guild, member).await?);
+    assert!(!beacon_quiet().await?);
+    assert!(set_leaderboard_opt_out(pool, guild, member, false).await?);
     fixture.close().await.expect("drop test database");
     Ok(())
 }
