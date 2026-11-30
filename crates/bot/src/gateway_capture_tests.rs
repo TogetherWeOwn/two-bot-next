@@ -84,6 +84,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
                 None,
+                None,
                 GatewaySession {
                     session_id: "session_sentinel".into(),
                     sequence,

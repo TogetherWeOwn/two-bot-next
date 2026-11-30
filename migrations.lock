@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0499_event_store_dispatch_metadata.sql": {
+      "sha256": "6ecb3681b12bcf87eb8599052078cb84be671efffbd686f74ad108158509e840",
+      "justification": "Add a nullable allowlisted metadata envelope to existing gateway capture rows."
+    },
     "crates/cutover/migrations/0496_steam_activity_join.sql": {
       "sha256": "0e9dffa9ee5e84bab18f531ebd522f0eb0cf6e4acf5cc9fbe2d12d99abffee69",
       "justification": "Add guild-scoped Steam snapshots and a cutoff to prevent re-import after erasure."

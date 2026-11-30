@@ -28,6 +28,7 @@ pub struct GatewayJob {
 /// One allowlisted raw capture, committed with its delivery checkpoint.
 #[derive(Default)]
 pub struct GatewayCapture {
+    pub extra: Option<Box<crate::guild_dispatch_capture::GuildDispatchCapture>>,
     pub event_type: &'static str,
     pub user_id: Option<String>,
     pub channel_id: Option<String>,
@@ -55,6 +56,9 @@ impl GatewayCapture {
         session: &GatewaySession,
         suppressed: &HashSet<String>,
     ) -> Result<(), sqlx::Error> {
+        if let Some(extra) = self.extra.take() {
+            return extra.insert(tx, guild, session).await;
+        }
         if self
             .inviter_id
             .as_ref()
@@ -307,6 +311,9 @@ impl GatewaySessionStore {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
+        if capture.as_ref().is_some_and(|row| row.extra.is_some()) {
+            crate::privacy::lock_analytics_settings(&mut tx, &self.guild_id).await?;
+        }
         // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
         // over these tables) so the suppressed set prefetched below is fresh:
         // whoever locks first wins. Lock order matches `opt_out_member`'s
