@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use sqlx::{Acquire, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use time::OffsetDateTime;
 
 const CONTRACT_VERSION: &str = "1.0";
@@ -49,21 +49,13 @@ struct Game {
 }
 
 async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game>), RefreshError> {
-    let mut tx = source.begin().await.map_err(|_| RefreshError::Source)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let mut tx = source
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(|_| RefreshError::Source)?;
-    let expected_role: bool = sqlx::query_scalar("SELECT current_user = 'two_bot_reader'")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| RefreshError::Source)?;
-    if !expected_role {
-        return Err(RefreshError::Contract);
-    }
     let versions: Vec<bool> = sqlx::query_scalar(
         "SELECT (version = $1 AND applied_at IS NOT NULL) IS TRUE
-         FROM bot_v1.contract_meta LIMIT 2",
+         FROM bot_v1.contract_meta WHERE current_user = 'two_bot_reader' LIMIT 2",
     )
     .bind(CONTRACT_VERSION)
     .fetch_all(&mut *tx)
@@ -84,9 +76,6 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| RefreshError::Source)?;
-    if links.len() > MAX_LINKS {
-        return Err(RefreshError::Snapshot);
-    }
     let games = sqlx::query_as::<_, Game>(
         "SELECT left(discord_user_id, 21) AS discord_user_id,
                 app_id, playtime_forever_min, playtime_2w_min, last_played_at
@@ -102,6 +91,9 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
 }
 
 fn validate_snapshot(links: &[Link], games: &[Game]) -> Result<(), RefreshError> {
+    if links.len() > MAX_LINKS || games.len() > MAX_GAMES {
+        return Err(RefreshError::Snapshot);
+    }
     let mut members = HashSet::with_capacity(links.len());
     for link in links {
         if !crate::is_snowflake(&link.discord_user_id)
@@ -110,9 +102,6 @@ fn validate_snapshot(links: &[Link], games: &[Game]) -> Result<(), RefreshError>
         {
             return Err(RefreshError::Snapshot);
         }
-    }
-    if games.len() > MAX_GAMES {
-        return Err(RefreshError::Snapshot);
     }
     let mut owned = HashSet::with_capacity(games.len());
     for game in games {
@@ -128,10 +117,8 @@ fn validate_snapshot(links: &[Link], games: &[Game]) -> Result<(), RefreshError>
     Ok(())
 }
 
-/// Refresh one configured guild. Serialize scheduled and manual imports
-/// before taking the source snapshot. Lock the destination tables only for
-/// replacement, in the same order as privacy. Recheck local suppression after
-/// acquiring those locks to account for privacy changes during the web read.
+/// Serialize imports before reading the source. Lock the tables in privacy
+/// order and recheck local suppression before replacing the snapshot.
 pub async fn refresh(
     source: &mut PgConnection,
     destination: &PgPool,
@@ -141,11 +128,7 @@ pub async fn refresh(
         return Err(RefreshError::Guild);
     }
     let mut tx = destination
-        .begin()
-        .await
-        .map_err(|_| RefreshError::Destination)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await
         .map_err(|_| RefreshError::Destination)?;
     let acquired: bool = sqlx::query_scalar(
@@ -166,25 +149,22 @@ pub async fn refresh(
     Ok(outcome)
 }
 
+fn column<'a, T, V>(rows: &'a [T], select: impl FnMut(&'a T) -> V) -> Vec<V> {
+    rows.iter().map(select).collect()
+}
+
 async fn replace_snapshot(
     tx: &mut PgConnection,
     guild: &str,
     links: &[Link],
     games: &[Game],
 ) -> Result<RefreshOutcome, sqlx::Error> {
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "LOCK TABLE public.steam_member_games, public.steam_member_links
-                 IN SHARE ROW EXCLUSIVE MODE",
+    sqlx::raw_sql(
+        "SET LOCAL lock_timeout = '5s';
+         LOCK TABLE public.steam_member_games, public.steam_member_links IN SHARE ROW EXCLUSIVE MODE;",
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM public.steam_member_games WHERE guild_id = $1")
-        .bind(guild)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query("DELETE FROM public.steam_member_links WHERE guild_id = $1")
         .bind(guild)
         .execute(&mut *tx)
@@ -212,31 +192,11 @@ async fn replace_snapshot(
              )",
         )
         .bind(guild)
-        .bind(
-            chunk
-                .iter()
-                .map(|link| link.discord_user_id.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|link| link.steam_id64.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(chunk.iter().map(|link| link.linked_at).collect::<Vec<_>>())
-        .bind(
-            chunk
-                .iter()
-                .map(|link| link.profile_public)
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            chunk
-                .iter()
-                .map(|link| link.last_synced_at)
-                .collect::<Vec<_>>(),
-        )
+        .bind(column(chunk, |link| link.discord_user_id.as_str()))
+        .bind(column(chunk, |link| link.steam_id64.as_str()))
+        .bind(column(chunk, |link| link.linked_at))
+        .bind(column(chunk, |link| link.profile_public))
+        .bind(column(chunk, |link| link.last_synced_at))
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -253,11 +213,11 @@ async fn replace_snapshot(
              WHERE steam_member_links.guild_id = $1",
         )
         .bind(guild)
-        .bind(chunk.iter().map(|game| game.discord_user_id.as_str()).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|game| game.app_id).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|game| game.playtime_forever_min).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|game| game.playtime_2w_min).collect::<Vec<_>>())
-        .bind(chunk.iter().map(|game| game.last_played_at).collect::<Vec<_>>())
+        .bind(column(chunk, |game| game.discord_user_id.as_str()))
+        .bind(column(chunk, |game| game.app_id))
+        .bind(column(chunk, |game| game.playtime_forever_min))
+        .bind(column(chunk, |game| game.playtime_2w_min))
+        .bind(column(chunk, |game| game.last_played_at))
         .execute(&mut *tx)
         .await?
         .rows_affected();

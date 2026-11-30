@@ -412,7 +412,6 @@ pub async fn serve(
     if let Some(service) = self_roles {
         registered.push(service.recovery_job());
     }
-    registered.extend(crate::steam_jobs::register(config));
     let status = prepare_job_statuses(&registered, &parked, &shutdown).await?;
     let public = server::serve(listener, gateway, status.clone(), shutdown.clone());
     let http = async {
@@ -534,7 +533,6 @@ async fn registered_statuses(
         .chain([crate::giveaway_runtime::DRAW_JOB])
         .chain([crate::lfg_jobs::NAME])
         .chain([crate::retention_jobs::NAME, heat::NAME])
-        .chain([crate::steam_jobs::NAME])
         .collect();
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);
