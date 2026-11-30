@@ -71,6 +71,7 @@ pub(crate) struct SnapshotRow {
     invite_code_hash: Option<String>,
     scheduled_event_id: Option<Snowflake>,
     message_id: Option<Id<MessageMarker>>,
+    emoji_id: Option<Snowflake>,
     archived: Option<bool>,
     permission_allow: Option<String>,
     permission_deny: Option<String>,
@@ -99,9 +100,10 @@ impl Snapshot {
         Ok(Self { guild, resource })
     }
 
-    pub fn require_activation() -> Result<()> {
+    pub fn require_activation(&self) -> Result<()> {
         if std::env::var("TWO_DISCORD_SNAPSHOT_BACKFILL").as_deref() != Ok("1")
             || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
+            || matches!(&self.resource, Resource::Scoped(scope) if !scope.policy_enabled())
         {
             return Err("Snapshot activation requires the flag and executing retention.");
         }
@@ -109,7 +111,7 @@ impl Snapshot {
     }
 
     pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
-        Self::require_activation()?;
+        self.require_activation()?;
         self.capture(pool, rest).await
     }
 

@@ -195,12 +195,12 @@ pub(crate) async fn record_snapshot_page(
                  parent_id text, user_id text, target_id text, actor_id text, entity_type integer,
                  permission_allow text, permission_deny text, action_type integer, roles jsonb,
                  event_status integer, invite_code_hash text, scheduled_event_id text,
-                 archived boolean, message_id text)
+                 archived boolean, message_id text, emoji_id text)
          )
          INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
             parent_id, user_id, target_id, entity_type, permission_allow, permission_deny,
             actor_id, action_type, roles, event_status, invite_code_hash, scheduled_event_id, audit_log_entry_id,
-            thread_id, archived, message_id)
+            thread_id, archived, message_id, emoji_id)
          SELECT $1, event_type, concat_ws(':', 'snapshot', $1, event_type, channel_id, entity_type,
                     scheduled_event_id, message_id, key, CASE WHEN event_type <> 'SNAPSHOT_AUDIT_LOG'
                          THEN (statement_timestamp() AT TIME ZONE 'UTC')::date::text END),
@@ -209,7 +209,7 @@ pub(crate) async fn record_snapshot_page(
                 event_status, invite_code_hash, scheduled_event_id,
                 CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END,
                 CASE WHEN event_type = 'SNAPSHOT_THREAD' THEN channel_id END,
-                archived, message_id
+                archived, message_id, emoji_id
          FROM projected p
          WHERE observed_at BETWEEN statement_timestamp() - make_interval(days => $3) AND statement_timestamp()
            AND COALESCE((SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = $1), true)
@@ -219,10 +219,10 @@ pub(crate) async fn record_snapshot_page(
                            AND a.member_id IN (p.user_id, p.target_id, p.actor_id))
            AND NOT EXISTS (SELECT FROM public.retention_deletion_requests d WHERE d.guild_id = $1
                            AND d.user_id IN (p.user_id, p.target_id, p.actor_id))
-           AND (p.event_type <> 'SNAPSHOT_PIN' OR EXISTS (
+           AND (p.event_type NOT IN ('SNAPSHOT_PIN', 'SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER') OR EXISTS (
                SELECT FROM event_store m WHERE m.guild_id = $1 AND m.channel_id = p.channel_id
                  AND m.message_id = p.message_id AND m.event_type = 'MESSAGE_CREATE'
-                 AND m.user_id = p.user_id
+                 AND m.user_id = CASE WHEN p.event_type = 'SNAPSHOT_PIN' THEN p.user_id ELSE p.target_id END
                  AND m.dedup_key IN ('MESSAGE_CREATE:' || p.message_id,
                       'activity:message:' || $1 || ':' || p.channel_id || ':' || p.message_id)
                  AND m.event_time >= statement_timestamp() - make_interval(days => $4)))

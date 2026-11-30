@@ -1089,6 +1089,9 @@ mod tests {
             .chain(public())
             .chain([json!([]), channel.clone(), roles.clone(), private])
             .chain(public())
+            .chain([json!([{"id":"31","username":"fixture name"}])])
+            .chain(public())
+            .chain(public())
             .chain([json!({"items":pins, "has_more":false})])
             .chain(public())
             .map(|body| Scripted::Status(200, body.to_string()));
@@ -1115,9 +1118,13 @@ mod tests {
         let cursors = mock.befores();
         assert_eq!(cursors.len(), 14);
         assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
-        let args = ["--snapshot=pins".to_owned(), "--channel=20".to_owned()];
-        let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
-        assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
+        let command =
+            format!("--snapshot=reaction-users --channel=20 --message={first} --emoji=🎉");
+        for input in [command.as_str(), "--snapshot=pins --channel=20"] {
+            let args: Vec<_> = input.split_whitespace().map(str::to_owned).collect();
+            let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
+            assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
+        }
         let attribution: Vec<String> = sqlx::query_scalar(
             "SELECT concat_ws('/', event_type, user_id, target_id) FROM event_store
              WHERE starts_with(event_type, 'SNAPSHOT_') ORDER BY event_type",
@@ -1125,7 +1132,7 @@ mod tests {
         .fetch_all(db.pool())
         .await
         .unwrap();
-        let expected = ["SNAPSHOT_PIN/30"];
+        let expected = ["SNAPSHOT_PIN/30", "SNAPSHOT_REACTION_USER/31/30"];
         assert_eq!(attribution, expected);
         mock.shutdown();
         db.close().await.unwrap();

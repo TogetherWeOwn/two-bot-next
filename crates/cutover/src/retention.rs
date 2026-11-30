@@ -87,8 +87,8 @@ const VOICE_SEEDING_DETAIL_RETENTION_DAYS: i32 = 90;
 pub const AUDIT_CACHE_RETENTION_DAYS: i32 = 45;
 /// Default maximum age for raw event-store analytics metadata.
 pub const ANALYTICS_RAW_RETENTION_DAYS: i32 = 30;
-/// Per-member poll vote add/remove captures have a longer retention window.
-const POLL_VOTE_RETENTION_DAYS: i32 = 90;
+/// Individual reaction and poll records have a longer retention window.
+const DETAIL_RETENTION_DAYS: i32 = 90;
 /// User deletion requests complete well inside this many hours.
 pub const DELETION_SLA_HOURS: i64 = 72;
 /// Retention job cadence and raw-expiry maximum-age headroom.
@@ -118,7 +118,12 @@ const CAPTURE_VOICE: [&str; 6] = [
 /// `event_store.event_type` for cached Discord audit-log entries.
 pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
 const CAPTURE_AUDIT_TYPES: [&str; 2] = [CAPTURE_AUDIT, "SNAPSHOT_AUDIT_LOG"];
-const CAPTURE_POLL_VOTE: [&str; 2] = ["MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"];
+const CAPTURE_DETAIL: [&str; 4] = [
+    "MESSAGE_POLL_VOTE_ADD",
+    "MESSAGE_POLL_VOTE_REMOVE",
+    "SNAPSHOT_REACTION_USER",
+    "SNAPSHOT_POLL_VOTER",
+];
 
 /// How the run treats rows it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -968,11 +973,11 @@ async fn count_raw_expiry_candidates(
         &eligible_users,
     )
     .await?;
-    let poll_votes = count_raw_expiry_class(
+    let details = count_raw_expiry_class(
         &mut tx,
-        &CAPTURE_POLL_VOTE,
+        &CAPTURE_DETAIL,
         false,
-        next_sweep_deadline - Duration::days(i64::from(POLL_VOTE_RETENTION_DAYS)),
+        next_sweep_deadline - Duration::days(i64::from(DETAIL_RETENTION_DAYS)),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -980,7 +985,7 @@ async fn count_raw_expiry_candidates(
     .await?;
     let mut other_classes = CAPTURE_VOICE.to_vec();
     other_classes.extend(CAPTURE_AUDIT_TYPES.into_iter().chain([CAPTURE_PRESENCE]));
-    other_classes.extend(CAPTURE_POLL_VOTE);
+    other_classes.extend(CAPTURE_DETAIL);
     let analytics = count_raw_expiry_class(
         &mut tx,
         &other_classes,
@@ -998,7 +1003,7 @@ async fn count_raw_expiry_candidates(
         attendance_raw_deleted: 0,
         voice_seeding_detail_expired: 0,
         audit_cache_deleted: audit as u64,
-        analytics_raw_deleted: (analytics + poll_votes) as u64,
+        analytics_raw_deleted: (analytics + details) as u64,
         stream_live_delivered_expired: 0,
         guild_rows_purged: 0,
         guild_purges_failed: 0,
@@ -1057,7 +1062,7 @@ async fn count_raw_expiry_class(
 ///
 /// Cutoff semantics give the maximum-age bound its cadence headroom: a row
 /// is eligible when `event_time <= next_sweep_deadline - retention_window`
-/// (30 days for raw captures, 45 for the audit cache, 90 for poll votes),
+/// (30 days for raw captures, 45 for the audit cache, 90 for individual reaction and poll details),
 /// compared as UTC instants with equality inclusive, so a row that would cross its maximum
 /// age before the next scheduled sweep is removed by this one. Selection
 /// is by `event_time` only; `received_at` never extends a row's lifetime.
@@ -1090,8 +1095,7 @@ pub async fn run_raw_expiry_batch(
     let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
     let analytics_cutoff =
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
-    let poll_vote_cutoff =
-        next_sweep_deadline - Duration::days(i64::from(POLL_VOTE_RETENTION_DAYS));
+    let detail_cutoff = next_sweep_deadline - Duration::days(i64::from(DETAIL_RETENTION_DAYS));
     // Jump between distinct families in the existing (event_type, event_time,
     // id) index. Each family then contributes at most one indexed range page.
     let candidates = "WITH RECURSIVE families AS (\
@@ -1127,8 +1131,8 @@ pub async fn run_raw_expiry_batch(
             .bind(&CAPTURE_VOICE[..])
             .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
-            .bind(&CAPTURE_POLL_VOTE[..])
-            .bind(poll_vote_cutoff)
+            .bind(&CAPTURE_DETAIL[..])
+            .bind(detail_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1150,8 +1154,8 @@ pub async fn run_raw_expiry_batch(
             .bind(&CAPTURE_VOICE[..])
             .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
-            .bind(&CAPTURE_POLL_VOTE[..])
-            .bind(poll_vote_cutoff)
+            .bind(&CAPTURE_DETAIL[..])
+            .bind(detail_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }

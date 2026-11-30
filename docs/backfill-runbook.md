@@ -353,6 +353,12 @@ Use `--snapshot=active-threads`, `--snapshot=archived-threads`, or
 before and after the Discord request. Thread snapshots include public threads,
 and pin attribution requires a retained source message.
 
+Use `--snapshot=reaction-users` with `--emoji` or
+`--snapshot=poll-voters` with `--answer`. Both require `--channel`,
+`--message`, and a retained source message. Enable only the applicable flag
+after its published privacy policy is in place, `TWO_DISCORD_SNAPSHOT_REACTION_USERS`
+or `TWO_DISCORD_SNAPSHOT_POLL_VOTERS`. These records expire 90 days after observation.
+
 ## Verification
 
 Verified read-only against the tree at this PR's head; no Discord call,

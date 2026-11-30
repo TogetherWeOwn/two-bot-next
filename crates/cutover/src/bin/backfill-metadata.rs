@@ -25,7 +25,7 @@ async fn run() -> Result<(), String> {
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
-                   For a snapshot, use --snapshot RESOURCE [--cursor ID]. See the backfill runbook.");
+                   For a snapshot, use --snapshot RESOURCE [--cursor VALUE]. See the backfill runbook.");
         return Ok(());
     }
     let snapshot = args.has("snapshot");
@@ -41,7 +41,7 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "Invalid guild ID.")?;
     let scope = if snapshot {
         let snapshot = Snapshot::parse(guild, &args)?;
-        Snapshot::require_activation()?;
+        snapshot.require_activation()?;
         Scope::Snapshot(snapshot)
     } else {
         let channel = args
