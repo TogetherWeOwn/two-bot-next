@@ -324,6 +324,19 @@ Burst triage:
   capture-gap guidance) — this file adds the backfill layer, not a
   second copy of those pages.
 
+## Bounded historical message metadata
+
+After Privacy Policy v10 is live and raw retention is in execute mode, run
+`backfill-metadata --apply --guild <id> --channel <id>` with `TWO_ANALYTICS_BACKFILL_ENABLED=1`,
+`TWO_DATABASE_URL`, and `DISCORD_TOKEN` (or `DISCORD_BOT_TOKEN`). The live guild also needs
+`--allow-live-guild`. Choose a text or announcement channel that stayed public for 365 days.
+
+Each invocation defaults to five pages of up to 100 messages, with `--max-pages` capped at
+20. The command checks current channel and parent permissions around each paced read. It
+excludes staff, ticket, log, age-restricted and role-restricted channels and disabled guilds.
+Re-run with the same guild and channel to resume. Stop before restore or member erasure and
+confirm fresh authorization before restarting. [Retention and opt-outs](event-store.md#backfill-no-replay-rule)
+
 ## Verification
 
 Verified read-only against the tree at this PR's head; no Discord call,

@@ -148,7 +148,7 @@ const WRITE_PAGE_SQL: &str = "
         INSERT INTO public.event_store
             (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
         SELECT 'MESSAGE_CREATE', $1, $2, message_id, author_id, event_time,
-               'MESSAGE_CREATE:' || message_id
+               'activity:message:' || $1 || ':' || $2 || ':' || message_id
         FROM eligible
         WHERE event_time BETWEEN statement_timestamp() - make_interval(hours => $5)
                              AND statement_timestamp()

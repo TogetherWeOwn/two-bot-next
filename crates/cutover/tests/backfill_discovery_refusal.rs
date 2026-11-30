@@ -46,6 +46,35 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn metadata_backfill_preflight_refuses_before_connecting() {
+    let cases: [(&str, &[&str], &str); 6] = [
+        ("0", &["--apply"], "is disabled"),
+        ("1", &[], "is disabled"),
+        ("1", &["--apply", "--channel=0"], "Invalid channel ID"),
+        ("1", &["--apply", "--max-pages=21"], "Page budget exceeds"),
+        ("1", &["--apply"], "Discord token required"),
+        ("0", &["--help"], "Usage:"),
+    ];
+    for (enabled, args, expected) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"))
+            .env("TWO_ANALYTICS_BACKFILL_ENABLED", enabled)
+            .env_remove("TWO_DB_POOL_MAX")
+            .env_remove("TWO_DATABASE_URL")
+            .env_remove("DISCORD_TOKEN")
+            .env_remove("DISCORD_BOT_TOKEN")
+            .args([
+                format!("--guild={GUILD}"),
+                format!("--channel={CHANNEL_ID}"),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), args.contains(&"--help"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
 /// A distinct fake token per case, so each CLI also gets its own
 /// send-admission lane key inside its fresh database.
 fn fresh_token() -> String {
