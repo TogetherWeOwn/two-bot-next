@@ -313,10 +313,7 @@ versioned additions introduced later:
 | v16 | No additional omissions |
 | v17 | No additional omissions |
 | v18 | May omit Steam erasure cutoffs |
-| v19 | Full current inventory required |
-
-Restore clears derived Steam links and games and keeps the latest Steam
-erasure cutoff from the archive or destination.
+| v19 | Full inventory. Restore clears derived Steam links and games and keeps the latest erasure cutoff from the archive or destination. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture

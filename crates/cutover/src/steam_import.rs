@@ -60,8 +60,7 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     if versions != [true] {
         return Err(RefreshError::Contract);
     }
-    // Cap wire field widths and row counts. The extra byte/row makes an
-    // oversized value fail validation instead of accepting a partial copy.
+    // Read one extra character and row so oversized input fails validation.
     let links = sqlx::query_as::<_, Link>(
         "SELECT left(discord_user_id, 21) AS discord_user_id,
                 left(steam_id64, 21) AS steam_id64,
