@@ -659,6 +659,8 @@ pub const EVENT_STORE_ALLOWED_COLUMNS: &[&str] = &[
     "scheduled_event_id",
     "event_status",
     "entity_type",
+    "permission_allow",
+    "permission_deny",
 ];
 
 /// Allowlist check for a shared `event_store`: every `required` column is

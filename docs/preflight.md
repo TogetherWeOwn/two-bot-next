@@ -204,7 +204,5 @@ arbitrary endpoint. Do not set this variable in a real deployment.
 
 ## Live privileged intent grants
 
-With `TWO_DISCORD_INTENT_PREFLIGHT=1`, the existing read-only preflight
-validates the live application's identity and flags from `GET /applications/@me`.
-One governed boot probe gives `/ops/summary` three full-or-limited grant
-booleans. `null` means the probe has no confirmed result.
+`TWO_DISCORD_INTENT_PREFLIGHT=1` verifies the live application via `GET /applications/@me`.
+The boot probe reports three grant booleans in `/ops/summary`. `null` means unconfirmed.

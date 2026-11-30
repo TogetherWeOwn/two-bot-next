@@ -16,7 +16,6 @@ use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
 type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
 
-const ENABLED: &str = "TWO_DISCORD_SNAPSHOT_BACKFILL";
 const REACTION_USERS: &str = "TWO_DISCORD_SNAPSHOT_REACTION_USERS";
 const POLL_VOTERS: &str = "TWO_DISCORD_SNAPSHOT_POLL_VOTERS";
 const INVALID: &str = "Discord returned invalid snapshot metadata.";
@@ -235,7 +234,7 @@ impl Snapshot {
     }
 
     pub fn require_activation(&self) -> Result<()> {
-        if std::env::var(ENABLED).as_deref() != Ok("1")
+        if std::env::var("TWO_DISCORD_SNAPSHOT_BACKFILL").as_deref() != Ok("1")
             || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
             || self
                 .resource
