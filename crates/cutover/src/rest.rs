@@ -1120,13 +1120,16 @@ mod tests {
         let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
             .await
             .unwrap();
-        let roles =
-            json!([{"id":"30","permissions":"18446744073709551616","name":"snapshot_sentinel"}]);
-        let channels = json!([{"id":"20","guild_id":GUILD,"type":0,"topic":"snapshot_sentinel",
-        "permission_overwrites":[
-            {"id":"30","type":0,"allow":"1024","deny":"0"},
-            {"id":MEMBER,"type":1,"allow":"0","deny":"1024"}
-        ]}]);
+        sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+            .bind(GUILD)
+            .bind(SUPPRESSED)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let [roles, channels]: [Value; 2] = serde_json::from_str(include_str!(
+            "../tests/fixtures/configuration_snapshots.json"
+        ))
+        .unwrap();
         let replies = [roles, channels.clone(), channels]
             .into_iter()
             .map(|body| Scripted::Status(200, body.to_string()))
@@ -1144,10 +1147,8 @@ mod tests {
         capture("roles").await;
         capture("channels").await;
         let rows = || {
-            sqlx::query_scalar::<_, Value>(
-                "SELECT to_jsonb(e) FROM public.event_store e ORDER BY id",
-            )
-            .fetch_all(db.pool())
+            sqlx::query_scalar::<_, Value>("SELECT to_jsonb(e) FROM event_store e ORDER BY id")
+                .fetch_all(db.pool())
         };
         let stored = rows().await.unwrap();
         assert_eq!(stored.len(), 4);

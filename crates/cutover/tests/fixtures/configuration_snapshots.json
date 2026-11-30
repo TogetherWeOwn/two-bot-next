@@ -1,0 +1,22 @@
+[
+  [
+    {
+      "id": "30",
+      "permissions": "18446744073709551616",
+      "name": "snapshot_sentinel"
+    }
+  ],
+  [
+    {
+      "id": "20",
+      "guild_id": "1545644954272137297",
+      "type": 0,
+      "topic": "snapshot_sentinel",
+      "permission_overwrites": [
+        {"id": "30", "type": 0, "allow": "1024", "deny": "0"},
+        {"id": "123456789012345678", "type": 1, "allow": "0", "deny": "1024"},
+        {"id": "123456789012345679", "type": 1, "allow": "0", "deny": "1024"}
+      ]
+    }
+  ]
+]

@@ -337,11 +337,10 @@ excludes staff, ticket, log, age-restricted and role-restricted channels and dis
 Re-run with the same guild and channel to resume. Stop before restore or member erasure and
 confirm fresh authorization before restarting. [Retention and opt-outs](event-store.md#backfill-no-replay-rule)
 
-For server inventory, use `backfill-metadata --apply --guild ID --snapshot roles`
-or `--snapshot channels` with `TWO_DISCORD_SNAPSHOT_BACKFILL=1`.
-Set `TWO_RETENTION_MODE=execute` in both the CLI and the running retention worker.
-Live guild runs require `--allow-live-guild`. IDs and decimal u128 masks expire
-after 30 days. Opt-out and deletion history suppresses potentially older data.
+Run `backfill-metadata --apply --guild ID --snapshot roles` or select `channels`.
+Set `TWO_DISCORD_SNAPSHOT_BACKFILL=1` and run both the CLI and retention worker with
+`TWO_RETENTION_MODE=execute`. Live guild runs require `--allow-live-guild`.
+IDs and u128 masks expire after 30 days and honor opt-out and deletion history.
 
 ## Verification
 
