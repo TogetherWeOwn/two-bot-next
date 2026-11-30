@@ -22,7 +22,7 @@ must appear in no stored row.
 | Member add/remove/update | Membership deltas only: `premium_since`, `nick_changed` flag, role-id list | Bio, about, username, nickname |
 | Presence | Status and activity-TYPE enums plus application id | Custom-status text; activity name, details, state, URL, emoji |
 | Voice state/server | Channel/session ids plus mute, deaf, self-mute, self-deaf, self-video, self-stream and suppress flags | Audio, transcripts, voice tokens, endpoints |
-| Message update/delete + reactions | Channel/message IDs for updates and deletes. Live reactions keep channel and reactor IDs. | Content, embeds, attachments, username |
+| Message update/delete + reactions | Channel/message IDs for updates and deletes, plus `message_edited` and `message_edited_at` for edits. Live reactions keep channel and reactor IDs. | Content, embeds, attachments, username |
 | Thread lifecycle + member deltas | Thread/parent ids plus archived, locked and invitable flags | Thread name, topic, message body, username |
 | Invite + scheduled-event | Invite-code hash and entity-type enums | Raw invite code (in no column, including `dedup_key`), description, name, location, username |
 | Stage + interaction-observe + audit-log | Privacy-level, interaction-type and action-type enums | Topic, bearer token, change detail, options, reason |
