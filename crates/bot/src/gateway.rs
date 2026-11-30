@@ -357,6 +357,11 @@ struct Header {
     s: Option<u64>,
     t: Option<String>,
 }
+
+// AutoMod actions are projected by the metadata-only guild capture decoder.
+const TYPED_DISPATCHES: EventTypeFlags =
+    EventTypeFlags::all().difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION);
+
 #[derive(serde::Deserialize)]
 struct HelloPacket {
     d: Hello,
@@ -1873,7 +1878,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let parsed = if duplicate_refused {
                             None
                         } else {
-                            match twilight_gateway::parse(text, EventTypeFlags::all()) {
+                            match twilight_gateway::parse(text, TYPED_DISPATCHES) {
                                 Ok(parsed) => parsed,
                                 Err(_) if edit.is_some() || captured_edit => None,
                                 Err(_) => return Err(sqlx::Error::InvalidArgument("gateway dispatch parse failed".into())),

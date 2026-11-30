@@ -26,6 +26,15 @@ fn capture_requires_explicit_enable_and_executing_retention() {
     );
 }
 
+#[test]
+fn typed_dispatch_parser_skips_automod_actions() {
+    let frame = r#"{"op":0,"s":1,"t":"AUTO_MODERATION_ACTION_EXECUTION","d":"sentinel"}"#;
+    assert!(twilight_gateway::parse(frame.into(), EventTypeFlags::all()).is_err());
+    assert!(twilight_gateway::parse(frame.into(), TYPED_DISPATCHES)
+        .unwrap()
+        .is_none());
+}
+
 fn member_payload(roles: &[&str]) -> Value {
     json!({
         "guild_id": GUILD.to_string(),
