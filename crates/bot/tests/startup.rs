@@ -48,6 +48,22 @@ fn rehearsal_command_refuses_an_unprepared_process() {
 }
 
 #[test]
+fn steam_import_refuses_bad_operator_inputs() {
+    for &(verb, variables, expected) in include!("fixtures/steam_import_cli_cases.rs") {
+        let output = command("invalid-listener")
+            .args(["steam-import", verb])
+            .envs(variables.iter().copied())
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(diagnostic.contains(expected) && !diagnostic.contains("private-fixture"));
+    }
+}
+
+#[test]
 fn analytics_rollup_requires_capture_and_database() {
     let at = "2026-11-30T00:00:00Z";
     for (period, capture, message) in [

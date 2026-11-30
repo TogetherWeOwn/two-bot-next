@@ -155,6 +155,7 @@ mod shutdown;
 #[cfg(test)]
 mod smoke_error_contract_tests;
 mod staging_help_smoke_reconcile;
+mod steam_jobs;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
 mod ticket_runtime;
@@ -208,6 +209,9 @@ async fn main() {
     }
     if cli_args.first().is_some_and(|arg| arg == "moderation") {
         std::process::exit(moderation_cli::dispatch(&cli_args[1..]).await);
+    }
+    if cli_args.first().is_some_and(|arg| arg == "steam-import") {
+        std::process::exit(steam_jobs::dispatch(&cli_args[1..]).await);
     }
     if cli_args.first().map(String::as_str) == Some("rehearse-internal-actions") {
         logging::init();
@@ -1327,6 +1331,7 @@ async fn publish_gateway_failure(
 // Stdout lives in the CLI modules; the entrypoint only dispatches.
 async fn print_backup_help_and_exit() -> ! {
     commands_cli::print_all_usage();
+    eprintln!("{}", steam_jobs::USAGE);
     backup_cli::print_server_usage();
     let code = backup_cli::dispatch(&["--help".to_owned()]).await;
     std::process::exit(code);

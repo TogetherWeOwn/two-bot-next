@@ -168,18 +168,24 @@ async fn record_completion(
         unreachable!("supervise validated every job name at spawn: {name}");
     };
     current.running = false;
+    // Steam import is observed through readiness and logs within the scrape budget.
+    let emit_metrics = name != crate::steam_jobs::NAME;
     match result {
         Ok(()) => {
             let completed = timestamp();
             current.last_success = Some(completed);
             current.last_error_class = None;
             current.consecutive_failures = 0;
-            metrics.job_success(name, completed / 1_000);
+            if emit_metrics {
+                metrics.job_success(name, completed / 1_000);
+            }
         }
         Err(class) => {
             current.last_error_class = Some(class);
             current.consecutive_failures = current.consecutive_failures.saturating_add(1);
-            metrics.job_failure(name, class);
+            if emit_metrics {
+                metrics.job_failure(name, class);
+            }
             tracing::warn!(job = name, error_class = ?class, "periodic job failed");
         }
     }
