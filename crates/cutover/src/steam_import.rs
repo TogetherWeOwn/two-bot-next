@@ -1,4 +1,4 @@
-//! Read the web contract as one snapshot and atomically replace the bot copy.
+//! Read a bounded web snapshot and atomically replace the bot copy.
 
 use std::collections::HashSet;
 
@@ -58,7 +58,6 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     if versions != [true] {
         return Err(RefreshError::Contract);
     }
-    // Read one extra character and row so oversized input fails validation.
     let links = sqlx::query_as::<_, Link>(
         "SELECT left(discord_user_id, 21) AS discord_user_id,
                 left(steam_id64, 21) AS steam_id64,

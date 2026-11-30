@@ -3,7 +3,7 @@ use two_bot_testsupport::TestDatabase;
 
 pub struct SteamDatabases {
     pub bot: TestDatabase,
-    pub web: TestDatabase,
+    web: TestDatabase,
 }
 
 impl SteamDatabases {
@@ -31,6 +31,28 @@ impl SteamDatabases {
             .execute(&mut *connection)
             .await?;
         Ok(connection)
+    }
+
+    pub async fn set_contract_version(&self, version: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE fixture_contract SET version = $1")
+            .bind(version)
+            .execute(self.web.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn empty_v1_snapshot(&self) -> Result<(), sqlx::Error> {
+        self.set_contract_version("1.0").await?;
+        sqlx::query("UPDATE fixture_links SET opted_in = false")
+            .execute(self.web.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn game_count(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT count(*) FROM steam_member_games")
+            .fetch_one(self.bot.pool())
+            .await
     }
 
     pub async fn close(self) -> Result<(), Box<dyn std::error::Error>> {

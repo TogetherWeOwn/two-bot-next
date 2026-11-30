@@ -15,28 +15,15 @@ async fn fixture_contract_requires_v1_and_replaces_all_rows(
     let mut reader = db.reader().await?;
     let target = db.bot.pool();
     refresh(&mut reader, target, GUILD).await?;
-    sqlx::query("UPDATE fixture_contract SET version = '2.0'")
-        .execute(db.web.pool())
-        .await?;
+    db.set_contract_version("2.0").await?;
     assert_eq!(
         refresh(&mut reader, target, GUILD).await,
         Err(RefreshError::Contract)
     );
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM steam_member_games")
-        .fetch_one(target)
-        .await?;
-    assert_eq!(count, 4);
-    sqlx::query("UPDATE fixture_contract SET version = '1.0'")
-        .execute(db.web.pool())
-        .await?;
-    sqlx::query("UPDATE fixture_links SET opted_in = false")
-        .execute(db.web.pool())
-        .await?;
+    assert_eq!(db.game_count().await?, 4);
+    db.empty_v1_snapshot().await?;
     refresh(&mut reader, target, GUILD).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM steam_member_games")
-        .fetch_one(target)
-        .await?;
-    assert_eq!(count, 0);
+    assert_eq!(db.game_count().await?, 0);
     drop(reader);
     db.close().await
 }

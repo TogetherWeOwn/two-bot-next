@@ -3325,7 +3325,8 @@ async fn v16_archive_restores_instance_windows_and_clears_attendance() {
     write_archive(&path, &old);
     let inspected = inspect(&path).unwrap();
     assert_eq!(inspected.manifest.version, 16);
-    assert_eq!(pre_attendance_missing_tables(&inspected), ATTENDANCE_TABLES);
+    let omissions = [attendance.as_slice(), V19_ADDED_TABLES].concat();
+    assert_eq!(inspected.manifest.missing_tables(), omissions);
     assert_archive_omits_recovery_boundary(&inspected);
 
     sqlx::query("DELETE FROM event_instance_windows")
@@ -3659,7 +3660,8 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     );
     let after = snapshot(pool, &tables).await;
     for (table, archived) in &before {
-        if DUMP_TABLES.iter().take(22).any(|name| *name == table) {
+        if DUMP_TABLES[..22].contains(&table.as_str()) || V19_ADDED_TABLES.contains(&table.as_str())
+        {
             assert_eq!(
                 &after[table], archived,
                 "{table}: native v3 cells survive on real schema"
