@@ -51,6 +51,7 @@ mod duplicate_pool_registration_acceptance_tests;
 mod erasure_cli;
 mod event_cli;
 mod event_permission_readback;
+mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
@@ -195,6 +196,13 @@ use website_jobs::serve;
 async fn main() {
     ensure_crypto_provider();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.first().map(String::as_str) == Some("analytics-rollup") {
+        let Err(reason) = analytics_rollup(&cli_args[1..]).await else {
+            return;
+        };
+        eprintln!("{reason}");
+        std::process::exit(2);
+    }
     if cli_args.first().is_some_and(|arg| arg == "preflight") {
         std::process::exit(preflight::dispatch(&cli_args[1..]).await);
     }
@@ -234,6 +242,39 @@ async fn main() {
 
     logging::init();
     run(&cli_args).instrument(logging::run_span()).await;
+}
+
+async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    use two_bot::event_capture::{rollup, RollupPeriod};
+
+    let [period, at] = args else {
+        return Err("Usage: two-bot analytics-rollup <hour|day> <RFC3339 instant>");
+    };
+    let period = match period.as_str() {
+        "hour" => RollupPeriod::Hour,
+        "day" => RollupPeriod::Day,
+        _ => return Err("Expected hour or day"),
+    };
+    let at = OffsetDateTime::parse(at, &Rfc3339).map_err(|_| "Expected an RFC3339 instant")?;
+    if !two_bot::event_capture::enabled(
+        std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+        std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+    ) {
+        return Err("Voice and presence analytics is disabled");
+    }
+    let config = Config::from_env().map_err(|_| "Invalid analytics configuration")?;
+    let (Some(guild @ 1..), Some(url)) = (config.guild_id, config.database_url) else {
+        return Err("GUILD_ID and DATABASE_URL required");
+    };
+    let db = two_bot_cutover::connect(url.expose(), 1, true)
+        .await
+        .map_err(|_| "Analytics database unavailable")?;
+    let rows = rollup(db.pool(), guild, at, period)
+        .await
+        .map_err(|_| "Analytics rollup unavailable")?;
+    serde_json::to_writer(std::io::stdout().lock(), &rows)
+        .map_err(|_| "Cannot write analytics rollup")
 }
 
 async fn run(cli_args: &[String]) {
@@ -624,6 +665,9 @@ async fn run(cli_args: &[String]) {
             Some((sink, flush)) => (Some(sink), Some(flush)),
             None => (None, None),
         };
+    if let (Some(voice), Some(capture)) = (&voice, &capture) {
+        voice.set_event_capture(capture.clone());
+    }
 
     // M3.3 reconcile: once at startup plus a bounded interval while
     // `TWO_EVENTSUB` is exactly `1`. The loop shares the bound receiver's

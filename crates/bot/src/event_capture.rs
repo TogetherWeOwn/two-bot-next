@@ -8,13 +8,14 @@ use std::time::Duration;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use twilight_model::gateway::{
     event::Event,
     presence::{ActivityType, Status},
 };
 use twilight_model::id::Id;
-use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::{gateway_session::GatewaySession, voice_rooms::VoiceRoom};
 
 const CAPACITY: usize = 2048;
 const BATCH: usize = 256;
@@ -55,6 +56,45 @@ enum Fields {
         self_stream: bool,
         suppress: bool,
     },
+    Room {
+        kind: RoomEvent,
+        channel_id: String,
+        target_id: Option<u64>,
+        occupants: Vec<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoomEvent {
+    Created,
+    Renamed,
+    Deleted,
+    Peak,
+}
+
+/// UTC grouping for a single bounded aggregate read.
+#[derive(Clone, Copy)]
+pub enum RollupPeriod {
+    Hour,
+    Day,
+}
+
+/// Counts by guild, UTC bucket and event dimensions. Member and channel IDs
+/// are absent. Application IDs are for internal reporting.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Rollup {
+    pub bucket_unix: i64,
+    pub event_type: String,
+    pub presence_status: Option<String>,
+    pub activity_type: Option<i32>,
+    pub application_id: Option<String>,
+    pub updates: i64,
+    pub members: i64,
+    pub muted: i64,
+    pub deafened: i64,
+    pub streaming: i64,
+    pub room_peak: Option<i32>,
 }
 
 pub fn enabled(capture: Option<&str>, retention: Option<&str>) -> bool {
@@ -131,6 +171,99 @@ impl Capture {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    pub(crate) fn room(
+        &self,
+        room: &VoiceRoom,
+        kind: RoomEvent,
+        target_id: Option<u64>,
+        occupants: impl IntoIterator<Item = u64>,
+    ) {
+        if room.guild_id != self.guild {
+            return;
+        }
+        let Ok(permit) = self.sender.try_reserve() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let channel = room.channel_id;
+        let dedup_key = match kind {
+            RoomEvent::Created => format!("jtc:create:{channel}"),
+            RoomEvent::Deleted => format!("jtc:delete:{channel}"),
+            RoomEvent::Renamed | RoomEvent::Peak => {
+                format!("jtc:{channel}:{:032x}", rand::random::<u128>())
+            }
+        };
+        let occupants: Vec<_> = occupants.into_iter().take(257).collect();
+        if occupants.len() > 256 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        permit.send(Row {
+            user_id: room.original_creator_id.to_string(),
+            observed_ms: (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+            dedup_key,
+            fields: Fields::Room {
+                kind,
+                channel_id: channel.to_string(),
+                target_id,
+                occupants,
+            },
+        });
+    }
+}
+
+/// Roll up one hour or day from retained rows so erasure is reflected on
+/// the next read. The operator command gates this guild-scoped reader.
+pub async fn rollup(
+    pool: &PgPool,
+    guild: u64,
+    at: OffsetDateTime,
+    period: RollupPeriod,
+) -> Result<Vec<Rollup>, sqlx::Error> {
+    let (unit, hours) = match period {
+        RollupPeriod::Hour => ("hour", 1),
+        RollupPeriod::Day => ("day", 24),
+    };
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    sqlx::query("SET LOCAL statement_timeout = '3s'")
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query_as(
+        "WITH bucket_start AS (SELECT date_trunc($2, $3::timestamptz, 'UTC') AS bucket)
+         SELECT extract(epoch FROM w.bucket)::bigint AS bucket_unix, e.event_type,
+             e.presence_status, e.activity_type, e.application_id,
+             count(*) AS updates, count(DISTINCT e.user_id) AS members,
+             count(*) FILTER (WHERE e.mute OR e.self_mute) AS muted,
+             count(*) FILTER (WHERE e.deaf OR e.self_deaf) AS deafened,
+             count(*) FILTER (WHERE e.self_stream) AS streaming,
+             max(e.room_peak_size) AS room_peak
+         FROM bucket_start w JOIN event_store e ON e.guild_id = $1
+         LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
+         WHERE e.event_type IN ('PRESENCE_UPDATE', 'VOICE_STATE_UPDATE',
+                   'room_created', 'room_renamed', 'room_deleted', 'room_peak')
+           AND e.event_time >= w.bucket AND e.event_time < w.bucket + make_interval(hours => $4)
+           AND e.event_time >= now() - interval '720 hours' AND e.event_time <= now()
+           AND CASE e.event_type WHEN 'PRESENCE_UPDATE' THEN COALESCE(s.presence_enabled, true)
+               ELSE COALESCE(s.voice_enabled, true) END
+           AND NOT EXISTS (SELECT 1 FROM member_exclusions x
+               WHERE x.guild_id = $1 AND x.member_id = e.user_id)
+         GROUP BY w.bucket, e.event_type, e.presence_status, e.activity_type, e.application_id
+         ORDER BY e.event_type, e.presence_status, e.activity_type, e.application_id LIMIT 513",
+    )
+    .bind(guild.to_string())
+    .bind(unit)
+    .bind(at)
+    .bind(hours)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if rows.len() > 512 {
+        return Err(sqlx::Error::InvalidArgument(
+            "too many rollup groups".into(),
+        ));
+    }
+    Ok(rows)
 }
 
 async fn write_loop(
@@ -196,19 +329,28 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
     let lag = sqlx::query_scalar(
         "WITH inserted AS (
             INSERT INTO event_store (
-                event_type, guild_id, user_id, dedup_key, event_time,
+                event_type, guild_id, user_id, target_id, dedup_key, event_time,
                 presence_status, activity_type, application_id, channel_id,
-                mute, deaf, self_mute, self_deaf, self_video, self_stream, suppress
+                mute, deaf, self_mute, self_deaf, self_video, self_stream, suppress, room_peak_size
             )
-            SELECT e.event_type, $1, e.user_id, e.dedup_key,
+            SELECT COALESCE('room_' || e.kind, e.event_type), $1, e.user_id, e.target_id, e.dedup_key,
                 to_timestamp(e.observed_ms::double precision / 1000),
                 e.presence_status, e.activity_type, e.application_id, e.channel_id,
-                e.mute, e.deaf, e.self_mute, e.self_deaf, e.self_video, e.self_stream, e.suppress
+                e.mute, e.deaf, e.self_mute, e.self_deaf, e.self_video, e.self_stream, e.suppress,
+                CASE WHEN e.kind = 'peak' THEN (
+                    SELECT count(*) FROM jsonb_array_elements_text(e.occupants) AS person(id)
+                    WHERE NOT EXISTS (SELECT 1 FROM privacy_opt_outs o
+                        WHERE o.guild_id = $1 AND o.member_id = person.id)
+                      AND NOT EXISTS (SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
+                        AND a.member_id = person.id
+                        AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000))
+                )::integer END
             FROM jsonb_to_recordset($2::jsonb) AS e(
                 event_type text, user_id text, dedup_key text, observed_ms bigint,
                 presence_status text, activity_type integer, application_id text, channel_id text,
                 mute boolean, deaf boolean, self_mute boolean, self_deaf boolean,
-                self_video boolean, self_stream boolean, suppress boolean
+                self_video boolean, self_stream boolean, suppress boolean, kind text,
+                target_id text, occupants jsonb
             )
             LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
             WHERE CASE e.event_type WHEN 'PRESENCE_UPDATE'
@@ -217,7 +359,7 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
               AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue q WHERE q.guild_id = $1)
               AND NOT EXISTS (
                   SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
-                    AND a.member_id = e.user_id
+                    AND a.member_id IN (e.user_id, e.target_id)
                     AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000)
               )
             ON CONFLICT (dedup_key) DO NOTHING

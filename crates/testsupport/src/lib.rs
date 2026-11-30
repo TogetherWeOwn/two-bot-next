@@ -633,6 +633,7 @@ pub const EVENT_STORE_ALLOWED_COLUMNS: &[&str] = &[
     "self_deaf",
     "self_video",
     "self_stream",
+    "room_peak_size",
     "suppress",
     "presence_status",
     "activity_type",
