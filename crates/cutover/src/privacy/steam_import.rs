@@ -136,14 +136,17 @@ async fn replace_snapshot(
 ) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
-         LOCK TABLE public.steam_member_games, public.steam_member_links IN SHARE ROW EXCLUSIVE MODE;",
+         LOCK TABLE public.retention_guild_purge_queue, public.steam_member_games, public.steam_member_links
+             IN SHARE ROW EXCLUSIVE MODE;",
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM public.steam_member_links WHERE guild_id = $1")
-        .bind(guild)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query_scalar::<_, i32>(
+        "WITH active AS (SELECT 1 WHERE EXISTS (SELECT FROM public.members WHERE guild_id = $1)
+            AND NOT EXISTS (SELECT FROM public.retention_guild_purge_queue WHERE guild_id = $1)),
+         cleared AS (DELETE FROM public.steam_member_links WHERE guild_id = $1 AND EXISTS (SELECT FROM active))
+         SELECT 1 FROM active",
+    ).bind(guild).fetch_one(&mut *tx).await?;
     for chunk in links.chunks(BATCH) {
         sqlx::query(
             "INSERT INTO public.steam_member_links

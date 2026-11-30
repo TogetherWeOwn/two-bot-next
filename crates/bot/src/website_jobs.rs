@@ -413,6 +413,7 @@ pub async fn serve(
         registered.push(service.recovery_job());
     }
     registered.extend(crate::event_social::register(config));
+    registered.extend(crate::steam_jobs::register(config));
     let status = prepare_job_statuses(&registered, &parked, &shutdown).await?;
     let public = server::serve(listener, gateway, status.clone(), shutdown.clone());
     let http = async {
@@ -533,7 +534,11 @@ async fn registered_statuses(
         .chain([crate::giveaway_runtime::REFRESH_JOB])
         .chain([crate::giveaway_runtime::DRAW_JOB])
         .chain([crate::lfg_jobs::NAME])
-        .chain([crate::retention_jobs::NAME, heat::NAME])
+        .chain([
+            crate::retention_jobs::NAME,
+            heat::NAME,
+            crate::steam_jobs::NAME,
+        ])
         .collect();
     if registered
         .iter()
