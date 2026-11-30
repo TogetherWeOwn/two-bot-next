@@ -158,7 +158,7 @@ async fn global_row_budget_drains_backlog_in_bounded_catch_up_batches() {
             Dispatch::MessageCreate,
             GUILD_B,
             "keep-unrelated",
-            at - Duration::days(89),
+            at - Duration::days(29),
             at,
         )
         .await;
@@ -248,11 +248,12 @@ async fn zero_budget_or_nonpositive_horizon_is_refused_without_writes() {
 }
 
 #[tokio::test]
-async fn analytics_default_cutoff_is_inclusive_and_uses_event_time() {
+async fn analytics_expires_at_30_days_and_poll_votes_at_90_days() {
     with_database(|pool| async move {
         let at = instant("2026-10-13T12:00:00Z");
         let deadline = at + Duration::seconds(60);
-        let cutoff = deadline - Duration::days(90);
+        let cutoff = deadline - Duration::days(30);
+        let poll_cutoff = deadline - Duration::days(90);
         for (kind, key, event_time) in [
             (Dispatch::MessageCreate, "at-cutoff", cutoff),
             (Dispatch::MemberUpdate, "older", cutoff - Duration::days(1)),
@@ -260,6 +261,12 @@ async fn analytics_default_cutoff_is_inclusive_and_uses_event_time() {
                 Dispatch::ThreadCreate,
                 "just-newer",
                 cutoff + Duration::microseconds(1),
+            ),
+            (Dispatch::MessagePollVoteAdd, "poll-at-cutoff", poll_cutoff),
+            (
+                Dispatch::MessagePollVoteRemove,
+                "poll-just-newer",
+                poll_cutoff + Duration::microseconds(1),
             ),
         ] {
             insert_capture(&pool, kind, GUILD_A, key, event_time, at).await;
@@ -270,14 +277,15 @@ async fn analytics_default_cutoff_is_inclusive_and_uses_event_time() {
                 .unwrap();
             assert_eq!(
                 (report.analytics_raw_deleted, report.total_deleted()),
-                (2, 2)
+                (3, 3)
             );
         }
-        let survivors: Vec<String> = sqlx::query_scalar("SELECT dedup_key FROM event_store")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(survivors, ["just-newer"]);
+        let survivors: Vec<String> =
+            sqlx::query_scalar("SELECT dedup_key FROM event_store ORDER BY dedup_key")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(survivors, ["just-newer", "poll-just-newer"]);
     })
     .await;
 }

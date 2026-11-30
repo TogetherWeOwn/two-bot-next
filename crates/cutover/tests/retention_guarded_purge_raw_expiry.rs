@@ -77,19 +77,20 @@ async fn unresolved_guild_purge_defers_while_eligible_voice_capture_expires() {
              VALUES
                ('VOICE_STATE_UPDATE', $1, $2, now() - interval '31 days', now(), 'expired-voice', $3, 'expired'),
                ('VOICE_STATE_UPDATE', $1, $2, now() - interval '1 day', now(), 'fresh-voice', $3, 'fresh'),
-               ('MESSAGE_CREATE', $1, $2, now() - interval '31 days', now(), 'untimed-event', $3, 'untimed')",
+               ('MESSAGE_CREATE', $1, $2, now() - interval '31 days', now(), 'expired-message', $3, 'message')",
         )
         .bind(GUILD)
         .bind(MEMBER)
         .bind("555555555555555555")
         .execute(&pool)
         .await
-        .expect("seed expired, fresh, and non-expiring raw captures");
+        .expect("seed expired and fresh raw captures");
 
         let report = run_retention(&pool, RetentionMode::Execute)
             .await
             .expect("execute retention");
         assert_eq!(report.voice_raw_deleted, 1, "only the eligible voice capture expires");
+        assert_eq!(report.analytics_raw_deleted, 1, "the eligible message capture expires");
         assert_eq!(report.guild_rows_purged, 0, "guarded guild purge deletes no rows");
         assert_eq!(report.guild_purges_failed, 0, "guard refusal is a deferral, not failure");
         assert_eq!(report.guild_purges_deferred, 1, "guarded guild purge remains deferred");
@@ -120,7 +121,7 @@ async fn unresolved_guild_purge_defers_while_eligible_voice_capture_expires() {
         .fetch_all(&pool)
         .await
         .expect("read remaining raw captures");
-        assert_eq!(captures, ["fresh-voice", "untimed-event"]);
+        assert_eq!(captures, ["fresh-voice"]);
 
         let queued: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM retention_guild_purge_queue WHERE guild_id = $1",

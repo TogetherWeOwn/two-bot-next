@@ -339,7 +339,7 @@ mod tests {
             );
             let invalid: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store e WHERE
                 to_jsonb(e)::text LIKE '%never-store-this%' OR dedup_key LIKE '%secret-session%'
-                OR event_time < now() - interval '90 days'
+                OR event_time < now() - interval '30 days'
                 OR (user_id IS NULL AND (thread_id IS NOT NULL OR message_id IS NOT NULL))
                 OR (event_type LIKE 'MESSAGE_REACTION_%' AND (message_id IS NOT NULL OR target_id IS NOT NULL))")
                 .fetch_one(&pool).await.unwrap();

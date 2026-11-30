@@ -39,8 +39,8 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         .fetch_one(pool)
         .await
         .unwrap();
-    let fresh = now - Duration::days(89);
-    let old = now - Duration::days(91);
+    let fresh = now - Duration::days(29);
+    let old = now - Duration::days(31);
     sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1,'30'), ('11','40')")
         .bind(&guild)
         .execute(pool)
