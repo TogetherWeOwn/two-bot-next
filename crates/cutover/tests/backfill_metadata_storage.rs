@@ -72,7 +72,7 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     ];
     // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
-                 VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'MESSAGE_CREATE:' || $1)")
+                 VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'activity:message:' || $3 || ':20:' || $1)")
         .bind(page[6].id.to_string()).bind(fresh).bind(&guild).execute(pool).await.unwrap();
     assert!(matches!(
         scope.record_page(pool, None, &[]).await,
