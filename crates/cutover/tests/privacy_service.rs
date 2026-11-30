@@ -6,6 +6,7 @@
 
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::{
     analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
 };
@@ -115,6 +116,7 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
 // Each identity can identify the opted-out member independently. Exercise
 // rows with several subjects, the same user in another guild, and the audit
 // exception through both purge and writes hitting the database trigger.
+const SNAPSHOT_KINDS: &str = include_str!("fixtures/snapshot_erasure_kinds.txt");
 const CAPTURE_FIXTURE: &str = "
     INSERT INTO event_store
         (dedup_key, event_type, guild_id, user_id, actor_id, target_id, inviter_id, event_time)
@@ -128,6 +130,9 @@ const CAPTURE_FIXTURE: &str = "
         ('other-user', 'MESSAGE_REACTION_ADD', $1, $4::text, NULL, NULL, NULL),
         ('anonymous', 'VOICE_SERVER_UPDATE', $1, NULL, NULL, NULL, NULL),
         ('audit', 'GUILD_AUDIT_LOG_ENTRY_CREATE', $1, NULL, $3, $4, NULL)
+        UNION ALL SELECT kind, kind, $1, $3, NULL, NULL, NULL
+        FROM regexp_split_to_table(btrim($6::text), '[[:space:]]+') kinds(kind)
+        WHERE kind <> ''
     ) AS fixture(suffix, kind, guild, subject, actor, target, inviter)
     CROSS JOIN (SELECT $5::text AS prefix) AS key
     ON CONFLICT (dedup_key) DO NOTHING";
@@ -139,6 +144,7 @@ async fn insert_capture_fixture(pool: &sqlx::PgPool, prefix: &str) -> u64 {
         .bind(MEMBER)
         .bind(OTHER_MEMBER)
         .bind(prefix)
+        .bind(SNAPSHOT_KINDS)
         .execute(pool)
         .await
         .unwrap()
@@ -157,7 +163,11 @@ async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
     .execute(db.pool())
     .await
     .expect("build the capture activation index in the disposable database");
-    assert_eq!(insert_capture_fixture(db.pool(), "seed").await, 8);
+    let snapshot_kinds = SNAPSHOT_KINDS.lines().count() as u64;
+    assert_eq!(
+        insert_capture_fixture(db.pool(), "seed").await,
+        8 + snapshot_kinds
+    );
     let counts = opt_out_member(&db, GUILD, MEMBER, "member:self-serve")
         .await
         .unwrap();
@@ -167,7 +177,7 @@ async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
             .find(|count| count.table == "event_store")
             .unwrap()
             .rows,
-        4
+        4 + snapshot_kinds as i64
     );
     let survivors: Vec<String> =
         sqlx::query_scalar("SELECT dedup_key FROM event_store ORDER BY dedup_key")
@@ -209,7 +219,19 @@ async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
     stale_snapshot.rollback().await.unwrap();
 
     assert!(opt_back_in(&db, GUILD, MEMBER).await.unwrap());
-    assert_eq!(insert_capture_fixture(db.pool(), "opted-in").await, 8);
+    assert_eq!(
+        insert_capture_fixture(db.pool(), "opted-in").await,
+        8 + snapshot_kinds
+    );
+    let mode = ErasureMode::Execute {
+        actor: "member:self-serve",
+    };
+    let erased = erase_member(db.pool(), GUILD, MEMBER, mode).await.unwrap();
+    let captured = erased
+        .iter()
+        .find(|count| count.table == "event_store")
+        .unwrap();
+    assert_eq!(captured.rows, 7 + snapshot_kinds as i64);
     db.close().await;
     test_db.close().await.unwrap();
 }

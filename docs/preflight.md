@@ -204,13 +204,7 @@ arbitrary endpoint. Do not set this variable in a real deployment.
 
 ## Live privileged intent grants
 
-Run `TWO_DISCORD_INTENT_PREFLIGHT=1 two-bot preflight --json` with the live
-configuration and runtime send-admission authority. The application check
-validates the live ID and flags from `GET /applications/@me`. The three intent
-checks accept Discord's full and limited flags and report whether each is
-enabled.
-
-On service boot, the same flag enables one governed read for
-`/ops/summary`. The `privileged_intent_grants` field shows three booleans,
-or `null` until Discord confirms them. The probe leaves subscriptions as
-configured.
+With `TWO_DISCORD_INTENT_PREFLIGHT=1`, the existing read-only preflight
+validates the live application's identity and flags from `GET /applications/@me`.
+One governed boot probe gives `/ops/summary` three full-or-limited grant
+booleans. `null` means the probe has no confirmed result.

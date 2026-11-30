@@ -338,7 +338,7 @@ async fn summary(
         jobs: report.jobs,
         pool,
         duplicate_pool_registrations: crate::metrics_http::duplicate_registration_count(),
-        privileged_intent_grants: state.privileged_intent_grants.get().copied(),
+        privileged_intent_grants: state.privileged_intent_grants.get().cloned(),
         event_store,
         backfill,
         build_revision: report.build_revision,

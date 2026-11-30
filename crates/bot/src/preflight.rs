@@ -390,30 +390,7 @@ async fn read_discord_response(
 
 pub(crate) const INTENT_PREFLIGHT_ENV: &str = "TWO_DISCORD_INTENT_PREFLIGHT";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct PrivilegedIntentGrants {
-    presence: bool,
-    server_members: bool,
-    message_content: bool,
-}
-
-impl PrivilegedIntentGrants {
-    fn from_flags(flags: ApplicationFlags) -> Self {
-        Self {
-            presence: flags.intersects(
-                ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED,
-            ),
-            server_members: flags.intersects(
-                ApplicationFlags::GATEWAY_GUILD_MEMBERS
-                    | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED,
-            ),
-            message_content: flags.intersects(
-                ApplicationFlags::GATEWAY_MESSAGE_CONTENT
-                    | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
-            ),
-        }
-    }
-}
+pub(crate) type PrivilegedIntentGrants = BTreeMap<&'static str, bool>;
 
 #[derive(serde::Deserialize)]
 struct ApplicationGrants {
@@ -438,7 +415,10 @@ async fn read_intent_grants(
             "Discord application identity mismatch",
         ));
     }
-    Ok(PrivilegedIntentGrants::from_flags(application.flags))
+    Ok(intent_checks(Intents::all(), application.flags)
+        .into_iter()
+        .map(|(status, name, _)| (name, status == Status::Pass))
+        .collect())
 }
 
 /// Opt-in, once per boot. Off-container readers see only the grant booleans
@@ -470,22 +450,29 @@ pub(crate) async fn boot_intent_grants(
 /// runtime does not request warns.
 fn intent_checks(intents: Intents, flags: ApplicationFlags) -> Vec<(Status, &'static str, String)> {
     // Source: https://docs.discord.com/developers/resources/application#application-object-application-flags
-    let grants = PrivilegedIntentGrants::from_flags(flags);
     [
         (
             "Guild Members intent",
             intents.contains(Intents::GUILD_MEMBERS),
-            grants.server_members,
+            flags.intersects(
+                ApplicationFlags::GATEWAY_GUILD_MEMBERS
+                    | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED,
+            ),
         ),
         (
             "Message Content intent",
             intents.contains(Intents::MESSAGE_CONTENT),
-            grants.message_content,
+            flags.intersects(
+                ApplicationFlags::GATEWAY_MESSAGE_CONTENT
+                    | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+            ),
         ),
         (
             "Presence intent",
             intents.contains(Intents::GUILD_PRESENCES),
-            grants.presence,
+            flags.intersects(
+                ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED,
+            ),
         ),
     ]
     .into_iter()

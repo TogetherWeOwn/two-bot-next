@@ -121,7 +121,10 @@ struct RestInner {
 }
 
 impl RestClient {
-    pub(crate) async fn snapshot_get(&self, path: &str) -> Result<serde_json::Value, RestError> {
+    pub(crate) async fn snapshot_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, RestError> {
         use twilight_http::request::{Method, RequestBuilder};
         self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
             .await?

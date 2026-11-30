@@ -1,6 +1,6 @@
 //! Operator-selected, read-only Discord snapshots with a bounded page budget.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -8,6 +8,7 @@ use twilight_model::id::{
     marker::{GenericMarker, GuildMarker},
     Id,
 };
+use url::form_urlencoded::byte_serialize;
 
 use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
 
@@ -15,6 +16,8 @@ type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub const ENABLED: &str = "TWO_DISCORD_SNAPSHOT_BACKFILL";
+const REACTION_USERS: &str = "TWO_DISCORD_SNAPSHOT_REACTION_USERS";
+const POLL_VOTERS: &str = "TWO_DISCORD_SNAPSHOT_POLL_VOTERS";
 const INVALID: &str = "Discord returned invalid snapshot metadata.";
 const UNREADABLE: &str = "Discord snapshot read refused or unavailable.";
 const PAGE_SIZE: usize = 100;
@@ -34,57 +37,55 @@ struct Resource {
     route: &'static str,
     kind: &'static str,
     page: Page,
+    channel_scoped: bool,
 }
 
 // Each resource declares its public name, fixed Discord route, stored kind and cursor.
 macro_rules! resources {
-    ($($name:literal, $route:literal, $kind:ident, $page:ident;)*) => {
+    ($($name:literal, $route:literal, $kind:ident, $page:ident, $channel_scoped:literal;)*) => {
         &[$(Resource {
             name: $name,
             route: $route,
             kind: concat!("SNAPSHOT_", stringify!($kind)),
             page: Page::$page,
+            channel_scoped: $channel_scoped,
         }),*]
     };
 }
 
 const RESOURCES: &[Resource] = resources! {
-    "audit-log", "audit-logs", AUDIT_LOG, Audit;
-    "roles", "roles", ROLE, Single;
-    "channels", "channels", CHANNEL, Single;
-    "members", "members", MEMBER, After;
-    "bans", "bans", BAN, After;
-    "emojis", "emojis", EMOJI, Single;
-    "stickers", "stickers", STICKER, Single;
-    "soundboard", "soundboard-sounds", SOUNDBOARD, Single;
-    "automod", "auto-moderation/rules", AUTOMOD_RULE, Single;
-    "integrations", "integrations", INTEGRATION, Single;
-    "webhooks", "webhooks", WEBHOOK, Single;
-    "scheduled-events", "scheduled-events", SCHEDULED_EVENT, Single;
-    "scheduled-users", "scheduled-events/{event}/users", SCHEDULED_USER, After;
-    "invites", "invites", INVITE, Single;
-    "active-threads", "threads/active", THREAD, Single;
-    "archived-threads", "threads/archived/public", THREAD, Archive;
-    "archived-private-threads", "threads/archived/private", THREAD, Archive;
-    "joined-archived-private-threads", "users/@me/threads/archived/private", THREAD, Joined;
-    "pins", "messages/pins", PIN, Pins;
-    "reaction-users", "messages/{message}/reactions/{selector}", REACTION_USER, After;
-    "poll-voters", "polls/{message}/answers/{selector}", POLL_VOTER, After;
-    "onboarding", "onboarding", ONBOARDING, Single;
-    "welcome-screen", "welcome-screen", WELCOME_SCREEN, Single;
+    "audit-log", "audit-logs", AUDIT_LOG, Audit, false;
+    "roles", "roles", ROLE, Single, false;
+    "channels", "channels", CHANNEL, Single, false;
+    "members", "members", MEMBER, After, false;
+    "bans", "bans", BAN, After, false;
+    "emojis", "emojis", EMOJI, Single, false;
+    "stickers", "stickers", STICKER, Single, false;
+    "soundboard", "soundboard-sounds", SOUNDBOARD, Single, false;
+    "automod", "auto-moderation/rules", AUTOMOD_RULE, Single, false;
+    "integrations", "integrations", INTEGRATION, Single, false;
+    "webhooks", "webhooks", WEBHOOK, Single, false;
+    "scheduled-events", "scheduled-events", SCHEDULED_EVENT, Single, false;
+    "scheduled-users", "scheduled-events/{event}/users", SCHEDULED_USER, After, false;
+    "invites", "invites", INVITE, Single, false;
+    "active-threads", "threads/active", THREAD, Single, false;
+    "archived-threads", "threads/archived/public", THREAD, Archive, true;
+    "archived-private-threads", "threads/archived/private", THREAD, Archive, true;
+    "joined-archived-private-threads", "users/@me/threads/archived/private", THREAD, Joined, true;
+    "pins", "messages/pins", PIN, Pins, true;
+    "reaction-users", "messages/{message}/reactions/{selector}", REACTION_USER, After, true;
+    "poll-voters", "polls/{message}/answers/{selector}", POLL_VOTER, After, true;
+    "onboarding", "onboarding", ONBOARDING, Single, false;
+    "welcome-screen", "welcome-screen", WELCOME_SCREEN, Single, false;
 };
 
 impl Resource {
-    fn channel_scoped(&self) -> bool {
-        matches!(
-            self.name,
-            "archived-threads"
-                | "archived-private-threads"
-                | "joined-archived-private-threads"
-                | "pins"
-                | "reaction-users"
-                | "poll-voters"
-        )
+    fn policy_flag(&self) -> Option<&'static str> {
+        match self.name {
+            "reaction-users" => Some(REACTION_USERS),
+            "poll-voters" => Some(POLL_VOTERS),
+            _ => None,
+        }
     }
 }
 
@@ -154,7 +155,10 @@ impl Snapshot {
             let emoji = args
                 .get("emoji")
                 .ok_or("Reaction snapshots require --emoji.")?;
-            if emoji.is_empty() || emoji.len() > 128 || emoji.chars().any(char::is_control) {
+            if emoji.is_empty()
+                || emoji.len() > 128
+                || emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
                 return Err("Invalid reaction emoji.");
             }
             Some(emoji.to_owned())
@@ -180,7 +184,7 @@ impl Snapshot {
         Ok(Self {
             guild,
             resource,
-            channel: argument(args, "channel", resource.channel_scoped())?,
+            channel: argument(args, "channel", resource.channel_scoped)?,
             message: argument(args, "message", reactions || polls)?,
             event: argument(args, "event", resource.name == "scheduled-users")?,
             selector,
@@ -203,7 +207,8 @@ impl Snapshot {
             path = path.replace("{event}", &event.to_string());
         }
         if let Some(selector) = &self.selector {
-            path = path.replace("{selector}", &encode_segment(selector));
+            let segment: String = byte_serialize(selector.as_bytes()).collect();
+            path = path.replace("{selector}", &segment);
         }
         let (limit, cursor_key) = match self.resource.page {
             Page::Single => return Ok(path),
@@ -213,7 +218,8 @@ impl Snapshot {
         };
         let _ = write!(path, "?limit={limit}");
         if let Some(cursor) = self.cursor {
-            let _ = write!(path, "&{cursor_key}={}", encode_segment(&cursor.encode()?));
+            let encoded: String = byte_serialize(cursor.encode()?.as_bytes()).collect();
+            let _ = write!(path, "&{cursor_key}={encoded}");
         }
         if self.resource.name == "reaction-users" {
             let _ = write!(path, "&type={}", self.reaction_type);
@@ -221,12 +227,28 @@ impl Snapshot {
         Ok(path)
     }
 
-    pub async fn run(
-        mut self,
-        pool: &PgPool,
-        rest: &RestClient,
-        pages: usize,
-    ) -> Result<Option<String>> {
+    fn policy_allowed(&self, flag: impl FnOnce(&str) -> bool) -> bool {
+        self.resource.policy_flag().is_none_or(flag)
+    }
+
+    async fn read_page(&self, rest: &RestClient) -> Result<Value> {
+        let path = self.path()?;
+        match self.resource.name {
+            "automod" => projected_reply::<Vec<AutoModRule>>(rest, &path).await,
+            "pins" => projected_reply::<Pins>(rest, &path).await,
+            _ => rest.snapshot_get(&path).await.map_err(|_| UNREADABLE),
+        }
+    }
+
+    pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
+        if std::env::var(ENABLED).as_deref() != Ok("1")
+            || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
+            || !self.policy_allowed(|flag| std::env::var(flag).as_deref() == Ok("1"))
+        {
+            return Err(
+                "Snapshot requires activation, executing retention and any resource-specific flag.",
+            );
+        }
         let enabled: Option<bool> = sqlx::query_scalar(
             "SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1",
         )
@@ -238,26 +260,19 @@ impl Snapshot {
             return Err("Guild activity analytics is disabled.");
         }
         let subject = self.verify_scope(pool, rest).await?;
-        for _ in 0..pages {
-            let response = rest
-                .snapshot_get(&self.path()?)
-                .await
-                .map_err(|_| UNREADABLE)?;
-            let (rows, next) = self.project(&response, subject)?;
-            record_snapshot_page(pool, self.guild, &rows).await?;
-            self.cursor = next;
-            if self.cursor.is_none() {
-                break;
-            }
-        }
-        self.cursor.map(Cursor::encode).transpose()
+        let response = self.read_page(rest).await?;
+        let (rows, next) = self.project(&response, subject)?;
+        record_snapshot_page(pool, self.guild, &rows)
+            .await
+            .map_err(|_| "Discord snapshot database operation failed.")?;
+        next.map(Cursor::encode).transpose()
     }
 
     async fn verify_scope(&self, pool: &PgPool, rest: &RestClient) -> Result<Option<Snowflake>> {
         let Some(channel) = self.channel else {
             return Ok(None);
         };
-        let doc = rest
+        let doc: Value = rest
             .snapshot_get(&format!("channels/{channel}"))
             .await
             .map_err(|_| UNREADABLE)?;
@@ -286,17 +301,12 @@ impl Snapshot {
     }
 }
 
-fn encode_segment(value: &str) -> String {
-    use std::fmt::Write;
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
+async fn projected_reply<T: DeserializeOwned + Serialize>(
+    rest: &RestClient,
+    path: &str,
+) -> Result<Value> {
+    let body: T = rest.snapshot_get(path).await.map_err(|_| UNREADABLE)?;
+    serde_json::to_value(body).map_err(|_| INVALID)
 }
 
 #[derive(Default, Serialize)]
@@ -315,11 +325,43 @@ pub(crate) struct SnapshotRow {
     roles: Option<Vec<Snowflake>>,
     permission_allow: Option<String>,
     permission_deny: Option<String>,
-    at: Option<String>,
     invite_code_hash: Option<String>,
     emoji_id: Option<Snowflake>,
     scheduled_event_id: Option<Snowflake>,
     archived: Option<bool>,
+}
+
+// Discord embeds free text and matching rules in the full object.
+#[derive(Deserialize, Serialize)]
+struct AutoModRule {
+    id: Snowflake,
+    guild_id: Snowflake,
+    creator_id: Snowflake,
+    trigger_type: u16,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Pins {
+    items: Vec<Pin>,
+    has_more: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Pin {
+    pinned_at: String,
+    message: PinnedMessage,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PinnedMessage {
+    id: Snowflake,
+    channel_id: Snowflake,
+    author: Author,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Author {
+    id: Snowflake,
 }
 
 #[derive(Deserialize)]
@@ -363,14 +405,12 @@ impl Snapshot {
             let row = self.row(value, subject)?;
             let position = match self.resource.page {
                 Page::Single => None,
-                Page::After if row.user_id.is_some() => row.user_id.map(Cursor::Id),
-                Page::After | Page::Audit | Page::Joined => {
-                    Some(Cursor::parse(self.resource.page, &row.key)?)
+                Page::After => Some(Cursor::Id(row.user_id.ok_or(INVALID)?)),
+                Page::Audit | Page::Joined => {
+                    Some(Cursor::Id(row.key.parse().map_err(|_| INVALID)?))
                 }
-                Page::Archive | Page::Pins => Some(Cursor::parse(
-                    self.resource.page,
-                    row.at.as_deref().ok_or(INVALID)?,
-                )?),
+                Page::Archive => Some(time_cursor(&value["thread_metadata"]["archive_timestamp"])?),
+                Page::Pins => Some(time_cursor(&value["pinned_at"])?),
             };
             positions.extend(position);
             if name == "channels" {
@@ -456,7 +496,6 @@ impl Snapshot {
                 row.actor_id = optional_id(&value["user_id"])?;
                 row.target_id = optional_id(&value["target_id"])?;
                 row.action_type = Some(enum_value(&value["action_type"])?);
-                row.at = Some(discord_time(object)?);
             }
             "roles" => row.permission_allow = Some(permission(&value["permissions"])?),
             "channels" => {
@@ -498,9 +537,6 @@ impl Snapshot {
                         .as_bool()
                         .ok_or(INVALID)?,
                 );
-                if self.resource.page == Page::Archive {
-                    row.at = Some(timestamp(&value["thread_metadata"]["archive_timestamp"])?);
-                }
             }
             "pins" => {
                 row.channel_id = Some(wire_id(&value["message"]["channel_id"])?);
@@ -509,7 +545,6 @@ impl Snapshot {
                 }
                 row.message_id = Some(object);
                 row.target_id = None;
-                row.at = Some(timestamp(&value["pinned_at"])?);
             }
             "reaction-users" | "poll-voters" => {
                 use sha2::{Digest, Sha256};
@@ -574,11 +609,7 @@ impl Snapshot {
         };
         let channels = doc[field].as_array().ok_or(INVALID)?;
         let kind = self.resource.kind;
-        let mut rows = vec![SnapshotRow {
-            event_type: kind,
-            key: "configuration".to_owned(),
-            ..SnapshotRow::default()
-        }];
+        let mut rows = Vec::with_capacity(channels.len());
         for entry in channels {
             let id = wire_id(if onboarding {
                 entry
@@ -637,37 +668,45 @@ fn permission(value: &Value) -> Result<String> {
         .ok_or(INVALID)
 }
 
-fn discord_time(id: Snowflake) -> Result<String> {
-    let ms = crate::snowflake_to_date_ms(&id.to_string()).ok_or(INVALID)?;
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-        .map_err(|_| INVALID)?
-        .format(&Rfc3339)
-        .map_err(|_| INVALID)
-}
-
-fn timestamp(value: &Value) -> Result<String> {
-    OffsetDateTime::parse(value.as_str().ok_or(INVALID)?, &Rfc3339)
-        .map_err(|_| INVALID)?
-        .format(&Rfc3339)
-        .map_err(|_| INVALID)
+fn time_cursor(value: &Value) -> Result<Cursor> {
+    Cursor::parse(Page::Archive, value.as_str().ok_or(INVALID)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    type PageFixture = (String, Vec<String>, Value, usize, Option<String>);
     #[test]
     fn snapshot_pages_keep_metadata_and_only_advance_valid_cursors() {
-        let cases: Vec<(String, Vec<String>, Value, usize)> = serde_json::from_str(include_str!(
+        let cases: Vec<PageFixture> = serde_json::from_str(include_str!(
             "../tests/fixtures/discord_snapshot_pages.json"
         ))
         .expect("fixture pages");
         assert_eq!(cases.len(), RESOURCES.len());
-        for (name, mut args, page, count) in cases {
+        for (name, mut args, page, count, required) in cases {
             args.push(format!("--snapshot={name}"));
             let mut snapshot = Snapshot::parse(Id::new(1), &Args::parse(&args)).expect(&name);
             let path = snapshot.path().expect("fixed Discord route");
             assert!(!path.contains('{'), "{name}: {path}");
+            for allowed in [None, Some(REACTION_USERS), Some(POLL_VOTERS)] {
+                let required = required.as_deref();
+                assert_eq!(
+                    snapshot.policy_allowed(|flag| Some(flag) == allowed),
+                    required.is_none() || required == allowed,
+                    "{name}"
+                );
+            }
+            let page = if name == "automod" {
+                let rules: Vec<AutoModRule> =
+                    serde_json::from_value(page).expect("allowlisted rules");
+                serde_json::to_value(rules).expect("rule metadata")
+            } else if name == "pins" {
+                let pins: Pins = serde_json::from_value(page).expect("allowlisted pins");
+                serde_json::to_value(pins).expect("pin metadata")
+            } else {
+                page
+            };
             let (rows, cursor) = snapshot.project(&page, Some(Id::new(30))).expect(&name);
             assert_eq!(rows.len(), count, "{name}");
             assert!(!serde_json::to_string(&rows)
