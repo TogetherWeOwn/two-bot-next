@@ -445,6 +445,16 @@ where
 
 impl TestDatabase {
     pub async fn create(raw: &str, migrations: &Migrator) -> Result<Self> {
+        Self::create_with_max_connections(raw, migrations, 5).await
+    }
+
+    /// Create a fixture with an explicit size for its measured connection pool.
+    pub async fn create_with_max_connections(
+        raw: &str,
+        migrations: &Migrator,
+        max_connections: u32,
+    ) -> Result<Self> {
+        anyhow::ensure!(max_connections > 0, "test database needs a pool connection");
         // Validate once and fail fast: guard/auth errors are deterministic and
         // must never be retried.
         connect_options(raw, ADMIN_DDL_STATEMENT_TIMEOUT)?;
@@ -454,10 +464,13 @@ impl TestDatabase {
         // host). Retry only transient bootstrap failures; anything else fails
         // fast with its original context.
         const ATTEMPTS: usize = 4;
-        with_bootstrap_retries(ATTEMPTS, || Self::create_once(raw, migrations)).await
+        with_bootstrap_retries(ATTEMPTS, || {
+            Self::create_once(raw, migrations, max_connections)
+        })
+        .await
     }
 
-    async fn create_once(raw: &str, migrations: &Migrator) -> Result<Self> {
+    async fn create_once(raw: &str, migrations: &Migrator, max_connections: u32) -> Result<Self> {
         let options = connect_options(raw, FIXTURE_STATEMENT_TIMEOUT)?;
         let admin_options = connect_options(raw, ADMIN_DDL_STATEMENT_TIMEOUT)?;
         let admin = retry_on_transient(
@@ -481,7 +494,7 @@ impl TestDatabase {
         // Lazy construction cannot fail to connect before the cleanup owner
         // exists, so migration/connection failures still drop the new database.
         let pool = PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(10))
             .connect_lazy_with(
                 options

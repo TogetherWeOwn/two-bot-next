@@ -1,7 +1,7 @@
 # Synthetic pipeline budget benchmark
 
 `crates/discord/examples/pipeline_bench.rs` measures the same
-`Pipeline<GatewayFunnelBuffer>` and `GatewaySessionStore::commit_dispatch` used
+`Pipeline<GatewayFunnelBuffer>` and `GatewaySessionStore::commit_dispatch_with_captures` used
 by the gateway, with the actual Twilight in-memory cache and disposable Postgres.
 It is not a full-bot or real-guild soak, and cannot authorize a production resize.
 
@@ -94,15 +94,15 @@ A larger profile needs its own baseline; unlike workloads are never compared.
   the new log reader must not inflate the historical workload RSS sample.
   No cgroup cap is claimed.
 - **Handler p50/p99 (microseconds):** exact nearest-rank quantiles of
-  `handle_at` + buffer drain + awaited dispatch transaction. Includes cache,
-  lock/read/write/projection/checkpoint/commit, excludes synthetic JSON parsing,
-  schedule sleep and REST fixture calls. Only the newly added expected-key
-  generation/set insertion interval is subtracted from the handler timer; all
-  original handler and persistence operations remain timed. All 900 load events contribute.
+  elapsed time from `handle_at` through each dispatch's durable acknowledgement.
+  Includes cache, buffer drain, writer queueing and commit. Synthetic JSON
+  parsing, pacing, expected-key bookkeeping and REST fixture calls are timed
+  outside the handler. All 900 load events contribute. Paced submissions can
+  overlap while an earlier dispatch awaits its acknowledgement.
 - **DB round-trips/event:** logical completed SQL exchanges, not packet-level
   transport RTTs. Count SQLx 0.9 `sqlx::query` completion diagnostics during replay
-  plus one `BEGIN` per successful dispatch. SQLx logs `COMMIT` but queues `BEGIN`
-  directly; the driver verifies exactly one observed COMMIT per measured event.
+  plus one `BEGIN` per observed `COMMIT`. SQLx logs `COMMIT` and queues `BEGIN`
+  directly. Each commit can cover multiple measured dispatches.
   Prepared-statement describe/parse, connection handshake and transport packets
   are not counted. Seed, migrations, row-verification and teardown queries are
   excluded. Reported numerator, BEGIN count and denominator are inspectable.
@@ -125,7 +125,7 @@ are not modeled. Member/channel cache population is asserted, not inferred.
 ## Independent durability and accounting guards
 
 Before persistence, retain the expected idempotency keys of every staged funnel
-event (seed included). After all serial dispatch commits have completed, close
+event (seed included). After all dispatches have received durable acknowledgements, close
 the writer pool and wait for its database backends to exit. Reopen an independent
 verification pool: its event key set must equal the expected set, every event
 must have exactly one valid insert journal entry, and no event journal entry may
@@ -172,8 +172,9 @@ The existing negative accounting tests still reject every extra transaction.
   known observer transactions**. These are simple-query start/stop marker
   statements outside the measured client window, not prepared statements with
   separate Parse transactions. Both markers must occur exactly once in the
-  server completion log. Require one workload commit per dispatch and zero
-  rollbacks; report the observer count separately.
+  server completion log. Require at least one workload commit and at most one
+  per dispatch, exact agreement with the SQLx commit count, and zero rollbacks.
+  Report the observer count separately.
 - `server_statement_calls` counts completed Execute/simple-query records between
   those markers in the server's JSON log. Parse/Bind records, seed, observer and
   verification are excluded. Errors, missing/duplicate markers, truncation,
@@ -191,8 +192,9 @@ The existing negative accounting tests still reject every extra transaction.
   `hashtextextended(statement, 0)` fingerprint; bind-value log details never
   enter fingerprints or reports. Compare on the same PostgreSQL/toolchain
   environment. `event_statement_profile` reports observed dispatch counts and
-  SQLx-plus-BEGIN exchanges by event family. Fingerprints identify mechanisms;
-  they are not an isolation/security boundary.
+  SQLx-plus-BEGIN exchanges by event family. When dispatches overlap, their
+  combined exchanges are apportioned by event counts. The independent server
+  profile still reports exact exchange counts by fingerprint.
 
 Log reading is streamed in 128 KiB chunks, with a 64 MiB total budget, a 64 KiB
 line cap inside the measured database/window and a 1024 distinct-statement cap.

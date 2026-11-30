@@ -168,22 +168,28 @@ class RevisionTests(unittest.TestCase):
 
     def test_only_new_key_oracle_is_excluded_from_handler_latency(self):
         driver = (ROOT / "crates/discord/examples/pipeline_bench.rs").read_text()
-        commit = driver.split("async fn commit(", 1)[1].split("fn percentiles(", 1)[0]
-        oracle = commit.split("let oracle_started = Instant::now();", 1)[1]
-        oracle, persistence = oracle.split("let oracle_elapsed = oracle_started.elapsed();", 1)
+        prepare = driver.split("fn prepare_dispatch(", 1)[1].split("#[derive(Default)]", 1)[0]
+        before_oracle, after_oracle_start = prepare.split("let oracle_started = Instant::now();", 1)
+        oracle, prepared = after_oracle_start.split("let oracle_elapsed = oracle_started.elapsed();", 1)
         self.assertEqual(oracle.strip(),
                          "expected.extend(batch.events.iter().map(two_bot_core::idempotency_key));")
-        self.assertIn("pipeline.handle_at(", commit.split("let oracle_started", 1)[0])
-        self.assertIn("let checkpoint = GatewaySession", commit.split("let oracle_started", 1)[0])
+        self.assertLess(before_oracle.index("let started = Instant::now();"),
+                        before_oracle.index("pipeline.handle_at("))
+        self.assertIn("let checkpoint = GatewaySession", before_oracle)
         self.assertIn("let batch = pipeline.handlers().store().take_batch();",
-                      commit.split("let oracle_started", 1)[0])
-        self.assertIn("store.commit_dispatch(&checkpoint, batch).await?", persistence)
-        self.assertIn("Ok(oracle_elapsed)", persistence)
-        timing = driver.split("let started = Instant::now();\n            let oracle_elapsed", 1)[1]
-        timing = timing.split("let profile = event_profile.entry", 1)[0]
-        self.assertIn("commit(&pipeline, &store, event, sequence, at_ms, &mut expected).await?;", timing)
-        self.assertIn("started.elapsed().saturating_sub(oracle_elapsed).as_secs_f64()",
-                      "".join(timing.split()))
+                      before_oracle)
+        self.assertIn("PreparedDispatch {", prepared)
+        self.assertIn("started,", prepared)
+        self.assertIn("oracle_elapsed,", prepared)
+
+        persist = driver.split("async fn persist(", 1)[1].split("fn prepare_dispatch(", 1)[0]
+        persist = "".join(persist.split())
+        self.assertLess(persist.index(
+            "store.commit_dispatch_with_captures(&self.checkpoint,self.batch,None,None,&[]).await?;"),
+            persist.index("self.started.elapsed().saturating_sub(self.oracle_elapsed).as_secs_f64()"))
+        measure = driver.split("async fn measure(", 1)[1].split("#[tokio::main", 1)[0]
+        self.assertIn("tokio::try_join!(replay, collect_dispatches(incoming, &store, queries))?", measure)
+        self.assertIn('"handler_latency_us":percentiles(measured.latency)', measure)
 
     def test_workflow_runs_regressions_and_uploads_both_receipts(self):
         workflow = (ROOT / ".github/workflows/pipeline-benchmark.yml").read_text()
