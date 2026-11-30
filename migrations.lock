@@ -2,7 +2,7 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0497_event_store_message_edit_flag.sql": {
-      "sha256": "ff0fc7e84023983a568621a56133f0d0db4c9f92bb12d191517178cea8280dc4",
+      "sha256": "c098ee013fe689886379818b45d1c2560c2cec9ba63990c2b90d448ed270fa3b",
       "justification": "Store the Discord message edit flag with lifecycle metadata."
     },
     "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {

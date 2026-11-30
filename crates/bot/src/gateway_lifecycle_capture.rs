@@ -147,7 +147,7 @@ mod tests {
         let row = message(guild, Kind::MessageUpdate, &input.to_string()).expect("guild edit");
         assert_eq!(row.user_id, Some(Id::new(13)));
         assert_eq!(row.message_edited, Some(true));
-        assert!(row.event_time_ms.is_some());
+        assert!(row.edited_at_ms.is_some());
         assert!(!serde_json::to_string(&row)
             .expect("capture metadata")
             .contains("sentinel"));
@@ -174,9 +174,8 @@ mod tests {
             "added_members": [{"user_id": "12", "flags": 0, "join_timestamp": "2026-11-30T00:00:00Z"}],
             "removed_member_ids": ["13", "14"]
         });
-        let event = Event::ThreadMembersUpdate(Box::new(
-            serde_json::from_value(input).expect("thread delta"),
-        ));
+        let event =
+            Event::ThreadMembersUpdate(serde_json::from_value(input).expect("thread delta"));
         let rows = dispatch(Id::new(10), &event);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].event_type, "THREAD_MEMBER_ADD");

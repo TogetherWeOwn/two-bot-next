@@ -121,7 +121,7 @@ pub struct LifecycleCapture {
     pub user_id: Option<Id<UserMarker>>,
     pub target_id: Option<String>,
     pub message_edited: Option<bool>,
-    pub event_time_ms: Option<i64>,
+    pub edited_at_ms: Option<i64>,
 }
 
 async fn insert_lifecycle(
@@ -133,13 +133,11 @@ async fn insert_lifecycle(
     let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
     sqlx::query(
-        "WITH batch AS (
-           SELECT *, to_timestamp(LEAST(COALESCE(event_time_ms, $4), $4)::double precision / 1000) AS event_time
-           FROM jsonb_to_recordset($1) AS r(event_type text, channel_id text, message_id text,
-                thread_id text, user_id text, target_id text, message_edited boolean, event_time_ms bigint)
-         ), attributed AS (
+        "WITH attributed AS (
            SELECT b.*, COALESCE(b.user_id, known.user_id) AS member
-           FROM batch b LEFT JOIN LATERAL (
+           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
+                thread_id text, user_id text, target_id text, message_edited boolean, edited_at_ms bigint)
+           LEFT JOIN LATERAL (
                SELECT user_id FROM event_store
                WHERE b.user_id IS NULL AND b.message_id IS NOT NULL
                  AND guild_id = $2 AND channel_id = b.channel_id AND message_id = b.message_id
@@ -150,9 +148,10 @@ async fn insert_lifecycle(
            ) known ON true
          )
          INSERT INTO event_store (event_type, guild_id, channel_id, message_id, thread_id,
-                                  user_id, target_id, message_edited, event_time, received_at, dedup_key)
+                                  user_id, target_id, message_edited, message_edited_at, event_time, dedup_key)
          SELECT event_type, $2, channel_id, message_id, thread_id, member, target_id,
-                message_edited, event_time, to_timestamp($4::double precision / 1000),
+                message_edited, to_timestamp(edited_at_ms::double precision / 1000),
+                to_timestamp($4::double precision / 1000),
                 CASE WHEN event_type IN ('MESSAGE_UPDATE', 'MESSAGE_DELETE', 'THREAD_MEMBER_UPDATE')
                      THEN 'activity:dispatch:' || $3
                      WHEN thread_id IS NOT NULL
@@ -160,7 +159,7 @@ async fn insert_lifecycle(
                      ELSE 'lifecycle:' || $3 END
          FROM attributed
          WHERE (message_id IS NULL OR member IS NOT NULL)
-           AND event_time >= statement_timestamp() - $5 * interval '24 hours'
+           AND to_timestamp($4::double precision / 1000) >= statement_timestamp() - $5 * interval '24 hours'
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(sqlx::types::Json(rows))
