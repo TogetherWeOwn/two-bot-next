@@ -38,6 +38,7 @@
 
 mod lockdown_preview_reads;
 mod tickets;
+pub use crate::executor_metrics::InteractionAck;
 pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
@@ -4335,15 +4336,13 @@ impl ActionExecutor {
         match res.status {
             200 => {
                 mutation_receipt_id(&res.body)?;
-                res.complete().await;
-                Ok(())
             }
-            204 => {
-                res.complete().await;
-                Ok(())
-            }
-            _ => Err(throw_for_status(&res)),
+            204 => {}
+            _ => return Err(throw_for_status(&res)),
         }
+        InteractionAck::confirmed(interaction_id.get());
+        res.complete().await;
+        Ok(())
     }
 
     /// Bounded retry for provably pre-wire admission-Blocked failures: the

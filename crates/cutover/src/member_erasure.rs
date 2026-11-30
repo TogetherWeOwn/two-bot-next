@@ -473,6 +473,7 @@ pub async fn erase_member(
                 ));
             }
         }
+        crate::privacy::steam_import::fence_erased_link(&mut tx, guild, member).await?;
         sqlx::query(
             "INSERT INTO member_erasure_audit (actor, erased_at) VALUES ($1, clock_timestamp())",
         )

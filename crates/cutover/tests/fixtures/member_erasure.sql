@@ -18,6 +18,10 @@ BEGIN
     FOR u IN SELECT unnest(ARRAY['123456789012345678', '123456789012345679']) LOOP
       k := g || ':' || u;
       INSERT INTO members (guild_id, member_id) VALUES (g, u);
+      INSERT INTO steam_member_links (guild_id, discord_user_id, steam_id64, linked_at)
+        VALUES (g, u, '76561198000000001', now());
+      INSERT INTO steam_member_games (guild_id, discord_user_id, app_id, playtime_forever_min)
+        VALUES (g, u, 10, 15);
       INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, metadata, idempotency_key)
         VALUES ('member_join', u, g, now(), 'fixture', '{}', k);
       -- event_store is shared by the S1-S8 slices: one presence row per member

@@ -531,13 +531,14 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             return archive_lines(manifest(**overrides))
 
         good = archive_lines(manifest())
+        future_version = max(probe.DUMP_VERSIONS) + 1
         cases = {
             "not gzip": (None, b"plain text, not gzip", "not a complete gzip archive"),
             "truncated gzip": (None, gzip.compress(b"\n".join(good))[:-12], "not a complete gzip archive"),
             "empty archive": ([], None, "is empty"),
             "manifest not JSON": ([b"{manifest", *good[1:]], None, "manifest line is not JSON"),
             "row before manifest": (good[1:], None, "first line is not a manifest"),
-            "unknown version": (lines(version=19), None, "manifest version 19 is not one of (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)"),
+            "unknown version": (lines(version=future_version), None, f"manifest version {future_version} is not one of"),
             "boolean version": (lines(version=True), None, "manifest version True"),
             "no createdAt": (lines(createdAt=None), None, "no createdAt timestamp"),
             "negative eventsSequence": (lines(eventsSequence=-1), None, "invalid eventsSequence"),

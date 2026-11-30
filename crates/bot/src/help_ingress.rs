@@ -10,7 +10,7 @@ use twilight_gateway::Event;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::http::interaction::InteractionResponse;
 use two_bot_core::help::cursor::{Cursor, LIFETIME_SECONDS};
-use two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS;
+use two_bot_discord::executor::{InteractionAck, RECEIPT_ADMISSION_BUDGET_MS};
 use two_bot_discord::help_navigation::{source_cursor, DiscoveryPlan, HelpRecovery};
 
 use super::{CommandRuntime, DispatchTasks, RegistrySyncError, LANE_INTERACTIONS};
@@ -154,11 +154,12 @@ impl CommandRuntime {
             return true;
         }
         let id = interaction.id.get();
+        let ack = self.interaction_ack(interaction, received);
         let mut tasks = self.tasks.lock().expect("command task scope");
         let _ = tasks.spawn_help(actor.get(), id, |refuse| {
             let runtime = Arc::clone(self);
             let interaction = interaction.clone();
-            async move {
+            InteractionAck::track(ack, async move {
                 if Instant::now() >= deadline {
                     return;
                 }
@@ -180,7 +181,7 @@ impl CommandRuntime {
                         "help callback failed"
                     );
                 }
-            }
+            })
         });
         true
     }

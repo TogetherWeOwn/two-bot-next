@@ -5,6 +5,10 @@
       "sha256": "9827ae64b003fdb814181e216049ea4eaa17015b50addebb16f49f8e07d90aef",
       "justification": "Store validated Discord role and channel-overwrite bit masks."
     },
+    "crates/cutover/migrations/0496_steam_activity_join.sql": {
+      "sha256": "0e9dffa9ee5e84bab18f531ebd522f0eb0cf6e4acf5cc9fbe2d12d99abffee69",
+      "justification": "Add guild-scoped Steam snapshots and a cutoff to prevent re-import after erasure."
+    },
     "crates/cutover/migrations/0492_event_store_room_peak.sql": {
       "sha256": "cb22a45bd18d1ec3b1f24e7ca5b8ffa932df02dd96954599161d4204c2dd8715",
       "justification": "Store a numeric temporary-room occupancy sample in the existing raw event store."
