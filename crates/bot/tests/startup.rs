@@ -49,8 +49,7 @@ fn rehearsal_command_refuses_an_unprepared_process() {
 
 #[test]
 fn steam_import_refuses_bad_operator_inputs() {
-    let cases: &[(&str, &[(&str, &str)], &str)] = &include!("fixtures/steam_import_cli_cases.rs");
-    for &(verb, variables, expected) in cases {
+    for &(verb, variables, expected) in include!("fixtures/steam_import_cli_cases.rs") {
         let output = command("invalid-listener")
             .args(["steam-import", verb])
             .envs(variables.iter().copied())
