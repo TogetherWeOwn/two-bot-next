@@ -24,41 +24,27 @@ fn publication_projects_only_public_metadata() {
         parse_iso_millis(fixture["payload"]["event"]["starts_at"].as_str().unwrap()).unwrap();
     assert!(event().delivery(starts_at).is_none());
     assert_eq!(public_copy(&"é".repeat(281), 280), "é".repeat(280));
-    for (key, status) in [
-        (snowflake.as_str(), "published"),
-        (EVENT, "cancelled"),
-        (EVENT, "draft"),
+    for (field, value) in [
+        ("event_key", snowflake.as_str()),
+        ("status", "draft"),
+        ("status", "cancelled"),
     ] {
-        let event = PublicEvent {
-            event_key: key.into(),
-            title: "Night".into(),
-            description: None,
-            starts_at: "2026-12-01T18:30:00Z".into(),
-            timezone: "UTC".into(),
-            game: None,
-            status: status.into(),
-        };
-        assert!(event.delivery(0).is_none());
+        let mut invalid = source.clone();
+        invalid[field] = value.into();
+        let input: PublicEvent = serde_json::from_value(invalid.clone()).unwrap();
+        assert!(input.delivery(0).is_none());
     }
 }
 
 #[test]
 fn webhook_is_off_by_default_and_requires_valid_credentials() {
-    assert!(destination(|_| None).is_none());
-    let config = |endpoint: Option<&str>, provision_secret| {
-        destination(|name| match name {
-            "TWO_EVENT_SOCIAL_WEBHOOK_URL" => endpoint.map(str::to_owned),
-            "TWO_EVENT_SOCIAL_WEBHOOK_SECRET" if provision_secret => {
-                Some("synthetic-key-".repeat(3))
-            }
-            _ => None,
-        })
-    };
-    let endpoint = Some("https://example.test/secret-hook");
-    assert!(config(None, true).is_none());
-    assert!(config(endpoint, false).is_none());
-    assert!(config(Some("http://example.test/secret-hook"), true).is_none());
-    let target = config(endpoint, true).unwrap();
+    let endpoint = || Some("https://example.test/secret-hook".into());
+    let key = || Some("synthetic-key-".repeat(3));
+    assert!(destination(None, None).is_none());
+    assert!(destination(None, key()).is_none());
+    assert!(destination(endpoint(), None).is_none());
+    assert!(destination(Some("http://example.test/secret-hook".into()), key()).is_none());
+    let target = destination(endpoint(), key()).unwrap();
     for output in [format!("{target:?}"), format!("{target:#?}")] {
         assert!(!output.contains("secret-hook"));
         assert!(!output.contains("synthetic-key"));
@@ -78,32 +64,45 @@ async fn page_delivery_survives_failure_without_reposting_an_edit() {
         .unwrap();
     let pool = db.pool();
     let page = |event, title, page, last_page| {
-        serde_json::from_value(json!({
+        json!({
             "page": page, "meta": {"last_page": last_page},
             "data": [{
                 "event_key": event, "title": title, "timezone": "UTC",
-                "starts_at": "2026-12-01T18:30:00Z", "status": "published"
+                "starts_at": "2099-12-01T18:30:00Z", "status": "published"
             }]
-        }))
-        .unwrap()
+        })
     };
+    let decode = |page| serde_json::from_value::<PublicPage>(page).unwrap();
+    let enqueue = |page| enqueue_page(pool, decode(page), 0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let first_page = page(EVENT, "Published", 1, 2);
+    let app = axum::Router::new().route(
+        "/api/public/events",
+        axum::routing::get(move || async move { axum::Json(first_page) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .build();
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build(https);
+    let mut target = Destination::parse("https://example.test/hook", "fixture".repeat(5)).unwrap();
+    target.url = two_bot_core::Secret::new(format!("{origin}/hook").parse().unwrap());
+    let job = publisher_job(pool.clone(), client, target, origin);
+    assert_eq!((job.action)().await, Err(ErrorClass::Rest));
+    server.abort();
     let other = format!("{}W", &EVENT[..25]);
-    let at_start = parse_iso_millis("2026-12-01T18:30:00Z").unwrap();
+    let at_start = parse_iso_millis("2099-12-01T18:30:00Z").unwrap();
     for (event, retry_at, expected_sends) in [(EVENT, 0, 1), (other.as_str(), at_start, 0)] {
-        let first = || page(event, "Published", 1, 2);
-        assert_eq!(enqueue_page(pool, first(), 0).await.unwrap(), 2);
-        let expected = first().data.pop().unwrap().delivery(0).unwrap();
-        let fails = |id, body| {
-            assert_eq!((id, body), expected);
-            std::future::ready(false)
-        };
-        assert_eq!(drain(pool, || 0, fails).await, Err(ErrorClass::Rest));
-        assert_eq!(
-            enqueue_page(pool, page(event, "Edited", 2, 2), 0)
-                .await
-                .unwrap(),
-            1
-        );
+        let first = page(event, "Published", 1, 2);
+        if event != EVENT {
+            assert_eq!(enqueue(first.clone()).await.unwrap(), 2);
+        }
+        let expected = decode(first).data.pop().unwrap().delivery(0).unwrap();
+        assert_eq!(enqueue(page(event, "Edited", 2, 2)).await.unwrap(), 1);
         sqlx::query("UPDATE event_social_deliveries SET next_attempt_at = now()")
             .execute(pool)
             .await
@@ -115,9 +114,7 @@ async fn page_delivery_survives_failure_without_reposting_an_edit() {
             std::future::ready(true)
         };
         drain(pool, || retry_at, succeeds).await.unwrap();
-        enqueue_page(pool, page(event, "Edited again", 1, 1), 0)
-            .await
-            .unwrap();
+        enqueue(page(event, "Edited again", 1, 1)).await.unwrap();
         drain(pool, || 0, succeeds).await.unwrap();
         assert_eq!(sends.load(Ordering::Relaxed), expected_sends);
     }

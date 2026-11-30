@@ -28,6 +28,7 @@ pub const NAME: &str = "event_social";
 const ORIGIN: &str = "https://togetherweown.com";
 const CADENCE: Duration = Duration::from_secs(60);
 const MAX_PAGE: u16 = 1000;
+const ULID_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[derive(Deserialize)]
 struct PublicPage {
@@ -55,22 +56,12 @@ struct PublicEvent {
 
 impl PublicEvent {
     fn delivery(self, now_ms: i64) -> Option<(String, String)> {
-        let Self {
-            event_key,
-            title,
-            description,
-            starts_at,
-            timezone,
-            game,
-            status,
-        } = self;
-        let key = event_key.as_bytes();
-        if status != "published"
+        let key = self.event_key.as_bytes();
+        let timezone = &self.timezone;
+        if self.status != "published"
             || key.len() != 26
             || !matches!(key.first(), Some(b'0'..=b'7'))
-            || !key
-                .iter()
-                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(b))
+            || !key.iter().all(|b| ULID_ALPHABET.contains(b))
             || !timezone.starts_with(|c: char| c.is_ascii_alphabetic())
             || timezone.len() > 64
             || !timezone
@@ -80,17 +71,19 @@ impl PublicEvent {
             return None;
         }
         let starts_at =
-            format_iso_millis(parse_iso_millis(&starts_at).filter(|start| *start > now_ms)?);
-        let title = public_copy(&title, 256);
+            format_iso_millis(parse_iso_millis(&self.starts_at).filter(|start| *start > now_ms)?);
+        let title = public_copy(&self.title, 256);
         if title.is_empty() {
             return None;
         }
-        let description = public_copy(description.as_deref().unwrap_or_default(), 280);
+        let description = public_copy(self.description.as_deref().unwrap_or_default(), 280);
+        let event_key = self.event_key;
         let mut event = json!({
             "key": event_key, "title": title, "description": description, "starts_at": starts_at,
-            "timezone": timezone, "url": format!("{ORIGIN}/events/{event_key}"),
+            "timezone": self.timezone, "url": format!("{ORIGIN}/events/{event_key}"),
         });
-        if let Some(game) = game
+        if let Some(game) = self
+            .game
             .map(|name| public_copy(&name, 100))
             .filter(|name| !name.is_empty())
         {
@@ -120,19 +113,28 @@ fn public_copy(value: &str, limit: usize) -> String {
         .collect()
 }
 
-fn destination(get: impl Fn(&str) -> Option<String>) -> Option<Destination> {
-    Destination::parse(
-        &get("TWO_EVENT_SOCIAL_WEBHOOK_URL")?,
-        get("TWO_EVENT_SOCIAL_WEBHOOK_SECRET")?,
-    )
+fn destination(url: Option<String>, key: Option<String>) -> Option<Destination> {
+    Destination::parse(&url?, key?)
 }
 
 pub fn register(config: &Config) -> Option<Job> {
-    let target = destination(|name| std::env::var(name).ok())?;
+    let target = destination(
+        std::env::var("TWO_EVENT_SOCIAL_WEBHOOK_URL").ok(),
+        std::env::var("TWO_EVENT_SOCIAL_WEBHOOK_SECRET").ok(),
+    )?;
     let url = config.database_url.as_ref()?.expose();
     let pool = crate::retention_jobs::pool_from_url(url).ok()?;
-    let worker = Arc::new((pool, n8n_webhook::client(), target, AtomicU16::new(1)));
-    Some(Job {
+    Some(publisher_job(
+        pool,
+        n8n_webhook::client(),
+        target,
+        ORIGIN.into(),
+    ))
+}
+
+fn publisher_job(pool: PgPool, client: ClientType, target: Destination, origin: String) -> Job {
+    let worker = Arc::new((pool, client, target, origin, AtomicU16::new(1)));
+    Job {
         name: NAME,
         cadence: CADENCE,
         cadence_source: None,
@@ -141,8 +143,8 @@ pub fn register(config: &Config) -> Option<Job> {
         action: Arc::new(move || {
             let worker = Arc::clone(&worker);
             Box::pin(async move {
-                let (pool, client, target, next_page) = &*worker;
-                let discovered = discover(client, pool, next_page).await;
+                let (pool, client, target, origin, next_page) = &*worker;
+                let discovered = discover(client, pool, origin, next_page).await;
                 let delivered = drain(pool, now_ms, |id, body| async move {
                     target.deliver(client, sign, &id, body).await
                 })
@@ -150,7 +152,7 @@ pub fn register(config: &Config) -> Option<Job> {
                 discovered.and(delivered)
             })
         }),
-    })
+    }
 }
 
 fn now_ms() -> i64 {
@@ -160,11 +162,12 @@ fn now_ms() -> i64 {
 async fn discover(
     client: &ClientType,
     pool: &PgPool,
+    origin: &str,
     next_page: &AtomicU16,
 ) -> Result<(), ErrorClass> {
     let page = next_page.load(Ordering::Relaxed);
     let fetch = async {
-        let request = Request::get(format!("{ORIGIN}/api/public/events?limit=20&page={page}"))
+        let request = Request::get(format!("{origin}/api/public/events?limit=20&page={page}"))
             .header(header::USER_AGENT, "two-bot-event-social/1.0")
             .body(Full::<Bytes>::default())
             .map_err(|_| ErrorClass::Rest)?;
