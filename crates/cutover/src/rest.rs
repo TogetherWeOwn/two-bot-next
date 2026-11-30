@@ -1068,14 +1068,23 @@ mod tests {
         let category = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[]});
         let private = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[{"id":"10","type":0,"deny":"1024","allow":"0"}]});
         let page = json!([{"id":first,"channel_id":"20","author":{"id":"30"},"content":"ignored by the metadata decoder"}]);
+        let pins = [first.as_str(), "25"].map(|id| {
+            json!({"pinned_at":"2026-11-01T00:00:00Z",
+            "message":{"id":id,"channel_id":"20","author":{"id":"30"}}})
+        });
         let public = || [channel.clone(), roles.clone(), category.clone()];
         let replies = public()
             .into_iter()
             .chain([page])
             .chain(public())
             .chain(public())
-            .chain([json!([]), channel.clone(), roles, private])
-            .chain([channel, json!([{"id":"31","username":"fixture name"}])])
+            .chain([json!([]), channel.clone(), roles.clone(), private])
+            .chain(public())
+            .chain([json!([{"id":"31","username":"fixture name"}])])
+            .chain(public())
+            .chain(public())
+            .chain([json!({"items":pins, "has_more":false})])
+            .chain(public())
             .map(|body| Scripted::Status(200, body.to_string()));
         let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
         let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
@@ -1102,16 +1111,20 @@ mod tests {
         assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
         let command =
             format!("--snapshot=reaction-users --channel=20 --message={first} --emoji=🎉");
-        let args = command
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
-        assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
-        let attribution: String = sqlx::query_scalar(
-            "SELECT user_id || '/' || target_id FROM event_store WHERE event_type = 'SNAPSHOT_REACTION_USER'",
-        ).fetch_one(db.pool()).await.unwrap();
-        assert_eq!(attribution, "31/30");
+        for input in [command.as_str(), "--snapshot=pins --channel=20"] {
+            let args: Vec<_> = input.split_whitespace().map(str::to_owned).collect();
+            let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
+            assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
+        }
+        let attribution: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws('/', event_type, user_id, target_id) FROM event_store
+             WHERE starts_with(event_type, 'SNAPSHOT_') ORDER BY event_type",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let expected = ["SNAPSHOT_PIN/30", "SNAPSHOT_REACTION_USER/31/30"];
+        assert_eq!(attribution, expected);
         mock.shutdown();
         db.close().await.unwrap();
     }

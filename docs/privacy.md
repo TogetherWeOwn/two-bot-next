@@ -417,9 +417,9 @@ guild is still gone before executing.
 
 The retention job expires `event_store` captures by the source
 `event_time`. Raw captures expire at 30 days. Cached Discord audit entries
-(`GUILD_AUDIT_LOG_ENTRY_CREATE`) expire at 45 days. Per-member poll vote
-captures (`MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`) have a
-90-day window. The 15-minute lifecycle selects
+expire at 45 days. Individual reaction and poll records have a 90-day window.
+REST snapshots use observation time except for audit entries, which use entry
+time. The 15-minute lifecycle selects
 rows at or before `next_sweep_deadline - retention_window` (inclusive UTC),
 so a row can expire up to one cadence early. Insertion time cannot extend
 the window.

@@ -11,7 +11,12 @@ use twilight_model::id::{
 };
 use url::form_urlencoded::byte_serialize;
 
-use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
+use crate::{
+    backfill_history::prove_public,
+    backfill_metadata::{record_snapshot_page, HistoryChannel},
+    cli::Args,
+    RestClient,
+};
 
 type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -27,7 +32,6 @@ enum Page {
     Single,
     After,
     Audit,
-    Joined,
     Archive,
     Pins,
 }
@@ -38,56 +42,52 @@ struct Resource {
     kind: &'static str,
     page: Page,
     channel_scoped: bool,
+    policy_flag: Option<&'static str>,
+    items: &'static str,
+    object: &'static str,
+    user: &'static str,
 }
 
-// Each resource declares its public name, fixed Discord route, stored kind and cursor.
+// Map each Discord route to its cursor, policy gate, and JSON pointers for items and IDs.
 macro_rules! resources {
-    ($($name:literal, $route:literal, $kind:ident, $page:ident, $channel_scoped:literal;)*) => {
+    ($($name:literal, $route:literal, $kind:ident, $page:ident, $channel_scoped:literal, $policy_flag:expr, $items:literal, $object:literal, $user:literal;)*) => {
         &[$(Resource {
             name: $name,
             route: $route,
             kind: concat!("SNAPSHOT_", stringify!($kind)),
             page: Page::$page,
             channel_scoped: $channel_scoped,
+            policy_flag: $policy_flag,
+            items: $items,
+            object: $object,
+            user: $user,
         }),*]
     };
 }
 
 const RESOURCES: &[Resource] = resources! {
-    "audit-log", "audit-logs", AUDIT_LOG, Audit, false;
-    "roles", "roles", ROLE, Single, false;
-    "channels", "channels", CHANNEL, Single, false;
-    "members", "members", MEMBER, After, false;
-    "bans", "bans", BAN, After, false;
-    "emojis", "emojis", EMOJI, Single, false;
-    "stickers", "stickers", STICKER, Single, false;
-    "soundboard", "soundboard-sounds", SOUNDBOARD, Single, false;
-    "automod", "auto-moderation/rules", AUTOMOD_RULE, Single, false;
-    "integrations", "integrations", INTEGRATION, Single, false;
-    "webhooks", "webhooks", WEBHOOK, Single, false;
-    "scheduled-events", "scheduled-events", SCHEDULED_EVENT, Single, false;
-    "scheduled-users", "scheduled-events/{event}/users", SCHEDULED_USER, After, false;
-    "invites", "invites", INVITE, Single, false;
-    "active-threads", "threads/active", THREAD, Single, false;
-    "archived-threads", "threads/archived/public", THREAD, Archive, true;
-    "archived-private-threads", "threads/archived/private", THREAD, Archive, true;
-    "joined-archived-private-threads", "users/@me/threads/archived/private", THREAD, Joined, true;
-    "pins", "messages/pins", PIN, Pins, true;
-    "reaction-users", "messages/{message}/reactions/{selector}", REACTION_USER, After, true;
-    "poll-voters", "polls/{message}/answers/{selector}", POLL_VOTER, After, true;
-    "onboarding", "onboarding", ONBOARDING, Single, false;
-    "welcome-screen", "welcome-screen", WELCOME_SCREEN, Single, false;
+    "audit-log", "audit-logs", AUDIT_LOG, Audit, false, None, "/audit_log_entries", "/id", "/user/id";
+    "roles", "roles", ROLE, Single, false, None, "", "/id", "/user/id";
+    "channels", "channels", CHANNEL, Single, false, None, "", "/id", "/user/id";
+    "members", "members", MEMBER, After, false, None, "", "/user/id", "/user/id";
+    "bans", "bans", BAN, After, false, None, "", "/user/id", "/user/id";
+    "emojis", "emojis", EMOJI, Single, false, None, "", "/id", "/user/id";
+    "stickers", "stickers", STICKER, Single, false, None, "", "/id", "/user/id";
+    "soundboard", "soundboard-sounds", SOUNDBOARD, Single, false, None, "/items", "/sound_id", "/user/id";
+    "automod", "auto-moderation/rules", AUTOMOD_RULE, Single, false, None, "", "/id", "/creator_id";
+    "integrations", "integrations", INTEGRATION, Single, false, None, "", "/id", "/user/id";
+    "webhooks", "webhooks", WEBHOOK, Single, false, None, "", "/id", "/user/id";
+    "scheduled-events", "scheduled-events", SCHEDULED_EVENT, Single, false, None, "", "/id", "/creator_id";
+    "scheduled-users", "scheduled-events/{event}/users", SCHEDULED_USER, After, false, None, "", "/user/id", "/user/id";
+    "invites", "invites", INVITE, Single, false, None, "", "/code", "/inviter/id";
+    "active-threads", "threads/active", THREAD, Single, true, None, "/threads", "/id", "/owner_id";
+    "archived-threads", "threads/archived/public", THREAD, Archive, true, None, "/threads", "/id", "/owner_id";
+    "pins", "messages/pins", PIN, Pins, true, None, "/items", "/message/id", "/message/author/id";
+    "reaction-users", "messages/{message}/reactions/{selector}", REACTION_USER, After, true, Some(REACTION_USERS), "", "/id", "/id";
+    "poll-voters", "polls/{message}/answers/{selector}", POLL_VOTER, After, true, Some(POLL_VOTERS), "/users", "/id", "/id";
+    "onboarding", "onboarding", ONBOARDING, Single, false, None, "/default_channel_ids", "", "/user/id";
+    "welcome-screen", "welcome-screen", WELCOME_SCREEN, Single, false, None, "/welcome_channels", "/channel_id", "/user/id";
 };
-
-impl Resource {
-    fn policy_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "reaction-users" => Some(REACTION_USERS),
-            "poll-voters" => Some(POLL_VOTERS),
-            _ => None,
-        }
-    }
-}
 
 pub struct Snapshot {
     guild: Id<GuildMarker>,
@@ -148,7 +148,7 @@ impl Snapshot {
             let emoji = args
                 .get("emoji")
                 .ok_or("Reaction snapshots require --emoji.")?;
-            if emoji.is_empty()
+            if matches!(emoji, "" | "." | "..")
                 || emoji.len() > 128
                 || emoji.chars().any(|c| c.is_control() || c.is_whitespace())
             {
@@ -188,7 +188,10 @@ impl Snapshot {
 
     fn path(&self) -> Result<String> {
         use std::fmt::Write;
-        let mut path = if let Some(channel) = self.channel {
+        let channel_route = self
+            .channel
+            .filter(|_| self.resource.name != "active-threads");
+        let mut path = if let Some(channel) = channel_route {
             format!("channels/{channel}/{}", self.resource.route)
         } else {
             format!("guilds/{}/{}", self.guild, self.resource.route)
@@ -206,7 +209,7 @@ impl Snapshot {
         let (limit, cursor_key) = match self.resource.page {
             Page::Single => return Ok(path),
             Page::After => (PAGE_SIZE, "after"),
-            Page::Audit | Page::Joined | Page::Archive => (PAGE_SIZE, "before"),
+            Page::Audit | Page::Archive => (PAGE_SIZE, "before"),
             Page::Pins => (50, "before"),
         };
         let _ = write!(path, "?limit={limit}");
@@ -233,7 +236,7 @@ impl Snapshot {
         let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");
         if !enabled("TWO_DISCORD_SNAPSHOT_BACKFILL")
             || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
-            || !self.resource.policy_flag().is_none_or(enabled)
+            || !self.resource.policy_flag.is_none_or(enabled)
         {
             return Err("Snapshot activation, executing retention or a resource flag is missing.");
         }
@@ -256,8 +259,10 @@ impl Snapshot {
         if enabled == Some(false) {
             return Err("Guild activity analytics is disabled.");
         }
-        let subject = self.verify_scope(pool, rest).await?;
+        self.prove_scope(pool, rest).await?;
+        let subject = self.retained_author(pool).await?;
         let response = self.read_page(rest).await?;
+        self.prove_scope(pool, rest).await?;
         let (rows, next) = self.project(&response, subject)?;
         record_snapshot_page(pool, self.guild, &rows)
             .await
@@ -265,18 +270,21 @@ impl Snapshot {
         next.map(Cursor::encode).transpose()
     }
 
-    async fn verify_scope(&self, pool: &PgPool, rest: &RestClient) -> Result<Option<Snowflake>> {
-        let Some(channel) = self.channel else {
-            return Ok(None);
-        };
-        let doc: Value = rest
-            .snapshot_get(&format!("channels/{channel}"))
-            .await
-            .map_err(|_| UNREADABLE)?;
-        if wire_id(&doc["id"])? != channel || wire_id(&doc["guild_id"])?.get() != self.guild.get() {
-            return Err("Snapshot channel is outside the selected guild.");
+    async fn prove_scope(&self, pool: &PgPool, rest: &RestClient) -> Result<()> {
+        if let Some(channel) = self.channel {
+            let scope = HistoryChannel {
+                guild: self.guild,
+                channel: channel.cast(),
+            };
+            prove_public(pool, rest, scope)
+                .await
+                .map_err(|_| "Snapshot channel is not eligible public history.")?;
         }
-        let Some(message) = self.message else {
+        Ok(())
+    }
+
+    async fn retained_author(&self, pool: &PgPool) -> Result<Option<Snowflake>> {
+        let Some((channel, message)) = self.channel.zip(self.message) else {
             return Ok(None);
         };
         let author: Option<String> = sqlx::query_scalar(
@@ -379,15 +387,7 @@ impl Snapshot {
         if name == "onboarding" && wire_id(&doc["guild_id"])?.get() != self.guild.get() {
             return Err(INVALID);
         }
-        let list = match name {
-            "audit-log" => &doc["audit_log_entries"],
-            "soundboard" | "pins" => &doc["items"],
-            "poll-voters" => &doc["users"],
-            "onboarding" => &doc["default_channel_ids"],
-            "welcome-screen" => &doc["welcome_channels"],
-            _ if self.resource.kind == "SNAPSHOT_THREAD" => &doc["threads"],
-            _ => doc,
-        };
+        let list = doc.pointer(self.resource.items).ok_or(INVALID)?;
         let limit = match self.resource.page {
             Page::Single => 5_000,
             Page::Pins => 50,
@@ -399,22 +399,20 @@ impl Snapshot {
             .ok_or(INVALID)?;
         let mut rows = Vec::with_capacity(values.len());
         let forward = self.resource.page == Page::After;
-        let advances = |value, bound| {
-            if forward {
-                value > bound
-            } else {
-                value < bound
-            }
-        };
+        let advances = |value, bound| (forward && value > bound) || (!forward && value < bound);
         let mut next = None;
         for value in values {
+            if name == "active-threads"
+                && (optional_id(&value["parent_id"])? != self.channel
+                    || value["type"].as_u64() == Some(12))
+            {
+                continue;
+            }
             let row = self.row(value, subject)?;
             let position = match self.resource.page {
                 Page::Single => None,
                 Page::After => Some(Cursor::Id(row.user_id.ok_or(INVALID)?)),
-                Page::Audit | Page::Joined => {
-                    Some(Cursor::Id(row.key.parse().map_err(|_| INVALID)?))
-                }
+                Page::Audit => Some(Cursor::Id(row.key.parse().map_err(|_| INVALID)?)),
                 Page::Archive => Some(time_cursor(&value["thread_metadata"]["archive_timestamp"])?),
                 Page::Pins => Some(time_cursor(&value["pinned_at"])?),
             };
@@ -454,27 +452,11 @@ impl Snapshot {
         if name == "invites" {
             return invite_row(value);
         }
-        let person = matches!(
-            name,
-            "members" | "bans" | "scheduled-users" | "reaction-users" | "poll-voters"
-        );
-        let object = match name {
-            "members" | "bans" | "scheduled-users" => wire_id(&value["user"]["id"])?,
-            "soundboard" => wire_id(&value["sound_id"])?,
-            "pins" => wire_id(&value["message"]["id"])?,
-            "onboarding" => wire_id(value)?,
-            "welcome-screen" => wire_id(&value["channel_id"])?,
-            _ => wire_id(&value["id"])?,
-        };
-        let user = match name {
-            "members" | "bans" | "scheduled-users" | "reaction-users" | "poll-voters" => {
-                Some(object)
-            }
-            "automod" | "scheduled-events" => optional_id(&value["creator_id"])?,
-            _ if is_thread => optional_id(&value["owner_id"])?,
-            "pins" => Some(wire_id(&value["message"]["author"]["id"])?),
-            _ => optional_id(&value["user"]["id"])?,
-        };
+        let person = self.resource.object == self.resource.user;
+        let object = wire_id(value.pointer(self.resource.object).ok_or(INVALID)?)?;
+        let user = value
+            .pointer(self.resource.user)
+            .map_or(Ok(None), optional_id)?;
         let mut row = SnapshotRow {
             event_type: self.resource.kind,
             key: object.to_string(),
@@ -501,7 +483,9 @@ impl Snapshot {
                 row.entity_type = Some(enum_value(&value["type"])?);
                 if is_thread {
                     let parent = row.parent_id.ok_or(INVALID)?;
-                    if self.channel.is_some_and(|channel| parent != channel) {
+                    if self.channel.is_some_and(|channel| parent != channel)
+                        || !matches!(row.entity_type, Some(10 | 11))
+                    {
                         return Err(INVALID);
                     }
                     let metadata = &value["thread_metadata"];
@@ -639,7 +623,7 @@ mod tests {
             let mut snapshot = Snapshot::parse(Id::new(1), &Args::parse(&args)).expect(&name);
             let path = snapshot.path().expect("fixed Discord route");
             assert!(!path.contains('{'), "{name}: {path}");
-            assert_eq!(snapshot.resource.policy_flag(), required.as_deref());
+            assert_eq!(snapshot.resource.policy_flag, required.as_deref());
             let page = if name == "automod" {
                 let rules: Vec<AutoModRule> =
                     serde_json::from_value(page).expect("allowlisted rules");

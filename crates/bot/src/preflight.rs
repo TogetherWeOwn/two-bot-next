@@ -392,12 +392,6 @@ pub(crate) const INTENT_PREFLIGHT_ENV: &str = "TWO_DISCORD_INTENT_PREFLIGHT";
 
 pub(crate) type PrivilegedIntentGrants = BTreeMap<&'static str, bool>;
 
-#[derive(serde::Deserialize)]
-struct ApplicationGrants {
-    id: Id<twilight_model::id::marker::ApplicationMarker>,
-    flags: ApplicationFlags,
-}
-
 /// Once per opt-in boot, cache grant booleans for the protected ops summary.
 pub(crate) async fn boot_intent_grants(
     token: &str,
@@ -414,11 +408,12 @@ pub(crate) async fn boot_intent_grants(
             .ok()?;
     use twilight_http::routing::Route::GetCurrentUserApplicationInfo;
     let request = Request::from_route(&GetCurrentUserApplicationInfo);
-    let application: ApplicationGrants = read_discord(&transport, "application", Ok(request))
+    let application: Application = read_discord(&transport, "application", Ok(request))
         .await
         .ok()?;
+    let flags = application.flags?;
     (application.id.get() == expected_id).then(|| {
-        intent_checks(Intents::all(), application.flags)
+        intent_checks(Intents::all(), flags)
             .into_iter()
             .map(|(status, name, _)| (name, status == Status::Pass))
             .collect()

@@ -203,9 +203,10 @@ pub(crate) async fn record_snapshot_page(
                    AND a.member_id IN (p.user_id, p.actor_id, p.target_id))
                AND NOT EXISTS (SELECT FROM retention_deletion_requests d WHERE d.guild_id = $1
                    AND d.user_id IN (p.user_id, p.actor_id, p.target_id))
-               AND (p.event_type NOT IN ('SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER') OR EXISTS (
+               AND (p.event_type NOT IN ('SNAPSHOT_PIN', 'SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER') OR EXISTS (
                    SELECT FROM event_store m WHERE m.guild_id = $1 AND m.channel_id = p.channel_id
-                     AND m.message_id = p.message_id AND m.user_id = p.target_id AND m.event_type = 'MESSAGE_CREATE'
+                     AND m.message_id = p.message_id AND m.event_type = 'MESSAGE_CREATE'
+                     AND m.user_id = CASE WHEN p.event_type = 'SNAPSHOT_PIN' THEN p.user_id ELSE p.target_id END
                      AND m.dedup_key IN ('MESSAGE_CREATE:' || p.message_id,
                           'activity:message:' || $1 || ':' || p.channel_id || ':' || p.message_id)
                      AND m.event_time >= statement_timestamp() - make_interval(days => $4)))
@@ -217,6 +218,5 @@ pub(crate) async fn record_snapshot_page(
         .bind(ANALYTICS_RAW_RETENTION_DAYS)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    Ok(())
+    tx.commit().await.map_err(HistoryError::from)
 }

@@ -339,7 +339,8 @@ confirm fresh authorization before restarting. [Retention and opt-outs](event-st
 
 Use `backfill-metadata --apply --guild ID --snapshot RESOURCE` with
 `TWO_DISCORD_SNAPSHOT_BACKFILL=1` and executing retention. Use the returned
-`--cursor` to continue. Thread and message scopes require `--channel`.
+`--cursor` to continue. Thread and message scopes require a public
+`--channel` that passes the history exclusions. Pins use retained messages. Thread snapshots cover public threads.
 `scheduled-users` takes `--event`. `reaction-users` and `poll-voters` require a
 retained `--message`, an `--emoji` or `--answer`, and their respective
 `TWO_DISCORD_SNAPSHOT_REACTION_USERS` or `TWO_DISCORD_SNAPSHOT_POLL_VOTERS` flag.
