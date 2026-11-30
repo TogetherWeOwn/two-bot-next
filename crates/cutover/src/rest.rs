@@ -144,11 +144,8 @@ impl RestClient {
         before: Option<Id<MessageMarker>>,
     ) -> Result<Option<Vec<T>>, RestError> {
         self.exec_list(|| {
-            let request = self
-                .inner
-                .client
-                .channel_messages(channel)
-                .limit(crate::backfill_metadata::PAGE_SIZE);
+            let request = self.inner.client.channel_messages(channel);
+            let request = request.limit(crate::backfill_metadata::PAGE_SIZE);
             match before {
                 Some(id) => request.before(id).try_into_request(),
                 None => request.try_into_request(),

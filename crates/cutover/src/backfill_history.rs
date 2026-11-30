@@ -119,8 +119,7 @@ async fn prove_public(
     let everyone = rest
         .history_roles::<HistoryRole>(scope.guild)
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_default()
         .into_iter()
         .flatten()
         .find(|role| role.id.get() == scope.guild.get())
