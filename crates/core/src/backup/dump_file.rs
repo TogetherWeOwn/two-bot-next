@@ -227,6 +227,7 @@ pub const DUMP_TABLES: &[&str] = &[
     "lobby_beacons",
     "member_beacon_opt_outs",
     "member_leaderboard_opt_outs",
+    "steam_member_erasure_fences",
 ];
 
 /// Tables first covered by v5. A v4 archive predates them and need not declare
@@ -347,6 +348,8 @@ pub const V18_ADDED_TABLES: &[&str] = &[
     "member_leaderboard_opt_outs",
 ];
 
+pub const V19_ADDED_TABLES: &[&str] = &["steam_member_erasure_fences"];
+
 /// Covered tables not created by the current cutover migration set, if any.
 /// Keep legacy data when such tables exist, but do not require nonexistent
 /// legacy subsystems. A table created by migrations must leave this list
@@ -356,6 +359,8 @@ pub const OPTIONAL_LEGACY_TABLES: &[&str] = &[];
 
 /// Explicit migrated-schema exclusions, checked by the schema coverage test.
 pub const EXCLUDED_TABLES: &[&str] = &[
+    "steam_member_games",
+    "steam_member_links",
     // INSERT is rewritten to a settled-reservation DELETE. No rows are stored.
     "voice_create_reservation_deletions",
     // Short-lived XP award throttles, not XP totals/history. Never replay a
@@ -440,8 +445,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v18 coverage; the reader also accepts historical v3–v17 archives.
-pub const DUMP_VERSION: u32 = 18;
+/// Write complete v19 coverage and read historical v3–v18 archives.
+pub const DUMP_VERSION: u32 = 19;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -1035,10 +1040,11 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     && version != 15
                     && version != 16
                     && version != 17
+                    && version != 18
                     && version != u64::from(DUMP_VERSION)
                 {
                     return Err(refuse(format!(
-                        "dump version {version}, this build reads 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 and {DUMP_VERSION}"
+                        "dump version {version}, this build reads versions 3 through {DUMP_VERSION}"
                     )));
                 }
                 retain_within_cap(&mut retained, &obj, limits.retained)?;
@@ -1353,7 +1359,7 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
 }
 
 // Historical inventories are pinned by fixtures. Each old version waives
-// only tables first covered by a later version. New v18 archives require
+// only tables first covered by a later version. New v19 archives require
 // the full inventory, including both guild counters (0441/0442/0446/0447),
 // the epoch-claim guard (0450/0451), the delete tombstones (0452/0453),
 // the token registry (0456/0457), the event voice pair (0455) and
@@ -1364,6 +1370,7 @@ fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
         .iter()
         .copied()
         .enumerate()
+        .filter(|(_, name)| !matches!(version, Some(3..=18)) || !V19_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=17)) || !V18_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=16)) || !V17_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=15)) || !V16_ADDED_TABLES.contains(name))
@@ -1744,6 +1751,7 @@ mod tests {
         (16, &["event_instance_windows"]),
         (17, &["event_attendance_windows", "event_voice_sessions"]),
         (18, include!("../../tests/fixtures/backup_v18_tables.rs")),
+        (19, &["steam_member_erasure_fences"]),
     ];
 
     fn fixture_tables_after(version: u64) -> impl Iterator<Item = &'static str> {
@@ -2410,6 +2418,7 @@ mod tests {
             (16, V16_ADDED_TABLES),
             (17, V17_ADDED_TABLES),
             (18, V18_ADDED_TABLES),
+            (19, V19_ADDED_TABLES),
         ] {
             for table in tables {
                 let mut objs = empty_dump();
@@ -2586,7 +2595,7 @@ mod tests {
         );
         // The same inventory at the current version refuses: new archives must
         // cover the event store.
-        assert_eq!(DUMP_VERSION, 18);
+        assert_eq!(DUMP_VERSION, 19);
         let mut current = v5;
         current["version"] = serde_json::json!(DUMP_VERSION);
         assert!(validate_manifest(&current)
@@ -3255,8 +3264,8 @@ mod tests {
         assert_eq!(released_without_voice, FROZEN_V12_TABLES);
         assert_eq!(
             DUMP_TABLES.len(),
-            117,
-            "released v17 inventory plus the seven Voice Seeding tables"
+            118,
+            "released v18 inventory plus the Steam erasure fence"
         );
         assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
         assert_eq!(

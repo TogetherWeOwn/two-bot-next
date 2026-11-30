@@ -47,7 +47,12 @@ pub enum DbDumpError {
 }
 
 /// Derived tables omitted from archives but cleared along with restored data.
-const CLEARED_EXCLUDED_TABLES: &[&str] = &["voice_heat_hours", "backfill_metadata_daily_counts"];
+const CLEARED_EXCLUDED_TABLES: &[&str] = &[
+    "voice_heat_hours",
+    "backfill_metadata_daily_counts",
+    "steam_member_games",
+    "steam_member_links",
+];
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -495,7 +500,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     let manifest = contents.manifest;
     let missing = manifest.missing_tables();
     if !missing.is_empty() {
-        tracing::warn!(version = manifest.version, tables = ?missing, "old dump lacks tables; restore clears them (settings revision singleton resets to zero)");
+        tracing::warn!(version = manifest.version, tables = ?missing, "old dump lacks tables; restore clears missing data and preserves Steam erasure cutoffs");
     }
     let mut dropped_columns: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -619,6 +624,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // A single explicit truncate covers all FK dependencies, without CASCADE
     // touching foreign/website tables. No RESTART IDENTITY: that would discard
     // the target's own high-water mark, which the restarts below preserve.
+    // A restore must keep erasures recorded after the archive was taken.
+    cleared_tables.retain(|name| *name != "steam_member_erasure_fences");
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
@@ -756,6 +763,9 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                 placeholders.push(format!("({})", tuple.join(", ")));
             }
             sql.push_str(&placeholders.join(", "));
+            if table.name == "steam_member_erasure_fences" {
+                sql.push_str(" ON CONFLICT (guild_id, member_key) DO UPDATE SET erased_at = GREATEST(steam_member_erasure_fences.erased_at, EXCLUDED.erased_at)");
+            }
             let mut query = sqlx::query(audited(sql));
             for param in params {
                 query = query.bind(param);

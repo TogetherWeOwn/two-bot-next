@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v18** (including durable voice-create reservations, the retention
+write **v19** (including Steam erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -203,7 +203,7 @@ frozen **v3**, pre-reservation **v4**, pre-v6-tables **v5**, pre-seasonal **v6**
 pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
-pre-attendance **v16** and pre-Voice Seeding **v17**. Other versions refuse.
+pre-attendance **v16**, pre-Voice Seeding **v17** and pre-Steam-cutoff **v18**.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -289,7 +289,7 @@ instead of inventing holders; older readable archives that omit the table
 retain their versioned clearing behavior.
 `OPTIONAL_LEGACY_TABLES` is empty: the coverage
 test fails if a covered table is not migrated. A dump from a fresh Rust schema
-has 117 table entries. A missing current table refuses a dump/restore: migrate
+has 118 table entries. A missing current table refuses a dump/restore: migrate
 the target first.
 All v3–v16 archives may also omit the attendance tables (`V17_ADDED_TABLES`).
 All v3–v17 archives may omit the Voice Seeding tables (`V18_ADDED_TABLES`).
@@ -312,7 +312,11 @@ versioned additions introduced later:
 | v15 | `V16_ADDED_TABLES`: `event_instance_windows` |
 | v16 | No additional omissions |
 | v17 | No additional omissions |
-| v18 | Full current inventory required |
+| v18 | May omit Steam erasure cutoffs |
+| v19 | Full current inventory required |
+
+Restore clears derived Steam links and games and keeps the latest Steam
+erasure cutoff from the archive or destination.
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture

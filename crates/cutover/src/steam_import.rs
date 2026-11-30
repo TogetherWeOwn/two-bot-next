@@ -22,11 +22,7 @@ pub enum RefreshError {
     Snapshot,
     #[error("Steam snapshot could not be applied to the bot database")]
     Destination,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RefreshOutcome {
-    Refreshed { links: u64, games: u64 },
+    #[error("Steam import is already running")]
     Busy,
 }
 
@@ -69,7 +65,8 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     let links = sqlx::query_as::<_, Link>(
         "SELECT left(discord_user_id, 21) AS discord_user_id,
                 left(steam_id64, 21) AS steam_id64,
-                linked_at, profile_public, last_synced_at
+                CASE WHEN linked_at <= statement_timestamp() THEN linked_at END AS linked_at,
+                profile_public, last_synced_at
          FROM bot_v1.member_steam_link LIMIT $1",
     )
     .bind((MAX_LINKS + 1) as i64)
@@ -85,36 +82,25 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| RefreshError::Source)?;
-    tx.commit().await.map_err(|_| RefreshError::Source)?;
-    validate_snapshot(&links, &games)?;
-    Ok((links, games))
-}
-
-fn validate_snapshot(links: &[Link], games: &[Game]) -> Result<(), RefreshError> {
     if links.len() > MAX_LINKS || games.len() > MAX_GAMES {
         return Err(RefreshError::Snapshot);
     }
-    let mut members = HashSet::with_capacity(links.len());
-    for link in links {
-        if !crate::is_snowflake(&link.discord_user_id)
-            || !crate::is_snowflake(&link.steam_id64)
-            || !members.insert(link.discord_user_id.as_str())
-        {
-            return Err(RefreshError::Snapshot);
-        }
+    let members: HashSet<_> = links
+        .iter()
+        .map(|link| link.discord_user_id.as_str())
+        .collect();
+    if members.len() != links.len()
+        || links.iter().any(|link| {
+            !crate::is_snowflake(&link.discord_user_id) || !crate::is_snowflake(&link.steam_id64)
+        })
+        || games
+            .iter()
+            .any(|game| !members.contains(game.discord_user_id.as_str()))
+    {
+        return Err(RefreshError::Snapshot);
     }
-    let mut owned = HashSet::with_capacity(games.len());
-    for game in games {
-        if !members.contains(game.discord_user_id.as_str())
-            || !(1..=i64::from(u32::MAX)).contains(&game.app_id)
-            || game.playtime_forever_min < 0
-            || game.playtime_2w_min.is_some_and(|minutes| minutes < 0)
-            || !owned.insert((game.discord_user_id.as_str(), game.app_id))
-        {
-            return Err(RefreshError::Snapshot);
-        }
-    }
-    Ok(())
+    tx.commit().await.map_err(|_| RefreshError::Source)?;
+    Ok((links, games))
 }
 
 /// Serialize imports before reading the source. Lock the tables in privacy
@@ -123,7 +109,7 @@ pub async fn refresh(
     source: &mut PgConnection,
     destination: &PgPool,
     guild: &str,
-) -> Result<RefreshOutcome, RefreshError> {
+) -> Result<(), RefreshError> {
     if !crate::is_snowflake(guild) {
         return Err(RefreshError::Guild);
     }
@@ -139,14 +125,13 @@ pub async fn refresh(
     .await
     .map_err(|_| RefreshError::Destination)?;
     if !acquired {
-        return Ok(RefreshOutcome::Busy);
+        return Err(RefreshError::Busy);
     }
     let (links, games) = read_snapshot(source).await?;
-    let outcome = replace_snapshot(&mut tx, guild, &links, &games)
+    replace_snapshot(&mut tx, guild, &links, &games)
         .await
         .map_err(|_| RefreshError::Destination)?;
-    tx.commit().await.map_err(|_| RefreshError::Destination)?;
-    Ok(outcome)
+    tx.commit().await.map_err(|_| RefreshError::Destination)
 }
 
 fn column<'a, T, V>(rows: &'a [T], select: impl FnMut(&'a T) -> V) -> Vec<V> {
@@ -158,9 +143,9 @@ async fn replace_snapshot(
     guild: &str,
     links: &[Link],
     games: &[Game],
-) -> Result<RefreshOutcome, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
-        "SET LOCAL lock_timeout = '5s';
+        "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
          LOCK TABLE public.steam_member_games, public.steam_member_links IN SHARE ROW EXCLUSIVE MODE;",
     )
     .execute(&mut *tx)
@@ -169,9 +154,8 @@ async fn replace_snapshot(
         .bind(guild)
         .execute(&mut *tx)
         .await?;
-    let mut link_count = 0;
     for chunk in links.chunks(BATCH) {
-        link_count += sqlx::query(
+        sqlx::query(
             "INSERT INTO public.steam_member_links
                 (guild_id, discord_user_id, steam_id64, linked_at, profile_public, last_synced_at)
              SELECT $1, incoming.*
@@ -198,12 +182,10 @@ async fn replace_snapshot(
         .bind(column(chunk, |link| link.profile_public))
         .bind(column(chunk, |link| link.last_synced_at))
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
     }
-    let mut game_count = 0;
     for chunk in games.chunks(BATCH) {
-        game_count += sqlx::query(
+        sqlx::query(
             "INSERT INTO public.steam_member_games
                 (guild_id, discord_user_id, app_id, playtime_forever_min, playtime_2w_min, last_played_at)
              SELECT $1, incoming.*
@@ -219,13 +201,9 @@ async fn replace_snapshot(
         .bind(column(chunk, |game| game.playtime_2w_min))
         .bind(column(chunk, |game| game.last_played_at))
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
     }
-    Ok(RefreshOutcome::Refreshed {
-        links: link_count,
-        games: game_count,
-    })
+    Ok(())
 }
 
 /// The caller holds both Steam snapshot locks and commits this cutoff with

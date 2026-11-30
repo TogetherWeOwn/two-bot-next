@@ -21,7 +21,7 @@ use two_bot_core::backup::dump::{dump, restore, DbDumpError};
 use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
     DumpTableInfo, SequenceMark, DESTINATION_OWNED_COLUMNS, DUMP_TABLES, DUMP_VERSION,
-    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES,
+    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES, V19_ADDED_TABLES,
 };
 use two_bot_core::realtime_wire::{watermark, Id};
 use two_bot_core::voice_access::{
@@ -235,11 +235,14 @@ async fn pre_attendance_archive(pool: &PgPool, directory: &ArchiveDirectory) -> 
     assert_eq!(contents.manifest.version, DUMP_VERSION);
     omit_populated_newer_tables(&mut contents, &ATTENDANCE_TABLES);
     omit_populated_newer_tables(&mut contents, V18_ADDED_TABLES);
+    omit_populated_newer_tables(&mut contents, V19_ADDED_TABLES);
     contents
 }
 
 fn pre_attendance_missing_tables(contents: &DumpContents) -> Vec<&'static str> {
     let mut missing = contents.manifest.missing_tables();
+    assert!(missing.ends_with(V19_ADDED_TABLES));
+    missing.truncate(missing.len() - V19_ADDED_TABLES.len());
     assert!(missing.ends_with(V18_ADDED_TABLES));
     missing.truncate(missing.len() - V18_ADDED_TABLES.len());
     assert!(missing.ends_with(&ATTENDANCE_TABLES));
@@ -3322,7 +3325,7 @@ async fn v16_archive_restores_instance_windows_and_clears_attendance() {
     write_archive(&path, &old);
     let inspected = inspect(&path).unwrap();
     assert_eq!(inspected.manifest.version, 16);
-    assert_eq!(inspected.manifest.missing_tables(), attendance);
+    assert_eq!(pre_attendance_missing_tables(&inspected), ATTENDANCE_TABLES);
     assert_archive_omits_recovery_boundary(&inspected);
 
     sqlx::query("DELETE FROM event_instance_windows")
