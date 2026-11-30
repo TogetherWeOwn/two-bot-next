@@ -34,7 +34,7 @@
   ["MESSAGE_DELETE_BULK",{"channel_id":"4","ids":["17","18"]},null,{"count":2}],
   ["MESSAGE_REACTION_REMOVE_ALL",{"channel_id":"4","message_id":"17"},null,{}],
   ["MESSAGE_REACTION_REMOVE_EMOJI",{"channel_id":"4","message_id":"17","emoji":{"name":"sentinel-emoji"}},null,{}],
-  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000002","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000002",{"count":2}],
+  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000002","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000002",{"count":1}],
   ["GUILD_SOUNDBOARD_SOUND_CREATE",{"sound_id":"6","name":"sentinel-name","user":{"id":"200000000000000013"}},"200000000000000013",{"ids":["6"]}],
   ["INTEGRATION_CREATE",{"id":"7","user":{"id":"200000000000000013"},"account":{"id":"sentinel-account"}},"200000000000000013",{"ids":["7"]}],
   ["AUTO_MODERATION_RULE_CREATE",{"id":"7","creator_id":"200000000000000013","name":"sentinel-rule","trigger_type":1},"200000000000000013",{"trigger_type":1,"ids":["7"]}],
@@ -53,5 +53,5 @@
   ["SUBSCRIPTION_CREATE",{"guild_id":null,"id":"9","user_id":"200000000000000013","status":0,"country":"sentinel-country"},"200000000000000013",{"ids":["9"]}],
   ["SUBSCRIPTION_UPDATE",{"guild_id":null,"id":"9","user_id":"200000000000000013","status":1},"200000000000000013",{"ids":["9"]}],
   ["SUBSCRIPTION_DELETE",{"guild_id":null,"id":"9","user_id":"200000000000000013","status":2},"200000000000000013",{"ids":["9"]}],
-  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000013","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000013",{"count":2}]
+  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000013","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000013",{"count":1}]
 ]

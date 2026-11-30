@@ -151,21 +151,15 @@ impl GuildDispatchCapture {
             return Ok(());
         }
         let (at, dedup) = if let Some(seconds) = self.typing_seconds {
-            let Some(sent) = seconds.checked_mul(1_000) else {
+            let Some(at) = typing_day(seconds, session.updated_at_ms) else {
                 return Ok(());
             };
-            let at = sent / 86_400_000 * 86_400_000;
-            let latest = session.updated_at_ms;
-            let earliest = latest - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
-            if at < earliest || sent > latest {
-                return Ok(());
-            }
             let (Some(channel), Some(user)) = (self.channel, self.user) else {
                 return Ok(());
             };
             (at, format!("typing-rollup:{guild}:{channel}:{user}:{at}"))
         } else {
-            let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
+            let session_hash = session_hash(&session.session_id);
             let key = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
             (session.updated_at_ms, key)
         };
@@ -218,4 +212,15 @@ fn resource(id: Snowflake) -> Metadata {
         ids: Some(vec![id]),
         ..Metadata::default()
     }
+}
+
+fn session_hash(session_id: &str) -> String {
+    hex::encode(Sha256::digest(session_id.as_bytes()))
+}
+
+fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
+    let sent = seconds.checked_mul(1_000)?;
+    let day = sent / 86_400_000 * 86_400_000;
+    let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
+    (day >= earliest && sent <= observed_ms).then_some(day)
 }

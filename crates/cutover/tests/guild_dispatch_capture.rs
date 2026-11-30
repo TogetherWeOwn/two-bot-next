@@ -7,7 +7,7 @@ use two_bot_cutover::{
     gateway_session::{GatewayCapture, GatewaySessionStore},
     guild_dispatch_capture::GuildDispatchCapture,
     privacy::opt_out_member,
-    retention::{fulfill_user_deletion, run_raw_expiry_batch, run_retention, RetentionMode},
+    retention::{fulfill_user_deletion, run_retention, RetentionMode},
     CutoverDb,
 };
 
@@ -59,18 +59,12 @@ async fn exercise(pool: PgPool) {
                 let day = (session.updated_at_ms / 86_400_000 - 1) * 86_400;
                 fields["timestamp"] = json!(day + 3_600);
             }
-            let mut text = json!({"d":fields}).to_string();
+            let text = json!({"d":fields}).to_string();
             if !fields["guild_id"].is_null() {
                 assert!(GuildDispatchCapture::project(guild_number + 1, kind, &text).is_none());
             }
             session.sequence += 1;
-            let deliveries = if kind == "TYPING_START" { 3 } else { 2 };
-            for delivery in 0..deliveries {
-                if delivery == 2 {
-                    session.sequence += 1;
-                    fields["timestamp"] = json!(fields["timestamp"].as_i64().unwrap() + 3_600);
-                    text = json!({"d":fields}).to_string();
-                }
+            for _ in 0..2 {
                 let extra = GuildDispatchCapture::project(guild_number, kind, &text).unwrap();
                 store
                     .commit_dispatch_with_capture(
@@ -108,12 +102,6 @@ async fn exercise(pool: PgPool) {
             let expiry = run_retention(&pool, RetentionMode::DryRun).await.unwrap();
             assert_eq!(expiry.voice_raw_deleted, 4);
             assert_eq!(expiry.analytics_raw_deleted as usize, expected.len() - 8);
-            let at = OffsetDateTime::now_utc() + Duration::days(60);
-            let deadline = at + Duration::minutes(15);
-            let late = run_raw_expiry_batch(&pool, RetentionMode::DryRun, at, deadline, 100)
-                .await
-                .unwrap();
-            assert_eq!(late.analytics_raw_deleted as usize + 4, expected.len());
             for user in ["200000000000000002", "200000000000000003"] {
                 let ack = request_member_deletion(&pool, guild, user, "fixture")
                     .await

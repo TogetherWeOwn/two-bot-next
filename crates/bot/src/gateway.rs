@@ -1533,8 +1533,8 @@ impl DispatchCapture {
         Self {
             guild,
             metadata: enabled("TWO_EVENT_STORE_GUILD_METADATA"),
-            polls: enabled("TWO_EVENT_STORE_POLLS"),
-            typing: enabled("TWO_EVENT_STORE_TYPING"),
+            polls: false,
+            typing: false,
             voice_status: enabled("TWO_EVENT_STORE_VOICE_STATUS"),
             premium: enabled("TWO_EVENT_STORE_PREMIUM"),
         }
