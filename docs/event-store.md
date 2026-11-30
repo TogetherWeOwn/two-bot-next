@@ -68,8 +68,10 @@ bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
 Managed Containers keep this flag unbound until activation. The gateway queues
-up to 2,048 rows for 128-row writes. Overflow and failed writes increment
-`two_bot_db_errors_total{op="other"}`. Shutdown can discard queued rows.
+up to 2,048 rows in memory. A batch flushes at 128 rows or one second after
+the writer starts collecting it. On shutdown the writer skips the wait and
+attempts to drain the queue within its three-second shutdown budget. Overflow
+and failed writes increment `two_bot_db_errors_total{op="other"}`.
 Capture uses existing intents. Reactions keep channel and reactor IDs only.
 Edits and deletes without a supplied actor need a retained matching create.
 
@@ -84,8 +86,8 @@ with channel activity. Capture honors guild activity settings and existing inten
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
-Presence, voice and guild lifecycle captures expire at 30 days. Cached Discord
-audit entries expire at 45 days. Other captures expire at 90 days. Execute drains up to six
+Raw captures expire at 30 days. Cached Discord audit entries expire at 45 days,
+and per-member poll votes have a 90-day window. Execute drains up to six
 10,000-row batches per 15-minute tick. The default dry run reports the full
 eligible backlog. See [privacy.md](privacy.md#retention-and-explicit-exceptions)
 for cutoff headroom, metrics and the per-run limit.
@@ -111,7 +113,7 @@ The rollup reads one guild, channel and UTC day when the channel-activity flag
 is `1`. It returns counts by dispatch type from retained live writer rows.
 Thread traffic counts under the thread channel ID. A list sync counts each
 listed thread once per delivery. Counts reflect member erasure and opt-out
-as soon as the raw deletes commit and age out with the 90-day raw window.
+as soon as the raw deletes commit and age out with the 30-day raw window.
 The reader has a two-second deadline and does not run as a background job.
 
 ## Operations
@@ -137,11 +139,12 @@ the gap.
 
 ### Backfill-no-replay rule
 
-Store writes are insert-only. Catch-up up to 90 days old must use
-guild-scoped `event_store` metadata. For older history, aggregate directly
-into anonymous daily counts per channel with zero stored author IDs and no
-per-message rows. Backfill excludes authors with current opt-outs, prior opt-out
-receipts, or pending deletion requests. Opting back in resumes live capture.
+Store writes are insert-only. Catch-up uses guild-scoped `event_store` metadata
+within the 30-day raw window, reserving one 15-minute sweep interval. History at
+or beyond that cutoff goes directly to anonymous daily counts per channel with
+no stored author IDs or per-message rows. Backfill excludes authors with current
+opt-outs, prior opt-out receipts, or pending deletion requests. Opting back in
+resumes live capture.
 Backfill also skips history through the completion time of a fulfilled deletion
 request. The retired `backfill_history_messages` table must stay
 empty. A backfill or repair run may only insert capture rows

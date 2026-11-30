@@ -2222,17 +2222,18 @@ jobs:
             code=$(curl -s --max-time 10 --max-filesize 65536 -H "User-Agent: $agent" "${readyz_headers[@]}" -o "$readyz" -w '%{http_code}' "$url/readyz") || code=000
             # The verdict follows the script's exit code; `state` carries its
             # fixed-vocabulary reason either way.
-            if state=$(python3 ../tooling/scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${deploy_id_arg[@]}" 2>&1); then
+            if state=$(python3 ../tooling/scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${deploy_id_arg[@]}" "$@" 2>&1); then
               return 0
             else
               return 1
             fi
           }
           # Phase 1: the first fully-passing answer, up to ~5 min (container
-          # cold start, draining old container).
+          # cold start, draining old container). Only this phase captures the
+          # startup sample for the receipt.
           first_state=""
           for i in $(seq 1 30); do
-            if poll; then
+            if poll --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json"; then
               first_state="$state"
               echo "first pass after ~$((i * 10))s: $state"
               python3 ../tooling/scripts/production_deploy.py excerpt --body "$readyz"
@@ -2280,6 +2281,7 @@ jobs:
           python3 ../tooling/scripts/production_deploy.py serving --sha "$SHA" --deploy-id "$DEPLOY_ID" \
             --artifact "$RUNNER_TEMP/bot-promotion/admitted.json" \
             --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" --url "$PRODUCTION_URL" \
+            --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json" \
             --expected-worker-version "$NEW_VERSION" --out "$RUNNER_TEMP/production-promotion-evidence.json"
       # REST 5xx error-rate promotion gate, staging parity: judges the same
       # evaluatePromotionGate() verdict over live production /ops/metrics, so
@@ -2376,6 +2378,7 @@ jobs:
           fi
           python3 ../tooling/scripts/deploy_id.py record --environment production --sha "$SHA" \
             --deploy-id "$DEPLOY_ID" --state "$status" "${rollback[@]}" --run-url "$RUN_URL" \
+            --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json" \
             --environment-url "$WORKER_URL"
       - name: Upload the auto-rollback evidence
         if: always() && steps.auto_rollback.outcome == 'success'

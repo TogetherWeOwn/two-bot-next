@@ -32,10 +32,10 @@
 //!   `event_type` — the producer's real `voice_session_start` /
 //!   `voice_session_end` values plus the historical `voice_session_started` /
 //!   `voice_session_ended` spellings already stored — and `event_store`
-//!   capture rows. `event_store` expires by `event_time`: presence/voice
-//!   at 30 days, cached Discord audit entries at 45 days, and all other
-//!   captures at 90 days. A replay or backfill cannot extend a row's life
-//!   through `received_at`. The supervised job defaults to dry run.
+//!   capture rows. By `event_time`, raw captures expire at 30 days,
+//!   cached Discord audit entries at 45 days, and per-member poll votes
+//!   at 90 days. Replays and backfills keep the original expiry.
+//!   The supervised job defaults to dry run.
 //! * Guild purges cover every guild-keyed erasure-plan table (plus
 //!   `presence_probe`) and leave `retention_deletion_requests` to the receipt
 //!   path, so a pending deletion for a departed guild still completes with a
@@ -86,7 +86,9 @@ const VOICE_SEEDING_DETAIL_RETENTION_DAYS: i32 = 90;
 /// Audit-log cache rows older than this expire.
 pub const AUDIT_CACHE_RETENTION_DAYS: i32 = 45;
 /// Default maximum age for raw event-store analytics metadata.
-pub const ANALYTICS_RAW_RETENTION_DAYS: i32 = 90;
+pub const ANALYTICS_RAW_RETENTION_DAYS: i32 = 30;
+/// Per-member poll vote add/remove captures have a longer retention window.
+const POLL_VOTE_RETENTION_DAYS: i32 = 90;
 /// User deletion requests complete well inside this many hours.
 pub const DELETION_SLA_HOURS: i64 = 72;
 /// Retention job cadence and raw-expiry maximum-age headroom.
@@ -103,11 +105,6 @@ const FUNNEL_VOICE_EVENT_TYPES: &str =
     "'voice_session_start', 'voice_session_end', 'voice_session_started', 'voice_session_ended'";
 /// `event_store.event_type` for raw presence captures (Discord dispatch name).
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
-const CAPTURE_LIFECYCLE_RAW: &str = concat!(
-    "GUILD_CREATE GUILD_UPDATE GUILD_DELETE CHANNEL_CREATE CHANNEL_UPDATE CHANNEL_DELETE ",
-    "GUILD_ROLE_CREATE GUILD_ROLE_UPDATE GUILD_ROLE_DELETE GUILD_MEMBER_ADD GUILD_MEMBER_REMOVE ",
-    "MESSAGE_UPDATE MESSAGE_DELETE THREAD_MEMBER_UPDATE THREAD_MEMBER_ADD THREAD_MEMBER_REMOVE",
-);
 /// `event_store.event_type` values for raw voice captures, including the
 /// anonymous voice-server rows that carry no user id.
 const CAPTURE_VOICE: [&str; 6] = [
@@ -120,6 +117,7 @@ const CAPTURE_VOICE: [&str; 6] = [
 ];
 /// `event_store.event_type` for cached Discord audit-log entries.
 pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+const CAPTURE_POLL_VOTE: [&str; 2] = ["MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"];
 
 /// How the run treats rows it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +145,7 @@ pub struct RetentionReport {
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
     pub audit_cache_deleted: u64,
-    /// Remaining raw event-store captures older than 90 days by `event_time`.
+    /// Other event-store captures expired by `event_time`, including poll votes.
     pub analytics_raw_deleted: u64,
     /// Delivered `stream_live_claims` go-live fences deleted (stamped
     /// earlier than [`DELIVERED_DEDUP_RETENTION_DAYS`] ago). Only delivered
@@ -969,11 +967,22 @@ async fn count_raw_expiry_candidates(
         &eligible_users,
     )
     .await?;
-    let mut short_lived = CAPTURE_VOICE.to_vec();
-    short_lived.extend([CAPTURE_PRESENCE, CAPTURE_AUDIT]);
+    let poll_votes = count_raw_expiry_class(
+        &mut tx,
+        &CAPTURE_POLL_VOTE,
+        false,
+        next_sweep_deadline - Duration::days(i64::from(POLL_VOTE_RETENTION_DAYS)),
+        &queued_unguarded,
+        &eligible_guilds,
+        &eligible_users,
+    )
+    .await?;
+    let mut other_classes = CAPTURE_VOICE.to_vec();
+    other_classes.extend([CAPTURE_PRESENCE, CAPTURE_AUDIT]);
+    other_classes.extend(CAPTURE_POLL_VOTE);
     let analytics = count_raw_expiry_class(
         &mut tx,
-        &short_lived,
+        &other_classes,
         true,
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS)),
         &queued_unguarded,
@@ -988,7 +997,7 @@ async fn count_raw_expiry_candidates(
         attendance_raw_deleted: 0,
         voice_seeding_detail_expired: 0,
         audit_cache_deleted: audit as u64,
-        analytics_raw_deleted: analytics as u64,
+        analytics_raw_deleted: (analytics + poll_votes) as u64,
         stream_live_delivered_expired: 0,
         guild_rows_purged: 0,
         guild_purges_failed: 0,
@@ -1020,8 +1029,7 @@ async fn count_raw_expiry_class(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM event_store
          WHERE {type_filter}
-           AND event_time <= CASE WHEN event_type = ANY(string_to_array($6, ' '))
-               THEN $2::timestamptz + make_interval(hours => $7) ELSE $2 END
+           AND event_time <= $2
            AND guild_id <> ALL($3::text[])
            AND NOT EXISTS (
                SELECT 1 FROM unnest($4::text[], $5::text[]) AS eligible(guild_id, user_id)
@@ -1037,8 +1045,6 @@ async fn count_raw_expiry_class(
     .bind(queued_guilds)
     .bind(eligible_guilds)
     .bind(eligible_users)
-    .bind(CAPTURE_LIFECYCLE_RAW)
-    .bind(24 * (ANALYTICS_RAW_RETENTION_DAYS - PRESENCE_RAW_RETENTION_DAYS))
     .fetch_one(&mut **tx)
     .await
 }
@@ -1050,8 +1056,8 @@ async fn count_raw_expiry_class(
 ///
 /// Cutoff semantics give the maximum-age bound its cadence headroom: a row
 /// is eligible when `event_time <= next_sweep_deadline - retention_window`
-/// (30 days for presence, voice and guild lifecycle, 45 for the audit cache, 90 otherwise), compared as UTC
-/// instants with equality inclusive, so a row that would cross its maximum
+/// (30 days for raw captures, 45 for the audit cache, 90 for poll votes),
+/// compared as UTC instants with equality inclusive, so a row that would cross its maximum
 /// age before the next scheduled sweep is removed by this one. Selection
 /// is by `event_time` only; `received_at` never extends a row's lifetime.
 /// `at` is the caller's sweep instant and `next_sweep_deadline` must lie
@@ -1083,6 +1089,8 @@ pub async fn run_raw_expiry_batch(
     let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
     let analytics_cutoff =
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
+    let poll_vote_cutoff =
+        next_sweep_deadline - Duration::days(i64::from(POLL_VOTE_RETENTION_DAYS));
     // Jump between distinct families in the existing (event_type, event_time,
     // id) index. Each family then contributes at most one indexed range page.
     let candidates = "WITH RECURSIVE families AS (\
@@ -1095,9 +1103,10 @@ pub async fn run_raw_expiry_batch(
         SELECT page.* FROM families CROSS JOIN LATERAL (\
             SELECT id, event_time, event_type FROM event_store \
             WHERE event_type = families.event_type AND event_time <= CASE \
-                WHEN families.event_type = $5 OR families.event_type = ANY(string_to_array($9, ' ')) THEN $1::timestamptz \
+                WHEN families.event_type = $5 THEN $1::timestamptz \
                 WHEN families.event_type = ANY($6::text[]) THEN $2 \
-                WHEN families.event_type = $7 THEN $3 ELSE $8 END \
+                WHEN families.event_type = $7 THEN $3 \
+                WHEN families.event_type = ANY($9::text[]) THEN $10 ELSE $8 END \
             ORDER BY event_time, id LIMIT $4) AS page\
     )";
     let mut tx = pool.begin().await?;
@@ -1117,7 +1126,8 @@ pub async fn run_raw_expiry_batch(
             .bind(&CAPTURE_VOICE[..])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
-            .bind(CAPTURE_LIFECYCLE_RAW)
+            .bind(&CAPTURE_POLL_VOTE[..])
+            .bind(poll_vote_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1139,7 +1149,8 @@ pub async fn run_raw_expiry_batch(
             .bind(&CAPTURE_VOICE[..])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
-            .bind(CAPTURE_LIFECYCLE_RAW)
+            .bind(&CAPTURE_POLL_VOTE[..])
+            .bind(poll_vote_cutoff)
             .fetch_all(&mut *tx)
             .await?
         }

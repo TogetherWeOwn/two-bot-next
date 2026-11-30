@@ -163,7 +163,7 @@ async fn insert_lifecycle(
     .bind(guild)
     .bind(delivery)
     .bind(session.updated_at_ms)
-    .bind(f64::from(crate::retention::PRESENCE_RAW_RETENTION_DAYS))
+    .bind(f64::from(crate::retention::ANALYTICS_RAW_RETENTION_DAYS))
     .execute(tx)
     .await?;
     Ok(())

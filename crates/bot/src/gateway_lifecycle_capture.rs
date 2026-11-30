@@ -163,6 +163,20 @@ mod tests {
     }
 
     #[test]
+    fn guild_removal_capture_excludes_temporary_unavailability() {
+        use twilight_model::gateway::payload::incoming::GuildDelete;
+
+        let guild = Id::new(10);
+        for unavailable in [false, true] {
+            let event = Event::GuildDelete(GuildDelete {
+                id: guild,
+                unavailable: Some(unavailable),
+            });
+            assert_eq!(dispatch(guild, &event).len(), usize::from(!unavailable));
+        }
+    }
+
+    #[test]
     fn thread_deltas_have_one_erasable_row_per_member() {
         let input = include_str!("../tests/fixtures/gateway_lifecycle_members.json");
         let event = Event::ThreadMembersUpdate(serde_json::from_str(input).expect("thread delta"));

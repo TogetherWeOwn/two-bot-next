@@ -241,6 +241,7 @@ async fn main() {
         print_backup_help_and_exit().await;
     }
 
+    two_bot_core::metrics::global().mark_process_started();
     logging::init();
     run(&cli_args).instrument(logging::run_span()).await;
 }
