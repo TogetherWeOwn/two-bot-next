@@ -111,6 +111,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'rollback_watermarks', 'table'),
     ('public', 'backfill_history_messages', 'table'),
     ('public', 'backfill_history_counts', 'table'),
+    ('public', 'backfill_metadata_daily_counts', 'table'),
     ('public', 'game_activity_guild_aggregates', 'table'),
     ('public', 'voice_heat_hours', 'retained_aggregate'),
     ('public', 'live_sequence_watermarks', 'admission'),

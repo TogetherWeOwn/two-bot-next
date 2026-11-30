@@ -14,6 +14,7 @@
 //! message, 5 XP per voice minute, 60s per-source cooldowns) from
 //! [`two_bot_core::leveling`].
 
+pub mod backfill_metadata;
 pub mod backfill_plan;
 pub mod channel_activity_rollups;
 pub mod cli;

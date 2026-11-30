@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {
+      "sha256": "015f499c378fa5aa4599afb53434afc3b71eec25de0bf94e32c6f9726957ecef",
+      "justification": "Store anonymous UTC-day channel counts from bounded historical message backfill."
+    },
     "crates/cutover/migrations/0491_event_social_deliveries.sql": {
       "sha256": "f3d949354295d9b415b13e06d69289d4a411a058cfaf95f4cc1e4e8317687367",
       "justification": "Retain one delivery key per published website event and lease pending webhook retries."

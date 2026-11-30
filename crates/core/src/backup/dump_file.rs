@@ -406,6 +406,7 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "backfill_cursors",
     "backfill_history_messages",
     "backfill_history_counts",
+    "backfill_metadata_daily_counts",
     "member_catchup_cursors",
     "member_catchup_members",
     // Short-lived derived voice calibration, not source data. Restore clears
