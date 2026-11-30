@@ -656,7 +656,7 @@ class StaticGuardTests(unittest.TestCase):
     def test_readyz_gate_judges_the_guarded_sha_and_mode_without_secrets(self):
         self.assertIn('production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" '
                       '--mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" '
-                      '"${deploy_id_arg[@]}" 2>&1',
+                      '"${deploy_id_arg[@]}" "$@" 2>&1',
                       GATE)
         # The flag is conditional: real runs judge the computed ID only when
         # the deployed Dockerfile can stamp it; callers without an exported
@@ -2667,11 +2667,13 @@ class ScriptedWorker:
         return self.served.get(path, 0)
 
 
-def report(revision=SHA, build_id=BUILD_ID, deploy_id=DEPLOY_ID):
+def report(revision=SHA, build_id=BUILD_ID, deploy_id=DEPLOY_ID, gateway_startup=None):
     components = [["process", "ready"], ["gateway", "ready"], ["database", "ready"], ["token_invalid", "ready"]]
     body = {"components": components, "jobs": {}, "build_revision": revision, "build_id": build_id}
     if deploy_id is not None:
         body["deploy_id"] = deploy_id
+    if gateway_startup is not None:
+        body["gateway_startup"] = gateway_startup
     return json.dumps(body)
 
 
@@ -2690,13 +2692,16 @@ def differences(before, after, path=""):
 
 
 class ShellStepTests(unittest.TestCase):
-    def bash(self, script, cwd=ROOT, curl_script=None, **env):
+    def bash(self, script, cwd=ROOT, curl_script=None, gh_script=None, **env):
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             if curl_script is not None:
                 (bin_dir / "curl").write_text(curl_script)
                 (bin_dir / "curl").chmod(0o755)
+            if gh_script is not None:
+                (bin_dir / "gh").write_text(gh_script)
+                (bin_dir / "gh").chmod(0o755)
             (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
             (bin_dir / "sleep").chmod(0o755)
             step, summary = Path(tmp) / "step.sh", Path(tmp) / "summary"
@@ -2755,6 +2760,49 @@ class ShellStepTests(unittest.TestCase):
         self.assertEqual(worker.count("/readyz"), 1 + 18)
         self.assertEqual(worker.count("/health"), 1 + 18)
         self.assertEqual({agent for _, agent in worker.hits}, {AGENT})
+
+    def test_production_receipt_captures_only_the_first_passing_deploy_probe(self):
+        gh = textwrap.dedent('''\
+            #!/bin/sh
+            case "$4" in
+              */deployments) cat > "$RUNNER_TEMP/deployment.json"; echo '{"id":42}' ;;
+              */deployments/42/statuses) echo '{"state":"success"}' ;;
+              *) exit 1 ;;
+            esac
+            ''')
+        script = (GATE + "\n" + inline_script("Record the production deployment")
+                  + '\ncat "$RUNNER_TEMP/deployment.json"')
+        resume = {"mode": "resume", "started_unix": 1_800_000_000, "ready_unix": 1_800_000_007}
+        identify = {**resume, "mode": "fresh_identify", "ready_unix": 1_800_000_000}
+        cases = [
+            ("deploy", resume, {**resume, "gap_seconds": 7}),
+            ("deploy", identify, {**identify, "gap_seconds": 0}),
+            ("deploy", None, None),
+            ("deploy", {**resume, "ready_unix": True}, None),
+            ("deploy", {**resume, "ready_unix": 1}, None),
+            ("rollback", resume, None),
+        ]
+        for mode, startup, expected in cases:
+            with self.subTest(mode=mode, startup=startup), ScriptedWorker({
+                "/health": [(200, "{}")],
+                "/readyz": [(200, report(revision="f" * 40, gateway_startup=identify)),
+                            (200, report(gateway_startup=startup)),
+                            (200, report(gateway_startup=resume))],
+            }) as worker:
+                code, summary, output = self.bash(
+                    script, cwd=WRANGLER_DIR, gh_script=gh, PRODUCTION_URL=worker.url,
+                    MODE=mode, SHA=SHA, DEPLOY_ID=DEPLOY_ID, GATE_OUTCOME="success",
+                    ERROR_GATE_OUTCOME="success", ALLOW_UNSTAGED="true", RUN_URL=worker.url,
+                    WORKER_URL=worker.url, GITHUB_REPOSITORY=REPO,
+                    GITHUB_RUN_ID="700", GITHUB_RUN_ATTEMPT="1",
+                )
+                self.assertEqual(code, 0, summary + output)
+                self.assertEqual(worker.count("/readyz"), 2 + 18)
+                payload = json.loads(output.splitlines()[-1])["payload"]
+                if mode == "deploy":
+                    self.assertEqual(payload, {"deploy_id": DEPLOY_ID, "gateway_startup": expected})
+                else:
+                    self.assertEqual(payload, {"deploy_id": DEPLOY_ID, "rollback": True})
 
     def test_curl_size_failure_with_200_and_valid_prefix_never_passes(self):
         # curl can report HTTP 200 and leave a valid JSON prefix when its

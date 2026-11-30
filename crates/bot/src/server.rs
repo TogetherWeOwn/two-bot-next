@@ -262,6 +262,8 @@ pub(crate) struct ReadinessReport {
     pub(crate) build_revision: &'static str,
     pub(crate) build_id: &'static str,
     pub(crate) deploy_id: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
 }
 
 /// Shared readiness computation for `/readyz` and the read-only `/ops`
@@ -296,6 +298,7 @@ pub(crate) async fn readiness(
             build_revision: option_env!("BOT_BUILD_REVISION").unwrap_or("unknown"),
             build_id: option_env!("BOT_BUILD_ID").unwrap_or("unknown"),
             deploy_id: option_env!("BOT_DEPLOY_ID").unwrap_or("unknown"),
+            gateway_startup: two_bot_core::metrics::global().gateway_startup(),
         },
     )
 }
