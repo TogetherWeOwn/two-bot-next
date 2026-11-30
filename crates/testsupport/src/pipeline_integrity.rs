@@ -351,25 +351,30 @@ pub struct ServerDelta {
 }
 
 impl ServerDelta {
-    /// Transactions are not statements: a dispatch has one commit, but many
-    /// statements. SQLx 0.9 omits BEGIN diagnostics, so add only those known
-    /// successful dispatch BEGIN exchanges to the client statement count.
+    /// Each transaction can contain several dispatches. SQLx 0.9 omits BEGIN
+    /// diagnostics, so add one BEGIN per observed COMMIT to the client count.
     pub fn verify(&self, dispatches: u64, sqlx_statements: u64, sqlx_commits: u64) -> Result<()> {
-        let dispatches = i64::try_from(dispatches)?;
+        ensure!(dispatches > 0, "empty pipeline measurement");
+        let client_commits = i64::try_from(sqlx_commits)?;
+        ensure!(
+            (1..=dispatches).contains(&sqlx_commits)
+                && self.commits == client_commits
+                && self.rollbacks == 0,
+            "independent server transactions disagree with successful dispatches: server={}, client={sqlx_commits}, dispatches={dispatches}, rollbacks={}",
+            self.commits, self.rollbacks
+        );
+        ensure!(
+            sqlx_statements / 2 >= sqlx_commits,
+            "SQLx query diagnostics missing"
+        );
         let client = i64::try_from(sqlx_statements)?
-            .checked_add(dispatches)
+            .checked_add(client_commits)
             .context("client statement count overflow")?;
         let server = self.statements.values().try_fold(0_i64, |sum, count| {
             ensure!(*count > 0, "server statement deltas must be positive");
             sum.checked_add(*count)
                 .context("server statement count overflow")
         })?;
-        ensure!(dispatches > 0, "empty pipeline measurement");
-        ensure!(
-            self.commits == dispatches && sqlx_commits == dispatches as u64 && self.rollbacks == 0,
-            "independent server transactions disagree with successful dispatches: server={}, client={sqlx_commits}, dispatches={dispatches}, rollbacks={}",
-            self.commits, self.rollbacks
-        );
         ensure!(
             server == client,
             "independent server statements disagree with SQLx plus BEGIN exchanges: server={server}, client={client}"
@@ -521,6 +526,8 @@ mod tests {
             statements: BTreeMap::from([(1, 10), (2, 2)]),
         };
         valid.verify(2, 10, 2).unwrap();
+        valid.verify(5, 10, 2).unwrap();
+        assert!(valid.verify(1, 10, 2).is_err()); // more commits than dispatches
         assert!(valid.verify(2, 8, 2).is_err()); // suppressed SQLx diagnostics
         assert!(valid.verify(2, 12, 2).is_err()); // BEGIN counted twice
         assert!(valid.verify(2, 10, 1).is_err());
@@ -549,6 +556,18 @@ mod tests {
         ] {
             assert!(invalid.verify(2, 10, 2).is_err());
         }
+        let at_floor = ServerDelta {
+            commits: 1,
+            rollbacks: 0,
+            statements: BTreeMap::from([(1, 3)]),
+        };
+        at_floor.verify(2, 2, 1).unwrap();
+        let missing_queries = ServerDelta {
+            statements: BTreeMap::from([(1, 2)]),
+            ..at_floor
+        };
+        assert!(missing_queries.verify(2, 1, 1).is_err());
+        assert!(valid.verify(2, 10, 0).is_err());
         assert!(valid.verify(0, 0, 0).is_err());
         assert!(valid.verify(2, u64::MAX, 2).is_err());
     }

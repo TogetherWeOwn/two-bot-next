@@ -123,12 +123,16 @@ def qualify(report):
         raise ValueError("unqualified report: required evidence fields missing")
     events = _count(evidence, "measured_events", 1)
     statements = _count(evidence, "sqlx_statements", 0)
-    _equal(evidence, "begin_exchanges", events)
-    _equal(evidence, "commits", events)
-    _equal(evidence, "server_xact_commit", events)
+    commits = _count(evidence, "commits", 1)
+    if commits > events:
+        raise ValueError("evidence.commits must not exceed measured_events")
+    if statements < commits * 2:
+        raise ValueError("SQLx query diagnostics missing")
+    _equal(evidence, "begin_exchanges", commits)
+    _equal(evidence, "server_xact_commit", commits)
     _equal(evidence, "server_xact_rollback", 0)
     _equal(evidence, "server_observer_transactions", OBSERVER_TRANSACTIONS)
-    calls = statements + events
+    calls = statements + commits
     _equal(evidence, "server_statement_calls", calls)
     durable = _count(evidence, "expected_durable_events", 1)
     for name in ("durable_events", "journal_rows", "journaled_events"):

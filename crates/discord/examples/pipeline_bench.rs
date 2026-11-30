@@ -10,6 +10,7 @@ mod common;
 
 use anyhow::{bail, ensure, Context, Result};
 use common::{MockRest, ScriptedResponse};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -17,12 +18,13 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
 use tracing::{Event as TraceEvent, Subscriber};
 use tracing_subscriber::{layer::Context as TraceContext, prelude::*, Layer};
 use twilight_gateway::{Event, EventTypeFlags};
 use twilight_model::id::Id;
-use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
+use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_discord::{ActionExecutor, NoClassification, NoInvites, Pipeline};
@@ -113,6 +115,12 @@ struct Queries {
     commits: Arc<AtomicU64>,
 }
 
+impl Queries {
+    fn exchanges(&self) -> u64 {
+        self.statements.load(Ordering::Relaxed) + self.commits.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 struct Summary(bool);
 
@@ -173,14 +181,41 @@ fn voice(id: u64, channel: Option<u64>) -> Value {
         "self_video":false,"suppress":false,"member":member(id)})
 }
 
-async fn commit(
+struct PreparedDispatch {
+    checkpoint: GatewaySession,
+    batch: FunnelBatch,
+    started: Instant,
+    oracle_elapsed: Duration,
+}
+
+impl PreparedDispatch {
+    async fn persist(self, store: &GatewaySessionStore) -> Result<f64> {
+        // Use the gateway worker's persistence entry point. The synthetic events
+        // supply funnel effects only, with no jobs or additional captures.
+        let (action, _) = store
+            .commit_dispatch_with_captures(&self.checkpoint, self.batch, None, None, &[])
+            .await?;
+        ensure!(
+            action == DispatchAction::Apply,
+            "unexpected duplicate dispatch"
+        );
+        Ok(self
+            .started
+            .elapsed()
+            .saturating_sub(self.oracle_elapsed)
+            .as_secs_f64()
+            * 1_000_000.0)
+    }
+}
+
+fn prepare_dispatch(
     pipeline: &Pipeline<GatewayFunnelBuffer>,
-    store: &GatewaySessionStore,
     event: Event,
     sequence: u64,
     at_ms: i64,
     expected: &mut BTreeSet<String>,
-) -> Result<Duration> {
+) -> PreparedDispatch {
+    let started = Instant::now();
     pipeline.handle_at(&event, &two_bot_core::format_iso_millis(at_ms));
     let checkpoint = GatewaySession {
         session_id: "pipeline-bench".into(),
@@ -189,15 +224,77 @@ async fn commit(
         updated_at_ms: at_ms,
     };
     let batch = pipeline.handlers().store().take_batch();
-    // Exclude only the new oracle bookkeeping, not handling, drain or persistence.
+    // Exclude the durability oracle's bookkeeping from handler latency.
     let oracle_started = Instant::now();
     expected.extend(batch.events.iter().map(two_bot_core::idempotency_key));
-    let oracle_elapsed = oracle_started.elapsed();
-    ensure!(
-        store.commit_dispatch(&checkpoint, batch).await? == DispatchAction::Apply,
-        "unexpected duplicate dispatch"
-    );
-    Ok(oracle_elapsed)
+    PreparedDispatch {
+        checkpoint,
+        batch,
+        started,
+        oracle_elapsed: oracle_started.elapsed(),
+    }
+}
+
+#[derive(Default)]
+struct DispatchMeasurements {
+    latency: Vec<f64>,
+    event_profile: BTreeMap<&'static str, (u64, u64)>,
+}
+
+fn attribute_exchanges(
+    profile: &mut BTreeMap<&'static str, (u64, u64)>,
+    window: BTreeMap<&'static str, u64>,
+    exchanges: u64,
+) -> Result<()> {
+    // When dispatches overlap, apportion the shared exchanges by event count.
+    // Give each represented kind one exchange, then allocate the remainder in
+    // key order so integer rounding preserves the observed total.
+    let mut remaining_exchanges = exchanges
+        .checked_sub(window.len() as u64)
+        .context("missing SQL exchanges for dispatches awaiting durable acknowledgement")?;
+    let mut remaining_events: u64 = window.values().sum();
+    for (kind, count) in window {
+        let share = remaining_exchanges * count / remaining_events;
+        let entry = profile.entry(kind).or_default();
+        entry.0 += count;
+        entry.1 += 1 + share;
+        remaining_exchanges -= share;
+        remaining_events -= count;
+    }
+    Ok(())
+}
+
+async fn collect_dispatches(
+    mut incoming: mpsc::UnboundedReceiver<(&'static str, PreparedDispatch)>,
+    store: &GatewaySessionStore,
+    queries: &Queries,
+) -> Result<DispatchMeasurements> {
+    let mut measured = DispatchMeasurements::default();
+    let mut pending = FuturesUnordered::new();
+    let mut window = BTreeMap::new();
+    let mut exchanges_before = queries.exchanges();
+    loop {
+        tokio::select! {
+            biased;
+            Some(ack) = pending.next() => {
+                measured.latency.push(ack?);
+                if pending.is_empty() {
+                    let exchanges = queries.exchanges();
+                    attribute_exchanges(
+                        &mut measured.event_profile,
+                        std::mem::take(&mut window),
+                        exchanges - exchanges_before,
+                    )?;
+                    exchanges_before = exchanges;
+                }
+            }
+            Some((kind, dispatch)) = incoming.recv() => {
+                *window.entry(kind).or_default() += 1;
+                pending.push(dispatch.persist(store));
+            }
+            else => return Ok(measured),
+        }
+    }
 }
 
 fn percentiles(mut samples: Vec<f64>) -> Value {
@@ -252,14 +349,14 @@ async fn measure(
     }
     for index in 0..config.members {
         sequence += 1;
-        commit(
+        prepare_dispatch(
             &pipeline,
-            &store,
             dispatch(sequence, "GUILD_MEMBER_ADD", member(100 + index))?,
             sequence,
             EPOCH_MS,
             &mut expected,
         )
+        .persist(&store)
         .await?;
     }
     ensure!(
@@ -288,74 +385,73 @@ async fn measure(
         .await?;
     let statements_before = queries.statements.load(Ordering::Relaxed);
     let commits_before = queries.commits.load(Ordering::Relaxed);
-    let mut event_profile: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    let mut latency = Vec::with_capacity(config.events() as usize);
     let mut rest_latency = Vec::new();
     let replay_started = Instant::now();
     let mut messages = 0;
     let mut voices = 0;
     let mut voice_connected = vec![false; config.members as usize];
-    for second in 0..config.duration_secs {
-        let rate = config.messages_per_sec + config.voice_per_sec;
-        for slot in 0..rate {
-            let index = second * rate + slot;
-            let deadline =
-                Duration::from_secs(second) + Duration::from_secs_f64(slot as f64 / rate as f64);
-            tokio::time::sleep_until((replay_started + deadline).into()).await;
-            sequence += 1;
-            let at_ms = EPOCH_MS + 1_000 + deadline.as_millis() as i64;
-            let stamp = gateway_timestamp(at_ms);
-            let (kind, data) = if slot < config.messages_per_sec {
-                let id = 100 + messages % config.members;
-                let channel = 10_000 + 2 * (messages % config.channels.div_ceil(2));
-                messages += 1;
-                ("MESSAGE_CREATE", message(id, channel, sequence, &stamp))
-            } else {
-                let member_index = (voices % config.members) as usize;
-                let connected = &mut voice_connected[member_index];
-                *connected = !*connected;
-                voices += 1;
-                (
-                    "VOICE_STATE_UPDATE",
-                    voice(100 + member_index as u64, connected.then_some(10_001)),
-                )
-            };
-            // Event construction/parsing and rate pacing are outside handler latency.
-            let event = dispatch(sequence, kind, data)?;
-            let before = queries.statements.load(Ordering::Relaxed);
-            let started = Instant::now();
-            let oracle_elapsed =
-                commit(&pipeline, &store, event, sequence, at_ms, &mut expected).await?;
-            latency.push(
-                started
-                    .elapsed()
-                    .saturating_sub(oracle_elapsed)
-                    .as_secs_f64()
-                    * 1_000_000.0,
-            );
-            let profile = event_profile.entry(kind).or_default();
-            profile.0 += 1;
-            profile.1 += queries.statements.load(Ordering::Relaxed) - before + 1;
-            if (index + 1).is_multiple_of(config.rest_every) {
-                let started = Instant::now();
-                executor
-                    .post_message("10000", "synthetic benchmark reply", Some(sequence))
-                    .await?;
-                rest_latency.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+    // The configuration bounds the total number of submissions. Pacing keeps
+    // admitting work while earlier dispatches wait for their durable ack.
+    let (submit, incoming) = mpsc::unbounded_channel();
+    let replay = async {
+        for second in 0..config.duration_secs {
+            let rate = config.messages_per_sec + config.voice_per_sec;
+            for slot in 0..rate {
+                let index = second * rate + slot;
+                let deadline = Duration::from_secs(second)
+                    + Duration::from_secs_f64(slot as f64 / rate as f64);
+                tokio::time::sleep_until((replay_started + deadline).into()).await;
+                sequence += 1;
+                let at_ms = EPOCH_MS + 1_000 + deadline.as_millis() as i64;
+                let stamp = gateway_timestamp(at_ms);
+                let (kind, data) = if slot < config.messages_per_sec {
+                    let id = 100 + messages % config.members;
+                    let channel = 10_000 + 2 * (messages % config.channels.div_ceil(2));
+                    messages += 1;
+                    ("MESSAGE_CREATE", message(id, channel, sequence, &stamp))
+                } else {
+                    let member_index = (voices % config.members) as usize;
+                    let connected = &mut voice_connected[member_index];
+                    *connected = !*connected;
+                    voices += 1;
+                    (
+                        "VOICE_STATE_UPDATE",
+                        voice(100 + member_index as u64, connected.then_some(10_001)),
+                    )
+                };
+                // Event construction/parsing and rate pacing are outside handler latency.
+                let event = dispatch(sequence, kind, data)?;
+                submit
+                    .send((
+                        kind,
+                        prepare_dispatch(&pipeline, event, sequence, at_ms, &mut expected),
+                    ))
+                    .map_err(|_| anyhow::anyhow!("dispatch collector closed before submission"))?;
+                if (index + 1).is_multiple_of(config.rest_every) {
+                    let started = Instant::now();
+                    executor
+                        .post_message("10000", "synthetic benchmark reply", Some(sequence))
+                        .await?;
+                    rest_latency.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+                }
             }
         }
-    }
+        drop(submit);
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), measured) = tokio::try_join!(replay, collect_dispatches(incoming, &store, queries))?;
+    ensure!(
+        measured.latency.len() as u64 == config.events(),
+        "every measured dispatch must receive a durable acknowledgement"
+    );
     let replay_secs = replay_started.elapsed().as_secs_f64();
     let statements = queries.statements.load(Ordering::Relaxed) - statements_before;
     let commits = queries.commits.load(Ordering::Relaxed) - commits_before;
     ensure!(
-        commits == config.events(),
+        (1..=config.events()).contains(&commits),
         "SQLx COMMIT diagnostics missing; invalid query measurement"
     );
-    ensure!(
-        statements >= config.events() * 4,
-        "SQLx query diagnostics missing"
-    );
+    ensure!(statements >= commits * 2, "SQLx query diagnostics missing");
     let rest_calls = executor.requests();
     ensure!(
         rest_calls == config.events() / config.rest_every,
@@ -442,20 +538,20 @@ async fn measure(
             "db_accounting":"sqlx-completed-statements+unlogged-BEGIN"
         },
         "metrics":{
-            "peak_rss_mib":peak,"handler_latency_us":percentiles(latency),
-            "db_round_trips_per_event":(statements + config.events()) as f64 / config.events() as f64,
+            "peak_rss_mib":peak,"handler_latency_us":percentiles(measured.latency),
+            "db_round_trips_per_event":(statements + commits) as f64 / config.events() as f64,
             "mock_rest_latency_us":if rest_latency.is_empty() {Value::Null} else {percentiles(rest_latency)},
             "replay_secs":replay_secs
         },
         "evidence":{
             "measured_events":config.events(),"messages":messages,"voice_updates":voices,
-            "sqlx_statements":statements,"begin_exchanges":config.events(),"commits":commits,
+            "sqlx_statements":statements,"begin_exchanges":commits,"commits":commits,
             "mock_rest_calls":rest_calls,"durable_events":rows,"durable_members":members,
             "journal_rows":journal_rows,"journaled_events":journaled_events,
             "expected_durable_events":expected.len(),"every_event_durable_after_drain":true,
             "server_xact_commit":server.commits,"server_xact_rollback":server.rollbacks,
             "server_statement_calls":server.statements.values().sum::<i64>(),
-            "server_statement_profile":server.statements,"event_statement_profile":event_profile,
+            "server_statement_profile":server.statements,"event_statement_profile":measured.event_profile,
             "server_observer_transactions":2,
             "pg_stat_statements_profile":statistics.statements,
             "cached_members":pipeline.cache().stats().guild_members(Id::new(GUILD)),
@@ -474,7 +570,15 @@ async fn main() -> Result<()> {
         .try_init()?;
     let raw = std::env::var("TWO_TEST_DATABASE_URL")
         .context("explicit TWO_TEST_DATABASE_URL required; no fallback")?;
-    let db = TestDatabase::create(&raw, &sqlx::migrate!("../cutover/migrations")).await?;
+    // The current store relies on its caller for dispatch order. A FIFO
+    // single-connection pool preserves that order while allowing overlapping
+    // submissions to a future writer that coalesces before acquiring a lease.
+    let db = TestDatabase::create_with_max_connections(
+        &raw,
+        &sqlx::migrate!("../cutover/migrations"),
+        1,
+    )
+    .await?;
     let (db, observer) = add_observer(&raw, db).await?;
     let measured = tokio::time::timeout(Duration::from_secs(180), async {
         sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
@@ -532,6 +636,19 @@ mod tests {
     fn exact_nearest_rank_percentiles() {
         let result = percentiles((1..=100).rev().map(f64::from).collect());
         assert_eq!(result, json!({"p50":50.0,"p99":99.0}));
+    }
+
+    #[test]
+    fn overlapping_dispatches_share_exchanges_without_double_counting() {
+        let mut profile = BTreeMap::new();
+        let mixed = BTreeMap::from([("MESSAGE_CREATE", 2), ("VOICE_STATE_UPDATE", 1)]);
+        attribute_exchanges(&mut profile, mixed, 8).unwrap();
+        let single = BTreeMap::from([("VOICE_STATE_UPDATE", 1)]);
+        attribute_exchanges(&mut profile, single, 10).unwrap();
+        assert_eq!(
+            profile,
+            BTreeMap::from([("MESSAGE_CREATE", (2, 5)), ("VOICE_STATE_UPDATE", (2, 13))])
+        );
     }
 
     #[test]
