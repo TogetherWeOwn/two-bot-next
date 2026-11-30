@@ -1,0 +1,22 @@
+[
+  ["MESSAGE_CREATE", {"author": {"id": "200000000000000001"}}],
+  ["MESSAGE_UPDATE", {}],
+  ["MESSAGE_DELETE", {}],
+  ["MESSAGE_REACTION_ADD", {"user_id": "200000000000000001", "message_id": "3"}],
+  ["MESSAGE_REACTION_REMOVE", {"user_id": "200000000000000001", "emoji": "never-store-this"}],
+  ["THREAD_CREATE", {"owner_id": "200000000000000001"}],
+  ["THREAD_UPDATE", {"owner_id": "200000000000000001"}],
+  ["THREAD_DELETE", {"parent_id": "5"}],
+  ["THREAD_MEMBER_UPDATE", {"user_id": "200000000000000001"}],
+  ["THREAD_LIST_SYNC", {"threads": [
+    {"id": "3", "owner_id": "200000000000000001", "name": "never-store-this",
+     "parent_id": "5", "thread_metadata": {"archived": true}},
+    {"id": "6", "guild_id": "2"}
+  ]}],
+  ["MESSAGE_CREATE", {"id": "98", "author": {"id": "200000000000000001"}, "timestamp": "2020-01-01T00:00:00Z"}],
+  ["MESSAGE_DELETE", {"id": "99"}],
+  ["MESSAGE_DELETE", {"guild_id": null}],
+  ["MESSAGE_DELETE", {"guild_id": "2"}],
+  ["MESSAGE_REACTION_REMOVE", {}],
+  ["OTHER", {}]
+]

@@ -22,7 +22,7 @@ must appear in no stored row.
 | Member add/remove/update | Membership deltas only: `premium_since`, `nick_changed` flag, role-id list | Bio, about, username, nickname |
 | Presence | Status and activity-TYPE enums plus application id | Custom-status text; activity name, details, state, URL, emoji |
 | Voice state/server | Channel/session ids plus mute, deaf, self-mute, self-deaf, self-video, self-stream and suppress flags | Audio, transcripts, voice tokens, endpoints |
-| Message update/delete + reactions | Channel/message ids plus emoji id/name reference (a unicode reaction persists as a codepoint reference such as `U+1F44D`, never as text) | Content, embeds, attachments, username |
+| Message update/delete + reactions | Channel/message IDs for updates and deletes. Live reactions keep channel and reactor IDs. | Content, embeds, attachments, username |
 | Thread lifecycle + member deltas | Thread/parent ids plus archived, locked and invitable flags | Thread name, topic, message body, username |
 | Invite + scheduled-event | Invite-code hash and entity-type enums | Raw invite code (in no column, including `dedup_key`), description, name, location, username |
 | Stage + interaction-observe + audit-log | Privacy-level, interaction-type and action-type enums | Topic, bearer token, change detail, options, reason |
@@ -56,6 +56,15 @@ Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 `TWO_RETENTION_MODE=execute`.
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
 deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+
+## Live channel activity
+
+Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
+Managed Containers keep this flag unbound until activation. The gateway queues
+up to 2,048 rows for 128-row writes. Overflow and failed writes increment
+`two_bot_db_errors_total{op="other"}`. Shutdown can discard queued rows.
+Capture uses existing intents. Reactions keep channel and reactor IDs only.
+Edits and deletes without a supplied actor need a retained matching create.
 
 ## Retention and erasure wiring
 

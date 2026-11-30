@@ -354,6 +354,7 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
 struct Header {
     op: u8,
     s: Option<u64>,
+    t: Option<two_bot::channel_activity::Kind>,
 }
 #[derive(serde::Deserialize)]
 struct HelloPacket {
@@ -1483,6 +1484,7 @@ pub struct ShardState {
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
+    pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 
 impl ShardState {
@@ -1501,6 +1503,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             snapshot_owner: None,
             capture: None,
             capture_guild: None,
+            channel_activity: None,
         }
     }
 }
@@ -1541,6 +1544,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         snapshot_owner: live,
         capture,
         capture_guild,
+        channel_activity,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -1649,6 +1653,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // reseeded per run, not a second growing retry schedule.
     let reconnect_seed = two_bot_core::jitter_seed();
     let resume_policy = store.resume_policy();
+    let channel_activity = channel_activity.as_ref();
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -1837,12 +1842,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             None
                         };
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
+                        let captured_edit = !duplicate_refused && header.t.is_some_and(|kind|
+                            channel_activity.is_some_and(|capture| capture.observe(
+                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
+                            )));
                         let parsed = if duplicate_refused {
                             None
                         } else {
                             match twilight_gateway::parse(text, EventTypeFlags::all()) {
                                 Ok(parsed) => parsed,
-                                Err(_) if edit.is_some() => None,
+                                Err(_) if edit.is_some() || captured_edit => None,
                                 Err(_) => return Err(sqlx::Error::InvalidArgument("gateway dispatch parse failed".into())),
                             }
                         };
