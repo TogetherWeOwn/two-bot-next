@@ -1091,7 +1091,7 @@ impl RoomWrites for Http {
     }
     async fn create(
         &self,
-        _: u64,
+        guild: u64,
         name: &str,
         attributes: &RoomChannelAttributes,
         guard: WriteGuard,
@@ -1118,6 +1118,7 @@ impl RoomWrites for Http {
             .unwrap()
             .push(attributes.clone());
         let mut result = channel(id, 2, attributes.parent_id);
+        result.guild_id = Some(Id::new(guild));
         result.name = Some(name.to_owned());
         if *self.echo_positions.lock().unwrap() {
             result.position = attributes.position.and_then(|p| i32::try_from(p).ok());
@@ -14079,6 +14080,101 @@ async fn failed_create_compensation_orphan_is_counted_without_a_channel_id() {
         global_series("two_bot_voice_orphans_total") > before,
         "untracked orphan must advance the counter"
     );
+}
+
+#[tokio::test]
+async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
+    use crate::event_capture::{rollup, RollupPeriod};
+    use two_bot_cutover::retention::{run_retention, RetentionMode};
+    use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
+    use two_bot_testsupport::TestDatabase;
+
+    const GUILD: u64 = 100_000_000_000_000_041;
+    const ERASED_GUEST: u64 = 100_000_000_000_000_042;
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        return;
+    };
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("disposable database");
+    let pool = db.pool();
+    let cutover = CutoverDb::from_pool(pool.clone());
+    let guild = GUILD.to_string();
+    let opt_out = async |member: u64| {
+        opt_out_member(&cutover, &guild, &member.to_string(), "fixture")
+            .await
+            .unwrap()
+    };
+    opt_out(ERASED_GUEST + 1).await;
+
+    let (close, drained) = tokio::sync::watch::channel(false);
+    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained);
+    let (live, store, http, _) = fixture_for_guild(GUILD);
+    store.creators.lock().unwrap()[0].guild_id = GUILD;
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    worker.event_capture = Some(capture);
+
+    join(&mut worker, MEMBER);
+    dispatch(&mut worker, 0).await;
+    dispatch(&mut worker, 1).await;
+    worker.live.voice_update(MEMBER, Some(500), Some(false));
+    for member in [ERASED_GUEST + 1, ERASED_GUEST] {
+        let ticket = worker
+            .live
+            .voice_update(member, Some(500), Some(false))
+            .unwrap();
+        apply_command(
+            &mut worker,
+            ActorCommand::Join {
+                ticket,
+                display: String::new(),
+                seed: 0,
+                created_at: now_iso(),
+                received: tokio::time::Instant::now(),
+            },
+            2,
+            &ActorInboxBackpressure::default(),
+        );
+    }
+    worker.propose_name(500, "room-name-sentinel", 2);
+    while worker.dispatch_one(2).await {}
+    worker.live.remove_channel(500);
+    worker.reconcile();
+    dispatch(&mut worker, 3).await;
+
+    close.send_replace(true);
+    writer.await.unwrap();
+    let at = sqlx::query_scalar(
+        "UPDATE event_store SET event_time = now() - interval '1 hour' RETURNING event_time",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for period in [RollupPeriod::Hour, RollupPeriod::Day] {
+        let rows = rollup(pool, GUILD, at, period).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["room_created", "room_deleted", "room_peak", "room_renamed"]
+        );
+        assert!(rows.iter().all(|row| row.updates == 1));
+        assert_eq!(rows[2].room_peak, Some(2));
+    }
+    sqlx::query("UPDATE event_store SET event_time = now() - interval '31 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let report = run_retention(pool, RetentionMode::DryRun).await.unwrap();
+    assert_eq!(report.voice_raw_deleted, 4);
+    assert!(opt_out(ERASED_GUEST)
+        .await
+        .iter()
+        .any(|count| count.table == "event_store" && count.rows == 1));
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.voice_raw_deleted, 3);
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

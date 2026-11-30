@@ -1,0 +1,25 @@
+{
+  "source": {
+    "event_key": "01H00000000000000000000000",
+    "title": "Co-op Night",
+    "starts_at": "2026-12-01T18:30:00-05:00",
+    "timezone": "America/New_York",
+    "game": "Deep Rock Galactic",
+    "status": "published",
+    "going_count": 12,
+    "location": "Venue only"
+  },
+  "payload": {
+    "type": "event.published",
+    "id": "01H00000000000000000000000",
+    "event": {
+      "key": "01H00000000000000000000000",
+      "title": "Co-op Night",
+      "description": "Join <@[redacted]>!",
+      "starts_at": "2026-12-01T23:30:00.000Z",
+      "timezone": "America/New_York",
+      "game": "Deep Rock Galactic",
+      "url": "https://togetherweown.com/events/01H00000000000000000000000"
+    }
+  }
+}
