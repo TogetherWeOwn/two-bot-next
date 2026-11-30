@@ -260,7 +260,7 @@ pub async fn rollup(
     tx.commit().await?;
     if rows.len() > 512 {
         return Err(sqlx::Error::InvalidArgument(
-            "analytics rollup has too many groups".into(),
+            "too many rollup groups".into(),
         ));
     }
     Ok(rows)

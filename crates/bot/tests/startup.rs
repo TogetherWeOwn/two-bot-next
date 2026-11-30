@@ -47,6 +47,26 @@ fn rehearsal_command_refuses_an_unprepared_process() {
     }
 }
 
+#[test]
+fn analytics_rollup_requires_capture_and_database() {
+    let at = "2026-11-30T00:00:00Z";
+    for (period, capture, message) in [
+        ("hour", "0", "Voice and presence analytics is disabled"),
+        ("day", "1", "GUILD_ID and DATABASE_URL required"),
+    ] {
+        let output = command("invalid-listener")
+            .args(["analytics-rollup", period, at])
+            .env("TWO_RETENTION_MODE", "execute")
+            .env("TWO_VOICE_PRESENCE_CAPTURE", capture)
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), message);
+    }
+}
+
 #[tokio::test]
 async fn attendance_read_cannot_bypass_receiver_startup_checks() {
     for (bind, expected) in [

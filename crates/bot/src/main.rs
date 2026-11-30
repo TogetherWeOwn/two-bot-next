@@ -196,11 +196,11 @@ async fn main() {
     ensure_crypto_provider();
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     if cli_args.first().map(String::as_str) == Some("analytics-rollup") {
-        if let Err(reason) = analytics_rollup(&cli_args[1..]).await {
-            eprintln!("{reason}");
-            std::process::exit(2);
-        }
-        return;
+        let Err(reason) = analytics_rollup(&cli_args[1..]).await else {
+            return;
+        };
+        eprintln!("{reason}");
+        std::process::exit(2);
     }
     if cli_args.first().is_some_and(|arg| arg == "preflight") {
         std::process::exit(preflight::dispatch(&cli_args[1..]).await);
@@ -243,13 +243,6 @@ async fn main() {
     run(&cli_args).instrument(logging::run_span()).await;
 }
 
-fn voice_presence_capture_enabled() -> bool {
-    two_bot::event_capture::enabled(
-        std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
-        std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
-    )
-}
-
 async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
     use time::{format_description::well_known::Rfc3339, OffsetDateTime};
     use two_bot::event_capture::{rollup, RollupPeriod};
@@ -263,18 +256,16 @@ async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
         _ => return Err("Expected hour or day"),
     };
     let at = OffsetDateTime::parse(at, &Rfc3339).map_err(|_| "Expected an RFC3339 instant")?;
-    if !voice_presence_capture_enabled() {
+    if !two_bot::event_capture::enabled(
+        std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+        std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+    ) {
         return Err("Voice and presence analytics is disabled");
     }
     let config = Config::from_env().map_err(|_| "Invalid analytics configuration")?;
-    let guild = config
-        .guild_id
-        .filter(|id| *id != 0)
-        .ok_or("GUILD_ID required")?;
-    let url = config
-        .database_url
-        .as_ref()
-        .ok_or("DATABASE_URL required")?;
+    let (Some(guild @ 1..), Some(url)) = (config.guild_id, config.database_url) else {
+        return Err("GUILD_ID and DATABASE_URL required");
+    };
     let db = two_bot_cutover::connect(url.expose(), 1, true)
         .await
         .map_err(|_| "Analytics database unavailable")?;
@@ -658,7 +649,12 @@ async fn run(cli_args: &[String]) {
     let (capture, capture_task) = config
         .guild_id
         .zip(store.as_ref())
-        .filter(|_| voice_presence_capture_enabled())
+        .filter(|_| {
+            two_bot::event_capture::enabled(
+                std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+                std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+            )
+        })
         .map(|(guild, db)| {
             two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
         })

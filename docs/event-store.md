@@ -57,14 +57,12 @@ Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
 deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
 
-The gate also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
-A peak counts up to 256 eligible occupants. Opt-out removes samples attributed to
-the creator or joiner. Past counts in other members' samples remain anonymous.
-Room names and occupant lists stay out of storage. Rollbacks must preserve the 30-day sweep.
-
-The gated `two-bot analytics-rollup <hour|day> <RFC3339 instant>` command uses
-`GUILD_ID` and `DATABASE_URL` to read one UTC bucket. It returns aggregate counts
-and peak occupancy from retained rows, with no extra writes or external view.
+Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
+Peaks count up to 256 eligible occupants. Opt-out removes rows attributed to the
+creator or joiner. Other members' past counts remain anonymous. Room names and
+occupant lists stay out of storage, and rollbacks must preserve the 30-day sweep.
+The gated `two-bot analytics-rollup <hour|day> <RFC3339 instant>` reads one UTC
+bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 
 ## Live channel activity
 

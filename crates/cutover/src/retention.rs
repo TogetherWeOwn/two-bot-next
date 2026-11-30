@@ -964,10 +964,8 @@ async fn count_raw_expiry_candidates(
         &eligible_users,
     )
     .await?;
-    let short_lived: Vec<_> = [CAPTURE_PRESENCE, CAPTURE_AUDIT]
-        .into_iter()
-        .chain(CAPTURE_VOICE)
-        .collect();
+    let mut short_lived = CAPTURE_VOICE.to_vec();
+    short_lived.extend([CAPTURE_PRESENCE, CAPTURE_AUDIT]);
     let analytics = count_raw_expiry_class(
         &mut tx,
         &short_lived,
