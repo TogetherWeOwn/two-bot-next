@@ -6,11 +6,17 @@ use sqlx::PgConnection;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
+use crate::retention::{CAPTURE_VOICE, PRESENCE_RAW_RETENTION_DAYS};
+
+mod activity;
+const MAX_FRAME_BYTES: usize = 256 * 1024;
+const TYPING_ROLLUP: &str = "TYPING_START_ROLLUP";
+
 type Snowflake = Id<GenericMarker>;
 
 #[derive(Deserialize)]
-struct Envelope {
-    d: Payload,
+struct Envelope<T> {
+    d: T,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +54,8 @@ struct Metadata {
     ids: Option<Vec<Snowflake>>,
     trigger_type: Option<i16>,
     action_type: Option<i32>,
+    count: Option<i64>,
+    answer_id: Option<i64>,
 }
 
 /// Only this projection can construct the metadata passed to the writer.
@@ -57,6 +65,8 @@ pub struct GuildDispatchCapture {
     user: Option<Snowflake>,
     channel: Option<Snowflake>,
     metadata: Metadata,
+    require_member: bool,
+    typing_seconds: Option<i64>,
 }
 
 impl GuildDispatchCapture {
@@ -104,12 +114,12 @@ impl GuildDispatchCapture {
                 Some((None, Metadata::default()))
             },
             "GUILD_INTEGRATIONS_UPDATE" => |_| Some((None, Metadata::default())),
-            _ => return None,
+            _ => return Self::project_activity(guild, kind, text),
         };
-        if text.len() > 256 * 1024 {
+        if text.len() > MAX_FRAME_BYTES {
             return None;
         }
-        let Envelope { d } = serde_json::from_str(text).ok()?;
+        let Envelope::<Payload> { d } = serde_json::from_str(text).ok()?;
         if d.guild_id.get() != guild {
             return None;
         }
@@ -122,7 +132,13 @@ impl GuildDispatchCapture {
             user,
             channel,
             metadata,
+            require_member: false,
+            typing_seconds: None,
         }))
+    }
+
+    pub(crate) fn is_voice(&self) -> bool {
+        CAPTURE_VOICE.contains(&self.kind.as_str())
     }
 
     pub(crate) async fn insert(
@@ -134,20 +150,36 @@ impl GuildDispatchCapture {
         if self.guild.to_string() != guild {
             return Ok(());
         }
-        let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
-        let dedup = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let (at, dedup) = if let Some(seconds) = self.typing_seconds {
+            let Some(at) = typing_day(seconds, session.updated_at_ms) else {
+                return Ok(());
+            };
+            let (Some(channel), Some(user)) = (self.channel, self.user) else {
+                return Ok(());
+            };
+            (at, format!("typing-rollup:{guild}:{channel}:{user}:{at}"))
+        } else {
+            let session_hash = session_hash(&session.session_id);
+            let key = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+            (session.updated_at_ms, key)
+        };
         sqlx::query(
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
-                                      dedup_key, dispatch_ids, dispatch_trigger_type, action_type)
-             VALUES ($1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6,
-                     $7::text[]::numeric(20,0)[], $8, $9)
-             ON CONFLICT (dedup_key) DO NOTHING",
+                                      dedup_key, dispatch_ids, dispatch_trigger_type, action_type,
+                                      dispatch_count, dispatch_answer_id)
+             SELECT $1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6,
+                    $7::text[]::numeric(20,0)[], $8, $9, $10, $11
+             WHERE NOT $12 OR EXISTS (SELECT 1 FROM members WHERE guild_id = $2 AND member_id = $3
+                                        AND joined_at IS NOT NULL AND left_at IS NULL)
+             ON CONFLICT (dedup_key) DO UPDATE SET dispatch_count = event_store.dispatch_count + 1
+             WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP'
+               AND event_store.event_type = EXCLUDED.event_type",
         )
         .bind(self.kind)
         .bind(guild)
         .bind(self.user.map(|id| id.to_string()))
         .bind(self.channel.map(|id| id.to_string()))
-        .bind(session.updated_at_ms)
+        .bind(at)
         .bind(dedup)
         .bind(
             self.metadata
@@ -156,6 +188,9 @@ impl GuildDispatchCapture {
         )
         .bind(self.metadata.trigger_type)
         .bind(self.metadata.action_type)
+        .bind(self.metadata.count)
+        .bind(self.metadata.answer_id)
+        .bind(self.require_member)
         .execute(tx)
         .await?;
         Ok(())
@@ -177,4 +212,15 @@ fn resource(id: Snowflake) -> Metadata {
         ids: Some(vec![id]),
         ..Metadata::default()
     }
+}
+
+fn session_hash(session_id: &str) -> String {
+    hex::encode(Sha256::digest(session_id.as_bytes()))
+}
+
+fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
+    let sent = seconds.checked_mul(1_000)?;
+    let day = sent / 86_400_000 * 86_400_000;
+    let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
+    (day >= earliest && sent <= observed_ms).then_some(day)
 }
