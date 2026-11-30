@@ -46,7 +46,7 @@ fn prepare_fixture<'a>(
         return Err("rehearsal_receiver_not_loopback");
     }
     let invalid = "rehearsal_config_invalid";
-    let token = crate::internal_receiver_prerequisites(config).map_err(|_| invalid)?;
+    let token = crate::internal_receiver_prerequisites(config, None).map_err(|_| invalid)?;
     if !Connector::is_synthetic_token(token) {
         return Err("rehearsal_token_not_synthetic");
     }

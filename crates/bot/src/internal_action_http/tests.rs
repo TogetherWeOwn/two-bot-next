@@ -1808,7 +1808,7 @@ fn receiver_prerequisites_refuse_incomplete_or_non_staging_runtime() {
         guild_id: None,
         listen_addr: "127.0.0.1:8080".to_owned(),
     };
-    assert!(crate::internal_receiver_prerequisites(&config).is_err());
+    assert!(crate::internal_receiver_prerequisites(&config, None).is_err());
     config.discord_token = Some("fixture-only-bot-token".to_owned().into());
     config.database_url = Some(
         "postgres://agent_test@agent-testdb:5432/agent_test"
@@ -1820,9 +1820,104 @@ fn receiver_prerequisites_refuse_incomplete_or_non_staging_runtime() {
             .parse()
             .unwrap(),
     );
-    assert!(crate::internal_receiver_prerequisites(&config).is_ok());
+    assert!(crate::internal_receiver_prerequisites(&config, None).is_ok());
     config.guild_id = Some(111111111111111111);
-    assert!(crate::internal_receiver_prerequisites(&config).is_err());
+    assert!(crate::internal_receiver_prerequisites(&config, None).is_err());
+    let live = two_bot_core::backup::guild_config::LIVE_GUILD_ID;
+    assert!(crate::internal_receiver_prerequisites(&config, Some(live)).is_err());
+    config.guild_id = Some(live.parse().unwrap());
+    assert!(crate::internal_receiver_prerequisites(&config, None).is_err());
+    assert!(crate::internal_receiver_prerequisites(&config, Some(live)).is_ok());
+}
+
+#[tokio::test]
+async fn web_jobs_receiver_authenticates_and_only_mutates_events_in_its_guild() {
+    let Some(db) = database().await else { return };
+    let live = two_bot_core::backup::guild_config::LIVE_GUILD_ID;
+    let key = "fixture-web-jobs";
+    let signing_secret = hex::encode(rand::random::<[u8; 32]>());
+    let mut vars = config_vars("127.0.0.1:8091");
+    vars.insert("TWO_INTERNAL_WEB_JOBS_KEY_ID".to_owned(), key.to_owned());
+    vars.insert(
+        "TWO_INTERNAL_WEB_JOBS_SECRET".to_owned(),
+        signing_secret.clone(),
+    );
+    let config = InternalActionConfig::from_map(&vars).unwrap().unwrap();
+    assert_eq!(config.web_jobs_guild(), Some(live));
+    assert_eq!(config.caller_for(key), Some("web-jobs"));
+    assert!(config.caller_for("old").is_none());
+    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
+    let app = router(Arc::new(ReceiverState::new(
+        config,
+        db.pool().clone(),
+        effect.clone(),
+        effect.clone(),
+        Arc::new(MockEventRead::default()),
+        Arc::new(MockEventMutate),
+        Arc::new(MockModeration::default()),
+        Arc::new(MockChannel::default()),
+    )));
+    let request = |raw: &str, nonce: &str, intent: &str, timestamp: u64| {
+        let mut request = signed_with_nonce(raw, key, nonce, intent);
+        let timestamp = timestamp.to_string();
+        let signature = sign(signing_secret.as_bytes(), &timestamp, nonce, raw.as_bytes());
+        request
+            .headers_mut()
+            .insert("x-two-timestamp", timestamp.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-two-signature", signature.parse().unwrap());
+        request
+    };
+    let now = now_ms() / 1000;
+    let raw = upsert_payload("web-jobs-fixture");
+    let upsert_nonce = nonce();
+    for (request, code) in [
+        (signed(&raw, "old", "scope-create"), "unauthorized"),
+        (signed(&raw, key, "scope-create"), "unauthorized"),
+        (
+            request(&raw, &nonce(), "scope-create", now - 1_000),
+            "stale_request",
+        ),
+        (
+            request(payload(), &nonce(), "scope-announce", now),
+            "action_not_allowed",
+        ),
+    ] {
+        let (_, _, body) = answer(app.clone(), request).await;
+        assert_eq!(body["error"]["code"], code);
+    }
+    let (status, _, _) = answer(
+        app.clone(),
+        request(&raw, &upsert_nonce, "scope-create", now),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, replay) = answer(
+        app.clone(),
+        request(&raw, &upsert_nonce, "scope-create", now),
+    )
+    .await;
+    assert_eq!(replay["error"]["code"], "replayed");
+    let cancel = r#"{"action":"event.cancel","event_key":"web-jobs-fixture"}"#;
+    let (status, _, _) = answer(app, request(cancel, &nonce(), "scope-cancel", now)).await;
+    assert_eq!(status, StatusCode::OK);
+    let store = InternalActionStore::new(db.pool().clone());
+    assert!(store
+        .event_id_for_key(staging_guild(), "web-jobs-fixture")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .event_id_for_key(live, "web-jobs-fixture")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(READ_EVENT_ID)
+    );
+    assert_eq!(effect.calls(), 0);
+    db.close().await.unwrap();
 }
 
 /// Loopback Discord double answering scheduled-event GETs. Records every
