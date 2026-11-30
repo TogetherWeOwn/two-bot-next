@@ -41,6 +41,7 @@ from script_intake import (
 
 EXCERPT_BYTES = 2048
 MAX_READYZ_BYTES = 64 * 1024
+MAX_STARTUP_EVIDENCE_BYTES = 1024
 
 # Well below CPython's default recursion limit (1000): any report deeper
 # than this is refused up front with an explicit stack instead of recursing.
@@ -152,6 +153,30 @@ def _gateway_ready(report):
     )
 
 
+def gateway_startup_evidence(value):
+    if not isinstance(value, dict):
+        return None
+    mode, started, ready = (value.get(key) for key in ("mode", "started_unix", "ready_unix"))
+    if (mode not in ("resume", "fresh_identify") or type(started) is not int
+            or type(ready) is not int or not 0 < started <= ready < 2**53):
+        return None
+    return {"mode": mode, "started_unix": started, "ready_unix": ready,
+            "gap_seconds": ready - started}
+
+
+def load_gateway_startup(path):
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            raw = read_with_overflow(handle, MAX_STARTUP_EVIDENCE_BYTES)
+        if len(raw) <= MAX_STARTUP_EVIDENCE_BYTES:
+            return gateway_startup_evidence(json.loads(raw, object_pairs_hook=_reject_duplicate_keys))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 def readyz(args):
     if args.status not in ("200", "503"):
         return reject(f"/readyz answered {args.status}")
@@ -254,6 +279,14 @@ def readyz(args):
         # in the workflow; it must never certify the deploy.
         if args.status != "200" or not _gateway_ready(report):
             return reject("gateway not ready: /readyz is not 200 with gateway ready; roll back")
+        startup_path = getattr(args, "startup_evidence", None)
+        if args.mode == "deploy" and startup_path:
+            try:
+                startup = gateway_startup_evidence(report.get("gateway_startup"))
+                Path(startup_path).write_text(json.dumps(startup) + "\n", encoding="utf-8")
+            except OSError:
+                # Optional evidence must never change the readiness verdict.
+                pass
         print(f"gateway ready, revision matches the SHA, build {build_id}")
         return 0
     if args.mode == "rollback" and revision == build_id == UNSTAMPED:
@@ -432,6 +465,8 @@ def serving(args):
                      "receipt": admitted["receipt"]}
             if preflight:
                 proof["phase"] = "identity"
+            else:
+                proof["gateway_startup"] = load_gateway_startup(getattr(args, "startup_evidence", None))
             Path(args.out).write_text(json.dumps(proof, indent=2) + "\n")
             print("promoted production identity verified; readiness pending" if preflight
                   else "promoted production Worker and container digest verified")
@@ -504,6 +539,7 @@ def main(argv=None):
     readyz_cmd.add_argument("--image")
     readyz_cmd.add_argument("--headers", help="actual /readyz response headers")
     readyz_cmd.add_argument("--health-headers", help="actual /health response headers")
+    readyz_cmd.add_argument("--startup-evidence", help="save startup timing from a passing deploy probe")
 
     serving_cmd = commands.add_parser("serving", help="verify promoted production control-plane identity")
     serving_cmd.add_argument("--sha", required=True)
@@ -514,6 +550,7 @@ def main(argv=None):
     serving_cmd.add_argument("--preflight", action="store_true", help="identity only, before owned cold-start probes")
     serving_cmd.add_argument("--url", help="production origin for live exact-runtime confirmations")
     serving_cmd.add_argument("--snapshot", help="pre-deploy snapshot identifying an older rollout listing")
+    serving_cmd.add_argument("--startup-evidence", help="startup timing captured by the readiness probe")
 
     excerpt_cmd = commands.add_parser("excerpt", help="print a remote body as one bounded escaped line")
     excerpt_cmd.add_argument("--body", required=True)

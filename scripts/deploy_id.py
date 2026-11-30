@@ -112,7 +112,7 @@ def next_deploy_id(deployments, date_text, sha):
         raise DeployIdError(str(error)) from None
 
 
-def deployment_request(environment, sha, deploy_id, rollback=False):
+def deployment_request(environment, sha, deploy_id, rollback=False, gateway_startup=None):
     """The create-deployment body: ref + environment, carrying the deploy ID.
 
     The description carries the ID for humans, the payload for machines; a
@@ -135,6 +135,8 @@ def deployment_request(environment, sha, deploy_id, rollback=False):
     payload = {"deploy_id": deploy_id}
     if rollback:
         payload["rollback"] = True
+    elif environment == "production":
+        payload["gateway_startup"] = gateway_startup
     return {
         "ref": sha,
         "task": "deploy",
@@ -162,11 +164,11 @@ def deployment_status_request(state, deploy_id, log_url=None, environment_url=No
 
 
 def record_deployment(repo, environment, sha, deploy_id, state,
-                      rollback=False, log_url=None, environment_url=None):
+                      rollback=False, log_url=None, environment_url=None, gateway_startup=None):
     """Create the Deployment and post its status; returns the deployment id."""
     created = _gh_api(
         ["--method", "POST", f"repos/{repo}/deployments", "--input", "-"],
-        json.dumps(deployment_request(environment, sha, deploy_id, rollback)),
+        json.dumps(deployment_request(environment, sha, deploy_id, rollback, gateway_startup)),
     )
     if not isinstance(created, dict) or type(created.get("id")) is not int:
         raise DeployIdError("deployment record unreadable")
@@ -207,10 +209,16 @@ def cmd_next(args):
 
 
 def cmd_record(args):
+    startup = None
+    if args.environment == "production" and not args.rollback and args.startup_evidence:
+        from production_deploy import load_gateway_startup
+
+        startup = load_gateway_startup(args.startup_evidence)
     deployment_id = record_deployment(
         _repo(), args.environment, args.sha, args.deploy_id, args.state,
         rollback=args.rollback, log_url=args.run_url,
         environment_url=args.environment_url,
+        gateway_startup=startup,
     )
     print(f"deployment_id={deployment_id} state={args.state}")
     return 0
@@ -237,6 +245,7 @@ def main(argv=None):
                             help="the record restores an older build, not a fresh stamp")
     record_cmd.add_argument("--run-url", default=None)
     record_cmd.add_argument("--environment-url", default=None)
+    record_cmd.add_argument("--startup-evidence", help="startup timing captured by the deploy readiness probe")
 
     args = parser.parse_args(argv)
     try:
