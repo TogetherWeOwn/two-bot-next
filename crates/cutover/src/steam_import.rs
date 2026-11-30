@@ -84,10 +84,7 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     if links.len() > MAX_LINKS || games.len() > MAX_GAMES {
         return Err(RefreshError::Snapshot);
     }
-    let members: HashSet<_> = links
-        .iter()
-        .map(|link| link.discord_user_id.as_str())
-        .collect();
+    let members = HashSet::<_>::from_iter(links.iter().map(|link| link.discord_user_id.as_str()));
     if members.len() != links.len()
         || links.iter().any(|link| {
             !crate::is_snowflake(&link.discord_user_id) || !crate::is_snowflake(&link.steam_id64)
@@ -102,8 +99,7 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     Ok((links, games))
 }
 
-/// Serialize imports before reading the source. Lock the tables in privacy
-/// order and recheck local suppression before replacing the snapshot.
+/// Serialize imports and recheck local suppression under the privacy locks.
 pub async fn refresh(
     source: &mut PgConnection,
     destination: &PgPool,
