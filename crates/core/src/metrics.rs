@@ -57,6 +57,22 @@ pub struct GatewaySnapshot {
     /// Unix seconds of the last observed RESUME dispatch, if any.
     pub last_resume_unix: Option<u64>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GatewayStartupMode {
+    FreshIdentify,
+    Resume,
+}
+
+/// The first READY or RESUMED dispatch observed in this serving process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GatewayStartup {
+    mode: GatewayStartupMode,
+    started_unix: u64,
+    ready_unix: u64,
+}
+
 pub const EVENTS: &[&str] = &[
     "READY",
     "RESUMED",
@@ -868,6 +884,8 @@ struct Values {
     automod_previews: [u64; AUTOMOD_PREVIEW_SERIES.len()],
     last_ready_unix: Option<u64>,
     last_resume_unix: Option<u64>,
+    process_started_unix: Option<u64>,
+    gateway_startup: Option<GatewayStartup>,
     internal_actions: [[u64; INTERNAL_ACTION_OUTCOMES.len()]; INTERNAL_ACTION_FAMILIES.len()],
     community_facts_drain_failures: [u64; COMMUNITY_FACTS_DRAIN_REASONS.len()],
     /// Audit mirror delivery halt (M4.48): 1 while the persistent kill switch
@@ -959,6 +977,14 @@ fn voice_actor_entry(
 }
 
 impl Metrics {
+    pub fn mark_process_started(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.process_started_unix.get_or_insert_with(unix_now);
+    }
+
     pub fn gateway_event(&self, name: &str) {
         let mut values = self
             .0
@@ -966,13 +992,33 @@ impl Metrics {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let counter = &mut values.events[bounded_index(name, EVENTS)];
         *counter = counter.saturating_add(1);
-        if name == "READY" {
-            values.last_ready_unix = Some(unix_now());
+        let (last_seen, mode) = match name {
+            "READY" => (
+                &mut values.last_ready_unix,
+                GatewayStartupMode::FreshIdentify,
+            ),
+            "RESUMED" => {
+                values.resumes = values.resumes.saturating_add(1);
+                (&mut values.last_resume_unix, GatewayStartupMode::Resume)
+            }
+            _ => return,
+        };
+        let ready_unix = unix_now();
+        *last_seen = Some(ready_unix);
+        if let Some(started_unix) = values.process_started_unix {
+            values.gateway_startup.get_or_insert(GatewayStartup {
+                mode,
+                started_unix,
+                ready_unix,
+            });
         }
-        if name == "RESUMED" {
-            values.resumes = values.resumes.saturating_add(1);
-            values.last_resume_unix = Some(unix_now());
-        }
+    }
+
+    pub fn gateway_startup(&self) -> Option<GatewayStartup> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .gateway_startup
     }
 
     /// Copy the gateway counters for the read-only `/ops/gateway` JSON
@@ -3873,6 +3919,33 @@ mod tests {
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["reconnects"], 1);
         assert_eq!(json["resumes"], 2);
+    }
+
+    #[test]
+    fn gateway_startup_keeps_the_first_dispatch_and_reuses_its_timestamp() {
+        for (first, next, expected_mode) in [
+            ("READY", "RESUMED", GatewayStartupMode::FreshIdentify),
+            ("RESUMED", "READY", GatewayStartupMode::Resume),
+        ] {
+            let metrics = Metrics::default();
+            metrics.mark_process_started();
+            metrics.gateway_event("GUILD_CREATE");
+            assert_eq!(metrics.gateway_startup(), None);
+
+            metrics.gateway_event(first);
+            let startup = metrics.gateway_startup().unwrap();
+            let snapshot = metrics.gateway_snapshot();
+            assert_eq!(startup.mode, expected_mode);
+            assert_eq!(
+                Some(startup.ready_unix),
+                snapshot.last_ready_unix.or(snapshot.last_resume_unix)
+            );
+            assert!(startup.started_unix > 0);
+
+            metrics.gateway_event(next);
+            metrics.gateway_event(first);
+            assert_eq!(metrics.gateway_startup(), Some(startup));
+        }
     }
 
     #[test]

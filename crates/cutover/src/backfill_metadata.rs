@@ -7,10 +7,13 @@ use twilight_model::id::{
     Id,
 };
 
-use crate::retention::ANALYTICS_RAW_RETENTION_DAYS;
+use crate::retention::{ANALYTICS_RAW_RETENTION_DAYS, RETENTION_CADENCE_SECONDS};
 
 pub const PAGE_SIZE: u16 = 100;
 pub const MAX_AGE_DAYS: i32 = 365;
+// Send history the next sweep can expire directly to anonymous counts.
+const RAW_HISTORY_SECONDS: i64 =
+    ANALYTICS_RAW_RETENTION_DAYS as i64 * 86_400 - RETENTION_CADENCE_SECONDS as i64;
 
 pub struct HistoricalMessage {
     pub id: Id<MessageMarker>,
@@ -119,7 +122,7 @@ impl HistoryChannel {
             .bind(self.channel.to_string())
             .bind(ids)
             .bind(authors)
-            .bind(ANALYTICS_RAW_RETENTION_DAYS * 24)
+            .bind(RAW_HISTORY_SECONDS)
             .bind(MAX_AGE_DAYS * 24)
             .execute(&mut *tx)
             .await?;
@@ -150,15 +153,15 @@ const WRITE_PAGE_SQL: &str = "
         SELECT 'MESSAGE_CREATE', $1, $2, message_id, author_id, event_time,
                'activity:message:' || $1 || ':' || $2 || ':' || message_id
         FROM eligible
-        WHERE event_time BETWEEN statement_timestamp() - make_interval(hours => $5)
-                             AND statement_timestamp()
+        WHERE event_time > statement_timestamp() - make_interval(secs => $5::bigint)
+          AND event_time <= statement_timestamp()
         ON CONFLICT (dedup_key) DO NOTHING
     )
     INSERT INTO public.backfill_metadata_daily_counts
         (guild_id, channel_id, day, message_count, updated_at)
     SELECT $1, $2, (event_time AT TIME ZONE 'UTC')::date, count(*), statement_timestamp()
     FROM eligible
-    WHERE event_time < statement_timestamp() - make_interval(hours => $5)
+    WHERE event_time <= statement_timestamp() - make_interval(secs => $5::bigint)
       AND event_time >= statement_timestamp() - make_interval(hours => $6)
     GROUP BY 3
     ON CONFLICT (guild_id, channel_id, day) DO UPDATE

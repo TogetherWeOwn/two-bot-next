@@ -61,13 +61,16 @@ async fn seed_funnel_voice(pool: &PgPool) {
 async fn seed_capture_windows(pool: &PgPool) {
     let received = now(pool).await;
     for (guild, prefix) in [(GUILD_A, "a"), (GUILD_B, "b")] {
-        for (kind, label, old_days) in [
-            (Dispatch::PresenceUpdate, "presence", 31),
-            (Dispatch::VoiceStateUpdate, "voice-state", 31),
-            (Dispatch::VoiceServerUpdate, "voice-server", 31),
-            (Dispatch::GuildAuditLogEntryCreate, "audit", 46),
+        for (kind, label, old_days, fresh_days) in [
+            (Dispatch::PresenceUpdate, "presence", 31, 29),
+            (Dispatch::VoiceStateUpdate, "voice-state", 31, 29),
+            (Dispatch::VoiceServerUpdate, "voice-server", 31, 29),
+            (Dispatch::MessageCreate, "message", 31, 29),
+            (Dispatch::GuildAuditLogEntryCreate, "audit", 46, 44),
+            (Dispatch::MessagePollVoteAdd, "poll-add", 91, 89),
+            (Dispatch::MessagePollVoteRemove, "poll-remove", 91, 89),
         ] {
-            for (days, suffix) in [(old_days, "old"), (1, "fresh")] {
+            for (days, suffix) in [(old_days, "old"), (fresh_days, "fresh")] {
                 assert_eq!(
                     insert_capture(
                         pool,
@@ -82,15 +85,6 @@ async fn seed_capture_windows(pool: &PgPool) {
                 );
             }
         }
-        insert_capture(
-            pool,
-            Dispatch::MessageCreate,
-            guild,
-            &format!("{prefix}-unrelated"),
-            received - Duration::days(89),
-            received,
-        )
-        .await;
     }
 }
 
@@ -172,13 +166,17 @@ async fn capture_expiry_uses_event_time_despite_recent_receipt_in_both_guilds() 
         let before = capture_rows(&pool).await;
         let keep = [
             "a-audit-fresh",
+            "a-message-fresh",
+            "a-poll-add-fresh",
+            "a-poll-remove-fresh",
             "a-presence-fresh",
-            "a-unrelated",
             "a-voice-server-fresh",
             "a-voice-state-fresh",
             "b-audit-fresh",
+            "b-message-fresh",
+            "b-poll-add-fresh",
+            "b-poll-remove-fresh",
             "b-presence-fresh",
-            "b-unrelated",
             "b-voice-server-fresh",
             "b-voice-state-fresh",
         ];
@@ -186,7 +184,11 @@ async fn capture_expiry_uses_event_time_despite_recent_receipt_in_both_guilds() 
             .into_iter()
             .filter(|(key, _)| keep.contains(&key.as_str()))
             .collect();
-        assert_eq!(expected.len(), 10, "fixture must include every survivor");
+        assert_eq!(
+            expected.len(),
+            keep.len(),
+            "fixture must include every survivor"
+        );
         let report = run_retention(&pool, RetentionMode::Execute)
             .await
             .expect("execute raw capture expiry");
@@ -194,9 +196,10 @@ async fn capture_expiry_uses_event_time_despite_recent_receipt_in_both_guilds() 
             (
                 report.presence_raw_deleted,
                 report.voice_raw_deleted,
-                report.audit_cache_deleted
+                report.audit_cache_deleted,
+                report.analytics_raw_deleted
             ),
-            (2, 4, 2),
+            (2, 4, 2, 6),
             "count actual expired rows, including anonymous voice-server rows"
         );
         assert_eq!(
@@ -245,9 +248,10 @@ async fn dry_run_reports_each_raw_class_without_mutating_data_queues_or_receipts
             (
                 dry.presence_raw_deleted,
                 dry.voice_raw_deleted,
-                dry.audit_cache_deleted
+                dry.audit_cache_deleted,
+                dry.analytics_raw_deleted
             ),
-            (2, 8, 2),
+            (2, 8, 2, 6),
             "would-delete counts include both raw capture and real funnel voice names"
         );
         let repeated = run_retention(&pool, RetentionMode::DryRun)
@@ -275,7 +279,7 @@ async fn raw_expiry_preserves_aggregates_audits_receipts_and_effect_suppression_
         );
         assert_eq!(
             report.total_deleted(),
-            8,
+            14,
             "preservation must not be a no-op expiry"
         );
 

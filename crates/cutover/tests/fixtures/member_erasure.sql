@@ -233,39 +233,39 @@ BEGIN
       -- inviter_id only (actor/target/user NULL) with a code hash, never the
       -- raw code; with the rows above that is five rows per member, so the
       -- inviter predicate branch is exercised independently too.
+      -- Use current timestamps so these rows also exercise guild purge.
       INSERT INTO event_store
         (event_type, guild_id, stage_instance_id, privacy_level, interaction_id,
          interaction_type, application_id, command_id, audit_log_entry_id, action_type,
          actor_id, target_id, user_id, event_time, received_at, dedup_key)
         VALUES ('audit_log_entry', g, 'stage-actor-' || k, 1, 'interaction-actor-' || k,
           1, 'app-' || k, 'cmd-' || k, 'audit-actor-' || k, 1,
-          u, NULL, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z',
-          'AUDIT_LOG_ENTRY:' || g || ':audit-actor-' || k || ':2026-10-01T00:00:00Z');
+          u, NULL, NULL, now(), now(),
+          'AUDIT_LOG_ENTRY:' || g || ':audit-actor-' || k);
       INSERT INTO event_store
         (event_type, guild_id, stage_instance_id, privacy_level, interaction_id,
          interaction_type, application_id, command_id, audit_log_entry_id, action_type,
          actor_id, target_id, user_id, event_time, received_at, dedup_key)
         VALUES ('audit_log_entry', g, 'stage-target-' || k, 1, 'interaction-target-' || k,
           1, 'app-' || k, 'cmd-' || k, 'audit-target-' || k, 1,
-          NULL, u, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z',
-          'AUDIT_LOG_ENTRY:' || g || ':audit-target-' || k || ':2026-10-01T00:00:00Z');
+          NULL, u, NULL, now(), now(),
+          'AUDIT_LOG_ENTRY:' || g || ':audit-target-' || k);
       INSERT INTO event_store
         (event_type, guild_id, stage_instance_id, privacy_level, interaction_id,
          interaction_type, application_id, command_id, audit_log_entry_id, action_type,
          actor_id, target_id, user_id, event_time, received_at, dedup_key)
         VALUES ('audit_log_entry', g, 'stage-user-' || k, 1, 'interaction-user-' || k,
           1, 'app-' || k, 'cmd-' || k, 'audit-user-' || k, 1,
-          NULL, NULL, u, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z',
-          'AUDIT_LOG_ENTRY:' || g || ':audit-user-' || k || ':2026-10-01T00:00:00Z');
+          NULL, NULL, u, now(), now(),
+          'AUDIT_LOG_ENTRY:' || g || ':audit-user-' || k);
       INSERT INTO event_store
         (event_type, guild_id, channel_id, invite_code_hash, inviter_id,
          actor_id, target_id, user_id, event_time, received_at, dedup_key)
         VALUES ('INVITE_CREATE', g, 'c-' || k,
           repeat(md5('invite-' || k), 2),
-          u, NULL, NULL, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z',
+          u, NULL, NULL, NULL, now(), now(),
           'INVITE_CREATE:' || g || ':c-' || k || ':' ||
-            repeat(md5('invite-' || k), 2) ||
-            ':2026-10-01T00:00:00Z');
+            repeat(md5('invite-' || k), 2));
       -- Explicit exceptions are seeded too: erasure must not change safety policy.
       INSERT INTO guild_settings (guild_id, key, value, version, updated_by)
         VALUES (g, 'fixture_' || u, to_jsonb(u), 1, u);
