@@ -352,11 +352,10 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
 }
 
 #[derive(serde::Deserialize)]
-struct Header<'a> {
+struct Header {
     op: u8,
     s: Option<u64>,
-    #[serde(borrow)]
-    t: Option<&'a str>,
+    t: Option<String>,
 }
 #[derive(serde::Deserialize)]
 struct HelloPacket {
@@ -392,7 +391,7 @@ impl std::fmt::Display for SessionFlagError {
 
 impl std::error::Error for SessionFlagError {}
 
-impl Header<'_> {
+impl Header {
     /// Decode the op-9 `d` session flag, refusing frames that repeat an
     /// object key at any depth instead of silently last-winning into a
     /// resume-vs-`Clear` decision. Pre-existing failures keep their own
@@ -1781,7 +1780,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             continue;
                         };
                         let observed_at = two_bot_core::now_iso();
-                        let header: Header<'_> = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
                         if matches!(header.op, 7 | 9) { disconnect_live(live.as_deref()).await; }
                         if header.op == 10 {
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
@@ -1863,12 +1862,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             None
                         };
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
-                        let captured_edit = !duplicate_refused && header.t.is_some_and(|kind|
+                        let captured_edit = !duplicate_refused && header.t.as_deref().is_some_and(|kind|
                             channel_activity.is_some_and(|capture| capture.observe(
                                 two_bot::channel_activity::Kind::from_dispatch(kind),
                                 &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
                             )));
-                        let extra_capture = guild_dispatch_capture.zip(header.t).and_then(|(guild, kind)|
+                        let extra_capture = guild_dispatch_capture.zip(header.t.as_deref()).and_then(|(guild, kind)|
                             GuildDispatchCapture::project(guild, kind, &text)
                         );
                         let parsed = if duplicate_refused {
@@ -2439,7 +2438,7 @@ async fn onboarding_queue(
 
 pub(crate) fn checkpoint_resume_url<'a>(
     policy: ResumePolicy,
-    current: Option<&'a str>,
+    current: Option<std::borrow::Cow<'a, str>>,
     received: Option<&'a GatewaySession>,
     session_id: &str,
 ) -> Option<&'a str> {

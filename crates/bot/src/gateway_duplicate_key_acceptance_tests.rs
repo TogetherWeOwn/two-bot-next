@@ -251,7 +251,9 @@ fn header_duplicate_fields_are_refused() {
             "{label}: duplicate header field must be refused"
         );
     }
-    let header: Header = serde_json::from_str(r#"{"op":0,"s":7}"#).expect("valid header parses");
+    let header: Header = serde_json::from_str(r#"{"op":0,"s":7,"t":"\u0047UILD_BAN_ADD"}"#)
+        .expect("valid header parses");
+    assert_eq!(header.t.as_deref(), Some("GUILD_BAN_ADD"));
     assert_eq!(header.op, 0);
     assert_eq!(header.s, Some(7));
 }
