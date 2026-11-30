@@ -1357,7 +1357,7 @@ async fn recovery_inventory(
     Ok(report.try_get(0)?)
 }
 
-async fn recovery_inventory_proves_pre_0482_absence() -> TestResult {
+async fn recovery_inventory_distinguishes_absent_and_wrong_kind_objects() -> TestResult {
     let fx = Fixture::new().await?;
     let mut conn = fx.scratch().await?;
     sqlx::raw_sql(
@@ -1382,32 +1382,48 @@ async fn recovery_inventory_proves_pre_0482_absence() -> TestResult {
     );
     let mut reader = fx.ro_session().await?;
     sqlx::raw_sql(begin).execute(&mut reader).await?;
-    conn.execute("CREATE INDEX live_sequence_watermarks ON public._sqlx_migrations (success)")
-        .await?;
+    sqlx::raw_sql(
+        "CREATE INDEX live_sequence_watermarks ON public._sqlx_migrations (success);
+         CREATE PROCEDURE public.event_store_check_opt_out() LANGUAGE plpgsql
+         AS $$ BEGIN NULL; END; $$;",
+    )
+    .execute(&mut conn)
+    .await?;
+    let assert_absence = |report: &Value, expected_absence| {
+        let missing = report["missing_expected"]
+            .as_array()
+            .expect("missing objects");
+        let absent = report["absent_expected"]
+            .as_array()
+            .expect("absent objects");
+        for name in [
+            "public.live_sequence_watermarks",
+            "public.event_store_check_opt_out()",
+        ] {
+            let name = Value::from(name);
+            assert!(missing.contains(&name), "{name} must be missing");
+            assert_eq!(absent.contains(&name), expected_absence, "{name}");
+        }
+    };
     let report = recovery_inventory(&mut reader, &query).await?;
-    assert_eq!(report["missing_before_0482"], true);
-    assert!(report["missing_expected"]
-        .as_array()
-        .expect("missing-object list")
-        .contains(&Value::from("public.live_sequence_watermarks")));
+    assert_absence(&report, true);
+    assert_eq!(report["cutover_ledger"][0]["version"], 481);
 
     sqlx::raw_sql(begin).execute(&mut reader).await?;
-    assert_eq!(
-        recovery_inventory(&mut reader, &query).await?["missing_before_0482"],
-        false
-    );
+    assert_absence(&recovery_inventory(&mut reader, &query).await?, false);
 
     sqlx::raw_sql(
         "DROP INDEX public.live_sequence_watermarks;
+         DROP PROCEDURE public.event_store_check_opt_out();
          INSERT INTO public._sqlx_migrations (version, description, success) VALUES (482, 'fixture', false);",
     )
     .execute(&mut conn)
     .await?;
     sqlx::raw_sql(begin).execute(&mut reader).await?;
-    assert_eq!(
-        recovery_inventory(&mut reader, &query).await?["missing_before_0482"],
-        false
-    );
+    let report = recovery_inventory(&mut reader, &query).await?;
+    assert_absence(&report, true);
+    assert_eq!(report["cutover_ledger"][1]["version"], 482);
+    assert_eq!(report["cutover_ledger"][1]["success"], false);
 
     reader.close().await?;
     conn.close().await?;
@@ -2120,7 +2136,7 @@ async fn real_sqlx_runner_cases() -> TestResult {
     // Use a fresh fixture on the same guarded CI route to verify a single
     // missing migration below the ledger maximum.
     applies_missing_0475_after_0481_and_reads_back_both_ledgers().await?;
-    recovery_inventory_proves_pre_0482_absence().await?;
+    recovery_inventory_distinguishes_absent_and_wrong_kind_objects().await?;
     // Use this test's guarded database route for the locked PRE regression.
     locked_release_pre_ledger_drift_refuses_before_ddl_and_grants().await?;
     release_schema_is_atomic_across_migrations_contract_and_grants().await
