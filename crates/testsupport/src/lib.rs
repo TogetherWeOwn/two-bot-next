@@ -661,6 +661,10 @@ pub const EVENT_STORE_ALLOWED_COLUMNS: &[&str] = &[
     "entity_type",
     "permission_allow",
     "permission_deny",
+    "dispatch_ids",
+    "dispatch_trigger_type",
+    "dispatch_answer_id",
+    "dispatch_count",
 ];
 
 /// Allowlist check for a shared `event_store`: every `required` column is

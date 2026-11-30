@@ -5,6 +5,7 @@
 use std::{collections::HashMap, env, net::SocketAddr};
 
 use crate::{
+    backup::guild_config::{LIVE_GUILD_ID, TWO_STAGING_GUILD_ID},
     config::ConfigError,
     internal_actions::{
         assert_private_bind, build_channel_keys, build_role_keys, canonical_snowflake_id,
@@ -21,6 +22,7 @@ pub struct InternalActionConfig {
     callers: HashMap<String, String>,
     channel_keys: HashMap<String, String>,
     role_keys: HashMap<String, String>,
+    web_jobs_guild: Option<&'static str>,
     live_snapshot_key: Option<SigningKey>,
     leaderboard_opt_out_guild: Option<u64>,
     supporter_role: Option<SupporterRoleConfig>,
@@ -93,6 +95,50 @@ impl InternalActionConfig {
         }
         if listen_addr.port() == 0 {
             return Err(invalid("TWO_INTERNAL_BIND", "expected a nonzero port"));
+        }
+
+        const WEB_JOBS_KEY: &str = "TWO_INTERNAL_WEB_JOBS_KEY_ID";
+        match lookup(WEB_JOBS_KEY) {
+            Ok(id) => {
+                if !valid_name(&id) {
+                    return Err(invalid(WEB_JOBS_KEY, "invalid signing key ID"));
+                }
+                const WEB_JOBS_SECRET: &str = "TWO_INTERNAL_WEB_JOBS_SECRET";
+                let secret = required(&mut lookup, WEB_JOBS_SECRET)?.into_bytes();
+                if secret.len() != 64
+                    || !secret
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                {
+                    return Err(invalid(
+                        WEB_JOBS_SECRET,
+                        "expected 32 bytes encoded as lowercase hex",
+                    ));
+                }
+                let guild = if lookup("TWO_DEPLOY_ENV").as_deref() == Ok("staging") {
+                    TWO_STAGING_GUILD_ID
+                } else {
+                    LIVE_GUILD_ID
+                };
+                return Ok(Some(Self {
+                    listen_addr,
+                    callers: HashMap::from([(id.clone(), "web-jobs".to_owned())]),
+                    keys: KeyRing::new(vec![SigningKey {
+                        id,
+                        secret: Secret::new(secret),
+                    }]),
+                    channel_keys: HashMap::new(),
+                    role_keys: HashMap::new(),
+                    web_jobs_guild: Some(guild),
+                    live_snapshot_key: None,
+                    leaderboard_opt_out_guild: None,
+                    supporter_role: None,
+                }));
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(invalid(WEB_JOBS_KEY, "value is not valid unicode"));
+            }
         }
 
         let keys = parse_keys(&required(&mut lookup, "TWO_INTERNAL_KEYS")?)
@@ -290,6 +336,7 @@ impl InternalActionConfig {
             callers,
             channel_keys,
             role_keys,
+            web_jobs_guild: None,
             live_snapshot_key,
             leaderboard_opt_out_guild,
             supporter_role,
@@ -304,6 +351,12 @@ impl InternalActionConfig {
     #[must_use]
     pub fn keys(&self) -> &KeyRing {
         &self.keys
+    }
+
+    /// The event-sync credential is scoped to one deployment guild.
+    #[must_use]
+    pub fn web_jobs_guild(&self) -> Option<&'static str> {
+        self.web_jobs_guild
     }
 
     pub fn take_live_snapshot_key(&mut self) -> Option<SigningKey> {
@@ -421,6 +474,26 @@ mod tests {
         InternalActionConfig::from_lookup(|name| {
             vars.get(name).cloned().ok_or(env::VarError::NotPresent)
         })
+    }
+
+    #[test]
+    fn web_jobs_config_requires_its_own_secret_and_pins_the_guild() {
+        let mut env = vars();
+        env.insert(
+            "TWO_INTERNAL_WEB_JOBS_KEY_ID",
+            "fixture-web-jobs".to_owned(),
+        );
+        assert!(load(&env).is_err());
+        env.insert("TWO_INTERNAL_WEB_JOBS_SECRET", "short".to_owned());
+        assert!(load(&env).is_err());
+        env.insert("TWO_INTERNAL_WEB_JOBS_SECRET", "a".repeat(64));
+        let production = load(&env).unwrap().unwrap();
+        assert_eq!(production.web_jobs_guild(), Some(LIVE_GUILD_ID));
+        env.insert("TWO_DEPLOY_ENV", "staging".to_owned());
+        assert_eq!(
+            load(&env).unwrap().unwrap().web_jobs_guild(),
+            Some(TWO_STAGING_GUILD_ID)
+        );
     }
 
     #[test]

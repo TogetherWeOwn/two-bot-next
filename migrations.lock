@@ -5,6 +5,10 @@
       "sha256": "9827ae64b003fdb814181e216049ea4eaa17015b50addebb16f49f8e07d90aef",
       "justification": "Store validated Discord role and channel-overwrite bit masks."
     },
+    "crates/cutover/migrations/0499_event_store_dispatch_metadata.sql": {
+      "sha256": "c7ac3a6ab1d22618a65237652520d176b50d275295f1b52e7ce2f129f7638387",
+      "justification": "Add nullable numeric fields for allowlisted gateway dispatch metadata."
+    },
     "crates/cutover/migrations/0496_steam_activity_join.sql": {
       "sha256": "0e9dffa9ee5e84bab18f531ebd522f0eb0cf6e4acf5cc9fbe2d12d99abffee69",
       "justification": "Add guild-scoped Steam snapshots and a cutoff to prevent re-import after erasure."

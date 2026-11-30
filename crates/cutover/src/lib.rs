@@ -28,6 +28,7 @@ pub mod event_social_store;
 pub mod event_voice;
 pub mod gateway_session;
 pub mod ghost_cleanup;
+pub mod guild_dispatch_capture;
 pub mod intake_cap;
 pub mod internal_settings;
 pub mod invite;

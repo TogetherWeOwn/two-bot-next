@@ -352,7 +352,9 @@ async fn run(cli_args: &[String]) {
     // Refusals narrow the command surface, not liveness or analytics jobs.
     let activation = activation::BootActivation::from_config(&config);
     activation.log_refusals();
-    if receiver_config.is_some() && internal_receiver_prerequisites(&config).is_err() {
+    if receiver_config.as_ref().is_some_and(|receiver| {
+        internal_receiver_prerequisites(&config, receiver.web_jobs_guild()).is_err()
+    }) {
         tracing::error!(
             error_class = "receiver_prerequisites_invalid",
             "internal-action startup refused"
@@ -517,8 +519,8 @@ async fn run(cli_args: &[String]) {
     let mut live_snapshot_owner = None;
     let receiver = match receiver_config {
         Some(mut receiver_config) => {
-            let token =
-                internal_receiver_prerequisites(&config).expect("validated receiver prerequisites");
+            let token = internal_receiver_prerequisites(&config, receiver_config.web_jobs_guild())
+                .expect("validated receiver prerequisites");
             let pool = store
                 .as_ref()
                 .expect("required receiver store")
@@ -1058,6 +1060,14 @@ async fn run(cli_args: &[String]) {
                             std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
                         ),
                         channel_activity,
+                        guild_dispatch_capture: gateway_capture::deployment_guild(
+                            guild_id,
+                            std::env::var("TWO_EVENT_STORE_GUILD_METADATA")
+                                .ok()
+                                .as_deref(),
+                            std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+                        )
+                        .map(|guild| guild.get()),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     // Voice-room game names need GUILD_PRESENCES; record
@@ -1282,11 +1292,16 @@ fn build_interaction_runtime(
     ))
 }
 
-/// This receiver slice is staging-only, not authority to enable production.
-fn internal_receiver_prerequisites(config: &Config) -> Result<&str, &'static str> {
+/// The general receiver remains staging-only. Web Jobs pins its own guild.
+fn internal_receiver_prerequisites<'a>(
+    config: &'a Config,
+    web_jobs_guild: Option<&str>,
+) -> Result<&'a str, &'static str> {
     let (token, _, guild) = gateway_prerequisites(config)?;
-    if guild.to_string() != two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID {
-        return Err("internal-action receiver requires the staging guild");
+    if guild.to_string()
+        != web_jobs_guild.unwrap_or(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
+    {
+        return Err("internal-action receiver requires its configured deployment guild");
     }
     Ok(token)
 }
