@@ -2438,7 +2438,7 @@ async fn onboarding_queue(
 
 pub(crate) fn checkpoint_resume_url<'a>(
     policy: ResumePolicy,
-    current: Option<std::borrow::Cow<'a, str>>,
+    current: Option<&'a str>,
     received: Option<&'a GatewaySession>,
     session_id: &str,
 ) -> Option<&'a str> {
