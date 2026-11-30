@@ -4,8 +4,13 @@
 //! `privacy_opt_out.rs`, which this file never duplicates: these tests call
 //! the service instead of simulating it with raw SQL.
 
+#[path = "fixtures/steam_databases.rs"]
+mod steam_fixture;
+
+use steam_fixture::{SteamDatabases, ERASED, SURVIVOR};
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
+use two_bot_cutover::privacy::steam_import::RefreshError;
 use two_bot_cutover::privacy::{
     analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
 };
@@ -74,7 +79,7 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
     let counts = opt_out_member(&db, GUILD, MEMBER, "operator:privacy-review")
         .await
         .expect("service opt-out commits");
-    assert_eq!(counts.len(), 5);
+    assert_eq!(counts.len(), 7);
     let purged: i64 = counts.iter().map(|c| c.rows).sum();
     assert_eq!(purged, 2, "one events row plus one members row");
 
@@ -339,4 +344,22 @@ async fn analytics_settings_default_to_enabled_and_round_trip() {
 
     db.close().await;
     test_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_contract_requires_v1_and_replaces_all_rows(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((db, mut reader)) = SteamDatabases::create().await? else {
+        return Ok(());
+    };
+    let incompatible = db.probe_incompatible_contract(&mut reader, GUILD).await?;
+    assert_eq!(incompatible, (Err(RefreshError::Contract), 4));
+    db.stage_local_privacy(GUILD).await?;
+    assert!(db.refresh_matches(&mut reader, GUILD, &[SURVIVOR]).await?);
+    db.relink_erased().await?;
+    let relinked = [ERASED, SURVIVOR];
+    assert!(db.refresh_matches(&mut reader, GUILD, &relinked).await?);
+    db.opt_out_all().await?;
+    assert!(db.refresh_matches(&mut reader, GUILD, &[]).await?);
+    db.close(reader).await
 }

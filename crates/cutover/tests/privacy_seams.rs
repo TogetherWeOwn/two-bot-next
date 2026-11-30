@@ -607,7 +607,7 @@ async fn concurrent_write_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        5,
+        7,
         "racing opt-out reports all purge tables"
     );
 
@@ -739,7 +739,7 @@ async fn concurrent_fact_write_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        5,
+        7,
         "racing opt-out reports all purge tables"
     );
 
@@ -804,7 +804,7 @@ async fn concurrent_gateway_batch_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        5,
+        7,
         "racing opt-out reports all purge tables"
     );
 
@@ -861,7 +861,7 @@ async fn concurrent_counter_write_during_opt_out_never_attributing() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        5,
+        7,
         "racing opt-out reports all purge tables"
     );
 

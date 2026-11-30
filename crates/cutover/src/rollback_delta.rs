@@ -276,6 +276,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "starboard_config", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "starboard_starrers", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "starboard_posts", measure: TableMeasure::Columns(&["created_at", "updated_at"]) },
+    TableSpec { table: "steam_member_erasure_fences", measure: TableMeasure::Columns(&["erased_at"]) },
+    TableSpec { table: "steam_member_games", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
+    TableSpec { table: "steam_member_links", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     // Claim/start/stamp/takeover transitions rewrite claimed_at,
     // send_started_at and delivered_at without touching the others, so the
