@@ -723,8 +723,8 @@ impl Histogram {
         }
     }
 
-    fn render(&self, out: &mut String, name: &str, help: &str) {
-        header(out, name, "histogram", help);
+    fn render(&self, out: &mut String, name: &str) {
+        header(out, name, "histogram", "");
         self.render_series(out, name, "", BUCKETS_MICROS);
     }
 
@@ -2120,11 +2120,9 @@ impl Metrics {
             .unwrap(),
             None => writeln!(out, "two_bot_gateway_latency_seconds NaN").unwrap(),
         }
-        values.handler.render(
-            &mut out,
-            "two_bot_handler_duration_seconds",
-            "Handler time.",
-        );
+        values
+            .handler
+            .render(&mut out, "two_bot_handler_duration_seconds");
         let interaction_ack = "two_bot_interaction_ack_seconds";
         header(&mut out, interaction_ack, "histogram", "");
         for (kind, histogram) in InteractionCommandKind::ALL
@@ -2140,7 +2138,7 @@ impl Metrics {
         }
         values
             .voice_join_to_move
-            .render(&mut out, "two_bot_voice_join_to_move_seconds", "");
+            .render(&mut out, "two_bot_voice_join_to_move_seconds");
         header(
             &mut out,
             "two_bot_voice_join_occupancy_total",
@@ -2927,15 +2925,15 @@ impl Metrics {
 }
 
 fn header(out: &mut String, name: &str, kind: &str, help: &str) {
-    // Retain HELP for handler duration, AutoMod decisions, and EventSub
-    // reconciliation. Full descriptions live in the metrics catalog.
+    // Retain HELP for AutoMod decisions, EventSub reconciliation, and the REST
+    // guard pause gauge. Full descriptions live in the metrics catalog.
     let keep_help = matches!(
         name,
-        "two_bot_handler_duration_seconds"
-            | "two_bot_automod_decisions_total"
+        "two_bot_automod_decisions_total"
             | "two_bot_eventsub_reconcile_passes_total"
             | "two_bot_eventsub_reconcile_actions_total"
             | "two_bot_eventsub_reconcile_errors_total"
+            | "two_bot_rest_guard_global_pause_remaining_seconds"
     );
     if keep_help {
         writeln!(out, "# HELP {name} {help}").unwrap();

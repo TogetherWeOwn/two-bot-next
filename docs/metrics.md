@@ -656,9 +656,9 @@ labels: no guild/member/channel IDs, tokens, query strings, visitor data or mess
 content. Unknown routes/events/jobs collapse to `other`. Each histogram has
 fixed finite buckets and `+Inf`, sum and count. A scrape allocates a bounded-size
 text response and observations retain no input string. The exporter emits
-`TYPE` headers and retains `HELP` for handler duration, AutoMod decisions, and
-EventSub reconciliation. This catalog carries the other descriptions to
-preserve the 64 KiB scrape budget.
+`TYPE` headers and retains `HELP` for AutoMod decisions, EventSub
+reconciliation, and the REST guard pause gauge. This catalog carries the other
+descriptions to preserve the 64 KiB scrape budget.
 
 `crates/core/examples/metrics_rss.rs` fills every series, submits 100,000 unique
 unknown labels, then renders 10,000 scrapes. It reports Linux `/proc/self/status`
