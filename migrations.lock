@@ -2,8 +2,8 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0499_event_store_dispatch_metadata.sql": {
-      "sha256": "6ecb3681b12bcf87eb8599052078cb84be671efffbd686f74ad108158509e840",
-      "justification": "Add a nullable allowlisted metadata envelope to existing gateway capture rows."
+      "sha256": "c7ac3a6ab1d22618a65237652520d176b50d275295f1b52e7ce2f129f7638387",
+      "justification": "Add nullable numeric fields for allowlisted gateway dispatch metadata."
     },
     "crates/cutover/migrations/0496_steam_activity_join.sql": {
       "sha256": "0e9dffa9ee5e84bab18f531ebd522f0eb0cf6e4acf5cc9fbe2d12d99abffee69",

@@ -1,8 +1,8 @@
 //! Allowlisted gateway metadata projected before Twilight drops unknown events.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{types::Json, PgConnection};
+use sqlx::PgConnection;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
@@ -43,25 +43,11 @@ struct Payload {
     trigger_type: Option<u8>,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Metadata {
-    Inventory {
-        resource_ids: Vec<Snowflake>,
-    },
-    Resource {
-        resource_id: Snowflake,
-    },
-    Rule {
-        rule_id: Snowflake,
-        trigger_type: u8,
-    },
-    Action {
-        rule_id: Snowflake,
-        action_type: u8,
-        trigger_type: u8,
-    },
-    Empty {},
+#[derive(Default)]
+struct Metadata {
+    ids: Option<Vec<Snowflake>>,
+    trigger_type: Option<i16>,
+    action_type: Option<i32>,
 }
 
 /// Only this projection can construct the metadata passed to the writer.
@@ -83,49 +69,41 @@ impl GuildDispatchCapture {
             "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => |d| Some((None, inventory(d.soundboard_sounds?))),
             "GUILD_SOUNDBOARD_SOUND_CREATE"
             | "GUILD_SOUNDBOARD_SOUND_UPDATE"
-            | "GUILD_SOUNDBOARD_SOUND_DELETE" => |d| {
-                Some((
-                    d.user.map(|user| user.id),
-                    Metadata::Resource {
-                        resource_id: d.sound_id?,
-                    },
-                ))
-            },
-            "INTEGRATION_CREATE" | "INTEGRATION_UPDATE" | "INTEGRATION_DELETE" => |d| {
-                Some((
-                    d.user.map(|user| user.id),
-                    Metadata::Resource { resource_id: d.id? },
-                ))
-            },
+            | "GUILD_SOUNDBOARD_SOUND_DELETE" => {
+                |d| Some((d.user.map(|user| user.id), resource(d.sound_id?)))
+            }
+            "INTEGRATION_CREATE" | "INTEGRATION_UPDATE" | "INTEGRATION_DELETE" => {
+                |d| Some((d.user.map(|user| user.id), resource(d.id?)))
+            }
             "AUTO_MODERATION_RULE_CREATE"
             | "AUTO_MODERATION_RULE_UPDATE"
             | "AUTO_MODERATION_RULE_DELETE" => |d| {
                 Some((
                     Some(d.creator_id?),
-                    Metadata::Rule {
-                        rule_id: d.id?,
-                        trigger_type: d.trigger_type?,
+                    Metadata {
+                        trigger_type: Some(d.trigger_type?.into()),
+                        ..resource(d.id?)
                     },
                 ))
             },
             "AUTO_MODERATION_ACTION_EXECUTION" => |d| {
                 Some((
                     Some(d.user_id?),
-                    Metadata::Action {
-                        rule_id: d.rule_id?,
-                        action_type: d.action?.kind,
-                        trigger_type: d.trigger_type?,
+                    Metadata {
+                        trigger_type: Some(d.trigger_type?.into()),
+                        action_type: Some(d.action?.kind.into()),
+                        ..resource(d.rule_id?)
                     },
                 ))
             },
             "GUILD_BAN_ADD" | "GUILD_BAN_REMOVE" => {
-                |d| Some((Some(d.user?.id), Metadata::Empty {}))
+                |d| Some((Some(d.user?.id), Metadata::default()))
             }
             "CHANNEL_PINS_UPDATE" | "WEBHOOKS_UPDATE" => |d| {
                 d.channel_id?;
-                Some((None, Metadata::Empty {}))
+                Some((None, Metadata::default()))
             },
-            "GUILD_INTEGRATIONS_UPDATE" => |_| Some((None, Metadata::Empty {})),
+            "GUILD_INTEGRATIONS_UPDATE" => |_| Some((None, Metadata::default())),
             _ => return None,
         };
         if text.len() > 256 * 1024 {
@@ -160,8 +138,9 @@ impl GuildDispatchCapture {
         let dedup = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
         sqlx::query(
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
-                                      dedup_key, dispatch_metadata)
-             VALUES ($1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6, $7)
+                                      dedup_key, dispatch_ids, dispatch_trigger_type, action_type)
+             VALUES ($1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6,
+                     $7::text[]::numeric(20,0)[], $8, $9)
              ON CONFLICT (dedup_key) DO NOTHING",
         )
         .bind(self.kind)
@@ -170,7 +149,13 @@ impl GuildDispatchCapture {
         .bind(self.channel.map(|id| id.to_string()))
         .bind(session.updated_at_ms)
         .bind(dedup)
-        .bind(Json(self.metadata))
+        .bind(
+            self.metadata
+                .ids
+                .map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        )
+        .bind(self.metadata.trigger_type)
+        .bind(self.metadata.action_type)
         .execute(tx)
         .await?;
         Ok(())
@@ -181,5 +166,15 @@ fn inventory(resources: Vec<Resource>) -> Metadata {
     let mut resource_ids: Vec<_> = resources.into_iter().map(|resource| resource.id).collect();
     resource_ids.sort_unstable();
     resource_ids.dedup();
-    Metadata::Inventory { resource_ids }
+    Metadata {
+        ids: Some(resource_ids),
+        ..Metadata::default()
+    }
+}
+
+fn resource(id: Snowflake) -> Metadata {
+    Metadata {
+        ids: Some(vec![id]),
+        ..Metadata::default()
+    }
 }

@@ -29,7 +29,9 @@ async fn exercise(pool: PgPool) {
     let suppress = |user| opt_out_member(&db, "1", user, "fixture");
     let rows = || {
         sqlx::query_as::<_, (String, Option<String>, Value)>(
-            "SELECT event_type, user_id, dispatch_metadata FROM event_store e
+            "SELECT event_type, user_id, jsonb_strip_nulls(jsonb_build_object(
+                 'ids', dispatch_ids::text[], 'trigger_type', dispatch_trigger_type, 'action_type', action_type
+             )) FROM event_store e
              WHERE to_jsonb(e)::text NOT LIKE '%sentinel-%' ORDER BY id",
         )
         .fetch_all(&pool)
