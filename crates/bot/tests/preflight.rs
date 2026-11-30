@@ -834,3 +834,24 @@ async fn help_and_invalid_arguments_need_no_credentials_or_network() {
     assert!(mock.requests().is_empty());
     mock.shutdown().await;
 }
+
+#[tokio::test]
+async fn intent_preflight_refuses_a_mismatched_live_application() {
+    use two_bot_core::backup::guild_config::LIVE_GUILD_ID;
+    let api = mock(script(permissions(), 1 << 15, 1, false, channel())).await;
+    let output = cli(
+        &api,
+        &["--json"],
+        &[
+            ("GUILD_ID", LIVE_GUILD_ID),
+            ("TWO_DISCORD_INTENT_PREFLIGHT", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("live application identity or flags unavailable"));
+    assert_eq!(api.requests().len(), 2);
+    assert_eq!(api.requests()[1].path, "/api/v10/applications/@me");
+    api.shutdown().await;
+}
