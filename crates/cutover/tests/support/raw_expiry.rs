@@ -24,6 +24,10 @@ pub async fn insert_capture(
     let presence = kind == EventType::PresenceUpdate;
     let voice = kind == EventType::VoiceStateUpdate;
     let audit = kind == EventType::GuildAuditLogEntryCreate;
+    let poll_vote = matches!(
+        kind,
+        EventType::MessagePollVoteAdd | EventType::MessagePollVoteRemove
+    );
     let entry_id = audit.then(|| {
         let millis = u64::try_from(event_time.unix_timestamp_nanos() / 1_000_000)
             .expect("fixture event timestamp is after Discord's epoch");
@@ -39,7 +43,7 @@ pub async fn insert_capture(
     )
     .bind(kind.name().expect("fixture is a named Discord dispatch"))
     .bind(guild)
-    .bind((presence || voice).then_some(MEMBER))
+    .bind((presence || voice || poll_vote).then_some(MEMBER))
     .bind(event_time)
     .bind(received_at)
     .bind(key)

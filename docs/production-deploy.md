@@ -1208,14 +1208,23 @@ revision/build-ID shape for a guarded SHA whose Dockerfile predates the
 
 After the gates judge, the record step stores the deploy as a GitHub
 Deployment with `environment` set to `staging` or `production`, the deploy
-ID as its description and `{"deploy_id"}` as its payload — never a tag or
-Release — and posts its `success`/`failure` status with links to the run and
-the Worker. A rollback mints a fresh event ID and names itself in the
-payload, since its event ID differs from the restored build's stamped ID.
+ID as its description and in its payload, and posts its `success`/`failure`
+status with links to the run and the Worker. A rollback mints a fresh event ID
+and names itself in the payload, since its event ID differs from the restored
+build's stamped ID.
 The record step runs after the auto-rollback, so a record failure fails the
 run red with the service already restored: bookkeeping never gates
 recovery. `scripts/ci/test_workflows.py` pins the compute/record step
 shapes and their order against the stamp, gate and rollback steps.
+
+Production deploy records and the immutable `production-promotion-evidence`
+artifact include `gateway_startup` from the first `/readyz` response that
+passes the deployment's identity and readiness checks. `started_unix` is when
+the bot enters its serving startup path. `ready_unix` is when the process
+first observes a Discord `READY` (`fresh_identify`) or `RESUMED` (`resume`)
+dispatch. `gap_seconds` is their difference at whole-second precision.
+The process keeps that first sample through later reconnects. An older build
+or an unavailable sample records `null`. Rollback records omit the field.
 
 ## Production ownership takeover (P2–P4)
 

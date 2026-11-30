@@ -185,7 +185,7 @@ class ServingTests(unittest.TestCase):
             self.addCleanup(guard.stop)
 
     def run_serving(self, routes, deploy_id=EVENT,
-                    expected_version=PROD_VERSION, clock=None):
+                    expected_version=PROD_VERSION, clock=None, startup_evidence=None):
         clock = clock or FakeClock()
         calls = []
         plane = FakeControlPlane(routes, calls)
@@ -206,7 +206,8 @@ class ServingTests(unittest.TestCase):
                     "serving", "--sha", SHA, "--deploy-id", deploy_id,
                     "--artifact", str(self.artifact),
                     "--expected-worker-version", expected_version,
-                    "--out", str(self.out)])
+                    "--out", str(self.out),
+                    *(["--startup-evidence", str(startup_evidence)] if startup_evidence else [])])
             except SystemExit as exc:
                 code = exc.code
         proof = json.loads(self.out.read_text()) if self.out.exists() else None
@@ -250,6 +251,7 @@ class ServingTests(unittest.TestCase):
         self.assertEqual(proof["rollout_id"], ROLL_ID)
         self.assertEqual(proof["target_version"], TARGET_VERSION)
         self.assertEqual(proof["receipt"], admitted_receipt())
+        self.assertIsNone(proof["gateway_startup"])
         # Same approved account throughout: the admitted images live in
         # the ambient API account, not a foreign registry namespace.
         self.assertIn("/" + ACCOUNT + "/", proof["production_image"])
@@ -264,6 +266,15 @@ class ServingTests(unittest.TestCase):
         self.assertTrue(all(path.startswith("/containers/applications")
                             or path.startswith("/workers/scripts")
                             for path in calls))
+
+    def test_promotion_receipt_includes_ready_probe_startup_timing(self):
+        evidence = self.root / "startup.json"
+        sample = {"mode": "resume", "started_unix": 1_800_000_000, "ready_unix": 1_800_000_007}
+        evidence.write_text(json.dumps(sample))
+        routes = self.live_routes(converged_row(ROLL_ID, PROD_IMAGE))
+        code, message, proof, _, _ = self.run_serving(routes, startup_evidence=evidence)
+        self.assertEqual(code, 0, message)
+        self.assertEqual(proof["gateway_startup"], {**sample, "gap_seconds": 7})
 
     def test_current_application_detail_overrides_stale_list_configuration(self):
         routes = self.live_routes(converged_row(ROLL_ID, PROD_IMAGE))
