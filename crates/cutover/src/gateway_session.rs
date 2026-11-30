@@ -485,6 +485,9 @@ impl GatewaySessionStore {
             None => false,
         };
         if let Some(capture) = capture.filter(|row| {
+            if row.extra.as_ref().is_some_and(|extra| extra.is_voice()) {
+                return voice_on;
+            }
             row.event_type == CAPTURE_AUDIT
                 || (activity_on
                     && row

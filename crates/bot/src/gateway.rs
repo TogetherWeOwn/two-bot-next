@@ -1512,6 +1512,48 @@ async fn disconnect_live(live: Option<&RwLock<LiveGateway>>) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispatchCapture {
+    guild: u64,
+    metadata: bool,
+    polls: bool,
+    typing: bool,
+    voice_status: bool,
+    premium: bool,
+}
+
+impl DispatchCapture {
+    pub(crate) fn from_env(guild: u64) -> Self {
+        if guild == 0
+            || std::env::var(crate::retention_jobs::MODE_SETTING).as_deref() != Ok("execute")
+        {
+            return Self::default();
+        }
+        let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");
+        Self {
+            guild,
+            metadata: enabled("TWO_EVENT_STORE_GUILD_METADATA"),
+            polls: enabled("TWO_EVENT_STORE_POLLS"),
+            typing: enabled("TWO_EVENT_STORE_TYPING"),
+            voice_status: enabled("TWO_EVENT_STORE_VOICE_STATUS"),
+            premium: enabled("TWO_EVENT_STORE_PREMIUM"),
+        }
+    }
+
+    fn guild_for(self, kind: &str) -> Option<u64> {
+        let enabled = match kind {
+            "MESSAGE_CREATE" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => self.polls,
+            "TYPING_START" => self.typing,
+            "VOICE_CHANNEL_STATUS_UPDATE" => self.voice_status,
+            kind if kind.starts_with("ENTITLEMENT_") || kind.starts_with("SUBSCRIPTION_") => {
+                self.premium
+            }
+            _ => self.metadata,
+        };
+        enabled.then_some(self.guild)
+    }
+}
+
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
@@ -1520,7 +1562,7 @@ pub struct ShardState {
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     pub(crate) lifecycle_guild: Option<Id<GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
-    pub guild_dispatch_capture: Option<u64>,
+    pub(crate) guild_dispatch_capture: DispatchCapture,
 }
 
 impl ShardState {
@@ -1528,7 +1570,7 @@ impl ShardState {
         if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
-        if self.guild_dispatch_capture.is_some() {
+        if self.guild_dispatch_capture.metadata {
             base.insert(
                 Intents::GUILD_EMOJIS_AND_STICKERS
                     | Intents::GUILD_INTEGRATIONS
@@ -1536,6 +1578,12 @@ impl ShardState {
                     | Intents::AUTO_MODERATION_CONFIGURATION
                     | Intents::AUTO_MODERATION_EXECUTION,
             );
+        }
+        if self.guild_dispatch_capture.polls {
+            base.insert(Intents::GUILD_MESSAGE_POLLS);
+        }
+        if self.guild_dispatch_capture.typing {
+            base.insert(Intents::GUILD_MESSAGE_TYPING);
         }
         base
     }
@@ -1550,7 +1598,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             capture_guild: None,
             lifecycle_guild: None,
             channel_activity: None,
-            guild_dispatch_capture: None,
+            guild_dispatch_capture: DispatchCapture::default(),
         }
     }
 }
@@ -1906,9 +1954,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             )));
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
-                        let extra_capture = guild_dispatch_capture.zip(header.t.as_deref()).and_then(|(guild, kind)|
-                            GuildDispatchCapture::project(guild, kind, &text)
-                        );
+                        let extra_capture = header.t.as_deref().and_then(|kind| {
+                            GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)
+                        });
                         let parsed = if duplicate_refused {
                             None
                         } else {
@@ -2862,10 +2910,25 @@ mod tests {
         let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
         let base = gateway_intents(false);
         assert_eq!(state.intents(base), base);
-        state.guild_dispatch_capture = Some(1);
+        state.guild_dispatch_capture.metadata = true;
         assert_eq!(
             state.intents(base).bits() ^ base.bits(),
             (1 << 3) | (1 << 4) | (1 << 5) | (1 << 20) | (1 << 21)
+        );
+        let flags = &mut state.guild_dispatch_capture;
+        *flags = DispatchCapture {
+            guild: 1,
+            polls: true,
+            typing: true,
+            ..DispatchCapture::default()
+        };
+        assert_eq!(flags.guild_for("MESSAGE_POLL_VOTE_ADD"), Some(1));
+        assert_eq!(flags.guild_for("TYPING_START"), Some(1));
+        assert_eq!(flags.guild_for("VOICE_CHANNEL_STATUS_UPDATE"), None);
+        assert_eq!(flags.guild_for("ENTITLEMENT_CREATE"), None);
+        assert_eq!(
+            state.intents(base).bits() ^ base.bits(),
+            (1 << 11) | (1 << 24)
         );
     }
 
