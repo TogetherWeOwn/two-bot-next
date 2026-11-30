@@ -3687,7 +3687,7 @@ def staging_active_errors(workflow):
 # Pinned build image shared with the migration plan jobs (same runner
 # binary, same toolchain). A digest bump must move all consumers together.
 SCHEMA_GATE_IMAGE = ("rust:1.100-trixie@sha256:"
-                     "223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8")
+                     "e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254")
 
 
 def schema_gate_errors(workflow, name="deploy-staging.yml"):
