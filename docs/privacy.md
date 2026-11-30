@@ -639,7 +639,7 @@ Refresh requires a guild membership projection, no queued purge, and version `1.
 A successful refresh removes missing rows. Opt-out and erasure prevent stale copies from returning.
 The web link date is immutable for each link, and both database clocks must agree for cutoff comparisons.
 
-Run the [private rollup query](../sql/steam_activity_rollup.sql) with the guild as `$1` and a Steam app ID or NULL as `$2`.
+Run the [private rollup query](../sql/steam_activity_rollup.sql) on PostgreSQL 16 or later with the guild as `$1` and a Steam app ID or NULL as `$2`.
 An app ID returns that game's totals and per-member rows. NULL returns per-game totals.
-Discord figures cover observed presence and completed voice sessions with known starts over the last 14 days.
+Discord figures use 14 days of presence and completed voice sessions with explicit known starts and whole-second durations.
 Discord playing counts cover any observed game. Recent Steam minutes reflect the last web sync.
