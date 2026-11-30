@@ -115,6 +115,9 @@ export const FORWARDED_FLAGS = [
   // `dry-run`/`execute`/`off`, missing defaults to dry run. Non-secret
   // runtime flag read from the process environment.
   "TWO_RETENTION_MODE",
+  "TWO_BOT_STEAM_IMPORT_ENABLED",
+  "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
+  "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_EVENT_STORE_CAPTURE",
   "TWO_DISCORD_INTENT_PREFLIGHT",
   // Game-activity aggregate expiry horizon in days
@@ -296,6 +299,7 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENT_PERMISSION_READBACK_BOT_ID: "dormant permission readback scope that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_KEY: SECRET,
   TWO_DATABASE_URL: "cutover/operator CLI secret; the Container reads DATABASE_URL",
+  TWO_BOT_STEAM_SOURCE_DATABASE_URL: "Steam reader credential forwarded explicitly while the importer is enabled",
   TWO_STAGING_DATABASE_URL: SECRET,
   TWO_BOT_STAGING_MIGRATOR_DATABASE_URL: SECRET,
   TWO_BOT_STAGING_PLAN_DATABASE_URL: SECRET,

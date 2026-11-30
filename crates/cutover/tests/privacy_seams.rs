@@ -390,6 +390,118 @@ async fn suppressed_inviter_attribution_is_blanked_not_repersisted() {
     test_db.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn funnel_milestones_and_activity_advance_independently() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, first_message_at, last_active_at)
+         VALUES ($1, $2, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z'),
+                ($1, $3, NULL, '2026-10-13T02:00:00Z')",
+    )
+    .bind(GUILD)
+    .bind(MEMBER_A)
+    .bind(MEMBER_B)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let incoming = "2026-10-13T01:00:00Z";
+    for (member, kind) in [
+        (MEMBER_A, "first_message"),
+        (MEMBER_B, "third_message"),
+        (MEMBER_B, "first_voice_session"),
+    ] {
+        let (inserted, _) = record_event(&db, &funnel_event(GUILD, member, kind, incoming))
+            .await
+            .unwrap();
+        assert!(inserted);
+    }
+    let projection: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT member_id, CASE WHEN member_id = $2 THEN
+                    first_message_at IS NOT DISTINCT FROM '2026-10-13T00:00:00Z'::timestamptz
+                    AND third_message_at IS NULL AND first_voice_at IS NULL
+                    AND last_active_at IS NOT DISTINCT FROM $4::timestamptz
+                ELSE
+                    first_message_at IS NULL
+                    AND third_message_at IS NOT DISTINCT FROM $4::timestamptz
+                    AND first_voice_at IS NOT DISTINCT FROM $4::timestamptz
+                    AND last_active_at IS NOT DISTINCT FROM '2026-10-13T02:00:00Z'::timestamptz
+                END
+         FROM members WHERE guild_id = $1 AND member_id IN ($2, $3)
+         ORDER BY member_id",
+    )
+    .bind(GUILD)
+    .bind(MEMBER_A)
+    .bind(MEMBER_B)
+    .bind(incoming)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        projection,
+        [(MEMBER_A.to_owned(), true), (MEMBER_B.to_owned(), true)]
+    );
+
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+    let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
+    let mut session = GatewaySession {
+        session_id: "previous-session".into(),
+        sequence: 10,
+        resume_url: "wss://gateway.discord.gg".into(),
+        updated_at_ms: 1_760_000_000_000,
+    };
+    assert_eq!(
+        store
+            .commit_dispatch(&session, FunnelBatch::default())
+            .await
+            .unwrap(),
+        DispatchAction::Apply
+    );
+    let batch = || FunnelBatch {
+        bots: vec![
+            (guild_u64(), member_u64(MEMBER_A)),
+            (guild_u64(), member_u64(MEMBER_B)),
+        ],
+        ..Default::default()
+    };
+    session.sequence = 9;
+    assert_eq!(
+        store.commit_dispatch(&session, batch()).await.unwrap(),
+        DispatchAction::Duplicate
+    );
+    assert_eq!(store.load().await.unwrap().unwrap().sequence, 10);
+    let member_ids = || {
+        sqlx::query_scalar::<_, String>("SELECT member_id FROM members WHERE guild_id = $1")
+            .bind(GUILD)
+            .fetch_all(db.pool())
+    };
+    assert!(member_ids().await.unwrap().is_empty());
+
+    suppress(&db, GUILD, MEMBER_A).await;
+    session.session_id = "replacement-session".into();
+    assert_eq!(
+        store.commit_dispatch(&session, batch()).await.unwrap(),
+        DispatchAction::Apply
+    );
+    assert_eq!(member_ids().await.unwrap(), [MEMBER_B]);
+    let saved = store.load().await.unwrap().unwrap();
+    assert_eq!(saved.session_id, session.session_id);
+    assert_eq!(saved.sequence, session.sequence);
+
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
 /// The gateway batch commit drops suppressed per-user writes, honors disabled
 /// families, and blanks suppressed inviters while other members persist.
 #[tokio::test]

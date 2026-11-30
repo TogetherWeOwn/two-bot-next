@@ -193,12 +193,12 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
   STAGING_RECOVERY_DB_FINGERPRINT?: string;
   DISCORD_TOKEN?: string;
   DATABASE_URL?: string;
+  TWO_BOT_STEAM_SOURCE_DATABASE_URL?: string;
   GUILD_ID?: string;
   TWO_AUTOMATIONS?: string;
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
-  // Explicit: not a TWO_* flag, so outside the flag allowlist. Validated as
-  // a snowflake before forwarding (see containerEnvVars below).
+  // containerEnvVars validates the application ID as a snowflake before forwarding it.
   DISCORD_APPLICATION_ID?: string;
   /**
    * Infrastructure ID protected from temporary-room deletion. Declared here
@@ -794,6 +794,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  if (env.TWO_BOT_STEAM_IMPORT_ENABLED === "true" && env.TWO_BOT_STEAM_SOURCE_DATABASE_URL) {
+    vars["TWO_BOT_STEAM_SOURCE_DATABASE_URL"] = env.TWO_BOT_STEAM_SOURCE_DATABASE_URL;
+  }
   if (env.GUILD_ID) vars["GUILD_ID"] = env.GUILD_ID;
   if (env.TWO_EVENT_SOCIAL_WEBHOOK_URL && env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET) {
     vars["TWO_EVENT_SOCIAL_WEBHOOK_URL"] = env.TWO_EVENT_SOCIAL_WEBHOOK_URL;

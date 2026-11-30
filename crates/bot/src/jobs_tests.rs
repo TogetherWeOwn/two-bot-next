@@ -1,6 +1,24 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+#[tokio::test]
+async fn steam_completion_updates_readiness_without_shared_metrics() {
+    let name = crate::steam_jobs::NAME;
+    let status = statuses(&[name], false);
+    let metrics = Metrics::default();
+    let baseline = metrics.render(None);
+    record_completion(name, &status, &metrics, Ok(())).await;
+    record_completion(name, &status, &metrics, Err(ErrorClass::Database)).await;
+    let entries = status.read().await;
+    assert!(entries[name].last_success.is_some());
+    assert_eq!(entries[name].last_error_class, Some(ErrorClass::Database));
+    assert_eq!(entries[name].consecutive_failures, 1);
+    assert!(
+        metrics.render(None) == baseline,
+        "Steam added shared metric values"
+    );
+}
+
 async fn settle() {
     for _ in 0..20 {
         tokio::task::yield_now().await;

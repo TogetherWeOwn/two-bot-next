@@ -113,6 +113,24 @@ test("reserved member notification and attendance gates are never forwarded", ()
   }
 });
 
+test("Steam reader credential is forwarded only on exact enablement", () => {
+  const secret = "synthetic-steam-source-binding";
+  const binding = { TWO_BOT_STEAM_SOURCE_DATABASE_URL: secret };
+  const key = "TWO_BOT_STEAM_SOURCE_DATABASE_URL";
+  assert.equal(forwardedFlagVars(binding)[key], undefined);
+  assert.equal(containerEnv(binding)[key], undefined);
+  for (const flag of ["false", "1", "TRUE"]) {
+    assert.equal(containerEnv({ ...binding, TWO_BOT_STEAM_IMPORT_ENABLED: flag })[key], undefined);
+  }
+  const vars = containerEnv({
+    ...binding,
+    TWO_BOT_STEAM_IMPORT_ENABLED: "true",
+    TWO_BOT_STEAM_IMPORT_HOUR_UTC: "6",
+  });
+  assert.equal(vars[key], secret);
+  assert.equal(vars["TWO_BOT_STEAM_IMPORT_HOUR_UTC"], "6");
+});
+
 test("hostile settings-map typo keys stay test-only and never reach the Container", () => {
   const env = {
     TWO_ASSISTANT_ENDPOINTS: "https://fixture.invalid/not-a-runtime-endpoint",

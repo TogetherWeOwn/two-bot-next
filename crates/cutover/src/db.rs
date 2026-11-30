@@ -443,22 +443,34 @@ pub(crate) async fn project_event(
             sqlx::query("UPDATE members SET gate_cleared_at = $1::timestamptz WHERE guild_id = $2 AND member_id = $3 AND gate_cleared_at IS NULL")
                 .bind(&e.occurred_at).bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
         }
-        "first_message" => {
-            sqlx::query("UPDATE members SET first_message_at = $1::timestamptz WHERE guild_id = $2 AND member_id = $3 AND first_message_at IS NULL")
-                .bind(&e.occurred_at).bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
-            advance_activity(tx, &e.guild_id, member_id, &e.occurred_at).await?;
+        "first_message" | "third_message" | "first_voice_session" => {
+            // Fill the selected milestone only once, independently of recency.
+            sqlx::query(
+                "UPDATE members SET
+                    first_message_at = COALESCE(first_message_at,
+                        CASE WHEN $4 = 'first_message' THEN $3::timestamptz END),
+                    third_message_at = COALESCE(third_message_at,
+                        CASE WHEN $4 = 'third_message' THEN $3::timestamptz END),
+                    first_voice_at = COALESCE(first_voice_at,
+                        CASE WHEN $4 = 'first_voice_session' THEN $3::timestamptz END),
+                    last_active_at = GREATEST(last_active_at, $3::timestamptz)
+                 WHERE guild_id = $1 AND member_id = $2
+                   AND (CASE $4
+                            WHEN 'first_message' THEN first_message_at
+                            WHEN 'third_message' THEN third_message_at
+                            WHEN 'first_voice_session' THEN first_voice_at
+                        END IS NULL
+                        OR last_active_at IS NULL OR last_active_at < $3::timestamptz)",
+            )
+            .bind(&e.guild_id)
+            .bind(member_id)
+            .bind(&e.occurred_at)
+            .bind(&e.event_type)
+            .execute(&mut **tx)
+            .await?;
         }
-        // `second_message` is a rung marker in the log only: no column, but
-        // recency still advances.
-        "second_message" | "third_message" | "first_voice_session" => {
-            if e.event_type == "third_message" {
-                sqlx::query("UPDATE members SET third_message_at = $1::timestamptz WHERE guild_id = $2 AND member_id = $3 AND third_message_at IS NULL")
-                    .bind(&e.occurred_at).bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
-            }
-            if e.event_type == "first_voice_session" {
-                sqlx::query("UPDATE members SET first_voice_at = $1::timestamptz WHERE guild_id = $2 AND member_id = $3 AND first_voice_at IS NULL")
-                    .bind(&e.occurred_at).bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
-            }
+        // The second-message rung exists only in the log and advances recency.
+        "second_message" => {
             advance_activity(tx, &e.guild_id, member_id, &e.occurred_at).await?;
         }
         "member_inactive" => {
