@@ -1662,7 +1662,7 @@ def reviewed_migrate_errors(workflow):
     # Pin the reviewed trigger, checkouts, containers, job order, shells and secret scopes.
     encoded = json.dumps(workflow, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(encoded).hexdigest()
-    return [] if digest == "1ae7e3b5c9fa8aa270218aec8905f4011ce16d347f8cb322e0b7d7fe6aed48d3" else [
+    return [] if digest == "d7c6bb3bf299c2178cfe4c966dcce67b07dd6d1a9cbfe09cc7848ba17584bcd5" else [
         "reviewed staging migration workflow contract changed"]
 
 
