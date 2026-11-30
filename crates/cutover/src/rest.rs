@@ -121,6 +121,40 @@ struct RestInner {
 }
 
 impl RestClient {
+    pub(crate) async fn history_channel(
+        &self,
+        id: Id<ChannelMarker>,
+    ) -> Result<Option<Channel>, RestError> {
+        self.exec_one(|| self.inner.client.channel(id).try_into_request())
+            .await
+    }
+
+    pub(crate) async fn history_roles<T: serde::de::DeserializeOwned>(
+        &self,
+        guild: Id<GuildMarker>,
+    ) -> Result<Option<Vec<T>>, RestError> {
+        self.exec_list(|| self.inner.client.roles(guild).try_into_request())
+            .await
+            .map(ListPage::into_option)
+    }
+
+    pub(crate) async fn history_page<T: serde::de::DeserializeOwned>(
+        &self,
+        channel: Id<ChannelMarker>,
+        before: Option<Id<MessageMarker>>,
+    ) -> Result<Option<Vec<T>>, RestError> {
+        self.exec_list(|| {
+            let request = self.inner.client.channel_messages(channel);
+            let request = request.limit(crate::backfill_metadata::PAGE_SIZE);
+            match before {
+                Some(id) => request.before(id).try_into_request(),
+                None => request.try_into_request(),
+            }
+        })
+        .await
+        .map(ListPage::into_option)
+    }
+
     /// Ungoverned compatibility constructor; live sends are refused. Runtime
     /// CLI callers use `from_env` to bind the durable authority.
     #[must_use]
@@ -1003,6 +1037,59 @@ mod tests {
             404 => "Not Found",
             _ => "Internal Server Error",
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_backfill_resumes_and_refuses_a_newly_private_parent() {
+        use crate::{
+            backfill_history, backfill_metadata::HistoryChannel, staging_migrate::MIGRATOR,
+        };
+        use serde_json::json;
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
+            .await
+            .unwrap();
+        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+        let first = crate::date_to_snowflake(now - 60_000);
+        let channel = json!({"id":"20","guild_id":"10","type":0,"name":"general","parent_id":"21","permission_overwrites":[]});
+        let roles = json!([{"id":"10","permissions":"66560"}]);
+        let category = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[]});
+        let private = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[{"id":"10","type":0,"deny":"1024","allow":"0"}]});
+        let page = json!([{"id":first,"channel_id":"20","author":{"id":"30"},"content":"ignored by the metadata decoder"}]);
+        let public = || [channel.clone(), roles.clone(), category.clone()];
+        let replies = public()
+            .into_iter()
+            .chain([page])
+            .chain(public())
+            .chain(public())
+            .chain([json!([]), channel, roles, private])
+            .map(|body| Scripted::Status(200, body.to_string()));
+        let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
+        let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
+        let scope = HistoryChannel {
+            guild: Id::new(10),
+            channel: Id::new(20),
+        };
+        assert!(!backfill_history::run(db.pool(), &rest, scope, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            scope.cursor(db.pool()).await.unwrap().unwrap().to_string(),
+            first
+        );
+        assert!(backfill_history::run(db.pool(), &rest, scope, 1)
+            .await
+            .unwrap());
+        assert!(matches!(
+            backfill_history::run(db.pool(), &rest, scope, 1).await,
+            Err(backfill_history::BackfillError::Ineligible)
+        ));
+        let cursors = mock.befores();
+        assert_eq!(cursors.len(), 14);
+        assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
+        mock.shutdown();
+        db.close().await.unwrap();
     }
 
     async fn read_get(stream: &mut TcpStream) -> Option<String> {
