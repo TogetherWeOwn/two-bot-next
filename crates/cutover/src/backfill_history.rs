@@ -57,8 +57,7 @@ struct HistoryRole {
     permissions: Permissions,
 }
 
-/// Returns whether the window is complete. A page cap leaves the committed
-/// checkpoint available for the next invocation.
+/// Returns whether the window is complete. A capped run can resume from its cursor.
 pub async fn run(
     pool: &PgPool,
     rest: &RestClient,
@@ -94,8 +93,7 @@ pub async fn run(
                 author: (!row.author.bot && row.webhook_id.is_none()).then_some(row.author.id),
             })
             .collect();
-        // Recheck after the GET before writing. This proof also precedes the
-        // next GET, so the reader never knowingly continues after a scope change.
+        // Recheck after the GET and before committing or reading the next page.
         prove_public(pool, rest, scope).await?;
         let next = scope.record_page(pool, cursor, &messages).await?;
         if past_window(next) {
@@ -123,11 +121,9 @@ async fn prove_public(
         .await
         .ok()
         .flatten()
-        .and_then(|roles| {
-            roles
-                .into_iter()
-                .find(|role| role.id.get() == scope.guild.get())
-        })
+        .into_iter()
+        .flatten()
+        .find(|role| role.id.get() == scope.guild.get())
         .ok_or(BackfillError::Ineligible)?
         .permissions;
     if !channel_is_public(&channel, scope.guild, everyone) {

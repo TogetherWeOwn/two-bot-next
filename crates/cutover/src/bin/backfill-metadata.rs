@@ -44,14 +44,10 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|_| "Discord admission unavailable.")?;
     let db = open_db(&args, true).await;
-    let complete = backfill_history::run(
-        db.pool(),
-        &rest,
-        HistoryChannel { guild, channel },
-        max_pages,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let scope = HistoryChannel { guild, channel };
+    let complete = backfill_history::run(db.pool(), &rest, scope, max_pages)
+        .await
+        .map_err(|error| error.to_string())?;
     let status = if complete {
         "History window complete."
     } else {

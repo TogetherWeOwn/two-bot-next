@@ -1060,29 +1060,15 @@ mod tests {
         let category = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[]});
         let private = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[{"id":"10","type":0,"deny":"1024","allow":"0"}]});
         let page = json!([{"id":first,"channel_id":"20","author":{"id":"30"},"content":"ignored by the metadata decoder"}]);
-        let replies = [
-            channel.clone(),
-            roles.clone(),
-            category.clone(),
-            page,
-            channel.clone(),
-            roles.clone(),
-            category.clone(),
-            channel.clone(),
-            roles.clone(),
-            category,
-            json!([]),
-            channel,
-            roles,
-            private,
-        ];
-        let (mock, origin) = ArchiveMock::start_script(
-            replies
-                .into_iter()
-                .map(|body| Scripted::Status(200, body.to_string()))
-                .collect(),
-        )
-        .await;
+        let public = || [channel.clone(), roles.clone(), category.clone()];
+        let replies = public()
+            .into_iter()
+            .chain([page])
+            .chain(public())
+            .chain(public())
+            .chain([json!([]), channel, roles, private])
+            .map(|body| Scripted::Status(200, body.to_string()));
+        let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
         let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
         let scope = HistoryChannel {
             guild: Id::new(10),

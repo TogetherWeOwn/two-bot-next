@@ -326,23 +326,16 @@ Burst triage:
 
 ## Bounded historical message metadata
 
-After analytics activation, `backfill-metadata --apply --guild <id> --channel <id>`
-requires `TWO_ANALYTICS_BACKFILL_ENABLED=1`, `TWO_DATABASE_URL`, and `DISCORD_TOKEN`
-(or `DISCORD_BOT_TOKEN`). The live guild also requires `--allow-live-guild`.
-Use a channel known to have stayed public throughout the last 365 days.
-Discord checks current permission state. The operator supplies the historical scope.
+After Privacy Policy v10 is live and raw retention is in execute mode, run
+`backfill-metadata --apply --guild <id> --channel <id>` with `TWO_ANALYTICS_BACKFILL_ENABLED=1`,
+`TWO_DATABASE_URL`, and `DISCORD_TOKEN` (or `DISCORD_BOT_TOKEN`). The live guild also needs
+`--allow-live-guild`. Choose a text or announcement channel that stayed public for 365 days.
 
-Each invocation handles one guild text or announcement channel, five pages of up
-to 100 messages by default, with `--max-pages` capped at 20. It verifies channel
-and parent visibility around each read and excludes staff, ticket, log,
-age-restricted and role-restricted channels, plus guilds with activity disabled.
-The command uses token-wide send admission for every GET.
-
-Re-run with the same guild and channel to resume. The cursor and page writes
-commit together. See [event-store retention](event-store.md#backfill-no-replay-rule)
-for the age split and opt-out rules. Enable only after Privacy Policy v10 is
-live and raw retention is in execute mode. Stop before restore or member erasure
-and confirm fresh authorization before restarting.
+Each invocation defaults to five pages of up to 100 messages, with `--max-pages` capped at
+20. The command checks current channel and parent permissions around each paced read. It
+excludes staff, ticket, log, age-restricted and role-restricted channels and disabled guilds.
+Re-run with the same guild and channel to resume. Stop before restore or member erasure and
+confirm fresh authorization before restarting. [Retention and opt-outs](event-store.md#backfill-no-replay-rule)
 
 ## Verification
 
