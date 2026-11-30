@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use sqlx::{Connection, PgConnection, PgPool};
 use time::OffsetDateTime;
 
-const CONTRACT_VERSION: &str = "1.0";
 const MAX_LINKS: usize = 10_000;
 const MAX_GAMES: usize = 250_000;
 const BATCH: usize = 1_000;
@@ -50,10 +49,9 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
         .await
         .map_err(|_| RefreshError::Source)?;
     let versions: Vec<bool> = sqlx::query_scalar(
-        "SELECT (version = $1 AND applied_at IS NOT NULL) IS TRUE
+        "SELECT (version = '1.0' AND applied_at IS NOT NULL) IS TRUE
          FROM bot_v1.contract_meta WHERE current_user = 'two_bot_reader' LIMIT 2",
     )
-    .bind(CONTRACT_VERSION)
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| RefreshError::Source)?;

@@ -276,6 +276,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "starboard_config", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "starboard_starrers", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "starboard_posts", measure: TableMeasure::Columns(&["created_at", "updated_at"]) },
+    TableSpec { table: "steam_member_erasure_fences", measure: TableMeasure::Columns(&["erased_at"]) },
+    TableSpec { table: "steam_member_games", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
+    TableSpec { table: "steam_member_links", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     // Claim/start/stamp/takeover transitions rewrite claimed_at,
     // send_started_at and delivered_at without touching the others, so the
@@ -374,7 +377,6 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         measure: TableMeasure::Unmeasurable("mutable per-guild settings row with no timestamp column; no member IDs", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "voice_seeding_daily", measure: TableMeasure::Columns(&["updated_at"]) },
-    TableSpec { table: "steam_member_erasure_fences", measure: TableMeasure::Columns(&["erased_at"]) },
     TableSpec { table: "voice_spark_events", measure: TableMeasure::Columns(&["recorded_at"]) },
     // Append-only vote-kick audit rows (migration 0417); `occurred_at` is the
     // event time, written once per row.
