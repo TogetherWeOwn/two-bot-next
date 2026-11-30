@@ -4,11 +4,15 @@
 //! `privacy_opt_out.rs`, which this file never duplicates: these tests call
 //! the service instead of simulating it with raw SQL.
 
+#[path = "fixtures/steam_databases.rs"]
+mod steam_fixture;
+
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_cutover::privacy::{
     analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
 };
+use two_bot_cutover::steam_import::{refresh, RefreshError};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -339,4 +343,23 @@ async fn analytics_settings_default_to_enabled_and_round_trip() {
 
     db.close().await;
     test_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_contract_requires_v1_and_replaces_all_rows(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = steam_fixture::SteamDatabases::create().await? else {
+        return Ok(());
+    };
+    let (mut reader, target) = (db.reader().await?, db.bot.pool());
+    refresh(&mut reader, target, GUILD).await?;
+    db.set_contract_version("2.0").await?;
+    let incompatible = refresh(&mut reader, target, GUILD).await;
+    assert_eq!(incompatible, Err(RefreshError::Contract));
+    assert_eq!(db.game_count().await?, 4);
+    db.empty_v1_snapshot().await?;
+    refresh(&mut reader, target, GUILD).await?;
+    assert_eq!(db.game_count().await?, 0);
+    drop(reader);
+    db.close().await
 }

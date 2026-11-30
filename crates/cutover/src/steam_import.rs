@@ -78,17 +78,15 @@ async fn read_snapshot(source: &mut PgConnection) -> Result<(Vec<Link>, Vec<Game
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| RefreshError::Source)?;
-    if links.len() > MAX_LINKS || games.len() > MAX_GAMES {
-        return Err(RefreshError::Snapshot);
-    }
-    let members = HashSet::<_>::from_iter(links.iter().map(|link| link.discord_user_id.as_str()));
-    if members.len() != links.len()
+    let members = HashSet::<_>::from_iter(links.iter().map(|link| &link.discord_user_id));
+    let has_link = |game: &Game| members.contains(&game.discord_user_id);
+    if links.len() > MAX_LINKS
+        || games.len() > MAX_GAMES
+        || members.len() != links.len()
         || links.iter().any(|link| {
             !crate::is_snowflake(&link.discord_user_id) || !crate::is_snowflake(&link.steam_id64)
         })
-        || games
-            .iter()
-            .any(|game| !members.contains(game.discord_user_id.as_str()))
+        || !games.iter().all(has_link)
     {
         return Err(RefreshError::Snapshot);
     }
