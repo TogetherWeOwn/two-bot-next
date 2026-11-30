@@ -125,7 +125,7 @@ are not modeled. Member/channel cache population is asserted, not inferred.
 ## Independent durability and accounting guards
 
 Before persistence, retain the expected idempotency keys of every staged funnel
-event (seed included). After all serial dispatch commits have completed, close
+event (seed included). After all dispatches have received durable acknowledgements, close
 the writer pool and wait for its database backends to exit. Reopen an independent
 verification pool: its event key set must equal the expected set, every event
 must have exactly one valid insert journal entry, and no event journal entry may

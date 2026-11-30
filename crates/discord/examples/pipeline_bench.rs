@@ -227,11 +227,12 @@ fn prepare_dispatch(
     // Exclude the durability oracle's bookkeeping from handler latency.
     let oracle_started = Instant::now();
     expected.extend(batch.events.iter().map(two_bot_core::idempotency_key));
+    let oracle_elapsed = oracle_started.elapsed();
     PreparedDispatch {
         checkpoint,
         batch,
         started,
-        oracle_elapsed: oracle_started.elapsed(),
+        oracle_elapsed,
     }
 }
 
