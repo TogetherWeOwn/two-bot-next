@@ -5,7 +5,7 @@ use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
-    guild_dispatch_capture::GuildDispatchCapture,
+    guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
     privacy::opt_out_member,
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
     CutoverDb,
@@ -50,6 +50,7 @@ async fn exercise(pool: PgPool) {
         updated_at_ms: (OffsetDateTime::now_utc() - Duration::days(31)).unix_timestamp() * 1_000,
     };
     for after_purge in [false, true] {
+        let mut activity = Vec::new();
         for (kind, fields, _, _) in &frames {
             let mut fields = fields.clone();
             if fields.get("guild_id").is_none() {
@@ -65,6 +66,11 @@ async fn exercise(pool: PgPool) {
             }
             session.sequence += 1;
             for _ in 0..2 {
+                if is_activity(kind) {
+                    activity
+                        .push(ActivityRow::project(guild_number, kind, &text, &session).unwrap());
+                    continue;
+                }
                 let extra = GuildDispatchCapture::project(guild_number, kind, &text).unwrap();
                 store
                     .commit_dispatch_with_capture(
@@ -73,12 +79,16 @@ async fn exercise(pool: PgPool) {
                         None,
                         Some(GatewayCapture {
                             extra: Some(extra),
+                            activity: std::mem::take(&mut activity),
                             ..Default::default()
                         }),
                     )
                     .await
                     .unwrap();
             }
+        }
+        if !activity.is_empty() {
+            store.commit_activity(&session, activity).await.unwrap();
         }
         let mut expected = frames
             .iter()
@@ -97,7 +107,13 @@ async fn exercise(pool: PgPool) {
         if after_purge {
             expected.extend_from_within(..);
         }
-        assert_eq!(rows().await.unwrap(), expected);
+        let mut stored = rows().await.unwrap();
+        for projection in [&mut stored, &mut expected] {
+            projection.sort_by_cached_key(|(kind, user, metadata)| {
+                (kind.clone(), user.clone(), metadata.to_string())
+            });
+        }
+        assert_eq!(stored, expected);
         if !after_purge {
             let expiry = run_retention(&pool, RetentionMode::DryRun).await.unwrap();
             assert_eq!(expiry.voice_raw_deleted, 4);

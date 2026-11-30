@@ -85,12 +85,13 @@ Edits and deletes keep erasable IDs and edit metadata, use receipt time, and sha
 
 All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until the published policy covers each category.
 `TWO_EVENT_STORE_GUILD_METADATA=1` adds voice effects, bulk-delete counts and reaction clears to the server operations and moderation signals.
-Poll and typing activation is reserved for the batched writer.
+`TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
+`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
 `TWO_EVENT_STORE_PREMIUM=1` captures app lifecycle signals for internal analytics when offering Discord app SKUs. Guild-less events require a current membership record.
 Use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-first-production-boot) when changing subscriptions.
 
-Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. New raw dispatches and typing counts expire after 30 days, and individual poll votes after 90. Voice effects and status changes use the voice analytics switch.
+Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. New raw dispatches and typing counts expire after 30 days, and individual poll votes after 90. Voice effects and status changes use the voice analytics switch.
 
 ## Retention and erasure wiring
 
