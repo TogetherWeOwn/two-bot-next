@@ -12,6 +12,7 @@ const SOURCE: &str = "TWO_BOT_STEAM_SOURCE_DATABASE_URL";
 const HOUR: &str = "TWO_BOT_STEAM_IMPORT_HOUR_UTC";
 const CADENCE: Duration = Duration::from_secs(86_400);
 const TIMEOUT: Duration = Duration::from_secs(90);
+type Setting = fn(&str) -> Option<String>;
 pub const NAME: &str = "steam_import";
 pub const USAGE: &str = "  two-bot steam-import run-once    Refresh the private Steam snapshot";
 
@@ -22,17 +23,17 @@ struct Import {
 }
 
 impl Import {
-    fn from_config(config: &Config) -> Result<Self, &'static str> {
-        let binding = std::env::var("TWO_BOT_STEAM_SOURCE_GUILD_ID").ok();
+    fn from_config(config: &Config, setting: Setting) -> Result<Self, &'static str> {
+        let binding = setting("TWO_BOT_STEAM_SOURCE_GUILD_ID");
         let guild = bound_guild(config.guild_id, binding.as_deref())
             .ok_or("Steam source guild must match GUILD_ID")?;
         let destination = config
             .database_url
             .as_ref()
             .ok_or("DATABASE_URL is required")?;
-        let source = std::env::var(SOURCE)
+        let source = setting(SOURCE)
             .map(Secret::new)
-            .map_err(|_| "TWO_BOT_STEAM_SOURCE_DATABASE_URL is required")?;
+            .ok_or("TWO_BOT_STEAM_SOURCE_DATABASE_URL is required")?;
         let source = two_bot_store::pool::connect_lazy_pool_with_tls(
             source.expose(),
             TlsPolicy::Required,
@@ -69,23 +70,15 @@ fn enabled(setting: Option<&str>) -> bool {
 
 fn next_slot(now: OffsetDateTime, hour: u8) -> Option<Duration> {
     let due = now.date().with_hms(hour, 0, 0).ok()?.assume_utc();
-    let delay = if due < now {
-        due + time::Duration::DAY - now
-    } else {
-        due - now
-    };
-    delay.try_into().ok()
+    let delay = due - now;
+    Duration::try_from(delay)
+        .or_else(|_| Duration::try_from(delay + time::Duration::DAY))
+        .ok()
 }
 
-fn scheduled(config: &Config) -> Result<Job, &'static str> {
-    let hour = std::env::var(HOUR)
-        .ok()
-        .and_then(|value| value.parse().ok());
-    let delay = hour
-        .and_then(|hour| next_slot(OffsetDateTime::now_utc(), hour))
-        .ok_or("TWO_BOT_STEAM_IMPORT_HOUR_UTC must be 0 through 23")?;
-    let import = Arc::new(Import::from_config(config)?);
-    Ok(Job {
+fn job(import: Import, delay: Duration) -> Job {
+    let import = Arc::new(import);
+    Job {
         name: NAME,
         cadence: CADENCE,
         cadence_source: None,
@@ -100,14 +93,22 @@ fn scheduled(config: &Config) -> Result<Job, &'static str> {
                 })
             })
         }),
-    })
+    }
 }
 
-pub fn register(config: &Config) -> Option<Job> {
-    if !enabled(std::env::var(ENABLE).ok().as_deref()) {
+fn scheduled(config: &Config, setting: Setting) -> Result<Job, &'static str> {
+    let delay = setting(HOUR)
+        .and_then(|value| value.parse().ok())
+        .and_then(|hour| next_slot(OffsetDateTime::now_utc(), hour))
+        .ok_or("TWO_BOT_STEAM_IMPORT_HOUR_UTC must be 0 through 23")?;
+    Ok(job(Import::from_config(config, setting)?, delay))
+}
+
+pub fn register(config: &Config, setting: Setting) -> Option<Job> {
+    if !enabled(setting(ENABLE).as_deref()) {
         return None;
     }
-    scheduled(config)
+    scheduled(config, setting)
         .map_err(|reason| tracing::warn!(reason, "Steam import parked"))
         .ok()
 }
@@ -123,7 +124,7 @@ pub async fn dispatch(args: &[String]) -> i32 {
     }
     let import = Config::from_env()
         .map_err(|_| "Steam import requires valid bot bindings")
-        .and_then(|config| Import::from_config(&config));
+        .and_then(|config| Import::from_config(&config, |key| std::env::var(key).ok()));
     let import = match import {
         Ok(import) => import,
         Err(reason) => {
@@ -140,8 +141,22 @@ pub async fn dispatch(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/steam_job_config.rs"]
+mod fixture;
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_job_registers_and_reports_source_failure() {
+        let config = fixture::config();
+        let registered = register(&config, fixture::setting).expect("register the opted-in job");
+        assert_eq!((registered.name, registered.cadence), (NAME, CADENCE));
+        let import = Import::from_config(&config, fixture::setting).unwrap();
+        import.source.close().await;
+        let attempt = job(import, Duration::ZERO);
+        assert_eq!((attempt.action)().await, Err(ErrorClass::Database));
+    }
 
     #[test]
     fn exact_opt_in_and_daily_utc_slot() {

@@ -413,7 +413,9 @@ pub async fn serve(
         registered.push(service.recovery_job());
     }
     registered.extend(crate::event_social::register(config));
-    registered.extend(crate::steam_jobs::register(config));
+    registered.extend(crate::steam_jobs::register(config, |key| {
+        std::env::var(key).ok()
+    }));
     let status = prepare_job_statuses(&registered, &parked, &shutdown).await?;
     let public = server::serve(listener, gateway, status.clone(), shutdown.clone());
     let http = async {
