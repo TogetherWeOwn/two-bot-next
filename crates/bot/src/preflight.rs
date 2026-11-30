@@ -397,8 +397,9 @@ pub(crate) async fn boot_intent_grants(
     token: &str,
     pool: &sqlx::PgPool,
     expected_id: Option<u64>,
+    setting: &str,
 ) -> Option<PrivilegedIntentGrants> {
-    if env(INTENT_PREFLIGHT_ENV) != "1" {
+    if setting != "1" {
         return None;
     }
     let expected_id = expected_id?;
@@ -858,6 +859,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn boot_intent_grant_probe_requires_opt_in_identity_and_admission() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let pool = sqlx::PgPool::connect_lazy("postgres://fixture@127.0.0.1:1/fixture").unwrap();
+        pool.close().await;
+        let token = "fixture-token";
+        assert!(boot_intent_grants(token, &pool, Some(1), "")
+            .await
+            .is_none());
+        assert!(boot_intent_grants(token, &pool, Some(1), "true")
+            .await
+            .is_none());
+        assert!(boot_intent_grants(token, &pool, None, "1").await.is_none());
+        assert!(boot_intent_grants("", &pool, Some(1), "1").await.is_none());
+        assert!(boot_intent_grants(token, &pool, Some(1), "1")
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn intent_grant_probe_reads_only_the_authenticated_application() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
@@ -879,23 +899,34 @@ mod tests {
         let missing: Application = serde_json::from_value(body.clone()).unwrap();
         assert!(require_live_application(&missing, guild, true).is_err());
         assert!(require_live_application(&missing, guild, false).is_ok());
-        body["flags"] = serde_json::json!(flags.bits());
-        let body = body.to_string();
+        let mut wrong_id = body.clone();
+        wrong_id["id"] = serde_json::json!("1");
+        wrong_id["flags"] = serde_json::json!(flags.bits());
+        let bodies = [
+            serde_json::to_string(&app).unwrap(),
+            wrong_id.to_string(),
+            body.to_string(),
+        ];
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 1024];
-            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert_ne!(read, 0);
-                request.extend_from_slice(&chunk[..read]);
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                assert!(request.starts_with(b"GET /api/v10/applications/@me "));
+                assert!(String::from_utf8_lossy(&request)
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bot fixture-token")));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
             }
-            assert!(request.starts_with(b"GET /api/v10/applications/@me "));
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
         });
         let transport =
             HyperTransport::with_proxy("fixture-token".to_owned(), Some(origin)).unwrap();
@@ -908,6 +939,8 @@ mod tests {
                 ("Message Content intent", false),
             ])
         );
+        assert!(read_intent_grants(&transport, app.id.get()).await.is_none());
+        assert!(read_intent_grants(&transport, app.id.get()).await.is_none());
         server.await.unwrap();
     }
 

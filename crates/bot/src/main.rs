@@ -1097,6 +1097,9 @@ async fn run(cli_args: &[String]) {
                         &token,
                         db.pool(),
                         activation.application_id(),
+                        std::env::var(preflight::INTENT_PREFLIGHT_ENV)
+                            .as_deref()
+                            .unwrap_or_default(),
                     )
                     .await
                     {
