@@ -49,7 +49,6 @@ pub(crate) fn message(guild: Id<GuildMarker>, kind: Kind, text: &str) -> Option<
         channel_id: Some(d.channel_id),
         message_id: Some(d.id),
         user_id: d.author.map(|author| author.id),
-        message_edited: (kind == Kind::MessageUpdate).then_some(d.edited_timestamp.is_some()),
         edited_at_ms: d
             .edited_timestamp
             .map(|ts| ts.as_micros().div_euclid(1_000)),
@@ -146,7 +145,6 @@ mod tests {
             "edited_timestamp": "2026-11-30T00:01:02+00:00"}});
         let row = message(guild, Kind::MessageUpdate, &input.to_string()).expect("guild edit");
         assert_eq!(row.user_id, Some(Id::new(13)));
-        assert_eq!(row.message_edited, Some(true));
         assert!(row.edited_at_ms.is_some());
         assert!(!serde_json::to_string(&row)
             .expect("capture metadata")
@@ -155,37 +153,23 @@ mod tests {
 
         let input = r#"{"d":{"guild_id":"10","channel_id":"11","id":"12"}}"#;
         let edit = message(guild, Kind::MessageUpdate, input).expect("guild partial update");
-        assert_eq!(edit.message_edited, Some(false));
+        assert!(edit.edited_at_ms.is_none());
         let deletion = message(guild, Kind::MessageDelete, input).expect("guild delete");
-        assert_eq!(deletion.message_edited, None);
+        assert!(deletion.edited_at_ms.is_none());
         assert_eq!(deletion.message_id, Some(Id::new(12)));
-        assert!(message(
-            guild,
-            Kind::MessageDelete,
-            r#"{"d":{"channel_id":"11","id":"12"}}"#
-        )
-        .is_none());
+        let dm = r#"{"d":{"channel_id":"11","id":"12"}}"#;
+        assert!(message(guild, Kind::MessageDelete, dm).is_none());
     }
 
     #[test]
     fn thread_deltas_have_one_erasable_row_per_member() {
-        let input = json!({
-            "guild_id": "10", "id": "11", "member_count": 2,
-            "added_members": [{"user_id": "12", "flags": 0, "join_timestamp": "2026-11-30T00:00:00+00:00"}],
-            "removed_member_ids": ["13", "14"]
-        });
-        let event =
-            Event::ThreadMembersUpdate(serde_json::from_value(input).expect("thread delta"));
+        let input = include_str!("../tests/fixtures/gateway_lifecycle_members.json");
+        let event = Event::ThreadMembersUpdate(serde_json::from_str(input).expect("thread delta"));
         let rows = dispatch(Id::new(10), &event);
-        assert_eq!(rows.len(), 3);
+        let members = rows.iter().map(|row| row.user_id.map(Id::get));
+        assert!(members.eq([Some(12), Some(13), Some(14)]));
         assert_eq!(rows[0].event_type, "THREAD_MEMBER_ADD");
         assert_eq!(rows[2].event_type, "THREAD_MEMBER_REMOVE");
-        assert_eq!(
-            rows.iter()
-                .map(|row| row.user_id.map(Id::get))
-                .collect::<Vec<_>>(),
-            [Some(12), Some(13), Some(14)]
-        );
         assert!(rows.iter().all(|row| row.thread_id == Some(Id::new(11))));
         assert!(dispatch(Id::new(20), &event).is_empty());
     }

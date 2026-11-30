@@ -68,25 +68,18 @@ Edits and deletes without a supplied actor need a retained matching create.
 
 ## Live guild lifecycle
 
-`TWO_EVENT_STORE_LIFECYCLE=1` and `TWO_RETENTION_MODE=execute` enable the
-configured guild's lifecycle writer. It records guild, channel, role and
-member lifecycle IDs, message edit and delete metadata, and individual
-thread membership updates. Guild creates include initial and recovered guild
-snapshots. Temporary unavailability does not count as removal. The writer
-uses gateway subscriptions the bot already requests.
-
-Edits keep the Discord edit timestamp and flag. Daily counts use receipt time. Partial updates
-and deletes use the cached or retained author if the dispatch omits one.
-Rows with unknown authors are dropped so each message record can be erased.
-With channel activity also enabled, the gateway checkpoint writer owns
-message edits, deletes and individual thread membership updates. Its insert
-and the delivery checkpoint commit together.
+`TWO_EVENT_STORE_LIFECYCLE=1` with executing retention enables 30-day
+lifecycle metadata for server activity and join-risk analysis. Guild creates
+include initial and recovered snapshots. Message edits and deletions keep
+erasable IDs and edit metadata. Counts use receipt time and share delivery keys
+with channel activity. Capture honors the guild activity switch and existing
+subscriptions.
 
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
-Presence and voice captures expire at 30 days, cached Discord audit entries
-at 45 days, and remaining captures at 90 days. Execute drains up to six
+Presence, voice and guild lifecycle captures expire at 30 days. Cached Discord
+audit entries expire at 45 days. Other captures expire at 90 days. Execute drains up to six
 10,000-row batches per 15-minute tick. The default dry run reports the full
 eligible backlog. See [privacy.md](privacy.md#retention-and-explicit-exceptions)
 for cutoff headroom, metrics and the per-run limit.

@@ -2,6 +2,7 @@
 
 use super::*;
 use serde_json::{json, Value};
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
 
 const GUILD: u64 = 100_000_000_000_000_001;
@@ -161,6 +162,14 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
     assert_eq!(stored[2]["message_edited"], true);
     assert_eq!(stored[2]["message_id"], "12");
 
+    let mode = ErasureMode::Execute { actor: "self" };
+    erase_member(pool, &GUILD.to_string(), MEMBER, mode)
+        .await
+        .expect("apply erasure");
+    assert!(rows().await.expect("read after erasure").is_empty());
+    session.sequence += 1;
+    commit(&session).await;
+    assert_eq!(rows().await.expect("read before opt-out").len(), 1);
     opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
         .await
         .expect("apply opt-out");
@@ -174,7 +183,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
             .expect("read checkpoint")
             .expect("saved checkpoint")
             .sequence,
-        6
+        7
     );
     fixture.close().await.expect("close fixture");
 }

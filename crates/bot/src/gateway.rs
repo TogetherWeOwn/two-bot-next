@@ -24,6 +24,7 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
+use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
@@ -32,7 +33,7 @@ use two_bot_core::gateway_session::{
     DispatchAction, GatewaySession, ResumePolicy,
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
-use two_bot_cutover::gateway_session::{GatewayJob, GatewaySessionStore};
+use two_bot_cutover::gateway_session::{GatewayJob, GatewaySessionStore, LifecycleCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
 use two_bot_discord::{
     gateway_intents, needs_message_content, AwardRequest, CommunityFactsError, InviteSource,
@@ -830,7 +831,7 @@ struct ReceivedDispatch {
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
-    lifecycle_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
+    lifecycle_guild: Option<Id<GuildMarker>>,
 }
 #[cfg(test)]
 impl ReceivedDispatch {
@@ -846,6 +847,8 @@ impl ReceivedDispatch {
     }
 }
 
+type LifecycleMessage = (Id<GuildMarker>, LifecycleCapture);
+
 enum ReceivedWork {
     Clear(std::time::Duration),
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
@@ -854,10 +857,7 @@ enum ReceivedWork {
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-        lifecycle_message: Option<(
-            twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
-            two_bot_cutover::gateway_session::LifecycleCapture,
-        )>,
+        lifecycle_message: Option<LifecycleMessage>,
         checkpoint: GatewaySession,
         deadline: std::time::Duration,
         generation: u64,
@@ -1105,10 +1105,7 @@ fn apply_dispatch<I: InviteSource>(
     writer_signal: Arc<tokio::sync::Notify>,
     dispatch: Option<Box<ReceivedDispatch>>,
     edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-    lifecycle_message: Option<(
-        twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
-        two_bot_cutover::gateway_session::LifecycleCapture,
-    )>,
+    lifecycle_message: Option<LifecycleMessage>,
     checkpoint: GatewaySession,
     deadline: std::time::Duration,
     observed_generation: u64,
@@ -1506,8 +1503,7 @@ pub struct ShardState {
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
-    pub(crate) lifecycle_guild:
-        Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
+    pub(crate) lifecycle_guild: Option<Id<GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 

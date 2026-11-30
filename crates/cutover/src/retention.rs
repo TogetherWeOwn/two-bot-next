@@ -103,6 +103,11 @@ const FUNNEL_VOICE_EVENT_TYPES: &str =
     "'voice_session_start', 'voice_session_end', 'voice_session_started', 'voice_session_ended'";
 /// `event_store.event_type` for raw presence captures (Discord dispatch name).
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
+const CAPTURE_LIFECYCLE_RAW: &str = concat!(
+    "GUILD_CREATE GUILD_UPDATE GUILD_DELETE CHANNEL_CREATE CHANNEL_UPDATE CHANNEL_DELETE ",
+    "GUILD_ROLE_CREATE GUILD_ROLE_UPDATE GUILD_ROLE_DELETE GUILD_MEMBER_ADD GUILD_MEMBER_REMOVE ",
+    "MESSAGE_UPDATE MESSAGE_DELETE THREAD_MEMBER_UPDATE THREAD_MEMBER_ADD THREAD_MEMBER_REMOVE",
+);
 /// `event_store.event_type` values for raw voice captures, including the
 /// anonymous voice-server rows that carry no user id.
 const CAPTURE_VOICE: [&str; 2] = ["VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"];
@@ -1011,7 +1016,8 @@ async fn count_raw_expiry_class(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM event_store
          WHERE {type_filter}
-           AND event_time <= $2
+           AND event_time <= CASE WHEN event_type = ANY(string_to_array($6, ' '))
+               THEN $2::timestamptz + make_interval(hours => $7) ELSE $2 END
            AND guild_id <> ALL($3::text[])
            AND NOT EXISTS (
                SELECT 1 FROM unnest($4::text[], $5::text[]) AS eligible(guild_id, user_id)
@@ -1027,6 +1033,8 @@ async fn count_raw_expiry_class(
     .bind(queued_guilds)
     .bind(eligible_guilds)
     .bind(eligible_users)
+    .bind(CAPTURE_LIFECYCLE_RAW)
+    .bind(24 * (ANALYTICS_RAW_RETENTION_DAYS - PRESENCE_RAW_RETENTION_DAYS))
     .fetch_one(&mut **tx)
     .await
 }
@@ -1038,7 +1046,7 @@ async fn count_raw_expiry_class(
 ///
 /// Cutoff semantics give the maximum-age bound its cadence headroom: a row
 /// is eligible when `event_time <= next_sweep_deadline - retention_window`
-/// (30 days for presence/voice, 45 for the audit cache, 90 otherwise), compared as UTC
+/// (30 days for presence, voice and guild lifecycle, 45 for the audit cache, 90 otherwise), compared as UTC
 /// instants with equality inclusive, so a row that would cross its maximum
 /// age before the next scheduled sweep is removed by this one. Selection
 /// is by `event_time` only; `received_at` never extends a row's lifetime.
@@ -1082,8 +1090,9 @@ pub async fn run_raw_expiry_batch(
     ), candidates AS (\
         SELECT page.* FROM families CROSS JOIN LATERAL (\
             SELECT id, event_time, event_type FROM event_store \
-            WHERE event_type = families.event_type AND event_time <= CASE families.event_type \
-                WHEN $5 THEN $1::timestamptz WHEN $6 THEN $2 WHEN $7 THEN $2 WHEN $8 THEN $3 ELSE $9 END \
+            WHERE event_type = families.event_type AND event_time <= CASE \
+                WHEN families.event_type = $5 OR families.event_type = ANY(string_to_array($10, ' ')) THEN $1::timestamptz \
+                WHEN families.event_type IN ($6, $7) THEN $2 WHEN families.event_type = $8 THEN $3 ELSE $9 END \
             ORDER BY event_time, id LIMIT $4) AS page\
     )";
     let mut tx = pool.begin().await?;
@@ -1104,6 +1113,7 @@ pub async fn run_raw_expiry_batch(
             .bind(CAPTURE_VOICE[1])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
+            .bind(CAPTURE_LIFECYCLE_RAW)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1126,6 +1136,7 @@ pub async fn run_raw_expiry_batch(
             .bind(CAPTURE_VOICE[1])
             .bind(CAPTURE_AUDIT)
             .bind(analytics_cutoff)
+            .bind(CAPTURE_LIFECYCLE_RAW)
             .fetch_all(&mut *tx)
             .await?
         }

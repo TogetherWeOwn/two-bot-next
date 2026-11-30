@@ -120,7 +120,6 @@ pub struct LifecycleCapture {
     pub thread_id: Option<Id<ChannelMarker>>,
     pub user_id: Option<Id<UserMarker>>,
     pub target_id: Option<String>,
-    pub message_edited: Option<bool>,
     pub edited_at_ms: Option<i64>,
 }
 
@@ -134,24 +133,22 @@ async fn insert_lifecycle(
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
     sqlx::query(
         "WITH attributed AS (
-           SELECT b.*, COALESCE(b.user_id, known.user_id) AS member
-           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
-                thread_id text, user_id text, target_id text, message_edited boolean, edited_at_ms bigint)
-           LEFT JOIN LATERAL (
+           SELECT b.*, COALESCE(b.user_id, (
                SELECT user_id FROM event_store
-               WHERE b.user_id IS NULL AND b.message_id IS NOT NULL
-                 AND guild_id = $2 AND channel_id = b.channel_id AND message_id = b.message_id
+               WHERE guild_id = $2 AND channel_id = b.channel_id AND message_id = b.message_id
                  AND user_id IS NOT NULL AND event_type = 'MESSAGE_CREATE'
                  AND dedup_key IN ('MESSAGE_CREATE:' || b.message_id,
                      'activity:message:' || $2 || ':' || b.channel_id || ':' || b.message_id)
                ORDER BY event_time DESC LIMIT 1
-           ) known ON true
+           )) AS member
+           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
+                thread_id text, user_id text, target_id text, edited_at_ms bigint)
          )
          INSERT INTO event_store (event_type, guild_id, channel_id, message_id, thread_id,
                                   user_id, target_id, message_edited, message_edited_at, event_time, dedup_key)
          SELECT event_type, $2, channel_id, message_id, thread_id, member, target_id,
-                message_edited, to_timestamp(edited_at_ms::double precision / 1000),
-                to_timestamp($4::double precision / 1000),
+                CASE WHEN event_type = 'MESSAGE_UPDATE' THEN edited_at_ms IS NOT NULL END,
+                to_timestamp(edited_at_ms::double precision / 1000), to_timestamp($4::double precision / 1000),
                 CASE WHEN event_type IN ('MESSAGE_UPDATE', 'MESSAGE_DELETE', 'THREAD_MEMBER_UPDATE')
                      THEN 'activity:dispatch:' || $3
                      WHEN thread_id IS NOT NULL
@@ -166,7 +163,7 @@ async fn insert_lifecycle(
     .bind(guild)
     .bind(delivery)
     .bind(session.updated_at_ms)
-    .bind(f64::from(crate::retention::ANALYTICS_RAW_RETENTION_DAYS))
+    .bind(f64::from(crate::retention::PRESENCE_RAW_RETENTION_DAYS))
     .execute(tx)
     .await?;
     Ok(())
