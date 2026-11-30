@@ -171,7 +171,7 @@ def load_gateway_startup(path):
         with open(path, "rb") as handle:
             raw = read_with_overflow(handle, MAX_STARTUP_EVIDENCE_BYTES)
         if len(raw) <= MAX_STARTUP_EVIDENCE_BYTES:
-            return gateway_startup_evidence(json.loads(raw, object_pairs_hook=_reject_duplicate_keys))
+            return gateway_startup_evidence(decode_legacy_json(raw, object_pairs_hook=_reject_duplicate_keys))
     except (OSError, ValueError, RecursionError):
         pass
     return None
