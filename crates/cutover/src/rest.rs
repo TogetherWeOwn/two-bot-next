@@ -121,6 +121,16 @@ struct RestInner {
 }
 
 impl RestClient {
+    pub(crate) async fn snapshot_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
+            .await?
+            .ok_or(RestError::Refused { status: 404 })
+    }
+
     pub(crate) async fn history_channel(
         &self,
         id: Id<ChannelMarker>,
@@ -1088,6 +1098,68 @@ mod tests {
         let cursors = mock.befores();
         assert_eq!(cursors.len(), 14);
         assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
+        mock.shutdown();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configuration_snapshots_store_masks_and_respect_member_opt_out() {
+        use crate::{
+            backfill_snapshot::Snapshot, cli::Args, db::CutoverDb, privacy::opt_out_member,
+            staging_migrate::MIGRATOR,
+        };
+        use serde_json::{json, Value};
+
+        const GUILD: &str = "1545644954272137297";
+        const MEMBER: &str = "123456789012345678";
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
+            .await
+            .unwrap();
+        let roles =
+            json!([{"id":"30","permissions":"18446744073709551616","name":"snapshot_sentinel"}]);
+        let channels = json!([{"id":"20","guild_id":GUILD,"type":0,"topic":"snapshot_sentinel",
+        "permission_overwrites":[
+            {"id":"30","type":0,"allow":"1024","deny":"0"},
+            {"id":MEMBER,"type":1,"allow":"0","deny":"1024"}
+        ]}]);
+        let replies = [roles, channels.clone(), channels]
+            .into_iter()
+            .map(|body| Scripted::Status(200, body.to_string()))
+            .collect();
+        let (mock, origin) = ArchiveMock::start_script(replies).await;
+        let rest = RestClient::with_proxy("fixture-only-snapshot-token".to_owned(), Some(origin));
+        let capture = async |resource: &str| {
+            let args = Args::parse(&[format!("--snapshot={resource}")]);
+            Snapshot::parse(GUILD.parse().unwrap(), &args)
+                .unwrap()
+                .capture(db.pool(), &rest)
+                .await
+                .unwrap();
+        };
+        capture("roles").await;
+        capture("channels").await;
+        let rows = || {
+            sqlx::query_scalar::<_, Value>(
+                "SELECT to_jsonb(e) FROM public.event_store e ORDER BY id",
+            )
+            .fetch_all(db.pool())
+        };
+        let stored = rows().await.unwrap();
+        assert_eq!(stored.len(), 4);
+        assert_eq!(stored[0]["permission_allow"], "18446744073709551616");
+        assert_eq!(stored[3]["permission_deny"], "1024");
+        assert_eq!(stored[3]["user_id"], MEMBER);
+        assert!(!json!(stored).to_string().contains("snapshot_sentinel"));
+
+        let privacy = CutoverDb::from_pool(db.pool().clone());
+        opt_out_member(&privacy, GUILD, MEMBER, "fixture")
+            .await
+            .unwrap();
+        capture("channels").await;
+        assert_eq!(rows().await.unwrap().len(), 3);
+        assert_eq!(mock.befores().len(), 3);
         mock.shutdown();
         db.close().await.unwrap();
     }

@@ -279,6 +279,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 
 /** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
+  TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_EVENT_STORE_GUILD_METADATA: "guild metadata capture stays dormant until its separate activation",
   TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
   TWO_VOICE_LOBBY_BEACON_P0: "voice lobby card activation remains outside managed forwarding until Gate P0 clears",

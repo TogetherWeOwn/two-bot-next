@@ -25,6 +25,7 @@ must appear in no stored row.
 | Message update/delete + reactions | Channel/message IDs for updates and deletes, plus `message_edited` and `message_edited_at` for edits. Live reactions keep channel and reactor IDs. | Content, embeds, attachments, username |
 | Thread lifecycle + member deltas | Thread/parent ids plus archived, locked and invitable flags | Thread name, topic, message body, username |
 | Invite + scheduled-event | Invite-code hash and entity-type enums | Raw invite code (in no column, including `dedup_key`), description, name, location, username |
+| Role and channel permission snapshots | Validated decimal permission masks, resource IDs and overwrite subjects | Role names, nicknames, channel topics |
 | Stage + interaction-observe + audit-log | Privacy-level, interaction-type and action-type enums | Topic, bearer token, change detail, options, reason |
 
 Interaction capture is observe-only: the bearer token stays in the live

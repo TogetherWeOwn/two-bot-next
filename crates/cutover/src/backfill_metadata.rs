@@ -80,20 +80,7 @@ impl HistoryChannel {
             .map(|row| row.author.map(|id| id.to_string()))
             .collect();
         let mut tx = pool.begin().await?;
-        sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
-             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'",
-        )
-        .execute(&mut *tx)
-        .await?;
-        // Match opt-out's lock order before reading either suppression table.
-        sqlx::raw_sql(
-            "LOCK TABLE public.event_store, public.privacy_opt_out_audit,
-                        public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
-             LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::raw_sql(HISTORY_WRITE_FENCE).execute(&mut *tx).await?;
         let changed = if let Some(before) = before {
             sqlx::query(
                 "UPDATE public.backfill_cursors SET cursor = $2, updated_at = now()
@@ -131,6 +118,13 @@ impl HistoryChannel {
     }
 }
 
+// Match opt-out lock order before reading suppression or deletion requests.
+const HISTORY_WRITE_FENCE: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+     SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
+     LOCK TABLE public.event_store, public.privacy_opt_out_audit,
+                public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
+     LOCK TABLE public.retention_deletion_requests IN SHARE MODE";
+
 const WRITE_PAGE_SQL: &str = "
     WITH timed AS (
         SELECT message_id, author_id,
@@ -167,3 +161,34 @@ const WRITE_PAGE_SQL: &str = "
     ON CONFLICT (guild_id, channel_id, day) DO UPDATE
     SET message_count = backfill_metadata_daily_counts.message_count + excluded.message_count,
         updated_at = excluded.updated_at";
+
+pub(crate) async fn record_snapshot_page(
+    pool: &PgPool,
+    guild: Id<GuildMarker>,
+    rows: &[crate::backfill_snapshot::SnapshotRow],
+) -> Result<(), HistoryError> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(HISTORY_WRITE_FENCE).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
+            parent_id, user_id, target_id, entity_type, permission_allow, permission_deny)
+         SELECT $1, event_type, concat_ws(':', 'snapshot', $1, event_type, channel_id, entity_type,
+                    key, (statement_timestamp() AT TIME ZONE 'UTC')::date::text),
+                statement_timestamp(), channel_id, parent_id, user_id, target_id, entity_type,
+                permission_allow, permission_deny
+         FROM jsonb_to_recordset($2) AS p(event_type text, key text, channel_id text,
+               parent_id text, user_id text, target_id text, entity_type integer,
+               permission_allow text, permission_deny text)
+         WHERE COALESCE((SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1), true)
+           AND NOT EXISTS (SELECT FROM privacy_opt_out_audit a WHERE a.guild_id = $1
+                           AND a.member_id IN (p.user_id, p.target_id))
+           AND NOT EXISTS (SELECT FROM retention_deletion_requests d WHERE d.guild_id = $1
+                           AND d.user_id IN (p.user_id, p.target_id))
+         ON CONFLICT (dedup_key) DO NOTHING",
+    )
+    .bind(guild.to_string())
+    .bind(sqlx::types::Json(rows))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await.map_err(HistoryError::from)
+}
