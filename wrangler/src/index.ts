@@ -240,6 +240,9 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
    * explicit containerEnvVars line when set, never flag-forwarded (`_URL`
    * names cannot join FORWARDED_FLAGS). */
   TWO_OPS_CONFIG_URL?: string;
+  /** Operator-provisioned event promotion destination and signing key. */
+  TWO_EVENT_SOCIAL_WEBHOOK_URL?: string;
+  TWO_EVENT_SOCIAL_WEBHOOK_SECRET?: string;
   /** Optional Hyperdrive binding to shared Postgres; absent → snapshot, clicks dropped. */
   REDIRECT_DB?: Hyperdrive;
   /** Invite code for `/` and DB outages. Optional but recommended. */
@@ -792,6 +795,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
   if (env.GUILD_ID) vars["GUILD_ID"] = env.GUILD_ID;
+  if (env.TWO_EVENT_SOCIAL_WEBHOOK_URL && env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET) {
+    vars["TWO_EVENT_SOCIAL_WEBHOOK_URL"] = env.TWO_EVENT_SOCIAL_WEBHOOK_URL;
+    vars["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"] = env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET;
+  }
   // Pass gates unchanged; only the bot decides whether an exact "1" enables them.
   if (env.TWO_AUTOMATIONS !== undefined) {
     vars["TWO_AUTOMATIONS"] = env.TWO_AUTOMATIONS;

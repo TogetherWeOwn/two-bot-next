@@ -369,6 +369,9 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     // Keep the destination's live-hub watermark. An archive could rewind it
     // below sequences the hub already observed.
     "live_sequence_watermarks",
+    // Preserve the destination's acknowledged event keys. Importing an older
+    // ledger could replace an acknowledgment with a pending publication.
+    "event_social_deliveries",
     // Onboarding restart-recovery queue: captured member state and delivery
     // receipts bound to a gateway session. Never replay a pre-restore job
     // into a recovered process; welcome/goodbye state of record lives in the

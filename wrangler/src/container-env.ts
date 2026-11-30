@@ -285,6 +285,8 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENTSUB_DELIVERY: "go-live delivery gate; reaches the Container only as exactly \"1\" on an explicit containerEnvVars line while the EventSub receiver is forwarded, never this flag allowlist",
   TWO_EVENTSUB_INVITE_URL: "go-live delivery invite URL; reaches the Container only through an explicit containerEnvVars line while the EventSub receiver is forwarded and the delivery gate is exactly \"1\", never this flag allowlist",
   TWO_EVENTSUB_RELOAD_KEY: "EventSub no-restart rotation HMAC key; reaches the Container only through an explicit containerEnvVars line while the EventSub receiver is forwarded, never this flag allowlist",
+  TWO_EVENT_SOCIAL_WEBHOOK_URL: "event promotion destination; explicitly forwarded only with the signing secret",
+  TWO_EVENT_SOCIAL_WEBHOOK_SECRET: "event promotion signing secret; explicitly forwarded only with the destination",
   TWO_EVENT_PERMISSION_READBACK: "dormant permission readback gate that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_BOT_ID: "dormant permission readback scope that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_KEY: SECRET,

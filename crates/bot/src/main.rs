@@ -109,6 +109,7 @@ mod moderation_cli;
 mod moderation_recent_command;
 mod moderation_release_cli;
 mod music_capture;
+mod n8n_webhook;
 #[cfg(test)]
 mod observability_event_conformance_tests;
 mod onboarding;

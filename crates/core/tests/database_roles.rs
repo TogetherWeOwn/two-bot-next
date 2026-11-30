@@ -504,7 +504,18 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
          UPDATE public.live_sequence_watermarks SET seq = 2 WHERE guild_id = '42'",
     )
     .await?;
+    as_role(
+        pool,
+        &roles[1],
+        "INSERT INTO public.event_social_deliveries (event_key, body)
+         VALUES ('01H00000000000000000000000', 'published');
+         SELECT body FROM public.event_social_deliveries;
+         UPDATE public.event_social_deliveries SET body = NULL",
+    )
+    .await?;
     for sql in [
+        "DELETE FROM public.event_social_deliveries",
+        "TRUNCATE public.event_social_deliveries",
         "DELETE FROM public.discord_send_admission",
         "TRUNCATE public.discord_send_admission",
         "DELETE FROM public.voice_create_reservations",
@@ -534,6 +545,7 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         "UPDATE public.discord_send_admission SET in_flight = FALSE",
         "DELETE FROM public.discord_send_admission",
         "SELECT * FROM public.live_sequence_watermarks",
+        "SELECT * FROM public.event_social_deliveries",
         "SELECT * FROM public.voice_create_reservations",
         "INSERT INTO public.voice_create_reservations (id, guild_id, user_id, created_at) VALUES ('reader', '1', '2', now())",
         "SELECT * FROM public.members",

@@ -174,6 +174,7 @@ mod tests {
                         .to_owned();
                     let kind = match name.as_str() {
                         "discord_send_admission"
+                        | "event_social_deliveries"
                         | "live_sequence_watermarks"
                         | "voice_create_reservations" => "admission",
                         "member_erasure_audit" | "invite_campaigns" => "migrator",
