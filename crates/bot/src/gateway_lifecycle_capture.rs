@@ -50,7 +50,7 @@ pub(crate) fn message(guild: Id<GuildMarker>, kind: Kind, text: &str) -> Option<
         message_id: Some(d.id),
         user_id: d.author.map(|author| author.id),
         message_edited: (kind == Kind::MessageUpdate).then_some(d.edited_timestamp.is_some()),
-        event_time_ms: d
+        edited_at_ms: d
             .edited_timestamp
             .map(|ts| ts.as_micros().div_euclid(1_000)),
         ..LifecycleCapture::default()
