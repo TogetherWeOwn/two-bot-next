@@ -398,8 +398,7 @@ struct ApplicationGrants {
     flags: ApplicationFlags,
 }
 
-/// Opt-in, once per boot. Off-container readers see only the grant booleans
-/// cached in listener state. Neither the response nor its errors are exposed.
+/// Once per opt-in boot, cache grant booleans for the protected ops summary.
 pub(crate) async fn boot_intent_grants(
     token: &str,
     pool: &sqlx::PgPool,
@@ -413,17 +412,11 @@ pub(crate) async fn boot_intent_grants(
     let transport =
         HyperTransport::with_admission(token.to_owned(), None, std::sync::Arc::new(admission))
             .ok()?;
-    let client = Client::builder()
-        .token(token.to_owned())
-        .ratelimiter(None)
-        .build();
-    let application: ApplicationGrants = read_discord(
-        &transport,
-        "application",
-        client.current_user_application().try_into_request(),
-    )
-    .await
-    .ok()?;
+    use twilight_http::routing::Route::GetCurrentUserApplicationInfo;
+    let request = Request::from_route(&GetCurrentUserApplicationInfo);
+    let application: ApplicationGrants = read_discord(&transport, "application", Ok(request))
+        .await
+        .ok()?;
     (application.id.get() == expected_id).then(|| {
         intent_checks(Intents::all(), application.flags)
             .into_iter()

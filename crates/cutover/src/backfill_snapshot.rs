@@ -116,17 +116,13 @@ enum Cursor {
 
 impl Cursor {
     fn parse(page: Page, raw: &str) -> Result<Self> {
-        if page == Page::Single {
-            return Err("This snapshot resource does not paginate.");
-        }
-        if matches!(page, Page::Archive | Page::Pins) {
-            return OffsetDateTime::parse(raw, &Rfc3339)
+        match page {
+            Page::Single => Err("This snapshot resource does not paginate."),
+            Page::Archive | Page::Pins => OffsetDateTime::parse(raw, &Rfc3339)
                 .map(Self::Time)
-                .map_err(|_| "Invalid snapshot timestamp.");
+                .map_err(|_| INVALID),
+            _ => raw.parse().map(Self::Id).map_err(|_| INVALID),
         }
-        raw.parse()
-            .map(Self::Id)
-            .map_err(|_| "Invalid snapshot cursor.")
     }
 
     fn encode(self) -> Result<String> {
@@ -234,12 +230,10 @@ impl Snapshot {
     }
 
     pub fn require_activation(&self) -> Result<()> {
-        if std::env::var("TWO_DISCORD_SNAPSHOT_BACKFILL").as_deref() != Ok("1")
+        let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");
+        if !enabled("TWO_DISCORD_SNAPSHOT_BACKFILL")
             || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
-            || self
-                .resource
-                .policy_flag()
-                .is_some_and(|flag| std::env::var(flag).as_deref() != Ok("1"))
+            || !self.resource.policy_flag().is_none_or(enabled)
         {
             return Err("Snapshot activation, executing retention or a resource flag is missing.");
         }
@@ -248,6 +242,10 @@ impl Snapshot {
 
     pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
         self.require_activation()?;
+        self.capture(pool, rest).await
+    }
+
+    pub(super) async fn capture(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
         let enabled: Option<bool> = sqlx::query_scalar(
             "SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1",
         )
@@ -292,11 +290,10 @@ impl Snapshot {
         .bind(self.guild.to_string()).bind(channel.to_string()).bind(message.to_string())
         .bind(crate::retention::ANALYTICS_RAW_RETENTION_DAYS)
         .fetch_optional(pool).await.map_err(|_| "Retained message check failed.")?;
-        Ok(Some(
-            author
-                .and_then(|id| id.parse().ok())
-                .ok_or("Message is outside retained guild metadata.")?,
-        ))
+        author
+            .and_then(|id| id.parse().ok())
+            .map(Some)
+            .ok_or("Message is outside retained guild metadata.")
     }
 }
 
@@ -451,6 +448,7 @@ impl Snapshot {
             return Err(INVALID);
         }
         let name = self.resource.name;
+        let is_thread = self.resource.kind == "SNAPSHOT_THREAD";
         if name == "invites" {
             return invite_row(value);
         }
@@ -469,7 +467,7 @@ impl Snapshot {
                 Some(object)
             }
             "automod" | "scheduled-events" => optional_id(&value["creator_id"])?,
-            _ if self.resource.kind == "SNAPSHOT_THREAD" => optional_id(&value["owner_id"])?,
+            _ if is_thread => optional_id(&value["owner_id"])?,
             "pins" => Some(wire_id(&value["message"]["author"]["id"])?),
             _ => optional_id(&value["user"]["id"])?,
         };
@@ -488,11 +486,19 @@ impl Snapshot {
                 row.action_type = Some(enum_value(&value["action_type"])?);
             }
             "roles" => row.permission_allow = Some(permission(&value["permissions"])?),
-            "channels" => {
+            _ if name == "channels" || is_thread => {
                 row.channel_id = Some(object);
                 row.target_id = None;
                 row.parent_id = optional_id(&value["parent_id"])?;
                 row.entity_type = Some(enum_value(&value["type"])?);
+                if is_thread {
+                    let parent = row.parent_id.ok_or(INVALID)?;
+                    if self.channel.is_some_and(|channel| parent != channel) {
+                        return Err(INVALID);
+                    }
+                    let metadata = &value["thread_metadata"];
+                    row.archived = Some(metadata["archived"].as_bool().ok_or(INVALID)?);
+                }
             }
             "members" => row.roles = Some(Vec::deserialize(&value["roles"]).map_err(|_| INVALID)?),
             "automod" => row.entity_type = Some(enum_value(&value["trigger_type"])?),
@@ -507,23 +513,6 @@ impl Snapshot {
                     return Err(INVALID);
                 }
                 row.scheduled_event_id = self.event;
-            }
-            _ if self.resource.kind == "SNAPSHOT_THREAD" => {
-                row.parent_id = Some(wire_id(&value["parent_id"])?);
-                if self
-                    .channel
-                    .is_some_and(|channel| row.parent_id != Some(channel))
-                {
-                    return Err(INVALID);
-                }
-                row.channel_id = Some(object);
-                row.target_id = None;
-                row.entity_type = Some(enum_value(&value["type"])?);
-                row.archived = Some(
-                    value["thread_metadata"]["archived"]
-                        .as_bool()
-                        .ok_or(INVALID)?,
-                );
             }
             "pins" => {
                 row.channel_id = Some(wire_id(&value["message"]["channel_id"])?);

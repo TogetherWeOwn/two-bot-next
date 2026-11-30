@@ -1052,7 +1052,8 @@ mod tests {
     #[tokio::test]
     async fn metadata_backfill_resumes_and_refuses_a_newly_private_parent() {
         use crate::{
-            backfill_history, backfill_metadata::HistoryChannel, staging_migrate::MIGRATOR,
+            backfill_history, backfill_metadata::HistoryChannel, backfill_snapshot::Snapshot,
+            cli::Args, staging_migrate::MIGRATOR,
         };
         use serde_json::json;
         let url =
@@ -1073,7 +1074,8 @@ mod tests {
             .chain([page])
             .chain(public())
             .chain(public())
-            .chain([json!([]), channel, roles, private])
+            .chain([json!([]), channel.clone(), roles, private])
+            .chain([channel, json!([{"id":"31","username":"fixture name"}])])
             .map(|body| Scripted::Status(200, body.to_string()));
         let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
         let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
@@ -1098,6 +1100,18 @@ mod tests {
         let cursors = mock.befores();
         assert_eq!(cursors.len(), 14);
         assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
+        let command =
+            format!("--snapshot=reaction-users --channel=20 --message={first} --emoji=🎉");
+        let args = command
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
+        assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
+        let attribution: String = sqlx::query_scalar(
+            "SELECT user_id || '/' || target_id FROM event_store WHERE event_type = 'SNAPSHOT_REACTION_USER'",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(attribution, "31/30");
         mock.shutdown();
         db.close().await.unwrap();
     }
