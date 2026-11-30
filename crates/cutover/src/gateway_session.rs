@@ -23,6 +23,14 @@ pub struct GatewayJob {
     pub occurred_at_ms: i64,
 }
 
+/// One allowlisted raw capture, committed with its delivery checkpoint.
+pub struct GatewayCapture {
+    pub event_type: &'static str,
+    pub user_id: String,
+    pub roles: serde_json::Value,
+    pub premium_since: Option<String>,
+}
+
 pub struct ClaimedGatewayJob {
     pub id: i64,
     pub payload: String,
@@ -209,6 +217,17 @@ impl GatewaySessionStore {
         batch: FunnelBatch,
         job: Option<GatewayJob>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        self.commit_dispatch_with_capture(session, batch, job, None)
+            .await
+    }
+
+    pub async fn commit_dispatch_with_capture(
+        &self,
+        session: &GatewaySession,
+        batch: FunnelBatch,
+        job: Option<GatewayJob>,
+        capture: Option<GatewayCapture>,
+    ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
@@ -216,11 +235,12 @@ impl GatewaySessionStore {
         // over these tables) so the suppressed set prefetched below is fresh:
         // whoever locks first wins. Lock order matches `opt_out_member`'s
         // sorted order, and ROW EXCLUSIVE never blocks other writers.
-        sqlx::query(
-            "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let lock = if capture.is_some() {
+            "LOCK TABLE event_store, events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
+        } else {
+            "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
+        };
+        sqlx::query(lock).execute(&mut *tx).await?;
         // Serialize even the first checkpoint (there may be no row to lock).
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("gateway:{}:{}", self.guild_id, self.shard_id))
@@ -301,6 +321,29 @@ impl GatewaySessionStore {
             Some(AnalyticsCategory::Voice) => !voice_on,
             None => false,
         };
+        if let Some(capture) =
+            capture.filter(|row| activity_on && !suppressed.contains(&row.user_id))
+        {
+            use sha2::{Digest, Sha256};
+            let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
+            let key = format!("gateway:{}:{session_hash}:{sequence}", self.guild_id);
+            sqlx::query(
+                "INSERT INTO event_store
+                    (event_type, guild_id, user_id, event_time, received_at, dedup_key, roles, premium_since)
+                 VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000),
+                         to_timestamp($4::double precision / 1000), $5, $6, $7::text::timestamptz)
+                 ON CONFLICT (dedup_key) DO NOTHING",
+            )
+            .bind(capture.event_type)
+            .bind(&self.guild_id)
+            .bind(capture.user_id)
+            .bind(session.updated_at_ms)
+            .bind(key)
+            .bind(sqlx::types::Json(capture.roles))
+            .bind(capture.premium_since)
+            .execute(&mut *tx)
+            .await?;
+        }
         for (guild_id, member_id) in batch.bots {
             if guild_id.to_string() != self.guild_id {
                 return Err(sqlx::Error::InvalidArgument(
