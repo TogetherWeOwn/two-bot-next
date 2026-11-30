@@ -924,6 +924,16 @@ async fn dirty_target(pool: &PgPool) {
     ).execute(pool).await.unwrap();
 }
 
+async fn seed_backfill_projection(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO backfill_metadata_daily_counts VALUES ('10', '20', '2026-01-01', 3, now());
+         INSERT INTO backfill_cursors (family, cursor) VALUES ('history-metadata:10:20', '99'), ('history', '88');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 fn store_inventory_command() -> Command {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/store_table_inventory.py");
@@ -1167,6 +1177,7 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     .unwrap();
     let ledger_before = snapshot(pool, &ledgers).await;
     dirty_target(pool).await;
+    seed_backfill_projection(pool).await;
     sqlx::raw_sql(
         "CREATE TABLE heat_dependency (h timestamptz REFERENCES voice_heat_hours);
          INSERT INTO heat_dependency SELECT hour_start_utc FROM voice_heat_hours;",
@@ -1188,6 +1199,16 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         .unwrap();
     let cas_before = next_cas_token(pool).await;
     let report = restore(pool, &original).await.unwrap();
+    let counts: i64 = sqlx::query_scalar("SELECT count(*) FROM backfill_metadata_daily_counts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(counts, 0);
+    let surviving: Vec<String> = sqlx::query_scalar("SELECT family FROM backfill_cursors")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(surviving, ["history"]);
     assert_eq!(watermark::read(pool, live_guild).await.unwrap(), 2);
     assert!(report.ok);
     assert!(report.dropped_columns.is_empty());
