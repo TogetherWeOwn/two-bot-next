@@ -68,8 +68,10 @@ bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
 Managed Containers keep this flag unbound until activation. The gateway queues
-up to 2,048 rows for 128-row writes. Overflow and failed writes increment
-`two_bot_db_errors_total{op="other"}`. Shutdown can discard queued rows.
+up to 2,048 rows in memory. A batch flushes at 128 rows or one second after
+the writer starts collecting it. On shutdown the writer skips the wait and
+attempts to drain the queue within its three-second shutdown budget. Overflow
+and failed writes increment `two_bot_db_errors_total{op="other"}`.
 Capture uses existing intents. Reactions keep channel and reactor IDs only.
 Edits and deletes without a supplied actor need a retained matching create.
 
