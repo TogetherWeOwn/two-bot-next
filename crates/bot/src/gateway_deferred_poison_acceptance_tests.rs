@@ -216,6 +216,7 @@ async fn exercise(boundary: Boundary, inject: bool) {
             Arc::new(tokio::sync::Notify::new()),
             Some(Box::new(dispatch)),
             None,
+            None,
             checkpoint(7),
             CHECKPOINT_IO_MAX,
             0,

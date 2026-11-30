@@ -830,6 +830,7 @@ struct ReceivedDispatch {
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
+    lifecycle_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
 }
 #[cfg(test)]
 impl ReceivedDispatch {
@@ -840,6 +841,7 @@ impl ReceivedDispatch {
             received: tokio::time::Instant::now(),
             completion: None,
             capture_guild: None,
+            lifecycle_guild: None,
         }
     }
 }
@@ -852,6 +854,10 @@ enum ReceivedWork {
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
+        lifecycle_message: Option<(
+            twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
+            two_bot_cutover::gateway_session::LifecycleCapture,
+        )>,
         checkpoint: GatewaySession,
         deadline: std::time::Duration,
         generation: u64,
@@ -1099,6 +1105,10 @@ fn apply_dispatch<I: InviteSource>(
     writer_signal: Arc<tokio::sync::Notify>,
     dispatch: Option<Box<ReceivedDispatch>>,
     edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
+    lifecycle_message: Option<(
+        twilight_model::id::Id<twilight_model::id::marker::GuildMarker>,
+        two_bot_cutover::gateway_session::LifecycleCapture,
+    )>,
     checkpoint: GatewaySession,
     deadline: std::time::Duration,
     observed_generation: u64,
@@ -1161,6 +1171,11 @@ fn apply_dispatch<I: InviteSource>(
     // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
     let mut event_capture = None;
+    let mut lifecycle = Vec::new();
+    if let Some((guild, mut row)) = lifecycle_message {
+        crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
+        lifecycle.push(row);
+    }
     if let Some(dispatch) = dispatch {
         // A cold voice RESUME is followed by IDENTIFY; READY connects.
         connected = match &dispatch.event {
@@ -1177,6 +1192,12 @@ fn apply_dispatch<I: InviteSource>(
                 pipeline.handlers().store(),
             )
         });
+        if let Some(guild) = dispatch.lifecycle_guild {
+            lifecycle.extend(crate::gateway_lifecycle_capture::dispatch(
+                guild,
+                &dispatch.event,
+            ));
+        }
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
@@ -1389,11 +1410,12 @@ fn apply_dispatch<I: InviteSource>(
                 generation,
                 failures,
                 deadline,
-                store.commit_dispatch_with_capture(
+                store.commit_dispatch_with_captures(
                     &checkpoint,
                     pipeline.handlers().store().take_batch(),
                     durable_job,
                     event_capture,
+                    &lifecycle,
                 ),
             )),
             "commit",
@@ -1484,6 +1506,8 @@ pub struct ShardState {
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
+    pub(crate) lifecycle_guild:
+        Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 
@@ -1503,6 +1527,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             snapshot_owner: None,
             capture: None,
             capture_guild: None,
+            lifecycle_guild: None,
             channel_activity: None,
         }
     }
@@ -1544,6 +1569,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         snapshot_owner: live,
         capture,
         capture_guild,
+        lifecycle_guild,
         channel_activity,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
@@ -1842,16 +1868,26 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             None
                         };
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
+                        let lifecycle_message = lifecycle_guild.zip(header.t)
+                            .filter(|_| !duplicate_refused)
+                            .and_then(|(guild, kind)| {
+                                crate::gateway_lifecycle_capture::message(guild, kind, &text)
+                                    .map(|row| (guild, row))
+                            });
                         let captured_edit = !duplicate_refused && header.t.is_some_and(|kind|
-                            channel_activity.is_some_and(|capture| capture.observe(
+                            lifecycle_message.is_none()
+                            && !(lifecycle_guild.is_some() && kind == two_bot::channel_activity::Kind::ThreadMemberUpdate)
+                            && channel_activity.is_some_and(|capture| capture.observe(
                                 kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
                             )));
+                        let lifecycle_edit = lifecycle_message.is_some()
+                            && header.t == Some(two_bot::channel_activity::Kind::MessageUpdate);
                         let parsed = if duplicate_refused {
                             None
                         } else {
                             match twilight_gateway::parse(text, EventTypeFlags::all()) {
                                 Ok(parsed) => parsed,
-                                Err(_) if edit.is_some() || captured_edit => None,
+                                Err(_) if edit.is_some() || captured_edit || lifecycle_edit => None,
                                 Err(_) => return Err(sqlx::Error::InvalidArgument("gateway dispatch parse failed".into())),
                             }
                         };
@@ -1861,7 +1897,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None, capture_guild }));
+                        let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None, capture_guild, lifecycle_guild }));
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
                         }
@@ -2003,7 +2039,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 bootstrap = Some(receiver);
                             }
                         }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)
                 }.await;
@@ -2111,6 +2147,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 ReceivedWork::Dispatch {
                     dispatch,
                     edit,
+                    lifecycle_message,
                     checkpoint,
                     deadline,
                     generation: observed_generation,
@@ -2131,6 +2168,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     Arc::clone(&writer_signal),
                     dispatch,
                     edit,
+                    lifecycle_message,
                     checkpoint,
                     deadline,
                     observed_generation,
@@ -4055,6 +4093,7 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
                 None,
+                None,
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
@@ -4145,6 +4184,7 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
                 None,
+                None,
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
@@ -4226,6 +4266,7 @@ mod tests {
                     LiveInteractions::default(),
                     Arc::new(tokio::sync::Notify::new()),
                     Some(Box::new(ReceivedDispatch::new(Event::Resumed))),
+                    None,
                     None,
                     checkpoint,
                     // Short commit deadline: the unreachable pool only
@@ -4343,6 +4384,7 @@ mod tests {
                 LiveInteractions::default(),
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(ReceivedDispatch::new(message()))),
+                None,
                 None,
                 checkpoint,
                 CHECKPOINT_IO_MAX,
@@ -4886,6 +4928,7 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(ReceivedDispatch::new(join()))),
                 None,
+                None,
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
@@ -5020,6 +5063,7 @@ mod tests {
                 LiveInteractions::default(),
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(ReceivedDispatch::new(event))),
+                None,
                 None,
                 checkpoint,
                 CHECKPOINT_IO_MAX,

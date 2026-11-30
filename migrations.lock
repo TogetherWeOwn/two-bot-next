@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0497_event_store_message_edit_flag.sql": {
+      "sha256": "ff0fc7e84023983a568621a56133f0d0db4c9f92bb12d191517178cea8280dc4",
+      "justification": "Store the Discord message edit flag with lifecycle metadata."
+    },
     "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {
       "sha256": "015f499c378fa5aa4599afb53434afc3b71eec25de0bf94e32c6f9726957ecef",
       "justification": "Store anonymous UTC-day channel counts from bounded historical message backfill."

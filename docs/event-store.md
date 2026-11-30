@@ -66,6 +66,21 @@ up to 2,048 rows for 128-row writes. Overflow and failed writes increment
 Capture uses existing intents. Reactions keep channel and reactor IDs only.
 Edits and deletes without a supplied actor need a retained matching create.
 
+## Live guild lifecycle
+
+`TWO_EVENT_STORE_LIFECYCLE=1` and `TWO_RETENTION_MODE=execute` enable the
+configured guild's lifecycle writer. It records guild, channel, role and
+member lifecycle IDs, message edit and delete metadata, and individual
+thread membership updates. Temporary guild unavailability does not count as
+a removal. The writer uses gateway subscriptions the bot already requests.
+
+Edits record whether Discord supplied an edit timestamp. Partial updates
+and deletes use the cached or retained author if the dispatch omits one.
+Rows with unknown authors are dropped so each message record can be erased.
+With channel activity also enabled, the gateway checkpoint writer owns
+message edits, deletes and individual thread membership updates. Its insert
+and the delivery checkpoint commit together.
+
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
