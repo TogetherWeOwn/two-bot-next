@@ -39,6 +39,10 @@ use two_bot_discord::{
     LevelingRuntime, LevelingRuntimeError, OrderedLevelingPipeline,
 };
 
+#[cfg(test)]
+#[path = "gateway_capture_tests.rs"]
+mod capture_tests;
+
 /// Install the process-wide rustls crypto provider (ring) unless one is set.
 ///
 /// Building a [`Shard`] panics without exactly one provider. The binary calls
@@ -825,6 +829,7 @@ struct ReceivedDispatch {
     observed_at: String,
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
+    capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
 }
 #[cfg(test)]
 impl ReceivedDispatch {
@@ -834,6 +839,7 @@ impl ReceivedDispatch {
             observed_at: two_bot_core::now_iso(),
             received: tokio::time::Instant::now(),
             completion: None,
+            capture_guild: None,
         }
     }
 }
@@ -1154,6 +1160,7 @@ fn apply_dispatch<I: InviteSource>(
     // write is idempotent, so a crash between the two replays
     // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
+    let mut event_capture = None;
     if let Some(dispatch) = dispatch {
         // A cold voice RESUME is followed by IDENTIFY; READY connects.
         connected = match &dispatch.event {
@@ -1162,6 +1169,9 @@ fn apply_dispatch<I: InviteSource>(
             _ => None,
         };
         // Capture member state before the cache pipeline mutates it.
+        event_capture = dispatch.capture_guild.and_then(|guild| {
+            crate::gateway_capture::translate(guild, &dispatch.event, pipeline.cache())
+        });
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
@@ -1374,10 +1384,11 @@ fn apply_dispatch<I: InviteSource>(
                 generation,
                 failures,
                 deadline,
-                store.commit_dispatch_with_job(
+                store.commit_dispatch_with_capture(
                     &checkpoint,
                     pipeline.handlers().store().take_batch(),
                     durable_job,
+                    event_capture,
                 ),
             )),
             "commit",
@@ -1466,6 +1477,8 @@ pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
     pub capture: Option<two_bot::event_capture::Capture>,
+    pub(crate) capture_guild:
+        Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 
@@ -1484,6 +1497,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             readiness,
             snapshot_owner: None,
             capture: None,
+            capture_guild: None,
             channel_activity: None,
         }
     }
@@ -1524,6 +1538,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         readiness: state,
         snapshot_owner: live,
         capture,
+        capture_guild,
         channel_activity,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
@@ -1841,7 +1856,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None }));
+                        let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None, capture_guild }));
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
                         }
