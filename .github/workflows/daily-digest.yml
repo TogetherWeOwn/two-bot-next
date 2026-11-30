@@ -78,7 +78,7 @@ jobs:
         run: node .github/scripts/daily-digest.cjs request
       - name: Plan the CalVer digest (read-only)
         id: plan
-        uses: TogetherWeOwn/.github/actions/calver@8059ac2b121b63443db656b1e10e927b8af8133c # v0.12.1
+        uses: TogetherWeOwn/.github/actions/calver@649943c1ed8a1af8f8760e075f3923237dd72e50 # v0.14.0
         with:
           runs-on-json: '"ubuntu-latest"'
           request: ${{ steps.request.outputs.request }}
@@ -97,7 +97,7 @@ jobs:
       - name: Publish the CalVer tag and Release
         id: publish
         if: steps.digest.outputs.publish == 'true'
-        uses: TogetherWeOwn/.github/actions/calver@8059ac2b121b63443db656b1e10e927b8af8133c # v0.12.1
+        uses: TogetherWeOwn/.github/actions/calver@649943c1ed8a1af8f8760e075f3923237dd72e50 # v0.14.0
         with:
           runs-on-json: '"ubuntu-latest"'
           request: ${{ steps.digest.outputs.publish_request }}

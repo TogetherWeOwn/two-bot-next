@@ -121,7 +121,7 @@ jobs:
       # with the synthetic fixture.
       - name: Gradual promotion via the pinned central action
         id: gradual
-        uses: TogetherWeOwn/.github/actions/gradual-promote@8059ac2b121b63443db656b1e10e927b8af8133c
+        uses: TogetherWeOwn/.github/actions/gradual-promote@649943c1ed8a1af8f8760e075f3923237dd72e50
         with:
           worker-name: two-bot-next-gradual-proof
           version-tag: ${{ inputs.candidate_tag }}
