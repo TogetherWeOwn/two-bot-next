@@ -1,0 +1,122 @@
+#![cfg(test)]
+
+use super::*;
+
+const EVENT: &str = "01H00000000000000000000000";
+
+#[test]
+fn publication_projects_only_public_metadata() {
+    let snowflake = 123_456_789_012_345_678_u64.to_string();
+    let fixture: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/event_social.json")).unwrap();
+    let mut source = fixture["source"].clone();
+    source["description"] = format!("Join <@{snowflake}>!").into();
+    source["discord_event_id"] = snowflake.clone().into();
+    source["created_by"] = snowflake.clone().into();
+    let event = || serde_json::from_value::<PublicEvent>(source.clone()).unwrap();
+    let (id, body) = event().delivery(0).unwrap();
+    assert_eq!(id, EVENT);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        fixture["payload"]
+    );
+    let starts_at =
+        parse_iso_millis(fixture["payload"]["event"]["starts_at"].as_str().unwrap()).unwrap();
+    assert!(event().delivery(starts_at).is_none());
+    assert_eq!(public_copy(&"é".repeat(281), 280), "é".repeat(280));
+    for (field, value) in [
+        ("event_key", snowflake.as_str()),
+        ("status", "draft"),
+        ("status", "cancelled"),
+    ] {
+        let mut invalid = source.clone();
+        invalid[field] = value.into();
+        let input: PublicEvent = serde_json::from_value(invalid.clone()).unwrap();
+        assert!(input.delivery(0).is_none());
+    }
+}
+
+#[test]
+fn webhook_is_off_by_default_and_requires_valid_credentials() {
+    let endpoint = || Some("https://example.test/secret-hook".into());
+    let key = || Some("synthetic-key-".repeat(3));
+    assert!(destination(None, None).is_none());
+    assert!(destination(None, key()).is_none());
+    assert!(destination(endpoint(), None).is_none());
+    assert!(destination(Some("http://example.test/secret-hook".into()), key()).is_none());
+    let target = destination(endpoint(), key()).unwrap();
+    for output in [format!("{target:?}"), format!("{target:#?}")] {
+        assert!(!output.contains("secret-hook"));
+        assert!(!output.contains("synthetic-key"));
+    }
+}
+
+#[tokio::test]
+async fn page_delivery_survives_failure_without_reposting_an_edit() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        eprintln!("SKIP event social worker test: TWO_TEST_DATABASE_URL not set");
+        return;
+    };
+    let migrator = sqlx::migrate!("../cutover/migrations");
+    let db = two_bot_testsupport::TestDatabase::create(&url, &migrator)
+        .await
+        .unwrap();
+    let pool = db.pool();
+    let page = |event, title, page, last_page| {
+        json!({
+            "page": page, "meta": {"last_page": last_page},
+            "data": [{
+                "event_key": event, "title": title, "timezone": "UTC",
+                "starts_at": "2099-12-01T18:30:00Z", "status": "published"
+            }]
+        })
+    };
+    let decode = |page| serde_json::from_value::<PublicPage>(page).unwrap();
+    let enqueue = |page| enqueue_page(pool, decode(page), 0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let first_page = page(EVENT, "Published", 1, 2);
+    let app = axum::Router::new().route(
+        "/api/public/events",
+        axum::routing::get(move || async move { axum::Json(first_page) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .build();
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build(https);
+    let mut target = Destination::parse("https://example.test/hook", "fixture".repeat(5)).unwrap();
+    target.url = two_bot_core::Secret::new(format!("{origin}/hook").parse().unwrap());
+    let job = publisher_job(pool.clone(), client, target, origin);
+    assert_eq!((job.action)().await, Err(ErrorClass::Rest));
+    server.abort();
+    let other = format!("{}W", &EVENT[..25]);
+    let at_start = parse_iso_millis("2099-12-01T18:30:00Z").unwrap();
+    for (event, retry_at, expected_sends) in [(EVENT, 0, 1), (other.as_str(), at_start, 0)] {
+        let first = page(event, "Published", 1, 2);
+        if event != EVENT {
+            assert_eq!(enqueue(first.clone()).await.unwrap(), 2);
+        }
+        let expected = decode(first).data.pop().unwrap().delivery(0).unwrap();
+        assert_eq!(enqueue(page(event, "Edited", 2, 2)).await.unwrap(), 1);
+        sqlx::query("UPDATE event_social_deliveries SET next_attempt_at = now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        let sends = AtomicU16::new(0);
+        let succeeds = |id, body| {
+            assert_eq!((id, body), expected);
+            sends.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(true)
+        };
+        drain(pool, || retry_at, succeeds).await.unwrap();
+        enqueue(page(event, "Edited again", 1, 1)).await.unwrap();
+        drain(pool, || 0, succeeds).await.unwrap();
+        assert_eq!(sends.load(Ordering::Relaxed), expected_sends);
+    }
+    db.close().await.unwrap();
+}
