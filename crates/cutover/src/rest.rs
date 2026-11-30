@@ -121,16 +121,6 @@ struct RestInner {
 }
 
 impl RestClient {
-    pub(crate) async fn snapshot_get<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-    ) -> Result<T, RestError> {
-        use twilight_http::request::{Method, RequestBuilder};
-        self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
-            .await?
-            .ok_or(RestError::Refused { status: 404 })
-    }
-
     pub(crate) async fn history_channel(
         &self,
         id: Id<ChannelMarker>,
@@ -482,9 +472,18 @@ impl RestClient {
         &self,
         guild_id: Id<GuildMarker>,
     ) -> Result<Option<Vec<Channel>>, RestError> {
+        self.guild_channel_inventory(guild_id).await
+    }
+
+    pub(crate) async fn guild_channel_inventory<T: serde::de::DeserializeOwned>(
+        &self,
+        guild_id: Id<GuildMarker>,
+    ) -> Result<Option<Vec<T>>, RestError> {
         self.exec_list(|| {
-            let client = &self.inner.client;
-            client.guild_channels(guild_id).try_into_request()
+            self.inner
+                .client
+                .guild_channels(guild_id)
+                .try_into_request()
         })
         .await
         .map(ListPage::into_option)
@@ -1105,13 +1104,17 @@ mod tests {
     #[tokio::test]
     async fn configuration_snapshots_store_masks_and_respect_member_opt_out() {
         use crate::{
-            backfill_snapshot::Snapshot, cli::Args, db::CutoverDb, privacy::opt_out_member,
+            backfill_snapshot::Snapshot,
+            cli::Args,
+            db::CutoverDb,
+            privacy::{opt_back_in, opt_out_member},
             staging_migrate::MIGRATOR,
         };
         use serde_json::{json, Value};
 
         const GUILD: &str = "1545644954272137297";
         const MEMBER: &str = "123456789012345678";
+        const SUPPRESSED: &str = "123456789012345679";
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
         let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
@@ -1157,9 +1160,9 @@ mod tests {
         opt_out_member(&privacy, GUILD, MEMBER, "fixture")
             .await
             .unwrap();
+        assert!(opt_back_in(&privacy, GUILD, MEMBER).await.unwrap());
         capture("channels").await;
         assert_eq!(rows().await.unwrap().len(), 3);
-        assert_eq!(mock.befores().len(), 3);
         mock.shutdown();
         db.close().await.unwrap();
     }

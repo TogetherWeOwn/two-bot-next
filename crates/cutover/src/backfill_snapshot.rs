@@ -70,8 +70,8 @@ fn mask(value: &str) -> Result<String> {
 
 impl Snapshot {
     pub fn parse(guild: Id<GuildMarker>, args: &Args) -> Result<Self> {
-        if args.has("cursor") || args.has("max-pages") {
-            return Err("Configuration snapshots read one list and take no cursor or page limit.");
+        if args.has("cursor") || args.has("max-pages") || args.has("channel") {
+            return Err("Configuration snapshots read one guild list without channel or pagination arguments.");
         }
         let resource = match args.get("snapshot") {
             Some("roles") => Resource::Roles,
@@ -117,9 +117,10 @@ impl Snapshot {
 
     async fn read_roles(&self, rest: &RestClient) -> Result<Vec<SnapshotRow>> {
         let roles: Vec<Role> = rest
-            .snapshot_get(&format!("guilds/{}/roles", self.guild))
+            .history_roles(self.guild)
             .await
-            .map_err(|_| UNREADABLE)?;
+            .map_err(|_| UNREADABLE)?
+            .ok_or(UNREADABLE)?;
         if roles.len() > 1_000 {
             return Err(INVALID);
         }
@@ -139,9 +140,10 @@ impl Snapshot {
 
     async fn read_channels(&self, rest: &RestClient) -> Result<Vec<SnapshotRow>> {
         let channels: Vec<Channel> = rest
-            .snapshot_get(&format!("guilds/{}/channels", self.guild))
+            .guild_channel_inventory(self.guild)
             .await
-            .map_err(|_| UNREADABLE)?;
+            .map_err(|_| UNREADABLE)?
+            .ok_or(UNREADABLE)?;
         if channels.len() > 1_000 {
             return Err(INVALID);
         }
