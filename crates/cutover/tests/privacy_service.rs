@@ -7,9 +7,10 @@
 #[path = "fixtures/steam_databases.rs"]
 mod steam_fixture;
 
+use steam_fixture::{SteamDatabases, ERASED, SURVIVOR};
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
-use two_bot_cutover::privacy::steam_import::{refresh, RefreshError};
+use two_bot_cutover::privacy::steam_import::RefreshError;
 use two_bot_cutover::privacy::{
     analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
 };
@@ -348,18 +349,17 @@ async fn analytics_settings_default_to_enabled_and_round_trip() {
 #[tokio::test]
 async fn fixture_contract_requires_v1_and_replaces_all_rows(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(db) = steam_fixture::SteamDatabases::create().await? else {
+    let Some((db, mut reader)) = SteamDatabases::create().await? else {
         return Ok(());
     };
-    let (mut reader, target) = (db.reader().await?, db.bot.pool());
-    refresh(&mut reader, target, GUILD).await?;
-    db.set_contract_version("2.0").await?;
-    let incompatible = refresh(&mut reader, target, GUILD).await;
-    assert_eq!(incompatible, Err(RefreshError::Contract));
-    assert_eq!(db.game_count().await?, 4);
-    db.empty_v1_snapshot().await?;
-    refresh(&mut reader, target, GUILD).await?;
-    assert_eq!(db.game_count().await?, 0);
-    drop(reader);
-    db.close().await
+    let incompatible = db.probe_incompatible_contract(&mut reader, GUILD).await?;
+    assert_eq!(incompatible, (Err(RefreshError::Contract), 4));
+    db.stage_local_privacy(GUILD).await?;
+    assert!(db.refresh_matches(&mut reader, GUILD, &[SURVIVOR]).await?);
+    db.relink_erased().await?;
+    let relinked = [ERASED, SURVIVOR];
+    assert!(db.refresh_matches(&mut reader, GUILD, &relinked).await?);
+    db.opt_out_all().await?;
+    assert!(db.refresh_matches(&mut reader, GUILD, &[]).await?);
+    db.close(reader).await
 }
