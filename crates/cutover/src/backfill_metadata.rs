@@ -187,26 +187,39 @@ pub(crate) async fn record_snapshot_page(
     let mut tx = pool.begin().await?;
     lock_history_writes(&mut tx, Some(&guild)).await?;
     sqlx::query(
-        "INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
-            parent_id, user_id, target_id, entity_type, permission_allow, permission_deny)
+        "WITH projected AS (
+             SELECT *, CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG'
+                      THEN to_timestamp((floor(key::numeric / 4194304) + 1420070400000) / 1000)
+                      ELSE statement_timestamp() END AS observed_at
+             FROM jsonb_to_recordset($2) AS p(event_type text, key text, channel_id text,
+                 parent_id text, user_id text, target_id text, actor_id text, entity_type integer,
+                 permission_allow text, permission_deny text, action_type integer, roles jsonb,
+                 event_status integer, invite_code_hash text, scheduled_event_id text)
+         )
+         INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
+            parent_id, user_id, target_id, entity_type, permission_allow, permission_deny,
+            actor_id, action_type, roles, event_status, invite_code_hash, scheduled_event_id, audit_log_entry_id)
          SELECT $1, event_type, concat_ws(':', 'snapshot', $1, event_type, channel_id, entity_type,
-                    key, (statement_timestamp() AT TIME ZONE 'UTC')::date::text),
-                statement_timestamp(), channel_id, parent_id, user_id, target_id, entity_type,
-                permission_allow, permission_deny
-         FROM jsonb_to_recordset($2) AS p(event_type text, key text, channel_id text,
-               parent_id text, user_id text, target_id text, entity_type integer,
-               permission_allow text, permission_deny text)
-         WHERE COALESCE((SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = $1), true)
+                    scheduled_event_id, key, CASE WHEN event_type <> 'SNAPSHOT_AUDIT_LOG'
+                         THEN (statement_timestamp() AT TIME ZONE 'UTC')::date::text END),
+                observed_at, channel_id, parent_id, user_id, target_id, entity_type,
+                permission_allow, permission_deny, actor_id, action_type, COALESCE(roles, '[]'::jsonb),
+                event_status, invite_code_hash, scheduled_event_id,
+                CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END
+         FROM projected p
+         WHERE observed_at BETWEEN statement_timestamp() - make_interval(days => $3) AND statement_timestamp()
+           AND COALESCE((SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = $1), true)
            AND NOT EXISTS (SELECT FROM public.privacy_opt_outs o WHERE o.guild_id = $1
-                           AND o.member_id IN (p.user_id, p.target_id))
+                           AND o.member_id IN (p.user_id, p.target_id, p.actor_id))
            AND NOT EXISTS (SELECT FROM public.privacy_opt_out_audit a WHERE a.guild_id = $1
-                           AND a.member_id IN (p.user_id, p.target_id))
+                           AND a.member_id IN (p.user_id, p.target_id, p.actor_id))
            AND NOT EXISTS (SELECT FROM public.retention_deletion_requests d WHERE d.guild_id = $1
-                           AND d.user_id IN (p.user_id, p.target_id))
+                           AND d.user_id IN (p.user_id, p.target_id, p.actor_id))
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(guild)
     .bind(sqlx::types::Json(rows))
+    .bind(crate::retention::AUDIT_CACHE_RETENTION_DAYS)
     .execute(&mut *tx)
     .await?;
     tx.commit().await.map_err(HistoryError::from)

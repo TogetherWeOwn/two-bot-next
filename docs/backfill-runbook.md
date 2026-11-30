@@ -343,6 +343,11 @@ Set `TWO_RETENTION_MODE=execute` in both the CLI and the running retention worke
 Live guild runs require `--allow-live-guild`. IDs and decimal u128 masks expire
 after 30 days. Opt-out and deletion history suppresses potentially older data.
 
+Guild inventory selectors use the same activation. Use any printed cursor to
+continue a paged resource. The scheduled-user selector requires `--event ID`.
+Audit snapshots use Discord's entry time and expire at 45 days. Other guild
+inventories use observation time. [Resource selectors](../crates/cutover/src/backfill_snapshot/inventory.rs)
+
 ## Verification
 
 Verified read-only against the tree at this PR's head; no Discord call,

@@ -117,6 +117,7 @@ const CAPTURE_VOICE: [&str; 6] = [
 ];
 /// `event_store.event_type` for cached Discord audit-log entries.
 pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+const CAPTURE_AUDIT_TYPES: [&str; 2] = [CAPTURE_AUDIT, "SNAPSHOT_AUDIT_LOG"];
 const CAPTURE_POLL_VOTE: [&str; 2] = ["MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"];
 
 /// How the run treats rows it finds.
@@ -959,7 +960,7 @@ async fn count_raw_expiry_candidates(
     .await?;
     let audit = count_raw_expiry_class(
         &mut tx,
-        &[CAPTURE_AUDIT],
+        &CAPTURE_AUDIT_TYPES,
         false,
         audit_cutoff,
         &queued_unguarded,
@@ -978,7 +979,7 @@ async fn count_raw_expiry_candidates(
     )
     .await?;
     let mut other_classes = CAPTURE_VOICE.to_vec();
-    other_classes.extend([CAPTURE_PRESENCE, CAPTURE_AUDIT]);
+    other_classes.extend(CAPTURE_AUDIT_TYPES.into_iter().chain([CAPTURE_PRESENCE]));
     other_classes.extend(CAPTURE_POLL_VOTE);
     let analytics = count_raw_expiry_class(
         &mut tx,
@@ -1105,7 +1106,7 @@ pub async fn run_raw_expiry_batch(
             WHERE event_type = families.event_type AND event_time <= CASE \
                 WHEN families.event_type = $5 THEN $1::timestamptz \
                 WHEN families.event_type = ANY($6::text[]) THEN $2 \
-                WHEN families.event_type = $7 THEN $3 \
+                WHEN families.event_type = ANY($7::text[]) THEN $3 \
                 WHEN families.event_type = ANY($9::text[]) THEN $10 ELSE $8 END \
             ORDER BY event_time, id LIMIT $4) AS page\
     )";
@@ -1124,7 +1125,7 @@ pub async fn run_raw_expiry_batch(
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
-            .bind(CAPTURE_AUDIT)
+            .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
             .bind(&CAPTURE_POLL_VOTE[..])
             .bind(poll_vote_cutoff)
@@ -1147,7 +1148,7 @@ pub async fn run_raw_expiry_batch(
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
-            .bind(CAPTURE_AUDIT)
+            .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
             .bind(&CAPTURE_POLL_VOTE[..])
             .bind(poll_vote_cutoff)
@@ -1165,7 +1166,7 @@ pub async fn run_raw_expiry_batch(
             report.presence_raw_deleted += 1;
         } else if CAPTURE_VOICE.contains(&event_type.as_str()) {
             report.voice_raw_deleted += 1;
-        } else if event_type == CAPTURE_AUDIT {
+        } else if CAPTURE_AUDIT_TYPES.contains(&event_type.as_str()) {
             report.audit_cache_deleted += 1;
         } else {
             report.analytics_raw_deleted += 1;

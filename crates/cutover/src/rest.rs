@@ -121,6 +121,16 @@ struct RestInner {
 }
 
 impl RestClient {
+    pub(crate) async fn snapshot_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
+            .await?
+            .ok_or(RestError::Refused { status: 404 })
+    }
+
     pub(crate) async fn history_channel(
         &self,
         id: Id<ChannelMarker>,
@@ -1127,7 +1137,10 @@ mod tests {
             {"id":"30","type":0,"allow":"1024","deny":"0"},
             {"id":MEMBER,"type":1,"allow":"0","deny":"1024"}
         ]}]);
-        let replies = [roles, channels.clone(), channels]
+        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
+        let audit_id = crate::date_to_snowflake(now - 60_000);
+        let audit = json!({"audit_log_entries":[{"id":audit_id,"action_type":10,"user_id":MEMBER}]});
+        let replies = [roles, channels.clone(), channels, audit]
             .into_iter()
             .map(|body| Scripted::Status(200, body.to_string()))
             .collect();
@@ -1135,11 +1148,9 @@ mod tests {
         let rest = RestClient::with_proxy("fixture-only-snapshot-token".to_owned(), Some(origin));
         let capture = async |resource: &str| {
             let args = Args::parse(&[format!("--snapshot={resource}")]);
-            Snapshot::parse(GUILD.parse().unwrap(), &args)
-                .unwrap()
-                .capture(db.pool(), &rest)
-                .await
-                .unwrap();
+            let next = Snapshot::parse(GUILD.parse().unwrap(), &args)
+                .unwrap().capture(db.pool(), &rest).await.unwrap();
+            assert!(next.is_none());
         };
         capture("roles").await;
         capture("channels").await;
@@ -1162,6 +1173,7 @@ mod tests {
             .unwrap();
         assert!(opt_back_in(&privacy, GUILD, MEMBER).await.unwrap());
         capture("channels").await;
+        capture("audit-log").await;
         assert_eq!(rows().await.unwrap().len(), 3);
         mock.shutdown();
         db.close().await.unwrap();

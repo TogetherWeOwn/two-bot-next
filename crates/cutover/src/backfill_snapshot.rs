@@ -9,6 +9,8 @@ use twilight_model::id::{
 
 use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
 
+mod inventory;
+
 type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -18,6 +20,7 @@ const UNREADABLE: &str = "Discord snapshot read refused or unavailable.";
 enum Resource {
     Roles,
     Channels,
+    Inventory(inventory::Inventory),
 }
 
 pub struct Snapshot {
@@ -58,7 +61,13 @@ pub(crate) struct SnapshotRow {
     parent_id: Option<Id<ChannelMarker>>,
     user_id: Option<Snowflake>,
     target_id: Option<Snowflake>,
-    entity_type: Option<u8>,
+    entity_type: Option<u16>,
+    actor_id: Option<Snowflake>,
+    action_type: Option<u16>,
+    event_status: Option<u16>,
+    roles: Option<Vec<Snowflake>>,
+    invite_code_hash: Option<String>,
+    scheduled_event_id: Option<Snowflake>,
     permission_allow: Option<String>,
     permission_deny: Option<String>,
 }
@@ -70,14 +79,16 @@ fn mask(value: &str) -> Result<String> {
 
 impl Snapshot {
     pub fn parse(guild: Id<GuildMarker>, args: &Args) -> Result<Self> {
-        if args.has("cursor") || args.has("max-pages") || args.has("channel") {
-            return Err("Configuration snapshots read one guild list without channel or pagination arguments.");
-        }
         let resource = match args.get("snapshot") {
             Some("roles") => Resource::Roles,
             Some("channels") => Resource::Channels,
-            _ => return Err("Snapshot resource must be roles or channels."),
+            _ => Resource::Inventory(inventory::Inventory::parse(args)?),
         };
+        if matches!(resource, Resource::Roles | Resource::Channels)
+            && (args.has("cursor") || args.has("max-pages") || args.has("channel"))
+        {
+            return Err("Configuration snapshots read one list and take no cursor or page limit.");
+        }
         Ok(Self { guild, resource })
     }
 
@@ -90,12 +101,12 @@ impl Snapshot {
         Ok(())
     }
 
-    pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<()> {
+    pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
         Self::require_activation()?;
         self.capture(pool, rest).await
     }
 
-    pub(super) async fn capture(self, pool: &PgPool, rest: &RestClient) -> Result<()> {
+    pub(super) async fn capture(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
         let enabled: Option<bool> = sqlx::query_scalar(
             "SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1",
         )
@@ -106,13 +117,15 @@ impl Snapshot {
         if enabled == Some(false) {
             return Err("Guild activity analytics is disabled.");
         }
-        let rows = match self.resource {
-            Resource::Roles => self.read_roles(rest).await?,
-            Resource::Channels => self.read_channels(rest).await?,
+        let (rows, next) = match &self.resource {
+            Resource::Roles => (self.read_roles(rest).await?, None),
+            Resource::Channels => (self.read_channels(rest).await?, None),
+            Resource::Inventory(inventory) => inventory.read(self.guild, rest).await?,
         };
         record_snapshot_page(pool, self.guild, &rows)
             .await
-            .map_err(|_| "Discord snapshot database operation failed.")
+            .map_err(|_| "Discord snapshot database operation failed.")?;
+        Ok(next.map(|id| id.to_string()))
     }
 
     async fn read_roles(&self, rest: &RestClient) -> Result<Vec<SnapshotRow>> {
@@ -159,7 +172,7 @@ impl Snapshot {
                 key: channel.id.to_string(),
                 channel_id: Some(channel.id),
                 parent_id: channel.parent_id,
-                entity_type: Some(channel.kind),
+                entity_type: Some(u16::from(channel.kind)),
                 ..SnapshotRow::default()
             });
             for item in channel.permission_overwrites {
@@ -172,7 +185,7 @@ impl Snapshot {
                     channel_id: Some(channel.id),
                     user_id: (item.kind == 1).then_some(item.id),
                     target_id: (item.kind == 0).then_some(item.id),
-                    entity_type: Some(item.kind),
+                    entity_type: Some(u16::from(item.kind)),
                     permission_allow: Some(mask(&item.allow)?),
                     permission_deny: Some(mask(&item.deny)?),
                     ..SnapshotRow::default()
