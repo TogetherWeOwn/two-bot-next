@@ -1,7 +1,70 @@
-//! Route templates only: never retain IDs, query strings or interaction tokens.
+//! Bounded REST metrics. Labels never include request identifiers or tokens.
 
+use std::{cell::Cell, future::Future};
+
+use tokio::time::Instant;
 use twilight_http::request::{Method, Request};
-use two_bot_core::metrics;
+use twilight_model::application::{
+    command::CommandType,
+    interaction::{Interaction, InteractionData, InteractionType},
+};
+use two_bot_core::metrics::{self, InteractionCommandKind};
+
+/// One gateway receipt carried by the task that owns the initial callback.
+#[derive(Clone, Copy)]
+pub struct InteractionAck {
+    interaction_id: u64,
+    command_kind: InteractionCommandKind,
+    received: Instant,
+    metrics: &'static metrics::Metrics,
+}
+
+tokio::task_local! {
+    static INTERACTION_ACK: Cell<Option<InteractionAck>>;
+}
+
+impl InteractionAck {
+    pub fn new(
+        interaction: &Interaction,
+        received: Instant,
+        metrics: &'static metrics::Metrics,
+    ) -> Option<Self> {
+        let command_kind = match (interaction.kind, interaction.data.as_ref()) {
+            (
+                InteractionType::ApplicationCommand,
+                Some(InteractionData::ApplicationCommand(data)),
+            ) if data.kind == CommandType::ChatInput => InteractionCommandKind::Slash,
+            (InteractionType::MessageComponent, _) => InteractionCommandKind::Component,
+            _ => return None,
+        };
+        Some(Self {
+            interaction_id: interaction.id.get(),
+            command_kind,
+            received,
+            metrics,
+        })
+    }
+
+    pub async fn track<T>(ack: Option<Self>, work: impl Future<Output = T>) -> T {
+        match ack {
+            Some(ack) => INTERACTION_ACK.scope(Cell::new(Some(ack)), work).await,
+            None => work.await,
+        }
+    }
+
+    pub(crate) fn confirmed(interaction_id: u64) {
+        let _ = INTERACTION_ACK.try_with(|slot| {
+            if let Some(ack) = slot
+                .get()
+                .filter(|ack| ack.interaction_id == interaction_id)
+            {
+                slot.set(None);
+                ack.metrics
+                    .interaction_ack_latency(ack.command_kind, ack.received.elapsed());
+            }
+        });
+    }
+}
 
 pub(crate) fn route(request: &Request) -> &'static str {
     let path = request.path().split('?').next().unwrap_or_default();
