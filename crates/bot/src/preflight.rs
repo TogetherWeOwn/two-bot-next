@@ -388,34 +388,104 @@ async fn read_discord_response(
     Ok(response)
 }
 
+pub(crate) const INTENT_PREFLIGHT_ENV: &str = "TWO_DISCORD_INTENT_PREFLIGHT";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PrivilegedIntentGrants {
+    presence: bool,
+    server_members: bool,
+    message_content: bool,
+}
+
+impl PrivilegedIntentGrants {
+    fn from_flags(flags: ApplicationFlags) -> Self {
+        Self {
+            presence: flags.intersects(
+                ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED,
+            ),
+            server_members: flags.intersects(
+                ApplicationFlags::GATEWAY_GUILD_MEMBERS
+                    | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED,
+            ),
+            message_content: flags.intersects(
+                ApplicationFlags::GATEWAY_MESSAGE_CONTENT
+                    | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+            ),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ApplicationGrants {
+    id: Id<twilight_model::id::marker::ApplicationMarker>,
+    flags: ApplicationFlags,
+}
+
+async fn read_intent_grants(
+    client: &Client,
+    transport: &HyperTransport,
+    expected_id: u64,
+) -> Result<PrivilegedIntentGrants, Check> {
+    let application: ApplicationGrants = read_discord(
+        transport,
+        "application",
+        client.current_user_application().try_into_request(),
+    )
+    .await?;
+    if application.id.get() != expected_id {
+        return Err(Check::fail(
+            "application",
+            "Discord application identity mismatch",
+        ));
+    }
+    Ok(PrivilegedIntentGrants::from_flags(application.flags))
+}
+
+/// Opt-in, once per boot. Off-container readers see only the grant booleans
+/// cached in listener state. Neither the response nor its errors are exposed.
+pub(crate) async fn boot_intent_grants(
+    token: &str,
+    pool: &sqlx::PgPool,
+    expected_id: Option<u64>,
+) -> Option<PrivilegedIntentGrants> {
+    if env(INTENT_PREFLIGHT_ENV) != "1" {
+        return None;
+    }
+    let expected_id = expected_id?;
+    let admission = PgSendAdmission::new(pool.clone(), token).ok()?;
+    let transport =
+        HyperTransport::with_admission(token.to_owned(), None, std::sync::Arc::new(admission))
+            .ok()?;
+    let client = Client::builder()
+        .token(token.to_owned())
+        .ratelimiter(None)
+        .build();
+    read_intent_grants(&client, &transport, expected_id)
+        .await
+        .ok()
+}
+
 /// Privileged-intent rows: a requested intent the portal has not granted
 /// fails (Discord would close the gateway with 4014); a granted intent the
 /// runtime does not request warns.
 fn intent_checks(intents: Intents, flags: ApplicationFlags) -> Vec<(Status, &'static str, String)> {
     // Source: https://docs.discord.com/developers/resources/application#application-object-application-flags
+    let grants = PrivilegedIntentGrants::from_flags(flags);
     [
         (
             "Guild Members intent",
             intents.contains(Intents::GUILD_MEMBERS),
-            flags.intersects(
-                ApplicationFlags::GATEWAY_GUILD_MEMBERS
-                    | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED,
-            ),
+            grants.server_members,
         ),
         (
             "Message Content intent",
             intents.contains(Intents::MESSAGE_CONTENT),
-            flags.intersects(
-                ApplicationFlags::GATEWAY_MESSAGE_CONTENT
-                    | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
-            ),
+            grants.message_content,
         ),
         (
             "Presence intent",
             intents.contains(Intents::GUILD_PRESENCES),
-            flags.intersects(
-                ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED,
-            ),
+            grants.presence,
         ),
     ]
     .into_iter()
@@ -457,6 +527,16 @@ async fn check_discord(
         "application",
         format!("application ID {}", app.id),
     );
+    use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
+    if env(INTENT_PREFLIGHT_ENV) == "1"
+        && targets.guild_id.to_string() == LIVE_GUILD_ID
+        && (app.id.to_string() != LIVE_BOT_APPLICATION_ID || app.flags.is_none())
+    {
+        return Err(Check::fail(
+            "application",
+            "live application identity or flags unavailable",
+        ));
+    }
     let flags = app.flags.unwrap_or_else(ApplicationFlags::empty);
     for (status, name, detail) in intent_checks(intents, flags) {
         report.add(status, name, detail);

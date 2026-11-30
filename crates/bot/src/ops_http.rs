@@ -270,6 +270,7 @@ struct Summary {
     /// inside `pool`) so the zero state still renders `0` on unconfigured
     /// boots where `pool` is `null`, never absent-vs-zero ambiguity.
     duplicate_pool_registrations: u64,
+    privileged_intent_grants: Option<crate::preflight::PrivilegedIntentGrants>,
     event_store: EventStoreRollup,
     backfill: BackfillSummary,
     build_revision: &'static str,
@@ -337,6 +338,7 @@ async fn summary(
         jobs: report.jobs,
         pool,
         duplicate_pool_registrations: crate::metrics_http::duplicate_registration_count(),
+        privileged_intent_grants: state.privileged_intent_grants.get().copied(),
         event_store,
         backfill,
         build_revision: report.build_revision,
@@ -881,6 +883,7 @@ mod tests {
         );
         assert_eq!(json["gateway_state"], "unconfigured");
         assert!(json.get("gateway_failure").is_none());
+        assert!(json["privileged_intent_grants"].is_null());
         assert_eq!(json["pool"], serde_json::Value::Null);
         // Presence only: the counter is process-global and other tests in
         // this binary reject into it, so the exact value is not stable here.

@@ -71,6 +71,8 @@ pub struct SharedState {
     /// the next edge. Shared by `/ops/summary` and `/ops/backfill` through
     /// the cloned state, so the two endpoints never double-log one outage.
     pub ops_snapshot_failed: Arc<AtomicBool>,
+    pub(crate) privileged_intent_grants:
+        Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
 }
 
 impl SharedState {
@@ -83,6 +85,7 @@ impl SharedState {
             event_permission_readback: None,
             gateway_fail_injected: false,
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
+            privileged_intent_grants: Arc::default(),
         }
     }
 

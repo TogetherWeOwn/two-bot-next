@@ -116,6 +116,7 @@ export const FORWARDED_FLAGS = [
   // runtime flag read from the process environment.
   "TWO_RETENTION_MODE",
   "TWO_EVENT_STORE_CAPTURE",
+  "TWO_DISCORD_INTENT_PREFLIGHT",
   // Game-activity aggregate expiry horizon in days
   // (game_activity_store.rs AGGREGATE_RETENTION_DAYS_SETTING): read on the
   // retention cadence, defaulting to 90 when unset. Non-secret runtime flag
@@ -275,6 +276,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 
 /** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
+  TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
   TWO_VOICE_LOBBY_BEACON_P0: "voice lobby card activation remains outside managed forwarding until Gate P0 clears",
   TWO_GATEWAY_RESUME_DENIAL_EVIDENCE: "dormant gateway receipt switch requiring separate authorization for managed Container forwarding",

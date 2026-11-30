@@ -201,3 +201,16 @@ refused before HTTP, and preflight 429 cannot trigger a hidden resend.
 is the test-only HTTP seam. It rejects non-loopback hosts, URL paths, credentials
 and query strings before any request, so a token cannot be redirected to an
 arbitrary endpoint. Do not set this variable in a real deployment.
+
+## Live privileged intent grants
+
+Run `TWO_DISCORD_INTENT_PREFLIGHT=1 two-bot preflight --json` with the live
+configuration and runtime send-admission authority. The application check
+validates the live ID and flags from `GET /applications/@me`. The three intent
+checks accept Discord's full and limited flags and report whether each is
+enabled.
+
+On service boot, the same flag enables one governed read for
+`/ops/summary`. The `privileged_intent_grants` field shows three booleans,
+or `null` until Discord confirms them. The probe leaves subscriptions as
+configured.

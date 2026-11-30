@@ -77,20 +77,7 @@ impl HistoryChannel {
             .map(|row| row.author.map(|id| id.to_string()))
             .collect();
         let mut tx = pool.begin().await?;
-        sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
-             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'",
-        )
-        .execute(&mut *tx)
-        .await?;
-        // Match opt-out's lock order before reading either suppression table.
-        sqlx::raw_sql(
-            "LOCK TABLE public.event_store, public.privacy_opt_out_audit,
-                        public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
-             LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
-        )
-        .execute(&mut *tx)
-        .await?;
+        lock_history_writes(&mut tx).await?;
         let changed = if let Some(before) = before {
             sqlx::query(
                 "UPDATE public.backfill_cursors SET cursor = $2, updated_at = now()
@@ -126,6 +113,26 @@ impl HistoryChannel {
         tx.commit().await?;
         Ok(next)
     }
+}
+
+async fn lock_history_writes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'",
+    )
+    .execute(&mut **tx)
+    .await?;
+    // Match opt-out's lock order before reading either suppression table.
+    sqlx::raw_sql(
+        "LOCK TABLE public.event_store, public.privacy_opt_out_audit,
+                        public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
+             LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 const WRITE_PAGE_SQL: &str = "
@@ -164,3 +171,65 @@ const WRITE_PAGE_SQL: &str = "
     ON CONFLICT (guild_id, channel_id, day) DO UPDATE
     SET message_count = backfill_metadata_daily_counts.message_count + excluded.message_count,
         updated_at = excluded.updated_at";
+
+/// Persist a single, already-projected Discord snapshot page. The historical
+/// fence covers every user slot before the standard event-store trigger.
+pub(crate) async fn record_snapshot_page(
+    pool: &PgPool,
+    guild: Id<GuildMarker>,
+    rows: &[crate::backfill_snapshot::SnapshotRow],
+) -> Result<(), &'static str> {
+    let write = async {
+        let mut tx = pool.begin().await?;
+        lock_history_writes(&mut tx).await?;
+        sqlx::query(
+            "WITH projected AS (
+               SELECT *, COALESCE(at::timestamptz, statement_timestamp()) AS captured_at
+               FROM jsonb_to_recordset($2) AS p(event_type text, key text, channel_id text,
+                 message_id text, parent_id text, user_id text, actor_id text, target_id text,
+                 action_type integer, entity_type integer, event_status integer, roles jsonb,
+                 permission_allow text, permission_deny text, at text, invite_code_hash text,
+                 emoji_id text, scheduled_event_id text, archived boolean)
+             )
+             INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
+                 message_id, parent_id, user_id, actor_id, target_id, action_type, entity_type,
+                 event_status, roles, permission_allow, permission_deny, invite_code_hash, emoji_id,
+                 scheduled_event_id, archived, thread_id, audit_log_entry_id)
+             SELECT $1, event_type, concat_ws(':', 'snapshot', $1, event_type, channel_id, message_id,
+                 scheduled_event_id, entity_type, key,
+                 CASE WHEN event_type <> 'SNAPSHOT_AUDIT_LOG'
+                      THEN (statement_timestamp() AT TIME ZONE 'UTC')::date::text END),
+                 captured_at, channel_id, message_id, parent_id, user_id, actor_id, target_id,
+                 action_type, entity_type, event_status, COALESCE(roles, '[]'::jsonb),
+                 permission_allow, permission_deny, invite_code_hash, emoji_id, scheduled_event_id, archived,
+                 CASE WHEN event_type = 'SNAPSHOT_THREAD' THEN channel_id END,
+                 CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END
+             FROM projected p
+             WHERE captured_at BETWEEN statement_timestamp() - make_interval(days =>
+                   CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN $3 ELSE $4 END)
+                   AND statement_timestamp()
+               AND COALESCE((SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1), true)
+               AND NOT EXISTS (SELECT FROM privacy_opt_out_audit a WHERE a.guild_id = $1
+                   AND a.member_id IN (p.user_id, p.actor_id, p.target_id))
+               AND NOT EXISTS (SELECT FROM retention_deletion_requests d WHERE d.guild_id = $1
+                   AND d.user_id IN (p.user_id, p.actor_id, p.target_id))
+               AND (p.event_type NOT IN ('SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER') OR EXISTS (
+                   SELECT FROM event_store m WHERE m.guild_id = $1 AND m.channel_id = p.channel_id
+                     AND m.message_id = p.message_id AND m.user_id = p.target_id AND m.event_type = 'MESSAGE_CREATE'
+                     AND m.dedup_key IN ('MESSAGE_CREATE:' || p.message_id,
+                          'activity:message:' || $1 || ':' || p.channel_id || ':' || p.message_id)
+                     AND m.event_time >= statement_timestamp() - make_interval(days => $4)))
+             ON CONFLICT (dedup_key) DO NOTHING",
+        )
+        .bind(guild.to_string())
+        .bind(sqlx::types::Json(rows))
+        .bind(crate::retention::AUDIT_CACHE_RETENTION_DAYS)
+        .bind(ANALYTICS_RAW_RETENTION_DAYS)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    };
+    write
+        .await
+        .map_err(|_: sqlx::Error| "Discord snapshot database operation failed.")
+}

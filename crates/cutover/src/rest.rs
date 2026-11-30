@@ -121,6 +121,13 @@ struct RestInner {
 }
 
 impl RestClient {
+    pub(crate) async fn snapshot_get(&self, path: &str) -> Result<serde_json::Value, RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
+            .await?
+            .ok_or(RestError::Refused { status: 404 })
+    }
+
     pub(crate) async fn history_channel(
         &self,
         id: Id<ChannelMarker>,

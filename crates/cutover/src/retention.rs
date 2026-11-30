@@ -115,6 +115,9 @@ const CAPTURE_VOICE: [&str; 6] = [
 ];
 /// `event_store.event_type` for cached Discord audit-log entries.
 pub(crate) const CAPTURE_AUDIT: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+const CAPTURE_AUDIT_TYPES: [&str; 2] = [CAPTURE_AUDIT, "SNAPSHOT_AUDIT_LOG"];
+const SHORT_SNAPSHOT_TYPES: &str = "starts_with(event_type, 'SNAPSHOT_')
+    AND event_type NOT IN ('SNAPSHOT_AUDIT_LOG', 'SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER')";
 
 /// How the run treats rows it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -956,7 +959,7 @@ async fn count_raw_expiry_candidates(
     .await?;
     let audit = count_raw_expiry_class(
         &mut tx,
-        &[CAPTURE_AUDIT],
+        &CAPTURE_AUDIT_TYPES,
         false,
         audit_cutoff,
         &queued_unguarded,
@@ -965,7 +968,7 @@ async fn count_raw_expiry_candidates(
     )
     .await?;
     let mut short_lived = CAPTURE_VOICE.to_vec();
-    short_lived.extend([CAPTURE_PRESENCE, CAPTURE_AUDIT]);
+    short_lived.extend(CAPTURE_AUDIT_TYPES.into_iter().chain([CAPTURE_PRESENCE]));
     let analytics = count_raw_expiry_class(
         &mut tx,
         &short_lived,
@@ -1015,7 +1018,8 @@ async fn count_raw_expiry_class(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM event_store
          WHERE {type_filter}
-           AND event_time <= $2
+           AND event_time <= CASE WHEN {SHORT_SNAPSHOT_TYPES}
+               THEN $2::timestamptz + make_interval(hours => $6) ELSE $2 END
            AND guild_id <> ALL($3::text[])
            AND NOT EXISTS (
                SELECT 1 FROM unnest($4::text[], $5::text[]) AS eligible(guild_id, user_id)
@@ -1031,6 +1035,7 @@ async fn count_raw_expiry_class(
     .bind(queued_guilds)
     .bind(eligible_guilds)
     .bind(eligible_users)
+    .bind(24 * (ANALYTICS_RAW_RETENTION_DAYS - PRESENCE_RAW_RETENTION_DAYS))
     .fetch_one(&mut **tx)
     .await
 }
@@ -1077,7 +1082,8 @@ pub async fn run_raw_expiry_batch(
         next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
     // Jump between distinct families in the existing (event_type, event_time,
     // id) index. Each family then contributes at most one indexed range page.
-    let candidates = "WITH RECURSIVE families AS (\
+    let candidates = format!(
+        "WITH RECURSIVE families AS (\
         (SELECT event_type FROM event_store ORDER BY event_type LIMIT 1) \
         UNION ALL \
         SELECT next.event_type FROM families \
@@ -1087,11 +1093,12 @@ pub async fn run_raw_expiry_batch(
         SELECT page.* FROM families CROSS JOIN LATERAL (\
             SELECT id, event_time, event_type FROM event_store \
             WHERE event_type = families.event_type AND event_time <= CASE \
-                WHEN families.event_type = $5 THEN $1::timestamptz \
+                WHEN families.event_type = $5 OR ({SHORT_SNAPSHOT_TYPES}) THEN $1::timestamptz \
                 WHEN families.event_type = ANY($6::text[]) THEN $2 \
-                WHEN families.event_type = $7 THEN $3 ELSE $8 END \
+                WHEN families.event_type = ANY($7::text[]) THEN $3 ELSE $8 END \
             ORDER BY event_time, id LIMIT $4) AS page\
-    )";
+    )"
+    );
     let mut tx = pool.begin().await?;
     let selected: Vec<String> = match mode {
         RetentionMode::DryRun => {
@@ -1107,7 +1114,7 @@ pub async fn run_raw_expiry_batch(
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
-            .bind(CAPTURE_AUDIT)
+            .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
             .fetch_all(&mut *tx)
             .await?
@@ -1128,7 +1135,7 @@ pub async fn run_raw_expiry_batch(
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
-            .bind(CAPTURE_AUDIT)
+            .bind(&CAPTURE_AUDIT_TYPES[..])
             .bind(analytics_cutoff)
             .fetch_all(&mut *tx)
             .await?
@@ -1144,7 +1151,7 @@ pub async fn run_raw_expiry_batch(
             report.presence_raw_deleted += 1;
         } else if CAPTURE_VOICE.contains(&event_type.as_str()) {
             report.voice_raw_deleted += 1;
-        } else if event_type == CAPTURE_AUDIT {
+        } else if CAPTURE_AUDIT_TYPES.contains(&event_type.as_str()) {
             report.audit_cache_deleted += 1;
         } else {
             report.analytics_raw_deleted += 1;
