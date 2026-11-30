@@ -9,10 +9,10 @@ mod steam_fixture;
 
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
+use two_bot_cutover::privacy::steam_import::{refresh, RefreshError};
 use two_bot_cutover::privacy::{
     analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
 };
-use two_bot_cutover::steam_import::{refresh, RefreshError};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";

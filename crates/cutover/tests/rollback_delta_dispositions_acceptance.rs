@@ -56,6 +56,8 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("rank_ladder", ACCEPT_WITH_REASON),
     // Written with its exchange lifecycle (self_role_exchanges.created_at).
     ("self_role_exchange_baselines", ACCEPT_WITH_REASON),
+    ("steam_member_games", ACCEPT_WITH_REASON),
+    ("steam_member_links", ACCEPT_WITH_REASON),
     // Voice window: reviewed disposition accepts the reason (read-back pair).
     ("voice_access_controls", ACCEPT_WITH_REASON),
     // Voice window: wholesale-replaced configuration, accepted with the

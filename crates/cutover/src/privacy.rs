@@ -5,8 +5,8 @@
 //! only — `events` (with the reviewed `member_erasure` predicate, so rows
 //! that merely mention the snowflake in serialized metadata go too),
 //! the `members` projection row, `invite_snapshots` rows attributing
-//! invites to them, analytics captures in `event_store`, Steam links and
-//! games, and `community_facts` rows (actor, metadata,
+//! invites to them, Steam links and games, analytics captures in `event_store`, and
+//! `community_facts` rows (actor, metadata,
 //! source-event and idempotency matches from the same reviewed plan) —
 //! then installs the `(guild_id, member_id)` suppression
 //! row that makes every gated write seam drop future per-user persistence
@@ -32,6 +32,8 @@
 //! a transaction-scoped advisory lock per pair. An already-suppressed pair
 //! skips the purge locks and writes no new receipt; a first opt-out still
 //! writes a receipt even when there are no stored rows to purge.
+
+pub mod steam_import;
 
 use sqlx::{PgConnection, Postgres, Transaction};
 

@@ -151,10 +151,9 @@ async fn replace_snapshot(
              SELECT $1, incoming.*
              FROM unnest($2::text[], $3::text[], $4::timestamptz[], $5::bool[], $6::timestamptz[])
                 AS incoming(discord_user_id, steam_id64, linked_at, profile_public, last_synced_at)
-             WHERE NOT EXISTS (
-                SELECT 1 FROM public.privacy_opt_outs
-                WHERE guild_id = $1 AND member_id = incoming.discord_user_id
-             ) AND NOT EXISTS (
+             WHERE NOT EXISTS (SELECT 1 FROM public.privacy_opt_outs
+                               WHERE guild_id = $1 AND member_id = incoming.discord_user_id)
+             AND NOT EXISTS (
                 SELECT 1 FROM public.steam_member_erasure_fences
                 WHERE guild_id = $1
                   AND member_key = sha256(convert_to($1 || ':' || incoming.discord_user_id, 'UTF8'))

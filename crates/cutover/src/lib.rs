@@ -53,7 +53,6 @@ pub mod rollback_import;
 pub mod self_role_store;
 pub mod settings;
 pub mod staging_migrate;
-pub mod steam_import;
 pub mod tickets;
 pub mod voice_config_apply;
 pub mod voice_config_store;

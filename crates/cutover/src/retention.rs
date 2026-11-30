@@ -1366,7 +1366,7 @@ async fn complete_request(
             .execute(&mut **tx)
             .await?;
     }
-    crate::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
+    crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \
