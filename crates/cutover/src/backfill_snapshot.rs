@@ -2,6 +2,7 @@
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use twilight_model::id::{
@@ -15,7 +16,7 @@ use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
 type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub const ENABLED: &str = "TWO_DISCORD_SNAPSHOT_BACKFILL";
+const ENABLED: &str = "TWO_DISCORD_SNAPSHOT_BACKFILL";
 const REACTION_USERS: &str = "TWO_DISCORD_SNAPSHOT_REACTION_USERS";
 const POLL_VOTERS: &str = "TWO_DISCORD_SNAPSHOT_POLL_VOTERS";
 const INVALID: &str = "Discord returned invalid snapshot metadata.";
@@ -102,10 +103,7 @@ pub struct Snapshot {
 
 fn argument<T: std::str::FromStr>(args: &Args, name: &str, required: bool) -> Result<Option<T>> {
     match (required, args.get(name)) {
-        (true, Some(raw)) => raw
-            .parse()
-            .map(Some)
-            .map_err(|_| "Invalid snapshot argument."),
+        (true, Some(raw)) => raw.parse().map(Some).map_err(|_| "Invalid argument."),
         (false, None) => Ok(None),
         _ => Err("Missing required snapshot argument or argument does not match the resource."),
     }
@@ -227,10 +225,6 @@ impl Snapshot {
         Ok(path)
     }
 
-    fn policy_allowed(&self, flag: impl FnOnce(&str) -> bool) -> bool {
-        self.resource.policy_flag().is_none_or(flag)
-    }
-
     async fn read_page(&self, rest: &RestClient) -> Result<Value> {
         let path = self.path()?;
         match self.resource.name {
@@ -240,15 +234,21 @@ impl Snapshot {
         }
     }
 
-    pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
+    pub fn require_activation(&self) -> Result<()> {
         if std::env::var(ENABLED).as_deref() != Ok("1")
             || std::env::var("TWO_RETENTION_MODE").as_deref() != Ok("execute")
-            || !self.policy_allowed(|flag| std::env::var(flag).as_deref() == Ok("1"))
+            || self
+                .resource
+                .policy_flag()
+                .is_some_and(|flag| std::env::var(flag).as_deref() != Ok("1"))
         {
-            return Err(
-                "Snapshot requires activation, executing retention and any resource-specific flag.",
-            );
+            return Err("Snapshot activation, executing retention or a resource flag is missing.");
         }
+        Ok(())
+    }
+
+    pub async fn run(self, pool: &PgPool, rest: &RestClient) -> Result<Option<String>> {
+        self.require_activation()?;
         let enabled: Option<bool> = sqlx::query_scalar(
             "SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1",
         )
@@ -400,7 +400,15 @@ impl Snapshot {
             .filter(|values| values.len() <= limit)
             .ok_or(INVALID)?;
         let mut rows = Vec::with_capacity(values.len());
-        let mut positions = Vec::new();
+        let forward = self.resource.page == Page::After;
+        let advances = |value, bound| {
+            if forward {
+                value > bound
+            } else {
+                value < bound
+            }
+        };
+        let mut next = None;
         for value in values {
             let row = self.row(value, subject)?;
             let position = match self.resource.page {
@@ -412,45 +420,28 @@ impl Snapshot {
                 Page::Archive => Some(time_cursor(&value["thread_metadata"]["archive_timestamp"])?),
                 Page::Pins => Some(time_cursor(&value["pinned_at"])?),
             };
-            positions.extend(position);
+            if let Some(value) = position {
+                if self.cursor.is_some_and(|bound| !advances(value, bound)) {
+                    return Err(INVALID);
+                }
+                if next.is_none_or(|bound| advances(value, bound)) {
+                    next = Some(value);
+                }
+            }
             if name == "channels" {
                 Self::overwrites(value, row.channel_id.ok_or(INVALID)?, &mut rows)?;
             }
             rows.push(row);
         }
-        let next = self.next_cursor(doc, &positions)?;
-        Ok((rows, next))
-    }
-
-    fn next_cursor(&self, doc: &Value, positions: &[Cursor]) -> Result<Option<Cursor>> {
-        let forward = self.resource.page == Page::After;
         let has_more = match self.resource.page {
-            Page::Single => return Ok(None),
-            Page::After | Page::Audit => positions.len() == PAGE_SIZE,
-            Page::Joined | Page::Archive | Page::Pins => {
-                doc["has_more"].as_bool().ok_or(INVALID)?
-            }
+            Page::Single => false,
+            Page::After | Page::Audit => values.len() == PAGE_SIZE,
+            _ => doc["has_more"].as_bool().ok_or(INVALID)?,
         };
-        if positions.iter().any(|&value| {
-            self.cursor.is_some_and(|bound| {
-                if forward {
-                    value <= bound
-                } else {
-                    value >= bound
-                }
-            })
-        }) {
-            return Err(INVALID);
+        if has_more {
+            return Ok((rows, Some(next.ok_or(INVALID)?)));
         }
-        if !has_more {
-            return Ok(None);
-        }
-        let next = if forward {
-            positions.iter().max()
-        } else {
-            positions.iter().min()
-        };
-        next.copied().map(Some).ok_or(INVALID)
+        Ok((rows, None))
     }
 
     fn row(&self, value: &Value, subject: Option<Snowflake>) -> Result<SnapshotRow> {
@@ -504,10 +495,7 @@ impl Snapshot {
                 row.parent_id = optional_id(&value["parent_id"])?;
                 row.entity_type = Some(enum_value(&value["type"])?);
             }
-            "members" => {
-                row.roles =
-                    Some(serde_json::from_value(value["roles"].clone()).map_err(|_| INVALID)?)
-            }
+            "members" => row.roles = Some(Vec::deserialize(&value["roles"]).map_err(|_| INVALID)?),
             "automod" => row.entity_type = Some(enum_value(&value["trigger_type"])?),
             "webhooks" => row.entity_type = Some(enum_value(&value["type"])?),
             "scheduled-events" => {
@@ -547,7 +535,6 @@ impl Snapshot {
                 row.target_id = None;
             }
             "reaction-users" | "poll-voters" => {
-                use sha2::{Digest, Sha256};
                 let selector = self.selector.as_deref().ok_or(INVALID)?;
                 row.message_id = self.message;
                 row.channel_id = self.channel;
@@ -571,8 +558,8 @@ impl Snapshot {
     }
 
     fn overwrites(value: &Value, channel: Snowflake, rows: &mut Vec<SnapshotRow>) -> Result<()> {
-        let overwrites: Vec<Overwrite> =
-            serde_json::from_value(value["permission_overwrites"].clone()).map_err(|_| INVALID)?;
+        let overwrites =
+            Vec::<Overwrite>::deserialize(&value["permission_overwrites"]).map_err(|_| INVALID)?;
         if overwrites.len() > 100 {
             return Err(INVALID);
         }
@@ -608,7 +595,6 @@ impl Snapshot {
             "welcome_channels"
         };
         let channels = doc[field].as_array().ok_or(INVALID)?;
-        let kind = self.resource.kind;
         let mut rows = Vec::with_capacity(channels.len());
         for entry in channels {
             let id = wire_id(if onboarding {
@@ -617,7 +603,7 @@ impl Snapshot {
                 &entry["channel_id"]
             })?;
             rows.push(SnapshotRow {
-                event_type: kind,
+                event_type: self.resource.kind,
                 key: id.to_string(),
                 channel_id: Some(id),
                 ..SnapshotRow::default()
@@ -628,7 +614,6 @@ impl Snapshot {
 }
 
 fn invite_row(value: &Value) -> Result<SnapshotRow> {
-    use sha2::{Digest, Sha256};
     let code = value["code"]
         .as_str()
         .filter(|code| !code.is_empty() && code.len() <= 128)
@@ -654,10 +639,7 @@ fn optional_id(value: &Value) -> Result<Option<Snowflake>> {
 }
 
 fn enum_value(value: &Value) -> Result<u16> {
-    value
-        .as_u64()
-        .and_then(|value| u16::try_from(value).ok())
-        .ok_or(INVALID)
+    u16::deserialize(value).map_err(|_| INVALID)
 }
 
 fn permission(value: &Value) -> Result<String> {
@@ -689,14 +671,7 @@ mod tests {
             let mut snapshot = Snapshot::parse(Id::new(1), &Args::parse(&args)).expect(&name);
             let path = snapshot.path().expect("fixed Discord route");
             assert!(!path.contains('{'), "{name}: {path}");
-            for allowed in [None, Some(REACTION_USERS), Some(POLL_VOTERS)] {
-                let required = required.as_deref();
-                assert_eq!(
-                    snapshot.policy_allowed(|flag| Some(flag) == allowed),
-                    required.is_none() || required == allowed,
-                    "{name}"
-                );
-            }
+            assert_eq!(snapshot.resource.policy_flag(), required.as_deref());
             let page = if name == "automod" {
                 let rules: Vec<AutoModRule> =
                     serde_json::from_value(page).expect("allowlisted rules");
@@ -709,9 +684,8 @@ mod tests {
             };
             let (rows, cursor) = snapshot.project(&page, Some(Id::new(30))).expect(&name);
             assert_eq!(rows.len(), count, "{name}");
-            assert!(!serde_json::to_string(&rows)
-                .expect("projected rows")
-                .contains("sentinel"));
+            let projected = serde_json::to_string(&rows).expect("projected rows");
+            assert!(!projected.contains("sentinel"));
             if let Some(cursor) = cursor {
                 snapshot.cursor = Some(cursor);
                 assert!(snapshot.path().expect("page route").contains("&before="));

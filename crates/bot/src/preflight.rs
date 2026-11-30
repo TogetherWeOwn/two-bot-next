@@ -398,29 +398,6 @@ struct ApplicationGrants {
     flags: ApplicationFlags,
 }
 
-async fn read_intent_grants(
-    client: &Client,
-    transport: &HyperTransport,
-    expected_id: u64,
-) -> Result<PrivilegedIntentGrants, Check> {
-    let application: ApplicationGrants = read_discord(
-        transport,
-        "application",
-        client.current_user_application().try_into_request(),
-    )
-    .await?;
-    if application.id.get() != expected_id {
-        return Err(Check::fail(
-            "application",
-            "Discord application identity mismatch",
-        ));
-    }
-    Ok(intent_checks(Intents::all(), application.flags)
-        .into_iter()
-        .map(|(status, name, _)| (name, status == Status::Pass))
-        .collect())
-}
-
 /// Opt-in, once per boot. Off-container readers see only the grant booleans
 /// cached in listener state. Neither the response nor its errors are exposed.
 pub(crate) async fn boot_intent_grants(
@@ -440,9 +417,19 @@ pub(crate) async fn boot_intent_grants(
         .token(token.to_owned())
         .ratelimiter(None)
         .build();
-    read_intent_grants(&client, &transport, expected_id)
-        .await
-        .ok()
+    let application: ApplicationGrants = read_discord(
+        &transport,
+        "application",
+        client.current_user_application().try_into_request(),
+    )
+    .await
+    .ok()?;
+    (application.id.get() == expected_id).then(|| {
+        intent_checks(Intents::all(), application.flags)
+            .into_iter()
+            .map(|(status, name, _)| (name, status == Status::Pass))
+            .collect()
+    })
 }
 
 /// Privileged-intent rows: a requested intent the portal has not granted

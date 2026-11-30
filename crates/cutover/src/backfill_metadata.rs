@@ -77,7 +77,7 @@ impl HistoryChannel {
             .map(|row| row.author.map(|id| id.to_string()))
             .collect();
         let mut tx = pool.begin().await?;
-        lock_history_writes(&mut tx).await?;
+        sqlx::raw_sql(HISTORY_WRITE_FENCE).execute(&mut *tx).await?;
         let changed = if let Some(before) = before {
             sqlx::query(
                 "UPDATE public.backfill_cursors SET cursor = $2, updated_at = now()
@@ -116,20 +116,11 @@ impl HistoryChannel {
 }
 
 // Match opt-out lock order before reading suppression or deletion requests.
-async fn lock_history_writes(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
-         SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
-         LOCK TABLE public.event_store, public.privacy_opt_out_audit,
-                    public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
-         LOCK TABLE public.retention_deletion_requests IN SHARE MODE",
-    )
-    .execute(&mut **tx)
-    .await
-    .map(|_| ())
-}
+const HISTORY_WRITE_FENCE: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+     SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
+     LOCK TABLE public.event_store, public.privacy_opt_out_audit,
+                public.privacy_opt_outs IN ROW EXCLUSIVE MODE;
+     LOCK TABLE public.retention_deletion_requests IN SHARE MODE";
 
 const WRITE_PAGE_SQL: &str = "
     WITH timed AS (
@@ -176,7 +167,7 @@ pub(crate) async fn record_snapshot_page(
     rows: &[crate::backfill_snapshot::SnapshotRow],
 ) -> Result<(), HistoryError> {
     let mut tx = pool.begin().await?;
-    lock_history_writes(&mut tx).await?;
+    sqlx::raw_sql(HISTORY_WRITE_FENCE).execute(&mut *tx).await?;
     sqlx::query(
             "WITH projected AS (
                SELECT *, CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG'
@@ -202,11 +193,8 @@ pub(crate) async fn record_snapshot_page(
                  CASE WHEN event_type = 'SNAPSHOT_THREAD' THEN channel_id END,
                  CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END
              FROM projected p
-             WHERE captured_at BETWEEN statement_timestamp() - make_interval(days =>
-                   CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN $3
-                     WHEN event_type IN ('SNAPSHOT_REACTION_USER', 'SNAPSHOT_POLL_VOTER')
-                     THEN $4 ELSE $5 END)
-                   AND statement_timestamp()
+             WHERE captured_at BETWEEN statement_timestamp() - make_interval(days => $3)
+                                   AND statement_timestamp()
                AND COALESCE((SELECT activity_enabled FROM guild_analytics_settings WHERE guild_id = $1), true)
                AND NOT EXISTS (SELECT FROM privacy_opt_out_audit a WHERE a.guild_id = $1
                    AND a.member_id IN (p.user_id, p.actor_id, p.target_id))
@@ -224,7 +212,6 @@ pub(crate) async fn record_snapshot_page(
         .bind(sqlx::types::Json(rows))
         .bind(crate::retention::AUDIT_CACHE_RETENTION_DAYS)
         .bind(ANALYTICS_RAW_RETENTION_DAYS)
-        .bind(crate::retention::PRESENCE_RAW_RETENTION_DAYS)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
