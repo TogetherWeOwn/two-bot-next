@@ -2078,7 +2078,7 @@ impl Metrics {
             &mut out,
             "two_bot_automod_decisions_total",
             "counter",
-            "Terminal inspections.",
+            "Decisions.",
         );
         for (outcome, count) in AUTOMOD_DECISION_OUTCOMES
             .iter()
@@ -2134,7 +2134,7 @@ impl Metrics {
             histogram.render_series(
                 &mut out,
                 interaction_ack,
-                &format!("command_kind=\"{}\"", kind.label()),
+                &format!("kind=\"{}\"", kind.label()),
                 INTERACTION_ACK_BUCKETS_MICROS,
             );
         }
@@ -2772,7 +2772,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_passes_total",
             "counter",
-            "Reconcile outcomes.",
+            "Passes.",
         );
         for (outcome, count) in EVENTSUB_RECONCILE_OUTCOMES
             .iter()
@@ -2788,7 +2788,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_actions_total",
             "counter",
-            "Reconcile mutations.",
+            "Mutations.",
         );
         for (action, count) in EVENTSUB_RECONCILE_ACTIONS
             .iter()
@@ -2804,7 +2804,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_errors_total",
             "counter",
-            "Failures by error_class.",
+            "Failures.",
         );
         for (error_class, count) in EVENTSUB_RECONCILE_ERROR_CLASSES
             .iter()
@@ -2927,9 +2927,17 @@ impl Metrics {
 }
 
 fn header(out: &mut String, name: &str, kind: &str, help: &str) {
-    // Keep the handler histogram description. Other descriptions live in
-    // docs/metrics.md to keep the full scrape within the Worker's byte cap.
-    if kind == "histogram" && !help.is_empty() {
+    // Retain HELP for handler duration, AutoMod decisions, and EventSub
+    // reconciliation. Full descriptions live in the metrics catalog.
+    let keep_help = matches!(
+        name,
+        "two_bot_handler_duration_seconds"
+            | "two_bot_automod_decisions_total"
+            | "two_bot_eventsub_reconcile_passes_total"
+            | "two_bot_eventsub_reconcile_actions_total"
+            | "two_bot_eventsub_reconcile_errors_total"
+    );
+    if keep_help {
         writeln!(out, "# HELP {name} {help}").unwrap();
     }
     writeln!(out, "# TYPE {name} {kind}").unwrap();

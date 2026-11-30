@@ -29,7 +29,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. The `automod_sanction_refused` rule tickets on any `sanction_refused` increase (first sample is baseline-only, restarts re-baseline, missing family is no window); the other seven outcomes are policy working as designed and stay quiet |
 | `two_bot_automod_previews_total{result,filter,mode}` | AutoMod preview outcomes. Counts once before callback dispatch, including explicit guild and disabled refusals; a successful audited replay does not count. Audit failures count only as `unavailable`. See the 24 fixed label tuples below |
 | `two_bot_handler_duration_seconds` | Cumulative histogram over nonduplicate dispatch parse/pipeline/durable commit, including failures; seconds |
-| `two_bot_interaction_ack_seconds{command_kind}` | Time from gateway receipt of `INTERACTION_CREATE` to Discord's first confirmed initial callback for a slash command or component handled by the shared command runtime. Includes discovery help, custom commands, and busy replies. Separate voice, onboarding, and ordered RSVP runtimes use their own callback paths |
+| `two_bot_interaction_ack_seconds{kind}` | Time from gateway receipt of `INTERACTION_CREATE` to Discord's first confirmed initial callback for a slash command or component handled by the shared command runtime. Includes discovery help, custom commands, and busy replies. Separate voice, onboarding, and ordered RSVP runtimes use their own callback paths |
 | `two_bot_rest_requests_total{route,result}` | Executor HTTP sends, including retries; result `2xx`, `3xx`, `4xx`, `429`, `5xx` at response headers or `transport` (failure/cancellation/timeout before headers); later body failures do not hide 429/5xx |
 | `two_bot_rest_guard_invalid_requests_total` | Shared guard observations of 401, 403 or 429 response headers, across guarded REST callers |
 | `two_bot_rest_guard_rejected_requests_total` | Shared guard local refusals from `admit` or `check_now`, before any REST wire attempt; excludes admission timeout/cancellation |
@@ -572,7 +572,7 @@ as dynamic labels.
   `_sum` and `_count`.
 - `two_bot_interaction_ack_seconds` histogram buckets (`le`, seconds):
   `0.05`, `0.1`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
-  Both `command_kind` values (`slash` and `component`) render from process start.
+  Both `kind` values (`slash` and `component`) render from process start.
 
 ## Readiness breakdown (`/readyz`)
 
@@ -656,8 +656,9 @@ labels: no guild/member/channel IDs, tokens, query strings, visitor data or mess
 content. Unknown routes/events/jobs collapse to `other`. Each histogram has
 fixed finite buckets and `+Inf`, sum and count. A scrape allocates a bounded-size
 text response and observations retain no input string. The exporter emits
-`TYPE` headers and the handler-duration `HELP` line. This catalog carries the
-other descriptions to preserve the 64 KiB scrape budget.
+`TYPE` headers and retains `HELP` for handler duration, AutoMod decisions, and
+EventSub reconciliation. This catalog carries the other descriptions to
+preserve the 64 KiB scrape budget.
 
 `crates/core/examples/metrics_rss.rs` fills every series, submits 100,000 unique
 unknown labels, then renders 10,000 scrapes. It reports Linux `/proc/self/status`

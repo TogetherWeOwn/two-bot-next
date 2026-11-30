@@ -769,7 +769,7 @@ fn exposition_series_count_matches_the_cardinality_budget() {
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .count();
-    assert_eq!(help_headers, 1, "optional HELP uses the scrape byte budget");
+    assert_eq!(help_headers, 5, "optional HELP uses the scrape byte budget");
     assert_eq!(type_headers, 89, "rendered TYPE family count changed");
     let series = text.lines().filter(|line| !line.starts_with('#')).count();
     assert_eq!(

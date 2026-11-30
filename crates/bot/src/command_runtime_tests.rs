@@ -2668,10 +2668,8 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     assert_eq!(runtime.dispatch_drops_total(LANE_BUSY), 0);
     assert_eq!(mock.requests().len(), 6);
     let metrics = ACKS.render(None);
-    assert!(metrics.contains("two_bot_interaction_ack_seconds_count{command_kind=\"slash\"} 1\n"));
-    assert!(
-        metrics.contains("two_bot_interaction_ack_seconds_count{command_kind=\"component\"} 3\n")
-    );
+    assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
+    assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
     mock.shutdown().await;
 }
 
@@ -3591,7 +3589,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
     );
     let count = |n| {
         assert!(ACKS.render(None).contains(&format!(
-            "two_bot_interaction_ack_seconds_count{{command_kind=\"slash\"}} {n}\n"
+            "two_bot_interaction_ack_seconds_count{{kind=\"slash\"}} {n}\n"
         )));
     };
     count(0);
@@ -3622,7 +3620,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
     assert_eq!(callback_json(&requests[2])["type"], 5);
     assert!(ACKS
         .render(None)
-        .contains("two_bot_interaction_ack_seconds_bucket{command_kind=\"slash\",le=\"1\"} 0\n"));
+        .contains("two_bot_interaction_ack_seconds_bucket{kind=\"slash\",le=\"1\"} 0\n"));
     mock.shutdown().await;
 }
 
