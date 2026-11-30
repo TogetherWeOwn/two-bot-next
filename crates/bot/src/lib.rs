@@ -15,6 +15,7 @@ pub mod event_voice_category;
 
 // Pure result projection; not wired into capture or internal actions.
 pub mod event_attendance;
+pub mod event_capture;
 
 // Worker-path runtimes: the staging-soak acceptance pins
 // `containment_runtime::{start, ContainmentSettings, SettingsSource}` as its

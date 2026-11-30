@@ -155,7 +155,7 @@ pub(crate) async fn lock_member_change(
 }
 
 /// Order capture with settings changes, including the first settings write.
-pub(crate) async fn lock_analytics_settings(
+pub async fn lock_analytics_settings(
     connection: &mut PgConnection,
     guild: &str,
 ) -> Result<(), sqlx::Error> {
