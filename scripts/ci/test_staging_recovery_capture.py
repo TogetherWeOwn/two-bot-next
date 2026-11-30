@@ -18,17 +18,40 @@ import staging_recovery_capture as capture
 class StagingRecoveryCaptureTests(unittest.TestCase):
     def test_only_absent_pre_0482_table_can_be_missing_from_inventory(self):
         table = "public.live_sequence_watermarks"
-        for missing, before_0482, allowed in (
-            ([], False, True),
-            ([table], True, True),
-            ([table], False, False),
-            ([table], 1, False),
-            (["public.events"], True, False),
-            (["public.events", table], True, False),
+        for missing, absent, version, allowed in (
+            ([], [], 482, True),
+            ([table], [table], 481, True),
+            ([table], [table], 482, False),
+            ([table], [], 481, False),
+            ([table], [table], "482", False),
+            (["public.events"], ["public.events"], 481, False),
+            (["public.events", table], ["public.events", table], 481, False),
         ):
-            with self.subTest(missing=missing, before_0482=before_0482):
+            with self.subTest(missing=missing, absent=absent, version=version):
                 self.assertEqual(capture.expected_objects_covered({
-                    "missing_expected": missing, "missing_before_0482": before_0482,
+                    "missing_expected": missing, "absent_expected": absent,
+                    "cutover_ledger": [{"version": version}],
+                }), allowed)
+
+    def test_only_absent_objects_of_pending_migrations_can_be_missing(self):
+        seeding = "public.voice_seeding_daily"
+        steam = "public.steam_member_links"
+        retired = "public.refuse_runtime_history_write()"
+        for missing, absent, cutover, store, allowed in (
+            ([retired, steam, seeding], [retired, steam, seeding], [482], [478], True),
+            ([seeding], [seeding], [482, 483], [478], False),
+            ([seeding], [seeding], [482, 484], [478], False),
+            ([seeding], [], [482], [478], False),
+            ([steam], [steam], [482, 496], [478], False),
+            ([retired], [retired], [482, 490], [478], True),
+            ([retired], [retired], [482], [478, 490], False),
+            (["public.events"], ["public.events"], [482], [478], False),
+        ):
+            with self.subTest(missing=missing, absent=absent, cutover=cutover, store=store):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": missing, "absent_expected": absent,
+                    "cutover_ledger": [{"version": version} for version in cutover],
+                    "store_ledger": [{"version": version} for version in store],
                 }), allowed)
 
     def test_shipped_pin_matches_staging_recipient_certificate(self):
@@ -58,7 +81,7 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
             inventory = {
                 "database": {"name": target["database"]}, "role": capture.DB_ROLE,
                 "missing_expected": ["public.live_sequence_watermarks"],
-                "missing_before_0482": True, "unsupported": False,
+                "absent_expected": ["public.live_sequence_watermarks"], "unsupported": False,
                 "cutover_ledger": [{"version": 481}], "store_ledger": [{"version": 478}],
                 "relations": ["x" * 140_000],
             }

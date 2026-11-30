@@ -168,10 +168,8 @@ mod tests {
         for unavailable in [false, true] {
             let payload = json!({"id": "10", "unavailable": unavailable});
             let event = Event::GuildDelete(serde_json::from_value(payload).expect("guild delete"));
-            assert_eq!(
-                dispatch(Id::new(10), &event).len(),
-                usize::from(!unavailable)
-            );
+            let expected = usize::from(!unavailable);
+            assert_eq!(dispatch(Id::new(10), &event).len(), expected);
         }
     }
 

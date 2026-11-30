@@ -106,6 +106,21 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace('INTERNAL_ACTIONS_INGRESS = "1"', f"INTERNAL_ACTIONS_INGRESS = {value}")
                 self.assertTrue(any('must be exactly "1"' in e for e in self.check_config(config)))
 
+    def test_web_jobs_key_ids_are_environment_specific_and_the_secret_stays_out_of_toml(self):
+        key = "INTERNAL_ACTIONS_WEB_JOBS_KEY_ID"
+        prod = f'{key} = "web-jobs-production-v1"'
+        for config in [
+            BASE.replace(prod, ""),
+            BASE.replace(prod, f'{key} = "web-jobs-staging-v1"'),
+            BASE.replace("[vars]", f"[vars]\n{prod}"),
+        ]:
+            self.assertTrue(any(key in error for error in self.check_config(config)))
+
+        config = BASE.replace(prod, f'{prod}\nTWO_INTERNAL_WEB_JOBS_SECRET = "synthetic-value"')
+        errors = self.check_config(config)
+        self.assertTrue(any("TWO_INTERNAL_WEB_JOBS_SECRET is an Operator-set Worker secret" in e for e in errors))
+        self.assertFalse(any("synthetic-value" in e for e in errors))
+
     def test_eventsub_ingress_is_staging_only_and_deployed_dark(self):
         staging = BASE.split("[env.staging.vars]", 1)[1].split("\n[", 1)[0]
         self.assertIn('EVENTSUB_INGRESS = "1"', staging)

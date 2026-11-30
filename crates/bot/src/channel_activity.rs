@@ -35,6 +35,13 @@ pub enum Kind {
     Other,
 }
 
+impl Kind {
+    pub fn from_dispatch(name: &str) -> Self {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+            .unwrap_or(Self::Other)
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     d: T,
@@ -418,8 +425,10 @@ mod tests {
                 let seq = index as u64 + 20 * phase;
                 let text = packet(data);
                 for _ in 0..2 {
-                    let partial = capture.observe(*kind, &text, "secret-session", seq, at);
-                    assert!(partial == (*kind == Kind::MessageUpdate));
+                    let name = serde_json::to_value(kind).unwrap();
+                    let kind = Kind::from_dispatch(name.as_str().unwrap());
+                    let partial = capture.observe(kind, &text, "secret-session", seq, at);
+                    assert!(partial == (kind == Kind::MessageUpdate));
                 }
             }
             drop(capture);

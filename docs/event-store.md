@@ -77,10 +77,15 @@ Edits and deletes without a supplied actor need a retained matching create.
 
 ## Live guild lifecycle
 
-`TWO_EVENT_STORE_LIFECYCLE=1` captures 30-day lifecycle metadata for server
-activity and join-risk analysis when retention executes and guild activity is enabled.
-Guild creates include initial and recovered snapshots. Edit and delete metadata
-uses receipt time, keeps erasable IDs, and shares channel-activity delivery keys.
+`TWO_EVENT_STORE_LIFECYCLE=1` enables 30-day lifecycle metadata for server activity and join-risk analysis when retention executes and guild activity is enabled.
+Guild creates include initial and recovered snapshots.
+Edits and deletes keep erasable IDs and edit metadata, use receipt time, and share delivery keys with channel activity.
+
+## Additional guild dispatches
+
+`TWO_EVENT_STORE_GUILD_METADATA=1` with `TWO_RETENTION_MODE=execute` enables
+30-day expression, integration, webhook, AutoMod, ban and pin metadata for server operations and moderation analytics in numeric columns. Activate only after the published policy covers these categories.
+When changing subscriptions, use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-first-production-boot).
 
 ## Retention and erasure wiring
 

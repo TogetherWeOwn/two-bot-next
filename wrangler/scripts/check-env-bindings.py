@@ -54,6 +54,7 @@ OPTIONAL_SECRET_BINDINGS = {
     # secret only; a committed var would publish the bearer.
     "MCP_TOKEN",
     "OWNERSHIP_CONTROL_TOKEN",
+    "TWO_BOT_STEAM_SOURCE_DATABASE_URL",
 }
 # TOG-22861 workers.dev break-glass: staging and production serve the public
 # suffix until a custom domain and Access app exist. Every named environment
@@ -62,11 +63,11 @@ OPTIONAL_SECRET_BINDINGS = {
 WORKERS_DEV_ENVS = {"staging", "production"}
 # Absent tuning uses the code default; a named env may opt in independently.
 OPTIONAL_VARS = {"UNREADY_ALERT_FAILURES"}
-# TOG-12980 (CISO TOG-12979 C1/C10): the default-dark POST /internal/actions
-# ingress exists in staging only. A top-level var would be required in every
-# environment, so it is denied there too; production must never carry it.
+# The general POST /internal/actions receiver stays staging-only.
 INGRESS_VAR = "INTERNAL_ACTIONS_INGRESS"
 INGRESS_ENVS = {"staging"}
+WEB_JOBS_KEY_VAR = "INTERNAL_ACTIONS_WEB_JOBS_KEY_ID"
+WEB_JOBS_KEYS = {"staging": "web-jobs-staging-v1", "production": "web-jobs-production-v1"}
 # TOG-23364: the default-dark POST /hooks/twitch EventSub ingress exists in
 # staging only, under the same rule as the internal-actions ingress above.
 EVENTSUB_INGRESS_VAR = "EVENTSUB_INGRESS"
@@ -200,6 +201,11 @@ def _collect_errors(cfg: dict) -> list[str]:
             )
         if variables.get(INGRESS_VAR, "1") != "1":
             errors.append(f'{prefix}: {INGRESS_VAR} must be exactly "1" or absent')
+        if env_name in WEB_JOBS_KEYS:
+            if variables.get(WEB_JOBS_KEY_VAR) != WEB_JOBS_KEYS[env_name]:
+                errors.append(f"{prefix}: {WEB_JOBS_KEY_VAR} must match the environment's Web Jobs key ID")
+        elif WEB_JOBS_KEY_VAR in variables:
+            errors.append(f"{prefix}: {WEB_JOBS_KEY_VAR} is only allowed in staging and production")
         if EVENTSUB_INGRESS_VAR in variables and env_name not in EVENTSUB_INGRESS_ENVS:
             errors.append(
                 f"{prefix}: {EVENTSUB_INGRESS_VAR} is staging-only "

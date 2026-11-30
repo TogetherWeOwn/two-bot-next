@@ -1,13 +1,14 @@
 /**
- * Staging-only, default-dark ingress to the Container's private
+ * Default-dark ingress to the Container's private
  * `POST /internal/actions` receiver (TOG-12980; design TOG-12973, CISO
  * conditions C1-C10 in TOG-12979).
  *
- * Dark unless BOTH hold: the staging-only Worker var INTERNAL_ACTIONS_INGRESS
+ * The general receiver is dark unless BOTH hold: the staging-only Worker var INTERNAL_ACTIONS_INGRESS
  * is exactly "1" (wrangler.toml `[env.staging.vars]` only, enforced by
  * scripts/check-env-bindings.py) and the Operator has set TWO_INTERNAL_ACTIONS
  * to exactly "1". In every other state the route does not exist: the caller
- * sees today's behavior and the Container is never contacted.
+ * sees today's behavior and the Container is never contacted. The scoped Web
+ * Jobs receiver uses a dedicated key and secret and takes precedence when set.
  *
  * Authentication is NOT done here. The receiver keeps legacy v1 HMAC + durable
  * nonce burn; this module only bounds what may reach it (method, exact path,
@@ -63,14 +64,32 @@ export interface IngressEnv {
   INTERNAL_ACTIONS_INGRESS?: string;
   /** Operator-set Worker secret; "1" is the last switch in the enable order. */
   TWO_INTERNAL_ACTIONS?: string;
+  TWO_DEPLOY_ENV?: string;
+  INTERNAL_ACTIONS_WEB_JOBS_KEY_ID?: string;
+  TWO_INTERNAL_WEB_JOBS_SECRET?: string;
+}
+
+export function webJobsSigning(env: IngressEnv): { keyId: string; secret: string } | undefined {
+  const keyId = env.INTERNAL_ACTIONS_WEB_JOBS_KEY_ID;
+  const secret = env.TWO_INTERNAL_WEB_JOBS_SECRET;
+  if (keyId && keyId.length <= 128 && !/[^a-zA-Z0-9._-]/.test(keyId) &&
+      secret?.length === 64 && !/[^0-9a-f]/.test(secret)) {
+    return { keyId, secret };
+  }
+}
+
+function legacyReceiverEnabled(env: IngressEnv): boolean {
+  return env.TWO_INTERNAL_ACTIONS === "1" &&
+    (env.INTERNAL_ACTIONS_WEB_JOBS_KEY_ID === undefined || env.TWO_DEPLOY_ENV === "staging");
 }
 
 export function receiverEnabled(env: IngressEnv): boolean {
-  return env.TWO_INTERNAL_ACTIONS === "1";
+  return webJobsSigning(env) !== undefined || legacyReceiverEnabled(env);
 }
 
 export function ingressEnabled(env: IngressEnv): boolean {
-  return env.INTERNAL_ACTIONS_INGRESS === "1" && receiverEnabled(env);
+  return webJobsSigning(env) !== undefined ||
+    (env.INTERNAL_ACTIONS_INGRESS === "1" && legacyReceiverEnabled(env));
 }
 
 // [header, receiver's byte cap]. Every value must be one printable-ASCII token
@@ -166,6 +185,7 @@ export function allowlistedHeaders(
   source: Headers,
   requestId: string = ensureRequestId(source.get(REQUEST_ID_HEADER)),
   release: unknown = UNKNOWN_RELEASE,
+  requiredKeyId?: string,
 ): { headers: Headers } | { refusal: Response } {
   const media = source.get("content-type");
   if (
@@ -182,6 +202,9 @@ export function allowlistedHeaders(
       return { refusal: refuse(400, "malformed", false, undefined, requestId, release) };
     }
     headers.set(name, value);
+  }
+  if (requiredKeyId !== undefined && headers.get("x-two-key-id") !== requiredKeyId) {
+    return { refusal: refuse(401, "unauthorized", false, undefined, requestId, release) };
   }
   const [name, max] = IDEMPOTENCY_HEADER;
   const key = source.get(name);
@@ -279,6 +302,7 @@ export async function handleActionsIngress(
   forward: (sanitized: Request) => Promise<Response>,
   release: unknown = UNKNOWN_RELEASE,
   snapshotKeyId?: string,
+  requiredKeyId?: string,
 ): Promise<Response> {
   if (!isActionsRequest(request)) return notFound();
   const started = performance.now();
@@ -287,7 +311,7 @@ export async function handleActionsIngress(
   if (!verdict.allowed) {
     return refuse(429, "rate_limited", true, { "retry-after": String(verdict.retryAfter) }, requestId, release);
   }
-  const checked = allowlistedHeaders(request.headers, requestId, release);
+  const checked = allowlistedHeaders(request.headers, requestId, release, requiredKeyId);
   if ("refusal" in checked) return checked.refusal;
   if (inFlight >= MAX_IN_FLIGHT) return refuse(429, "rate_limited", true, { "retry-after": "1" }, requestId, release);
   inFlight++;

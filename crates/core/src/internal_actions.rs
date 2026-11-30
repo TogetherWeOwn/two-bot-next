@@ -908,6 +908,16 @@ pub struct InternalFlags {
 }
 
 impl InternalFlags {
+    /// The Web Jobs sync-event queue only mirrors external scheduled events.
+    #[must_use]
+    pub fn web_jobs_event_sync() -> Self {
+        Self {
+            enabled: HashSet::from(["event.upsert".to_owned(), "event.cancel".to_owned()]),
+            allow_automation_overwrite: false,
+            allow_attendance_read: false,
+        }
+    }
+
     /// Read flags from the process environment.
     pub fn from_env() -> Self {
         Self::from_map(&std::env::vars().collect())

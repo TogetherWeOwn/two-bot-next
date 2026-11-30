@@ -1670,6 +1670,11 @@ async fn receive(
     if state.config.supporter_role().is_some() {
         flags.enabled.insert(SUPPORTER_ROLE_SYNC_ACTION.to_owned());
     }
+    let flags = if state.config.web_jobs_guild().is_some() {
+        InternalFlags::web_jobs_event_sync()
+    } else {
+        flags
+    };
     let decision = {
         let mut buckets = state.buckets.lock().expect("buckets lock");
         burned.authorize(&flags, true, true, &mut buckets)
@@ -2772,7 +2777,7 @@ async fn write_leaderboard_opt_out(
 }
 
 /// Mutating `event.upsert` / `event.cancel`: validate the caller's `event_key`
-/// (plus the full event input for upserts) and resolve it in the staging guild
+/// (plus the full event input for upserts) and resolve it in the receiver's guild
 /// before taking the durable claim — the same order as the announcement
 /// channel-key check. An unmapped cancel key refuses before any claim or
 /// Discord call; an unmapped upsert key creates. The committed outcome makes
@@ -2808,7 +2813,10 @@ async fn mutate_event(
     else {
         return reject(Failure::code(ErrorCode::InProgress));
     };
-    let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    let guild_id = state
+        .config
+        .web_jobs_guild()
+        .unwrap_or(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID);
     let mapped = match state.store.event_id_for_key(guild_id, &event_key).await {
         Ok(mapped) => mapped,
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
@@ -2850,7 +2858,7 @@ async fn mutate_event(
         )
     };
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("staging guild ID")),
+        guild_id: Some(DiscordId::new(guild_id).expect("receiver guild ID")),
         target_id,
         ..AuditSubject::default()
     };

@@ -39,6 +39,23 @@ WITH RECURSIVE expected AS (
         WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view'
         WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' END AS kind FROM relations
     UNION ALL SELECT schema_name, signature, 'function' FROM routines WHERE prokind = 'f'
+), missing_expected AS (
+    SELECT DISTINCT e.schema_name, e.name, e.kind
+    FROM expected e
+    WHERE NOT EXISTS (SELECT 1 FROM present p
+        WHERE p.schema_name = e.schema_name AND p.name = e.name
+          AND p.kind = CASE WHEN e.kind IN ('sequence', 'view', 'function')
+                            THEN e.kind ELSE 'table' END)
+), absent_expected AS (
+    SELECT m.schema_name, m.name
+    FROM missing_expected m
+    JOIN schemas s ON s.nspname = m.schema_name
+    WHERE CASE WHEN m.kind = 'function' THEN NOT EXISTS (
+        SELECT 1 FROM pg_proc p WHERE p.pronamespace = s.oid
+          AND format('%s(%s)', p.proname, oidvectortypes(p.proargtypes)) = m.name
+    ) ELSE NOT EXISTS (
+        SELECT 1 FROM pg_class c WHERE c.relnamespace = s.oid AND c.relname = m.name
+    ) END
 ), principals AS (
     SELECT oid FROM pg_roles WHERE rolname IN (session_user, 'two_bot_migrator',
         'two_bot_migrator_ro', 'two_bot_runtime', 'two_web_reader')
@@ -85,17 +102,12 @@ SELECT jsonb_build_object(
     'schemas', ARRAY(SELECT jsonb_build_object(
         'name', nspname, 'owner', pg_get_userbyid(nspowner), 'acl', nspacl)
         FROM schemas ORDER BY nspname),
-    'missing_expected', ARRAY(SELECT e.schema_name || '.' || e.name FROM expected e
-        WHERE NOT EXISTS (SELECT 1 FROM present p
-            WHERE p.schema_name = e.schema_name AND p.name = e.name
-              AND p.kind = CASE WHEN e.kind IN ('sequence', 'view', 'function')
-                                THEN e.kind ELSE 'table' END)
-        ORDER BY e.schema_name, e.name),
-    -- Read every relation kind from the same MVCC snapshot as the ledger.
-    'missing_before_0482', NOT EXISTS (
-        SELECT 1 FROM pg_class c JOIN schemas s ON s.oid = c.relnamespace
-        WHERE s.nspname = 'public' AND c.relname = 'live_sequence_watermarks')
-        AND NOT EXISTS (SELECT 1 FROM public._sqlx_migrations WHERE version = 482),
+    -- Keep wrong-kind objects separate from objects absent in the same
+    -- snapshot as the migration ledgers.
+    'missing_expected', ARRAY(SELECT schema_name || '.' || name
+        FROM missing_expected ORDER BY schema_name, name),
+    'absent_expected', ARRAY(SELECT schema_name || '.' || name
+        FROM absent_expected ORDER BY schema_name, name),
     'unsupported', EXISTS (SELECT 1 FROM relations WHERE relkind IN ('f', 'c'))
         OR EXISTS (SELECT 1 FROM routines WHERE prokind = 'a')
         OR EXISTS (SELECT 1 FROM pg_shdepend d JOIN pg_database b ON b.oid = d.dbid

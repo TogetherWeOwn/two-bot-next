@@ -115,6 +115,9 @@ export const FORWARDED_FLAGS = [
   // `dry-run`/`execute`/`off`, missing defaults to dry run. Non-secret
   // runtime flag read from the process environment.
   "TWO_RETENTION_MODE",
+  "TWO_BOT_STEAM_IMPORT_ENABLED",
+  "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
+  "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_EVENT_STORE_CAPTURE",
   "TWO_EVENT_STORE_LIFECYCLE",
   // Game-activity aggregate expiry horizon in days
@@ -276,6 +279,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 
 /** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
+  TWO_EVENT_STORE_GUILD_METADATA: "guild metadata capture stays dormant until its separate activation",
   TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
   TWO_VOICE_LOBBY_BEACON_P0: "voice lobby card activation remains outside managed forwarding until Gate P0 clears",
   TWO_GATEWAY_RESUME_DENIAL_EVIDENCE: "dormant gateway receipt switch requiring separate authorization for managed Container forwarding",
@@ -293,6 +297,7 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENT_PERMISSION_READBACK_BOT_ID: "dormant permission readback scope that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_KEY: SECRET,
   TWO_DATABASE_URL: "cutover/operator CLI secret; the Container reads DATABASE_URL",
+  TWO_BOT_STEAM_SOURCE_DATABASE_URL: "Steam reader credential forwarded explicitly while the importer is enabled",
   TWO_STAGING_DATABASE_URL: SECRET,
   TWO_BOT_STAGING_MIGRATOR_DATABASE_URL: SECRET,
   TWO_BOT_STAGING_PLAN_DATABASE_URL: SECRET,
@@ -362,6 +367,8 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_INTERNAL_LIVE_SNAPSHOT_KEY_ID: RECEIVER_CONFIG,
   TWO_INTERNAL_LIVE_SNAPSHOT_SECRET: SECRET,
   TWO_INTERNAL_ROLE_KEYS: CAPABILITY,
+  TWO_INTERNAL_WEB_JOBS_KEY_ID: RECEIVER_CONFIG,
+  TWO_INTERNAL_WEB_JOBS_SECRET: SECRET,
   TWO_ONBOARDING_ROTA_MEASUREMENT: LEGACY,
   TWO_ONBOARDING_ROTA_NOTICE: LEGACY,
   TWO_ONBOARDING_ROTA_PRIMARY_ACTOR_ID: LEGACY,

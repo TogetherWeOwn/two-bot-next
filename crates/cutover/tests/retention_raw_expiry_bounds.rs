@@ -256,7 +256,6 @@ async fn analytics_expires_at_30_days_and_poll_votes_at_90_days() {
         let poll_cutoff = deadline - Duration::days(90);
         for (kind, key, event_time) in [
             (Dispatch::MessageCreate, "at-cutoff", cutoff),
-            (Dispatch::GuildDelete, "lifecycle-at-cutoff", cutoff),
             (Dispatch::MemberUpdate, "older", cutoff - Duration::days(1)),
             (
                 Dispatch::ThreadCreate,
@@ -278,7 +277,7 @@ async fn analytics_expires_at_30_days_and_poll_votes_at_90_days() {
                 .unwrap();
             assert_eq!(
                 (report.analytics_raw_deleted, report.total_deleted()),
-                (4, 4)
+                (3, 3)
             );
         }
         let survivors: Vec<String> =
