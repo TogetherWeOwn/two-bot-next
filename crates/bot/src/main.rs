@@ -61,6 +61,7 @@ mod feed_jobs;
 mod game_night;
 mod gateway;
 mod gateway_capture;
+mod gateway_lifecycle_capture;
 #[cfg(test)]
 mod slow_burn_ticket_tests;
 // Supervised reconnect runner: test-only until the gateway loop adopts it,
@@ -1056,6 +1057,11 @@ async fn run(cli_args: &[String]) {
                         capture_guild: gateway_capture::deployment_guild(
                             guild_id,
                             std::env::var("TWO_EVENT_STORE_CAPTURE").ok().as_deref(),
+                            std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+                        ),
+                        lifecycle_guild: gateway_capture::deployment_guild(
+                            guild_id,
+                            std::env::var("TWO_EVENT_STORE_LIFECYCLE").ok().as_deref(),
                             std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
                         ),
                         channel_activity,

@@ -119,6 +119,7 @@ export const FORWARDED_FLAGS = [
   "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
   "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_EVENT_STORE_CAPTURE",
+  "TWO_EVENT_STORE_LIFECYCLE",
   // Game-activity aggregate expiry horizon in days
   // (game_activity_store.rs AGGREGATE_RETENTION_DAYS_SETTING): read on the
   // retention cadence, defaulting to 90 when unset. Non-secret runtime flag

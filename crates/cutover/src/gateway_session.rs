@@ -7,6 +7,10 @@ use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
+use twilight_model::id::{
+    marker::{ChannelMarker, MessageMarker, UserMarker},
+    Id,
+};
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
@@ -107,6 +111,67 @@ impl GatewayCapture {
         .await?;
         Ok(())
     }
+}
+
+/// Metadata projected from a configured guild's lifecycle dispatches.
+#[derive(Default, serde::Serialize)]
+pub struct LifecycleCapture {
+    pub event_type: &'static str,
+    pub channel_id: Option<Id<ChannelMarker>>,
+    pub message_id: Option<Id<MessageMarker>>,
+    pub thread_id: Option<Id<ChannelMarker>>,
+    pub user_id: Option<Id<UserMarker>>,
+    pub target_id: Option<String>,
+    pub message_edited: Option<bool>,
+    pub edited_at_ms: Option<i64>,
+}
+
+async fn insert_lifecycle(
+    tx: &mut PgConnection,
+    guild: &str,
+    session: &GatewaySession,
+    rows: &[LifecycleCapture],
+) -> Result<(), sqlx::Error> {
+    let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
+    let delivery = format!("{guild}:{hash}:{}", session.sequence);
+    sqlx::query(
+        "WITH attributed AS (
+           SELECT b.*, COALESCE(b.user_id, known.user_id) AS member
+           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
+                thread_id text, user_id text, target_id text, message_edited boolean, edited_at_ms bigint)
+           LEFT JOIN LATERAL (
+               SELECT user_id FROM event_store
+               WHERE b.user_id IS NULL AND b.message_id IS NOT NULL
+                 AND guild_id = $2 AND channel_id = b.channel_id AND message_id = b.message_id
+                 AND user_id IS NOT NULL AND event_type = 'MESSAGE_CREATE'
+                 AND dedup_key IN ('MESSAGE_CREATE:' || b.message_id,
+                     'activity:message:' || $2 || ':' || b.channel_id || ':' || b.message_id)
+               ORDER BY event_time DESC LIMIT 1
+           ) known ON true
+         )
+         INSERT INTO event_store (event_type, guild_id, channel_id, message_id, thread_id,
+                                  user_id, target_id, message_edited, message_edited_at, event_time, dedup_key)
+         SELECT event_type, $2, channel_id, message_id, thread_id, member, target_id,
+                message_edited, to_timestamp(edited_at_ms::double precision / 1000),
+                to_timestamp($4::double precision / 1000),
+                CASE WHEN event_type IN ('MESSAGE_UPDATE', 'MESSAGE_DELETE', 'THREAD_MEMBER_UPDATE')
+                     THEN 'activity:dispatch:' || $3
+                     WHEN thread_id IS NOT NULL
+                     THEN 'lifecycle:' || $3 || ':' || event_type || ':' || member
+                     ELSE 'lifecycle:' || $3 END
+         FROM attributed
+         WHERE (message_id IS NULL OR member IS NOT NULL)
+           AND to_timestamp($4::double precision / 1000) >= statement_timestamp() - $5 * interval '24 hours'
+         ON CONFLICT (dedup_key) DO NOTHING",
+    )
+    .bind(sqlx::types::Json(rows))
+    .bind(guild)
+    .bind(delivery)
+    .bind(session.updated_at_ms)
+    .bind(f64::from(crate::retention::ANALYTICS_RAW_RETENTION_DAYS))
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 pub struct ClaimedGatewayJob {
@@ -306,6 +371,18 @@ impl GatewaySessionStore {
         job: Option<GatewayJob>,
         capture: Option<GatewayCapture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        self.commit_dispatch_with_captures(session, batch, job, capture, &[])
+            .await
+    }
+
+    pub async fn commit_dispatch_with_captures(
+        &self,
+        session: &GatewaySession,
+        batch: FunnelBatch,
+        job: Option<GatewayJob>,
+        capture: Option<GatewayCapture>,
+        lifecycle: &[LifecycleCapture],
+    ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
@@ -316,7 +393,7 @@ impl GatewaySessionStore {
         // over these tables) so the suppressed set prefetched below is fresh:
         // whoever locks first wins. Lock order matches `opt_out_member`'s
         // sorted order, and ROW EXCLUSIVE never blocks other writers.
-        let lock = if capture.is_some() {
+        let lock = if capture.is_some() || !lifecycle.is_empty() {
             "LOCK TABLE event_store, events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
         } else {
             "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
@@ -418,6 +495,9 @@ impl GatewaySessionStore {
             capture
                 .insert(&mut tx, &self.guild_id, session, &suppressed)
                 .await?;
+        }
+        if activity_on && !lifecycle.is_empty() {
+            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle).await?;
         }
         for (guild_id, member_id) in batch.bots {
             if guild_id.to_string() != self.guild_id {

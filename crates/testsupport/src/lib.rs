@@ -619,6 +619,8 @@ pub const EVENT_STORE_ALLOWED_COLUMNS: &[&str] = &[
     "guild_id",
     "channel_id",
     "message_id",
+    "message_edited",
+    "message_edited_at",
     "user_id",
     "event_time",
     "received_at",

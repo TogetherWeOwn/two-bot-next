@@ -2,6 +2,7 @@
 
 use super::*;
 use serde_json::{json, Value};
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::{db::CutoverDb, privacy::opt_out_member};
 
 const GUILD: u64 = 100_000_000_000_000_001;
@@ -77,6 +78,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         let event = serde_json::from_value(payload).expect("member update");
         let mut dispatch = ReceivedDispatch::new(Event::MemberUpdate(Box::new(event)));
         dispatch.capture_guild = scope;
+        dispatch.lifecycle_guild = scope;
         tokio::task::block_in_place(|| {
             apply_dispatch(
                 &tokio::runtime::Handle::current(),
@@ -92,6 +94,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
                 LiveInteractions::default(),
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
+                None,
                 None,
                 None,
                 GatewaySession {
@@ -137,10 +140,52 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
     assert_eq!(row["premium_since"], "2026-11-29T10:00:00+00:00");
     assert!(!row.to_string().contains("_sentinel"));
 
+    let payload = json!({"d": {"guild_id": GUILD.to_string(), "channel_id": "11",
+        "id": "12", "author": {"id": MEMBER}, "edited_timestamp": two_bot_core::now_iso().replace('Z', "+00:00")}});
+    let edit = crate::gateway_lifecycle_capture::message(
+        guild,
+        two_bot::channel_activity::Kind::MessageUpdate,
+        &payload.to_string(),
+    )
+    .expect("valid message update");
+    let mut session = store
+        .load()
+        .await
+        .expect("checkpoint read")
+        .expect("checkpoint");
+    session.sequence += 1;
+    let commit = async |session: &GatewaySession| {
+        store
+            .commit_dispatch_with_captures(
+                session,
+                Default::default(),
+                None,
+                None,
+                std::slice::from_ref(&edit),
+            )
+            .await
+            .expect("lifecycle commit");
+    };
+    commit(&session).await;
+    commit(&session).await;
+    let stored = rows().await.expect("read lifecycle capture");
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[2]["message_edited"], true);
+    assert_eq!(stored[2]["message_id"], "12");
+
+    let mode = ErasureMode::Execute { actor: "self" };
+    erase_member(pool, &GUILD.to_string(), MEMBER, mode)
+        .await
+        .expect("apply erasure");
+    assert!(rows().await.expect("read after erasure").is_empty());
+    session.sequence += 1;
+    commit(&session).await;
+    assert_eq!(rows().await.expect("read before opt-out").len(), 1);
     opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
         .await
         .expect("apply opt-out");
-    apply(5, Some(guild), &["16"]);
+    session.sequence += 1;
+    commit(&session).await;
     assert!(rows().await.expect("read after opt-out").is_empty());
     assert_eq!(
         store
@@ -149,7 +194,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
             .expect("read checkpoint")
             .expect("saved checkpoint")
             .sequence,
-        5
+        7
     );
     fixture.close().await.expect("close fixture");
 }

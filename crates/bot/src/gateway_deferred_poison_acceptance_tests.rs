@@ -217,6 +217,7 @@ async fn exercise(boundary: Boundary, inject: bool) {
             Some(Box::new(dispatch)),
             None,
             None,
+            None,
             checkpoint(7),
             CHECKPOINT_IO_MAX,
             0,
