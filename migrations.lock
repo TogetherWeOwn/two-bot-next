@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0496_steam_activity_join.sql": {
+      "sha256": "0e9dffa9ee5e84bab18f531ebd522f0eb0cf6e4acf5cc9fbe2d12d99abffee69",
+      "justification": "Add guild-scoped Steam snapshots and a cutoff to prevent re-import after erasure."
+    },
     "crates/cutover/migrations/0495_backfill_metadata_daily_counts.sql": {
       "sha256": "015f499c378fa5aa4599afb53434afc3b71eec25de0bf94e32c6f9726957ecef",
       "justification": "Store anonymous UTC-day channel counts from bounded historical message backfill."
