@@ -207,7 +207,8 @@ pub(crate) async fn record_snapshot_page(
                 event_status, invite_code_hash, scheduled_event_id,
                 CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END
          FROM projected p
-         WHERE observed_at BETWEEN statement_timestamp() - make_interval(days => $3) AND statement_timestamp()
+         WHERE observed_at > statement_timestamp() - make_interval(secs => $3::bigint)
+           AND observed_at <= statement_timestamp()
            AND COALESCE((SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = $1), true)
            AND NOT EXISTS (SELECT FROM public.privacy_opt_outs o WHERE o.guild_id = $1
                            AND o.member_id IN (p.user_id, p.target_id, p.actor_id))
@@ -219,7 +220,7 @@ pub(crate) async fn record_snapshot_page(
     )
     .bind(guild)
     .bind(sqlx::types::Json(rows))
-    .bind(crate::retention::AUDIT_CACHE_RETENTION_DAYS)
+    .bind(i64::from(crate::retention::AUDIT_CACHE_RETENTION_DAYS) * 86_400 - RETENTION_CADENCE_SECONDS as i64)
     .execute(&mut *tx)
     .await?;
     tx.commit().await.map_err(HistoryError::from)

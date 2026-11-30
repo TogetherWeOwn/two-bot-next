@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -6,7 +8,6 @@ use twilight_model::id::{marker::GuildMarker, Id};
 use super::{Result, SnapshotRow, Snowflake, INVALID, UNREADABLE};
 use crate::{cli::Args, RestClient};
 
-#[derive(Clone, Copy)]
 enum Order {
     List,
     After,
@@ -69,16 +70,14 @@ impl Inventory {
             .iter()
             .find(|row| args.get("snapshot") == Some(row.name))
             .ok_or("Unknown snapshot resource.")?;
-        let cursor = args
-            .get("cursor")
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| INVALID)?;
-        let event = args
-            .get("event")
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| INVALID)?;
+        let parse_id = |key| {
+            args.get(key)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| INVALID)
+        };
+        let cursor = parse_id("cursor")?;
+        let event = parse_id("event")?;
         if args.has("channel")
             || args.has("max-pages")
             || (event.is_some() != (route.name == "scheduled-users"))
@@ -103,11 +102,10 @@ impl Inventory {
             Order::After => "after",
             Order::Before => "before",
         };
-        path.push_str("?limit=100");
-        if let Some(cursor) = self.cursor {
-            path.push_str(&format!("&{key}={cursor}"));
+        match self.cursor {
+            Some(cursor) => format!("{path}?limit=100&{key}={cursor}"),
+            None => format!("{path}?limit=100"),
         }
-        path
     }
 
     pub(super) async fn read(
@@ -140,14 +138,11 @@ impl Inventory {
             .and_then(Value::as_array)
             .filter(|items| items.len() <= limit)
             .ok_or(INVALID)?;
-        let forward = matches!(self.route.order, Order::After);
-        let advances = |position, bound| {
-            if forward {
-                position > bound
-            } else {
-                position < bound
-            }
+        let direction = match self.route.order {
+            Order::After => Ordering::Greater,
+            _ => Ordering::Less,
         };
+        let advances = |position: Snowflake, bound| position.cmp(&bound) == direction;
         let mut next = None;
         let mut rows = Vec::with_capacity(items.len());
         for value in items {
@@ -173,10 +168,9 @@ impl Inventory {
     }
 
     fn row(&self, value: &Value) -> Result<SnapshotRow> {
-        let user = optional_id(value.pointer(self.route.user))?;
         let mut row = SnapshotRow {
             event_type: self.route.kind,
-            user_id: user,
+            user_id: optional_id(value.pointer(self.route.user))?,
             ..SnapshotRow::default()
         };
         if self.route.name == "invites" {
