@@ -238,6 +238,7 @@ impl MockRest {
                     let reason = match status {
                         200 => "OK",
                         201 => "Created",
+                        204 => "No Content",
                         400 => "Bad Request",
                         403 => "Forbidden",
                         404 => "Not Found",
@@ -1814,7 +1815,7 @@ mod preview_callback_acceptance {
         });
     }
 
-    fn dispatch_worker(dispatch: impl FnOnce()) -> JoinHandle<()> {
+    pub(super) fn dispatch_worker(dispatch: impl FnOnce()) -> JoinHandle<()> {
         DISPATCH_WORKER.sync_scope(Cell::new(None), || {
             dispatch();
             DISPATCH_WORKER.with(|slot| slot.take().expect("dispatch spawned a worker"))
@@ -2548,6 +2549,9 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     gates.scorecard = true;
     gates.moderation = true;
     let runtime = runtime_without_db(gates, true, origin);
+    static ACKS: std::sync::LazyLock<two_bot_core::metrics::Metrics> =
+        std::sync::LazyLock::new(two_bot_core::metrics::Metrics::default);
+    assert!(runtime.interaction_ack_metrics.set(&ACKS).is_ok());
     let _guard = runtime.dispatch_guard();
     runtime.set_identity(0, 0);
     let application = runtime.bootstrap_application_id().await.unwrap();
@@ -2663,6 +2667,11 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     assert_eq!(runtime.dispatch_drops_total(LANE_INTERACTIONS), 2);
     assert_eq!(runtime.dispatch_drops_total(LANE_BUSY), 0);
     assert_eq!(mock.requests().len(), 6);
+    let metrics = ACKS.render(None);
+    assert!(metrics.contains("two_bot_interaction_ack_seconds_count{command_kind=\"slash\"} 1\n"));
+    assert!(
+        metrics.contains("two_bot_interaction_ack_seconds_count{command_kind=\"component\"} 3\n")
+    );
     mock.shutdown().await;
 }
 
@@ -3548,6 +3557,72 @@ async fn dispatch_spawns_interaction_work_off_the_shard_loop() {
     .await;
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 1);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callbacks() {
+    use preview_callback_acceptance::dispatch_worker;
+    use tokio::time::Instant;
+
+    static ACKS: std::sync::LazyLock<two_bot_core::metrics::Metrics> =
+        std::sync::LazyLock::new(two_bot_core::metrics::Metrics::default);
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse {
+            body: Some(String::new()),
+            ..RestResponse::status(204)
+        },
+        RestResponse::status(200),
+        RestResponse::status(404),
+    ])
+    .await;
+    let runtime = runtime_without_db(gates(true, true), true, origin);
+    assert!(runtime.interaction_ack_metrics.set(&ACKS).is_ok());
+    // A malformed option is handled after the defer and finishes by edit,
+    // so both the initial ACK and completion run without a database.
+    let interaction = slash(
+        "sticky",
+        Some(CHANNEL),
+        vec![
+            option("body", CommandOptionValue::String("remember".to_owned())),
+            option("debounce", CommandOptionValue::Integer(7)),
+            option("debounce", CommandOptionValue::Integer(7)),
+        ],
+    );
+    let count = |n| {
+        assert!(ACKS.render(None).contains(&format!(
+            "two_bot_interaction_ack_seconds_count{{command_kind=\"slash\"}} {n}\n"
+        )));
+    };
+    count(0);
+    for member in [88, 89] {
+        let event = interaction_event(from_member(
+            interaction.clone(),
+            member,
+            Permissions::MANAGE_GUILD,
+        ));
+        let worker = dispatch_worker(|| {
+            assert!(runtime.dispatch_received(
+                &event,
+                true,
+                Instant::now() - Duration::from_secs(2),
+                "2026-01-01T00:00:00Z",
+            ));
+        });
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("command worker completed")
+            .expect("command worker succeeded");
+        count(1);
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(callback_json(&requests[0])["type"], 5);
+    assert!(requests[1].path.ends_with("/messages/@original"));
+    assert_eq!(callback_json(&requests[2])["type"], 5);
+    assert!(ACKS
+        .render(None)
+        .contains("two_bot_interaction_ack_seconds_bucket{command_kind=\"slash\",le=\"1\"} 0\n"));
     mock.shutdown().await;
 }
 
