@@ -143,7 +143,7 @@ mod tests {
         let guild = Id::new(10);
         let input = json!({"d": {"guild_id": "10", "channel_id": "11", "id": "12",
             "author": {"id": "13", "username": "sentinel"}, "content": "sentinel",
-            "edited_timestamp": "2026-11-30T00:01:02Z"}});
+            "edited_timestamp": "2026-11-30T00:01:02+00:00"}});
         let row = message(guild, Kind::MessageUpdate, &input.to_string()).expect("guild edit");
         assert_eq!(row.user_id, Some(Id::new(13)));
         assert_eq!(row.message_edited, Some(true));
@@ -171,7 +171,7 @@ mod tests {
     fn thread_deltas_have_one_erasable_row_per_member() {
         let input = json!({
             "guild_id": "10", "id": "11", "member_count": 2,
-            "added_members": [{"user_id": "12", "flags": 0, "join_timestamp": "2026-11-30T00:00:00Z"}],
+            "added_members": [{"user_id": "12", "flags": 0, "join_timestamp": "2026-11-30T00:00:00+00:00"}],
             "removed_member_ids": ["13", "14"]
         });
         let event =

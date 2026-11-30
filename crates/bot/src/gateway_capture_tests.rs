@@ -129,7 +129,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
     assert!(!row.to_string().contains("_sentinel"));
 
     let payload = json!({"d": {"guild_id": GUILD.to_string(), "channel_id": "11",
-        "id": "12", "author": {"id": MEMBER}, "edited_timestamp": two_bot_core::now_iso()}});
+        "id": "12", "author": {"id": MEMBER}, "edited_timestamp": two_bot_core::now_iso().replace('Z', "+00:00")}});
     let edit = crate::gateway_lifecycle_capture::message(
         guild,
         two_bot::channel_activity::Kind::MessageUpdate,
