@@ -163,6 +163,8 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_EVENTSUB_BIND", SettingClass::EnvOnly),
     ("TWO_EVENTSUB_DELIVERY", SettingClass::EnvOnly),
     ("TWO_EVENTSUB_INVITE_URL", SettingClass::EnvOnly),
+    ("TWO_EVENT_SOCIAL_WEBHOOK_SECRET", SettingClass::EnvOnly),
+    ("TWO_EVENT_SOCIAL_WEBHOOK_URL", SettingClass::EnvOnly),
     // --- required event-voice category (host decision D4): no default, the
     // --- tick re-reads env and fails closed while unset. Never stored. ---
     ("TWO_EVENT_VOICE_CATEGORY_ID", SettingClass::EnvOnly),
@@ -1303,6 +1305,8 @@ mod tests {
         "TWO_EVENTSUB_BIND",
         "TWO_EVENTSUB_DELIVERY",
         "TWO_EVENTSUB_INVITE_URL",
+        "TWO_EVENT_SOCIAL_WEBHOOK_SECRET",
+        "TWO_EVENT_SOCIAL_WEBHOOK_URL",
         "TWO_EVENT_VOICE_CATEGORY_ID",
         "TWO_HEALTH_BIND_HOST",
         "TWO_HEALTH_PORT",
@@ -1360,7 +1364,7 @@ mod tests {
             assert_eq!(classify_key(key), Some(SettingClass::EnvOnly), "{key}");
         }
         let expected_total = EXPECTED_HOT.len() + EXPECTED_COLD.len() + EXPECTED_ENV_ONLY.len();
-        assert_eq!(expected_total, 145, "tripwire lists must stay complete");
+        assert_eq!(expected_total, 147, "tripwire lists must stay complete");
         assert_eq!(
             SETTING_CLASSES.len(),
             expected_total,

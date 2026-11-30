@@ -3562,11 +3562,12 @@ mod tests {
         // voice.snapshot read adds one env-only key
         // (TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT). The reserved member notification
         // gate adds one env-only key without wiring notification delivery.
-        // The staging self-move gate adds one env-only key.
+        // The staging self-move gate adds one env-only key. The event
+        // promotion webhook adds its destination and signing key.
         for (class, expected) in [
             (SettingClass::Hot, 52),
             (SettingClass::Cold, 18),
-            (SettingClass::EnvOnly, 75),
+            (SettingClass::EnvOnly, 77),
         ] {
             assert_eq!(
                 SETTING_CLASSES.iter().filter(|(_, c)| *c == class).count(),

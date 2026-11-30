@@ -51,6 +51,7 @@ mod duplicate_pool_registration_acceptance_tests;
 mod erasure_cli;
 mod event_cli;
 mod event_permission_readback;
+mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
