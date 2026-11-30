@@ -107,9 +107,11 @@ const FUNNEL_VOICE_EVENT_TYPES: &str =
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
 /// `event_store.event_type` values for raw voice captures, including the
 /// anonymous voice-server rows that carry no user id.
-const CAPTURE_VOICE: [&str; 6] = [
+pub(crate) const CAPTURE_VOICE: [&str; 8] = [
     "VOICE_STATE_UPDATE",
     "VOICE_SERVER_UPDATE",
+    "VOICE_CHANNEL_EFFECT_SEND",
+    "VOICE_CHANNEL_STATUS_UPDATE",
     "room_created",
     "room_renamed",
     "room_deleted",

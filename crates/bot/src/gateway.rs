@@ -36,7 +36,7 @@ use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflak
 use two_bot_cutover::gateway_session::{
     GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
 };
-use two_bot_cutover::guild_dispatch_capture::GuildDispatchCapture;
+use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
 use two_bot_discord::{
     gateway_intents, needs_message_content, AwardRequest, CommunityFactsError, InviteSource,
@@ -856,9 +856,15 @@ impl ReceivedDispatch {
 }
 
 type LifecycleMessage = (Id<GuildMarker>, LifecycleCapture);
+const ACTIVITY_BATCH: usize = 128;
 
 enum ReceivedWork {
-    Clear(std::time::Duration),
+    Clear(
+        std::time::Duration,
+        Option<GatewaySession>,
+        Vec<ActivityRow>,
+    ),
+    Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
@@ -866,7 +872,7 @@ enum ReceivedWork {
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
         lifecycle_message: Option<LifecycleMessage>,
-        extra_capture: Option<Box<GuildDispatchCapture>>,
+        extra_capture: Option<Box<GatewayCapture>>,
         checkpoint: GatewaySession,
         deadline: std::time::Duration,
         generation: u64,
@@ -1115,7 +1121,7 @@ fn apply_dispatch<I: InviteSource>(
     dispatch: Option<Box<ReceivedDispatch>>,
     edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
     lifecycle_message: Option<LifecycleMessage>,
-    extra_capture: Option<Box<GuildDispatchCapture>>,
+    extra_capture: Option<Box<GatewayCapture>>,
     checkpoint: GatewaySession,
     deadline: std::time::Duration,
     observed_generation: u64,
@@ -1421,12 +1427,13 @@ fn apply_dispatch<I: InviteSource>(
                     &checkpoint,
                     pipeline.handlers().store().take_batch(),
                     durable_job,
-                    event_capture.or_else(|| {
-                        extra_capture.map(|extra| GatewayCapture {
-                            extra: Some(extra),
-                            ..GatewayCapture::default()
-                        })
-                    }),
+                    match (event_capture, extra_capture) {
+                        (Some(mut legacy), Some(extra)) => {
+                            legacy.activity = extra.activity;
+                            Some(legacy)
+                        }
+                        (legacy, extra) => legacy.or_else(|| extra.map(|row| *row)),
+                    },
                     &lifecycle,
                 ),
             )),
@@ -1512,6 +1519,67 @@ async fn disconnect_live(live: Option<&RwLock<LiveGateway>>) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispatchCapture {
+    guild: u64,
+    metadata: bool,
+    polls: bool,
+    typing: bool,
+    voice_status: bool,
+    premium: bool,
+}
+
+impl DispatchCapture {
+    pub(crate) fn from_env(guild: u64) -> Self {
+        if guild == 0
+            || std::env::var(crate::retention_jobs::MODE_SETTING).as_deref() != Ok("execute")
+        {
+            return Self::default();
+        }
+        let enabled = |flag| std::env::var(flag).as_deref() == Ok("1");
+        Self {
+            guild,
+            metadata: enabled("TWO_EVENT_STORE_GUILD_METADATA"),
+            polls: enabled("TWO_EVENT_STORE_POLLS"),
+            typing: enabled("TWO_EVENT_STORE_TYPING"),
+            voice_status: enabled("TWO_EVENT_STORE_VOICE_STATUS"),
+            premium: enabled("TWO_EVENT_STORE_PREMIUM"),
+        }
+    }
+
+    fn collect_activity(
+        self,
+        kind: &str,
+        text: &str,
+        cursor: &GatewaySession,
+        pending: &mut Vec<ActivityRow>,
+    ) -> bool {
+        if !is_activity(kind) {
+            return false;
+        }
+        if let Some(row) = self
+            .guild_for(kind)
+            .and_then(|guild| ActivityRow::project(guild, kind, text, cursor))
+        {
+            pending.push(row);
+        }
+        true
+    }
+
+    fn guild_for(self, kind: &str) -> Option<u64> {
+        let enabled = match kind {
+            "MESSAGE_CREATE" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => self.polls,
+            "TYPING_START" => self.typing,
+            "VOICE_CHANNEL_STATUS_UPDATE" => self.voice_status,
+            kind if kind.starts_with("ENTITLEMENT_") || kind.starts_with("SUBSCRIPTION_") => {
+                self.premium
+            }
+            _ => self.metadata,
+        };
+        enabled.then_some(self.guild)
+    }
+}
+
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
@@ -1520,7 +1588,7 @@ pub struct ShardState {
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     pub(crate) lifecycle_guild: Option<Id<GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
-    pub guild_dispatch_capture: Option<u64>,
+    pub(crate) guild_dispatch_capture: DispatchCapture,
 }
 
 impl ShardState {
@@ -1528,7 +1596,7 @@ impl ShardState {
         if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
-        if self.guild_dispatch_capture.is_some() {
+        if self.guild_dispatch_capture.metadata {
             base.insert(
                 Intents::GUILD_EMOJIS_AND_STICKERS
                     | Intents::GUILD_INTEGRATIONS
@@ -1536,6 +1604,12 @@ impl ShardState {
                     | Intents::AUTO_MODERATION_CONFIGURATION
                     | Intents::AUTO_MODERATION_EXECUTION,
             );
+        }
+        if self.guild_dispatch_capture.polls {
+            base.insert(Intents::GUILD_MESSAGE_POLLS);
+        }
+        if self.guild_dispatch_capture.typing {
+            base.insert(Intents::GUILD_MESSAGE_TYPING);
         }
         base
     }
@@ -1550,7 +1624,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             capture_guild: None,
             lifecycle_guild: None,
             channel_activity: None,
-            guild_dispatch_capture: None,
+            guild_dispatch_capture: DispatchCapture::default(),
         }
     }
 }
@@ -1698,6 +1772,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_voice = voice.clone();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Twilight owns reconnect backoff; add only a small decorrelation spread,
     // reseeded per run, not a second growing retry schedule.
     let reconnect_seed = two_bot_core::jitter_seed();
@@ -1712,6 +1788,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             None::<tokio::sync::oneshot::Receiver<()>>,
             live,
             seeding_tick,
+            activity_tick,
+            Vec::new(),
         ),
         move |(
             mut shard,
@@ -1721,6 +1799,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut bootstrap,
             live,
             mut seeding_tick,
+            mut activity_tick,
+            mut activity,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -1762,6 +1842,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // queued deafen or AFK move must beat a later flush.
                         let next = tokio::select! {
                             biased;
+                            _ = activity_tick.tick(), if !activity.is_empty() => {
+                                if let Some(cursor) = received.clone() {
+                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
+                                }
+                                continue;
+                            }
                             next = shard.next() => next,
                             _ = seeding_tick.tick(), if voice.is_some() => {
                                 return Ok(Some(ReceivedWork::VoiceSeedingCheckpoint(
@@ -1805,7 +1891,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
                             if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
-                            if clear { received = None; return Ok(Some(ReceivedWork::Clear(deadline))); }
+                            if clear { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                             continue;
                         };
                         let observed_at = two_bot_core::now_iso();
@@ -1835,7 +1921,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             })?;
                             transport_disconnected(&state, &generation, &generation_wake).await;
                             voice_disconnected(voice.as_ref());
-                            if invalidates_session(resumable) { received = None; return Ok(Some(ReceivedWork::Clear(deadline))); }
+                            if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                         }
                         if header.op != 0 { continue; }
                         let sequence = header.s.ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing sequence".into()))?;
@@ -1861,6 +1947,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         if missed > 0 || received.as_ref().is_none_or(|prev| prev.session_id != checkpoint.session_id) {
                             disconnect_live(live.as_deref()).await;
+                        }
+                        let was_empty = activity.is_empty();
+                        if header.t.as_deref().is_some_and(|kind|
+                            guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity)
+                        ) {
+                            if was_empty { activity_tick.reset(); }
+                            received = Some(checkpoint.clone());
+                            if activity.len() == ACTIVITY_BATCH {
+                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
+                            }
+                            continue;
                         }
                         // A duplicate key in a MESSAGE_UPDATE refuses the
                         // automod edit below; selection is by decoded `t` so
@@ -1906,9 +2003,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             )));
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
-                        let extra_capture = guild_dispatch_capture.zip(header.t.as_deref()).and_then(|(guild, kind)|
-                            GuildDispatchCapture::project(guild, kind, &text)
-                        );
+                        let extra_capture = header.t.as_deref().and_then(|kind| {
+                            GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)
+                        });
                         let parsed = if duplicate_refused {
                             None
                         } else {
@@ -2066,6 +2163,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 bootstrap = Some(receiver);
                             }
                         }
+                        let extra_capture = (extra_capture.is_some() || (!activity.is_empty()
+                            && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
+                            .then(|| Box::new(GatewayCapture { extra: extra_capture,
+                                activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
                         return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)
@@ -2081,6 +2182,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     bootstrap,
                     live,
                     seeding_tick,
+                    activity_tick,
+                    activity,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
@@ -2144,13 +2247,27 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 return;
             }
             let operation = match work {
-                ReceivedWork::Clear(deadline) => {
+                ReceivedWork::Activity(deadline, cursor, activity) => {
+                    handle.block_on(checkpoint_io(
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        deadline,
+                        store.commit_activity(&cursor, activity),
+                    ))
+                }
+                ReceivedWork::Clear(deadline, cursor, activity) => {
                     let cleared = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
                         &checkpoint_failures,
                         deadline,
-                        store.clear(),
+                        async {
+                            if let Some(cursor) = cursor.filter(|_| !activity.is_empty()) {
+                                store.commit_activity(&cursor, activity).await?;
+                            }
+                            store.clear().await
+                        },
                     ));
                     if cleared.is_err() {
                         // A failed checkpoint clear stops the worker like any
@@ -2862,10 +2979,25 @@ mod tests {
         let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
         let base = gateway_intents(false);
         assert_eq!(state.intents(base), base);
-        state.guild_dispatch_capture = Some(1);
+        state.guild_dispatch_capture.metadata = true;
         assert_eq!(
             state.intents(base).bits() ^ base.bits(),
             (1 << 3) | (1 << 4) | (1 << 5) | (1 << 20) | (1 << 21)
+        );
+        let flags = &mut state.guild_dispatch_capture;
+        *flags = DispatchCapture {
+            guild: 1,
+            polls: true,
+            typing: true,
+            ..DispatchCapture::default()
+        };
+        assert_eq!(flags.guild_for("MESSAGE_POLL_VOTE_ADD"), Some(1));
+        assert_eq!(flags.guild_for("TYPING_START"), Some(1));
+        assert_eq!(flags.guild_for("VOICE_CHANNEL_STATUS_UPDATE"), None);
+        assert_eq!(flags.guild_for("ENTITLEMENT_CREATE"), None);
+        assert_eq!(
+            state.intents(base).bits() ^ base.bits(),
+            (1 << 11) | (1 << 24)
         );
     }
 
