@@ -1139,7 +1139,8 @@ mod tests {
         ]}]);
         let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
         let audit_id = crate::date_to_snowflake(now - 60_000);
-        let audit = json!({"audit_log_entries":[{"id":audit_id,"action_type":10,"user_id":MEMBER}]});
+        let audit =
+            json!({"audit_log_entries":[{"id":audit_id,"action_type":10,"user_id":MEMBER}]});
         let replies = [roles, channels.clone(), channels, audit]
             .into_iter()
             .map(|body| Scripted::Status(200, body.to_string()))
@@ -1149,7 +1150,10 @@ mod tests {
         let capture = async |resource: &str| {
             let args = Args::parse(&[format!("--snapshot={resource}")]);
             let next = Snapshot::parse(GUILD.parse().unwrap(), &args)
-                .unwrap().capture(db.pool(), &rest).await.unwrap();
+                .unwrap()
+                .capture(db.pool(), &rest)
+                .await
+                .unwrap();
             assert!(next.is_none());
         };
         capture("roles").await;
