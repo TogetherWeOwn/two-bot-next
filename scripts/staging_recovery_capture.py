@@ -27,6 +27,31 @@ ROOT = Path(__file__).resolve().parents[1]
 CAPTURE = Path("staging-recovery.cms")
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 RECIPIENT_SHA256 = "278940b22ac30d798774250303002b4f3e79dd75ff171efa02b738babcf7c959"
+# Each entry names the ledger and migration that first makes the object
+# required. The web views are installed by the ACL step after their tables.
+OBJECT_MIGRATIONS = {
+    "public.live_sequence_watermarks": ("cutover_ledger", 482),
+    "public.voice_seeding_daily": ("cutover_ledger", 483),
+    "public.voice_spark_events": ("cutover_ledger", 483),
+    "public.voice_spark_events_id_seq": ("cutover_ledger", 483),
+    "public.member_voice_seeding_stats": ("cutover_ledger", 483),
+    "public.member_badges": ("cutover_ledger", 483),
+    "public.lobby_beacons": ("cutover_ledger", 483),
+    "public.member_beacon_opt_outs": ("cutover_ledger", 483),
+    "public.member_leaderboard_opt_outs": ("cutover_ledger", 483),
+    "web_v1.member_voice_seeding": ("cutover_ledger", 483),
+    "web_v1.voice_seeding_leaderboard": ("cutover_ledger", 483),
+    "web_v1.voice_seeding_guild_summary": ("cutover_ledger", 483),
+    "web_v1.guild_game_activity": ("cutover_ledger", 486),
+    "public.event_store_check_opt_out()": ("cutover_ledger", 488),
+    "public.voice_create_reservation_deletions": ("cutover_ledger", 489),
+    "public.refuse_runtime_history_write()": ("store_ledger", 490),
+    "public.event_social_deliveries": ("cutover_ledger", 491),
+    "public.backfill_metadata_daily_counts": ("cutover_ledger", 495),
+    "public.steam_member_links": ("cutover_ledger", 496),
+    "public.steam_member_games": ("cutover_ledger", 496),
+    "public.steam_member_erasure_fences": ("cutover_ledger", 496),
+}
 
 
 def encrypt(payload, certificate):
@@ -43,9 +68,16 @@ def encrypt(payload, certificate):
 
 def expected_objects_covered(report):
     missing = report["missing_expected"]
-    return missing == [] or (
-        missing == ["public.live_sequence_watermarks"] and report["missing_before_0482"] is True
-    )
+    if not isinstance(missing, list) or missing != report["absent_expected"]:
+        return False
+    for name in missing:
+        migration = OBJECT_MIGRATIONS.get(name)
+        if migration is None:
+            return False
+        ledger, version = migration
+        if any(type(row["version"]) is not int or row["version"] >= version for row in report[ledger]):
+            return False
+    return True
 
 
 def main():
