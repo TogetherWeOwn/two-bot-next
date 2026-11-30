@@ -36,6 +36,10 @@ on `dedup_key`, so a gateway resume redelivery inserts nothing. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+Live capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and `TWO_RETENTION_MODE=execute`.
+Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
+deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+
 ## Live channel activity
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
@@ -68,6 +72,15 @@ true for `public.idx_event_store_member_ids`.
 
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
+
+## Daily channel counts
+
+The rollup reads one guild, channel and UTC day when the channel-activity flag
+is `1`. It returns counts by dispatch type from retained live writer rows.
+Thread traffic counts under the thread channel ID. A list sync counts each
+listed thread once per delivery. Counts reflect member erasure and opt-out
+as soon as the raw deletes commit and age out with the 90-day raw window.
+The reader has a two-second deadline and does not run as a background job.
 
 ## Operations
 

@@ -1465,6 +1465,7 @@ async fn disconnect_live(live: Option<&RwLock<LiveGateway>>) {
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
+    pub capture: Option<two_bot::event_capture::Capture>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
 }
 
@@ -1482,6 +1483,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
         Self {
             readiness,
             snapshot_owner: None,
+            capture: None,
             channel_activity: None,
         }
     }
@@ -1521,6 +1523,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let ShardState {
         readiness: state,
         snapshot_owner: live,
+        capture,
         channel_activity,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
@@ -1662,6 +1665,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let pipeline = Arc::clone(&receive_pipeline);
             let voice = receive_voice.clone();
+            let capture = capture.clone();
             let opening_tx = opening_tx.clone();
             async move {
                 // Failure is emitted to the ordered worker, never skipped past.
@@ -1838,6 +1842,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None }));
+                        if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
+                            capture.gateway(&dispatch.event, &checkpoint);
+                        }
                         // Detached command ingress must not wait behind the
                         // serial funnel writer's REST/SQL latency. Main's
                         // command claims remain independent of this checkpoint.
