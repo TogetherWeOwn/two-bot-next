@@ -77,8 +77,7 @@ pub(crate) struct SnapshotRow {
 }
 
 fn mask(value: &str) -> Result<String> {
-    let bits = value.parse::<u128>().map_err(|_| INVALID)?;
-    Ok(bits.to_string())
+    Ok(value.parse::<u128>().map_err(|_| INVALID)?.to_string())
 }
 
 impl Snapshot {
@@ -150,12 +149,12 @@ impl Snapshot {
         }
         roles
             .into_iter()
-            .map(|role| {
+            .map(|Role { id, permissions }| {
                 Ok(SnapshotRow {
                     event_type: "SNAPSHOT_ROLE",
-                    key: role.id.to_string(),
-                    target_id: Some(role.id.cast()),
-                    permission_allow: Some(mask(&role.permissions)?),
+                    key: id.to_string(),
+                    target_id: Some(id.cast()),
+                    permission_allow: Some(mask(&permissions)?),
                     ..SnapshotRow::default()
                 })
             })

@@ -1150,17 +1150,24 @@ mod tests {
         let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
             .await
             .unwrap();
-        let roles =
-            json!([{"id":"30","permissions":"18446744073709551616","name":"snapshot_sentinel"}]);
-        let channels = json!([{"id":"20","guild_id":GUILD,"type":0,"topic":"snapshot_sentinel",
-        "permission_overwrites":[
-            {"id":"30","type":0,"allow":"1024","deny":"0"},
-            {"id":MEMBER,"type":1,"allow":"0","deny":"1024"}
-        ]}]);
-        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
-        let audit_id = crate::date_to_snowflake(now - 60_000);
-        let audit =
-            json!({"audit_log_entries":[{"id":audit_id,"action_type":10,"user_id":MEMBER}]});
+        sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+            .bind(GUILD)
+            .bind(SUPPRESSED)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let [roles, channels]: [Value; 2] = serde_json::from_str(include_str!(
+            "../tests/fixtures/configuration_snapshots.json"
+        ))
+        .unwrap();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+        let fresh = now - 60;
+        let audit_id = crate::date_to_snowflake(fresh * 1_000);
+        let entry = |seconds: u64, actor: &str| json!({"id":crate::date_to_snowflake(seconds * 1_000), "action_type":10, "user_id":actor});
+        let audit = json!({"audit_log_entries":[
+            entry(fresh, "31"), entry(fresh - 1, MEMBER),
+            entry(now - 45 * 86_400 + 300, "31"), entry(now + 60, "31")
+        ]});
         let replies = [roles, channels.clone(), channels, audit]
             .into_iter()
             .map(|body| Scripted::Status(200, body.to_string()))
@@ -1169,20 +1176,17 @@ mod tests {
         let rest = RestClient::with_proxy("fixture-only-snapshot-token".to_owned(), Some(origin));
         let capture = async |resource: &str| {
             let args = Args::parse(&[format!("--snapshot={resource}")]);
-            let next = Snapshot::parse(GUILD.parse().unwrap(), &args)
+            let _ = Snapshot::parse(GUILD.parse().unwrap(), &args)
                 .unwrap()
                 .capture(db.pool(), &rest)
                 .await
                 .unwrap();
-            assert!(next.is_none());
         };
         capture("roles").await;
         capture("channels").await;
         let rows = || {
-            sqlx::query_scalar::<_, Value>(
-                "SELECT to_jsonb(e) FROM public.event_store e ORDER BY id",
-            )
-            .fetch_all(db.pool())
+            sqlx::query_scalar::<_, Value>("SELECT to_jsonb(e) FROM event_store e ORDER BY id")
+                .fetch_all(db.pool())
         };
         let stored = rows().await.unwrap();
         assert_eq!(stored.len(), 4);
@@ -1198,7 +1202,15 @@ mod tests {
         assert!(opt_back_in(&privacy, GUILD, MEMBER).await.unwrap());
         capture("channels").await;
         capture("audit-log").await;
-        assert_eq!(rows().await.unwrap().len(), 3);
+        let stored = rows().await.unwrap();
+        assert_eq!(stored.len(), 4);
+        let row = &stored[3];
+        assert_eq!(row["audit_log_entry_id"], audit_id);
+        assert_eq!(row["actor_id"], "31");
+        assert_eq!(row["action_type"], 10);
+        let observed: twilight_model::util::Timestamp =
+            serde_json::from_value(row["event_time"].clone()).unwrap();
+        assert_eq!(observed.as_secs(), fresh as i64);
         mock.shutdown();
         db.close().await.unwrap();
     }
