@@ -1,0 +1,14 @@
+{
+  "target": "staging",
+  "source_sha": "ce46943f1df7ca3c4bcd1820ed35c26c6c71ebc4",
+  "web_contract_sha256": "sha256:5a78c520cca4167756b317fbed1be24ae5ca49b07a637fd95b7e83e83b41a0b3",
+  "full_role_plan_sha256": "sha256:5521e686e3e67b790de2e70620fa62a743cbda462edba5a23c1ddc0dcfc8810c",
+  "role_verifier_sha256": "sha256:98d9fc3ec584a598ab2ed126e171d13c7dc8fc698b0b0b1c677e414d6d5a5177",
+  "pre_apply_acl_inventory_sha256": "sha256:3eb141b605ff57e0a1d242b8f97e6ecc593835aa844abac98468b764df76bebf",
+  "pre_apply_findings": {
+    "missing_views": 4,
+    "missing_table_privileges": 59,
+    "sequence_privilege_differences": 2
+  },
+  "required_findings_after_apply": 0
+}
