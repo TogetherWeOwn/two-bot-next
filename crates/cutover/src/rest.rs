@@ -1061,7 +1061,8 @@ mod tests {
     #[tokio::test]
     async fn metadata_backfill_resumes_and_refuses_a_newly_private_parent() {
         use crate::{
-            backfill_history, backfill_metadata::HistoryChannel, staging_migrate::MIGRATOR,
+            backfill_history, backfill_metadata::HistoryChannel, backfill_snapshot::Snapshot,
+            cli::Args, staging_migrate::MIGRATOR,
         };
         use serde_json::json;
         let url =
@@ -1076,13 +1077,20 @@ mod tests {
         let category = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[]});
         let private = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[{"id":"10","type":0,"deny":"1024","allow":"0"}]});
         let page = json!([{"id":first,"channel_id":"20","author":{"id":"30"},"content":"ignored by the metadata decoder"}]);
+        let pins = [first.as_str(), "25"].map(|id| {
+            json!({"pinned_at":"2026-11-01T00:00:00Z",
+            "message":{"id":id,"channel_id":"20","author":{"id":"30"}}})
+        });
         let public = || [channel.clone(), roles.clone(), category.clone()];
         let replies = public()
             .into_iter()
             .chain([page])
             .chain(public())
             .chain(public())
-            .chain([json!([]), channel, roles, private])
+            .chain([json!([]), channel.clone(), roles.clone(), private])
+            .chain(public())
+            .chain([json!({"items":pins, "has_more":false})])
+            .chain(public())
             .map(|body| Scripted::Status(200, body.to_string()));
         let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
         let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
@@ -1107,6 +1115,18 @@ mod tests {
         let cursors = mock.befores();
         assert_eq!(cursors.len(), 14);
         assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
+        let args = ["--snapshot=pins".to_owned(), "--channel=20".to_owned()];
+        let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
+        assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
+        let attribution: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws('/', event_type, user_id, target_id) FROM event_store
+             WHERE starts_with(event_type, 'SNAPSHOT_') ORDER BY event_type",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let expected = ["SNAPSHOT_PIN/30"];
+        assert_eq!(attribution, expected);
         mock.shutdown();
         db.close().await.unwrap();
     }

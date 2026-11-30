@@ -348,6 +348,11 @@ continue a paged resource. The scheduled-user selector requires `--event ID`.
 Audit snapshots use Discord's entry time and expire at 45 days. Other guild
 inventories use observation time. [Resource selectors](../crates/cutover/src/backfill_snapshot/inventory.rs)
 
+Use `--snapshot=active-threads`, `--snapshot=archived-threads`, or
+`--snapshot=pins` with `--channel ID`. Each read applies the history exclusions
+before and after the Discord request. Thread snapshots include public threads,
+and pin attribution requires a retained source message.
+
 ## Verification
 
 Verified read-only against the tree at this PR's head; no Discord call,
