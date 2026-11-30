@@ -1072,9 +1072,12 @@ async fn run(cli_args: &[String]) {
                     pipeline.set_message_content_delivered(
                         intents.contains(twilight_gateway::Intents::MESSAGE_CONTENT),
                     );
-                    if let Some(grants) =
-                        preflight::boot_intent_grants(&token, &pool, activation.application_id())
-                            .await
+                    if let Some(grants) = preflight::boot_intent_grants(
+                        &token,
+                        db.pool(),
+                        activation.application_id(),
+                    )
+                    .await
                     {
                         let _ = privileged_intent_grants.set(grants);
                     }
