@@ -243,6 +243,40 @@ test("production-shaped env (no ingress var) stays dark even with receiver secre
   assert.deepEqual(h.seen, []);
 });
 
+test("production Web Jobs ingress requires a valid dedicated secret and excludes general staging keys", async (t) => {
+  const keyId = "web-jobs-production-v1";
+  const scoped = {
+    ...DARK_ENV, ...RECEIVER_SECRETS,
+    INTERNAL_ACTIONS_INGRESS: "1",
+    INTERNAL_ACTIONS_WEB_JOBS_KEY_ID: keyId,
+  };
+  for (const extra of [{}, { TWO_INTERNAL_WEB_JOBS_SECRET: "z".repeat(64) }]) {
+    const dark = await harness(t, { ...scoped, ...extra });
+    assert.notEqual((await dark.call(post())).status, 200);
+    await dark.warm();
+    assert.equal(dark.starts[0]?.env?.TWO_INTERNAL_BIND, undefined);
+    assert.equal(dark.receiverCalls().length, 0);
+  }
+
+  const secret = randomBytes(32).toString("hex");
+  const enabled = await harness(t, { ...scoped, TWO_INTERNAL_WEB_JOBS_SECRET: secret });
+  await enabled.warm();
+  const forwarded = enabled.starts[0]?.env;
+  assert.equal(forwarded?.TWO_INTERNAL_WEB_JOBS_KEY_ID, keyId);
+  assert.ok(forwarded?.TWO_INTERNAL_WEB_JOBS_SECRET === secret);
+  assert.equal(forwarded?.TWO_INTERNAL_KEYS, undefined);
+  assert.equal(forwarded?.TWO_INTERNAL_CHANNEL_KEYS, undefined);
+  assert.equal((await enabled.call(post())).status, 401);
+  assert.equal((await enabled.bot.fetch(post(BODY, { ...SIGNED_HEADERS, [DEPLOYMENT_HEADER]: ID }))).status, 401);
+  assert.equal(enabled.receiverCalls().length, 0);
+
+  const body = '{"action":"event.upsert"}';
+  assert.equal((await enabled.call(post(body, { ...SIGNED_HEADERS, "x-two-key-id": keyId }))).status, 200);
+  const [call] = enabled.receiverCalls();
+  assert.equal(call?.headers["x-two-key-id"], keyId);
+  assert.equal(new TextDecoder().decode(call?.body ?? undefined), body);
+});
+
 // ---------------------------------------------------------------- enabled: refusals before the container
 
 test("enabled route refuses non-POST, query and unsigned shapes without touching the container", async (t) => {

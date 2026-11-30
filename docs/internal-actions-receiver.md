@@ -22,9 +22,10 @@ channel-moderation verbs (`moderation.purge`, `moderation.slowmode`,
 `moderation.lockdown`, `moderation.unlock`), regardless of the core action
 catalogue's broader defaults. Every other verb stays refused by the per-effect
 fences.
-The public health/readiness/metrics router has no action route. The shipped
-Worker exposes only the staging ingress below, dark until separately enabled.
-Its container wiring forwards default-off staging gates for `voice.move_member`, `leaderboard_opt_out` and `supporter_role.sync`.
+The public health/readiness/metrics router has no action route. The Worker
+relays signed actions through the general staging ingress or the scoped Web
+Jobs ingress below. Its general staging wiring forwards default-off gates for
+`voice.move_member`, `leaderboard_opt_out` and `supporter_role.sync`.
 Other optional gates and role targets stay absent. The ungated `announcement.post` and
 `event.upsert` paths remain subject to receiver authentication, target validation
 and durable execution fences; this is not evidence that either has run.
@@ -76,10 +77,33 @@ The bot checks the guild. Grants require live verification, and revokes can remo
 Grants require an unmanaged role with permissions within the self-role allowlist. Discord enforces its role hierarchy for writes. Audit records omit member IDs.
 Retry identical bytes with the original key and a fresh signed nonce. If the receiver returns `needs_reconciliation`, inspect Discord before creating another intent.
 
+## Web Jobs event sync ingress (default dark)
+
+The Web Jobs `sync-event` queue uses `event.upsert` and `event.cancel` at
+`POST /internal/actions`. The Worker uses `INTERNAL_ACTIONS_WEB_JOBS_KEY_ID`
+from its environment config. Production uses `web-jobs-production-v1` and
+staging uses `web-jobs-staging-v1`. Each environment needs an independently
+generated `TWO_INTERNAL_WEB_JOBS_SECRET`, stored as a Worker secret containing
+32 random bytes encoded as 64 lowercase hex characters. Both ends sign using
+the hex string as-is. Missing or malformed credentials keep production dark.
+
+The Worker and Durable Object require the configured key ID. Rust loads only
+the dedicated key under the stable `web-jobs` caller, verifies HMAC on the
+original bytes and commits the nonce before parsing or admitting effects. It
+allows only external-event upserts and mapped-event cancels, pinned to the
+deployment guild for mapping, audit and effects.
+
+Installing the staging secret switches the route to Web Jobs scope for
+qualification. Removing it restores the general staging gates. Set the bot's
+HTTPS origin in `BOT_ENDPOINT_URL` and the matching `BOT_KEY_ID` and
+`BOT_SHARED_SECRET` through the protected production release. A signed upsert
+missing its event key refuses before Discord effects. The same nonce returns
+`409 replayed`. Removing the production bot secret disables this ingress.
+
 ## Staging ingress (default dark)
 
 TOG-12980, with the security conditions C1-C10 of the CISO verdict on TOG-12979.
-Production has no ingress, route, variable or secret for this receiver.
+The general action catalog is available only through this staging ingress.
 
 | Layer | Behavior |
 | --- | --- |

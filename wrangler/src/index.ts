@@ -89,6 +89,8 @@ import {
   readBody,
   receiverEnabled,
   relayReceiverResponse,
+  webJobsSigning,
+  type IngressEnv,
 } from "./internal-actions.ts";
 import { handleLiveSnapshotRelay, type SnapshotScope } from "./live-snapshot-relay.ts";
 import { isLiveId } from "./live-snapshot-wire.ts";
@@ -181,7 +183,7 @@ function sameAutomodServingPin(pin: AutomodServingPin, observed: AutomodServingP
     && observed.namespaceId === pin.namespaceId && observed.rolloutId === pin.rolloutId && observed.imageDigest === pin.imageDigest;
 }
 
-export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
+export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv {
   TWO_BOT: DurableObjectNamespace<TwoBotContainer>;
   /** Cloudflare version identity, never a client-supplied owner name. */
   CF_VERSION_METADATA?: { id: string };
@@ -249,8 +251,6 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
   REDIRECT_FALLBACK_CODE?: string;
   /** JSON snapshot of invite_campaigns rows (mapping source without REDIRECT_DB). */
   REDIRECT_MAPPINGS_JSON?: string;
-  /** Staging-only var (wrangler.toml [env.staging.vars]); see internal-actions.ts. */
-  INTERNAL_ACTIONS_INGRESS?: string;
   /** Staging-only var (wrangler.toml [env.staging.vars]); see eventsub.ts. */
   EVENTSUB_INGRESS?: string;
   /**
@@ -298,7 +298,6 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
   TWO_VOICE_STALL_FAULT_INJECTION?: string;
   TWO_GATEWAY_UNPAIRED_FAULT_INJECTION?: string;
   /** Operator-set Worker secrets for the private receiver. Never flag-forwarded. */
-  TWO_INTERNAL_ACTIONS?: string;
   TWO_INTERNAL_CALLERS?: string;
   TWO_INTERNAL_CHANNEL_KEYS?: string;
   /** Signing keys: a secret, forwarded by its own explicit line and never logged. */
@@ -315,7 +314,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
 function liveSnapshotScope(env: Env): SnapshotScope | undefined {
   const keyId = env.TWO_INTERNAL_LIVE_SNAPSHOT_KEY_ID;
   if (env.TWO_DEPLOY_ENV === "staging" && env.STAGING_RUNTIME_POLICY === "bounded" &&
-      ingressEnabled(env) && env.TWO_INTERNAL_LIVE_SNAPSHOT_ENABLED === "1" &&
+      !webJobsSigning(env) && ingressEnabled(env) && env.TWO_INTERNAL_LIVE_SNAPSHOT_ENABLED === "1" &&
       keyId && /^[\w.:-]{1,128}$/.test(keyId) && env.TWO_INTERNAL_LIVE_SNAPSHOT_SECRET &&
       isLiveId(env.GUILD_ID)) {
     return { keyId, guildId: env.GUILD_ID };
@@ -830,16 +829,20 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
     vars["TWO_GATEWAY_READINESS_FAIL_INJECTION"] = "1";
   }
   vars["LISTEN_ADDR"] = `0.0.0.0:${port}`;
-  // Private internal-actions receiver (TOG-12980, bind TOG-16851). Dark unless
-  // the Operator sets TWO_INTERNAL_ACTIONS to exactly "1"; any other value
-  // forwards nothing, so a typo cannot crash-loop the gateway (the receiver
-  // boots all-or-nothing). The bind and the container marker are the Worker's
-  // constants, never Operator-set values.
-  if (receiverEnabled(env)) {
+  // The bind and container marker are fixed. Install either the dedicated
+  // Web Jobs signer or the general staging receiver bindings.
+  const webJobs = webJobsSigning(env);
+  const actionsEnabled = receiverEnabled(env);
+  if (actionsEnabled) {
     if (port === RECEIVER_PORT) throw new Error("BOT_PORT must differ from the internal-actions receiver port");
     vars["TWO_INTERNAL_ACTIONS"] = "1";
     vars["TWO_INTERNAL_BIND"] = RECEIVER_BIND;
     vars[CONTAINER_MARKER] = CONTAINER_MARKER_VALUE;
+  }
+  if (webJobs) {
+    vars["TWO_INTERNAL_WEB_JOBS_KEY_ID"] = webJobs.keyId;
+    vars["TWO_INTERNAL_WEB_JOBS_SECRET"] = webJobs.secret;
+  } else if (actionsEnabled) {
     if (env.TWO_INTERNAL_CALLERS) vars["TWO_INTERNAL_CALLERS"] = env.TWO_INTERNAL_CALLERS;
     if (env.TWO_INTERNAL_CHANNEL_KEYS) vars["TWO_INTERNAL_CHANNEL_KEYS"] = env.TWO_INTERNAL_CHANNEL_KEYS;
     if (env.TWO_INTERNAL_KEYS) vars["TWO_INTERNAL_KEYS"] = env.TWO_INTERNAL_KEYS;
@@ -1019,7 +1022,8 @@ export class TwoBotContainer extends Container<Env> {
   }
 
   private voiceMoveConfigured(): boolean {
-    return this.boundedStaging() && ingressEnabled(this.env) && this.env.TWO_INTERNAL_ALLOW_VOICE_MOVE === "1";
+    return this.boundedStaging() && !webJobsSigning(this.env) &&
+      ingressEnabled(this.env) && this.env.TWO_INTERNAL_ALLOW_VOICE_MOVE === "1";
   }
 
   /** Private composition for the protected host. No DO instance RPC. */
@@ -1699,7 +1703,7 @@ export class TwoBotContainer extends Container<Env> {
   }
 
   /**
-   * Staging-only receiver ingress behind the ownership fence. Re-checks the
+   * Receiver ingress behind the ownership fence. Re-checks the
    * Worker's gate, then forwards the exact bytes to the fixed receiver port.
    * Public ingress never starts the Container: probes and keepalive own that,
    * so an unauthenticated flood cannot cause a cold start.
@@ -1715,7 +1719,7 @@ export class TwoBotContainer extends Container<Env> {
     // it via the allowlisted headers, and these envelopes echo it so a 503
     // still joins the flow's Worker and container logs.
     const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
-    const checked = allowlistedHeaders(request.headers, requestId, this.lastRelease);
+    const checked = allowlistedHeaders(request.headers, requestId, this.lastRelease, webJobsSigning(this.env)?.keyId);
     if ("refusal" in checked) return checked.refusal;
     const body = await readBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
@@ -2754,8 +2758,7 @@ export default {
       } catch (error) { return refused(error); }
     }
 
-    // Staging-only receiver ingress. Dark (no match here, today's behavior)
-    // unless INTERNAL_ACTIONS_INGRESS and TWO_INTERNAL_ACTIONS are both "1".
+    // Activate only with the named Web Jobs signer or the two staging gates.
     if (url.pathname === ACTIONS_PATH && ingressEnabled(env)) {
       return handleActionsIngress(
         request,
@@ -2768,6 +2771,7 @@ export default {
         },
         env.CONTAINER_RELEASE,
         liveSnapshotScope(env)?.keyId,
+        webJobsSigning(env)?.keyId,
       );
     }
 
