@@ -40,6 +40,7 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         .await
         .unwrap();
     let fresh = now - Duration::days(29);
+    let nearing_expiry = now - Duration::days(30) + Duration::minutes(7);
     let old = now - Duration::days(31);
     sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1,'30'), ('11','40')")
         .bind(&guild)
@@ -64,6 +65,7 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(fresh, 3, Some(30)),
         message(fresh, 2, None),
         message(fresh, 1, Some(41)),
+        message(nearing_expiry, 1, Some(40)),
         message(old, 9, Some(40)),
         message(old, 8, Some(30)),
         message(old, 7, Some(42)),
@@ -98,11 +100,13 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
             .await
             .unwrap();
     assert_eq!(authors, ["40", "41"]);
-    let old_count: i64 =
-        sqlx::query_scalar("SELECT message_count FROM backfill_metadata_daily_counts")
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let old_count: i64 = sqlx::query_scalar(
+        "SELECT message_count FROM backfill_metadata_daily_counts WHERE day = $1",
+    )
+    .bind(old.date())
+    .fetch_one(pool)
+    .await
+    .unwrap();
     assert_eq!(old_count, 1);
 
     let older_page = [
@@ -110,26 +114,36 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(now - Duration::days(366), 1, Some(40)),
     ];
     // Force an overflow in the derived write and verify that the cursor rolls back.
-    sqlx::query("UPDATE backfill_metadata_daily_counts SET message_count = 9223372036854775807")
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE backfill_metadata_daily_counts SET message_count = 9223372036854775807 WHERE day = $1",
+    )
+    .bind(old.date())
+    .execute(pool)
+    .await
+    .unwrap();
     assert!(matches!(
         scope.record_page(pool, cursor, &older_page).await,
         Err(HistoryError::Database)
     ));
     assert_eq!(scope.cursor(pool).await.unwrap(), cursor);
-    sqlx::query("UPDATE backfill_metadata_daily_counts SET message_count = 1")
+    sqlx::query("UPDATE backfill_metadata_daily_counts SET message_count = 1 WHERE day = $1")
+        .bind(old.date())
         .execute(pool)
         .await
         .unwrap();
     scope.record_page(pool, cursor, &older_page).await.unwrap();
     let counts: Vec<(String, String, time::Date, i64)> = sqlx::query_as(
-        "SELECT guild_id, channel_id, day, message_count FROM backfill_metadata_daily_counts",
+        "SELECT guild_id, channel_id, day, message_count FROM backfill_metadata_daily_counts ORDER BY day",
     )
     .fetch_all(pool)
     .await
     .unwrap();
-    assert_eq!(counts, [(guild, "20".into(), old.date(), 2)]);
+    assert_eq!(
+        counts,
+        [
+            (guild.clone(), "20".into(), old.date(), 2),
+            (guild, "20".into(), nearing_expiry.date(), 1),
+        ]
+    );
     db.close().await.unwrap();
 }

@@ -305,11 +305,11 @@ holds a writer-excluding lock through commit and dry run uses a read-only
 snapshot. Populated or unverifiable history defers the drains while
 independent age expiry continues.
 
-A future bounded history catch-up must route metadata up to 30 days old
-through guild-scoped `event_store`, subject to its expiry, opt-out and
-erasure rules. History older than 30 days may contribute directly to
-anonymous daily counts by channel, with no persisted author ID or
-per-message row. Future capture and catch-up implementations require
+Bounded history catch-up routes metadata through guild-scoped `event_store`
+within the 30-day raw window, reserving one 15-minute sweep interval. Opt-out
+and erasure rules apply. History at or beyond the cutoff may contribute
+directly to anonymous daily counts by channel, with no persisted author ID
+or per-message row. Future capture and catch-up implementations require
 separate default-off environment gates. Enable them only after Privacy
 Policy v10 is live.
 

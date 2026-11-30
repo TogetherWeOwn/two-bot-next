@@ -129,11 +129,12 @@ the gap.
 
 ### Backfill-no-replay rule
 
-Store writes are insert-only. Catch-up up to 30 days old must use
-guild-scoped `event_store` metadata. For older history, aggregate directly
-into anonymous daily counts per channel with zero stored author IDs and no
-per-message rows. Backfill excludes authors with current opt-outs, prior opt-out
-receipts, or pending deletion requests. Opting back in resumes live capture.
+Store writes are insert-only. Catch-up uses guild-scoped `event_store` metadata
+within the 30-day raw window, reserving one 15-minute sweep interval. History at
+or beyond that cutoff goes directly to anonymous daily counts per channel with
+no stored author IDs or per-message rows. Backfill excludes authors with current
+opt-outs, prior opt-out receipts, or pending deletion requests. Opting back in
+resumes live capture.
 Backfill also skips history through the completion time of a fulfilled deletion
 request. The retired `backfill_history_messages` table must stay
 empty. A backfill or repair run may only insert capture rows
