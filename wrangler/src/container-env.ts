@@ -82,6 +82,7 @@ export const FORWARDED_FLAGS = [
   // Privileged GUILD_PRESENCES for room-name game/stream facts
   // (docs/voice-presence.md); needs the app's Presence Intent grant first.
   "TWO_VOICE_PRESENCE",
+  "TWO_VOICE_PRESENCE_CAPTURE",
   "TWO_TEMP_VOICE",
   "TWO_TEMP_VOICE_CATEGORY_ID",
   "TWO_TEMP_VOICE_CREATE_COOLDOWN_SECONDS",

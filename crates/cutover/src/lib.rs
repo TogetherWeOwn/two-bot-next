@@ -15,6 +15,7 @@
 //! [`two_bot_core::leveling`].
 
 pub mod backfill_plan;
+pub mod channel_activity_rollups;
 pub mod cli;
 pub mod db;
 pub mod dedupe;
