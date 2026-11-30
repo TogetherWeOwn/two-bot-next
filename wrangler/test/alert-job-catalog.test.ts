@@ -119,11 +119,6 @@ function rustCadenceSeconds(): Map<string, number> {
   assert.match(lfgJobsRs, /Job\s*\{\s*name:\s*NAME,\s*cadence:\s*CADENCE,/);
   assert.ok(!out.has("lfg_sweep"), "lfg_sweep registered twice");
   out.set("lfg_sweep", Number(lfgCadence[1]));
-  const steamJobs = read("crates/bot/src/steam_jobs.rs");
-  const steamCadence = /const CADENCE: Duration = Duration::from_secs\(([\d_]+)\);/.exec(steamJobs);
-  assert.ok(steamCadence, "steam_jobs.rs: fixed CADENCE not found");
-  assert.match(steamJobs, /Job\s*\{\s*name:\s*NAME,\s*cadence:\s*CADENCE,/);
-  out.set("steam_import", Number(steamCadence[1]!.replaceAll("_", "")));
   return out;
 }
 
@@ -211,7 +206,6 @@ const REGISTERED = [...new Set([
   ...directJobNames(automodGatewayRs, "automod_gateway.rs"),
   ...directJobNames(lfgJobsRs, "lfg_jobs.rs"),
   ...directJobNames(read("crates/bot/src/voice_snapshot.rs"), "voice_snapshot.rs"),
-  ...directJobNames(read("crates/bot/src/steam_jobs.rs"), "steam_jobs.rs"),
 ])];
 const real: Catalog = { jobs: JOBS, registered: REGISTERED, rust: RUST, worker: JOB_INTERVAL_SECONDS, ticker: TICKER_COVERED, exempt: UNKNOWN_STALE_JOBS };
 
@@ -219,7 +213,7 @@ test("parses the full Rust job allowlist and every registered cadence", () => {
   assert.deepEqual(JOBS, [
     "invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events",
     "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages",
-    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "steam_import", "other",
+    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "other",
   ]);
   // Rust *_INTERVAL_MS / 1000: community_snapshots.rs:45,47, scheduled_events.rs:26,
   // presence.rs:36, community.rs:61, inactivity.rs:27.
@@ -227,7 +221,6 @@ test("parses the full Rust job allowlist and every registered cadence", () => {
     counter: 60, rank: 600, scheduled_events: 600,
     presence_probe: 3600, community_scorecard: 60, inactivity: 3600,
     lfg_sweep: 60,
-    steam_import: 86_400,
   });
 });
 
@@ -245,7 +238,7 @@ test("feed and self-role producers retain their real cadence and explicit unknow
 });
 
 test("unban sweep and automod expiry producers retain their real cadence and explicit unknown-stale entries", () => {
-  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "steam_import"]);
+  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat"]);
   assert.match(memberRuntimeRs, /UNBAN_SWEEP_INTERVAL_SECONDS/);
   assert.match(memberRuntimeRs, /Job\s*\{\s*name:\s*NAMES\[0\],\s*cadence,/);
   assert.match(automodGatewayRs, /const EXPIRY_CADENCE: Duration = Duration::from_secs\(60\);/);

@@ -638,6 +638,7 @@ Apply the bot migration and grants before enabling. Use `two-bot steam-import ru
 Refresh requires a guild membership projection, no queued purge, and version `1.0` of `bot_v1`.
 A successful refresh removes missing rows. Opt-out and erasure prevent stale copies from returning.
 The web link date is immutable for each link, and both database clocks must agree for cutoff comparisons.
+Readiness reports the registered job's latest outcome. Failed imports also write a warning.
 
 Run the [private rollup query](../sql/steam_activity_rollup.sql) on PostgreSQL 16 or later with the guild as `$1` and a Steam app ID or NULL as `$2`.
 An app ID returns that game's totals and per-member rows. NULL returns per-game totals.

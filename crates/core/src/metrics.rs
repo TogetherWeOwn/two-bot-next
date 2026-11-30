@@ -147,7 +147,6 @@ pub const JOBS: &[&str] = &[
     "automod_expiry",
     "lfg_sweep",
     "voice_heat",
-    "steam_import",
     "other",
 ];
 pub const JOB_OUTCOMES: &[&str] = &["success", "failure"];
@@ -179,7 +178,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 133 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 126 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -3234,7 +3233,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 19);
+            assert_eq!(JOBS.len(), 18);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3283,7 +3282,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 19);
+            assert_eq!(JOBS.len(), 18);
             assert!(!text.contains("unknown_job"));
         }
     }
