@@ -661,6 +661,8 @@ pub const EVENT_STORE_ALLOWED_COLUMNS: &[&str] = &[
     "scheduled_event_id",
     "event_status",
     "entity_type",
+    "permission_allow",
+    "permission_deny",
     "dispatch_ids",
     "dispatch_trigger_type",
     "dispatch_answer_id",

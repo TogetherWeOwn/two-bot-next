@@ -284,6 +284,7 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENT_STORE_TYPING: "typing rollups stay dormant until separate activation",
   TWO_EVENT_STORE_VOICE_STATUS: "voice status capture stays dormant until separate activation",
   TWO_EVENT_STORE_PREMIUM: "premium capture stays dormant until separate activation",
+  TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_EVENT_STORE_GUILD_METADATA: "guild metadata capture stays dormant until its separate activation",
   TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
   TWO_VOICE_LOBBY_BEACON_P0: "voice lobby card activation remains outside managed forwarding until Gate P0 clears",

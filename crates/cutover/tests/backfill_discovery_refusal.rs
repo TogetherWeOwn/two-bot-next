@@ -48,25 +48,28 @@ static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn metadata_backfill_preflight_refuses_before_connecting() {
-    let cases: [(&str, &[&str], &str); 6] = [
+    let cases: [(&str, &[&str], &str); 7] = [
         ("0", &["--apply"], "is disabled"),
         ("1", &[], "is disabled"),
         ("1", &["--apply", "--channel=0"], "Invalid channel ID"),
         ("1", &["--apply", "--max-pages=21"], "Page budget exceeds"),
         ("1", &["--apply"], "Discord token required"),
         ("0", &["--help"], "Usage:"),
+        ("0", &["--apply", "--snapshot=roles"], "Snapshot activation"),
     ];
     for (enabled, args, expected) in cases {
+        let mut scope = vec![format!("--guild={GUILD}")];
+        if !args.contains(&"--snapshot=roles") {
+            scope.push(format!("--channel={CHANNEL_ID}"));
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"))
             .env("TWO_ANALYTICS_BACKFILL_ENABLED", enabled)
             .env_remove("TWO_DB_POOL_MAX")
             .env_remove("TWO_DATABASE_URL")
+            .env_remove("TWO_DISCORD_SNAPSHOT_BACKFILL")
             .env_remove("DISCORD_TOKEN")
             .env_remove("DISCORD_BOT_TOKEN")
-            .args([
-                format!("--guild={GUILD}"),
-                format!("--channel={CHANNEL_ID}"),
-            ])
+            .args(scope)
             .args(args)
             .output()
             .unwrap();
