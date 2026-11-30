@@ -277,10 +277,11 @@ class ManifestConformanceTests(unittest.TestCase):
         match = re.search(r"PURGE_TABLES[^=]*=\s*\[(.*?)\];", service, re.DOTALL)
         self.assertIsNotNone(match, "privacy.rs must keep its PURGE_TABLES const")
         purged = re.findall(r'"([a-z_]+)"', match.group(1))
-        # event_store is covered by the disposable privacy service tests.
-        # This fixture reader's existing column grant covers six tables.
-        self.assertIn("event_store", purged)
-        purged.remove("event_store")
+        # Raw captures and Steam copies use disposable DB tests. Keep the
+        # staging fixture role's existing column grants.
+        for table in ("event_store", "steam_member_games", "steam_member_links"):
+            self.assertIn(table, purged)
+            purged.remove(table)
         self.assertEqual(list(reader.COUNT_TABLES),
                          purged + ["privacy_opt_outs", "privacy_opt_out_audit"])
 

@@ -104,12 +104,12 @@ use two_bot_core::{
     InteractionHandler, InteractionRouter, ModerationGates, RouterGates, RouterRefusal,
     SlashOutcome, SurfaceFlags,
 };
-use two_bot_discord::interactions::text_response;
 use two_bot_discord::{
     automod_preview_handler::handle_automod_preview, help_detail_response, help_response,
     publish_commands, register_channel_handlers, response_for_slash, route_interaction,
     ActionExecutor, ChannelModerationRuntime, DiscordError, LevelingRuntime, RoutedInteraction,
 };
+use two_bot_discord::{executor::InteractionAck, interactions::text_response};
 
 use crate::activation::BootActivation;
 use crate::db_log::{
@@ -293,6 +293,8 @@ pub struct CommandRuntime {
     automod: OnceLock<Arc<crate::automod_gateway::ProductionAutomod>>,
     preview_limiter: Mutex<PreviewRateLimiter>,
     #[cfg(test)]
+    pub(crate) interaction_ack_metrics: OnceLock<&'static two_bot_core::metrics::Metrics>,
+    #[cfg(test)]
     pub(crate) preview_metrics: OnceLock<two_bot_core::metrics::Metrics>,
     #[cfg(test)]
     pub(crate) preview_deployment: OnceLock<std::collections::HashMap<String, String>>,
@@ -405,6 +407,8 @@ impl CommandRuntime {
             channel,
             automod: OnceLock::new(),
             preview_limiter: Mutex::default(),
+            #[cfg(test)]
+            interaction_ack_metrics: OnceLock::new(),
             #[cfg(test)]
             preview_metrics: OnceLock::new(),
             #[cfg(test)]
@@ -878,6 +882,7 @@ impl CommandRuntime {
         self: &Arc<Self>,
         interaction: Interaction,
         receipt: PreviewReceipt,
+        ack: Option<InteractionAck>,
     ) -> bool {
         let busy = self.busy_target(&interaction);
         let deadline = matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data)) if data.name == "automod-preview")
@@ -886,7 +891,7 @@ impl CommandRuntime {
             Some(user) => match self.user_slots.acquire(user.get()) {
                 Some(slot) => Some(slot),
                 None => {
-                    self.reply_busy(busy, deadline);
+                    self.reply_busy(busy, deadline, ack);
                     return false;
                 }
             },
@@ -898,7 +903,7 @@ impl CommandRuntime {
             &[LANE_INTERACTIONS]
         };
         let runtime = Arc::clone(self);
-        let admitted = self.spawn_first(lanes, async move {
+        let work = async move {
             let _slot = slot;
             let handled = match runtime.gateway_commands.get() {
                 Some(custom) => custom.handle_interaction(&interaction).await,
@@ -910,11 +915,24 @@ impl CommandRuntime {
                     .on_interaction_at(&interaction, live.as_ref(), receipt)
                     .await;
             }
-        });
+        };
+        let admitted = self.spawn_first(lanes, InteractionAck::track(ack, work));
         if !admitted {
-            self.reply_busy(busy, deadline);
+            self.reply_busy(busy, deadline, ack);
         }
         admitted
+    }
+
+    fn interaction_ack(
+        &self,
+        interaction: &Interaction,
+        received: Instant,
+    ) -> Option<InteractionAck> {
+        #[cfg(test)]
+        if let Some(metrics) = self.interaction_ack_metrics.get() {
+            return InteractionAck::new(interaction, received, metrics);
+        }
+        InteractionAck::new(interaction, received, two_bot_core::metrics::global())
     }
 
     /// Where to send the busy reply, for interactions that accept one.
@@ -933,12 +951,17 @@ impl CommandRuntime {
 
     /// Tell the invoker to retry: one callback on a small dedicated lane. When
     /// that lane is saturated too, the event is dropped with only a log line.
-    fn reply_busy(self: &Arc<Self>, target: Option<BusyTarget>, deadline: Option<Instant>) {
+    fn reply_busy(
+        self: &Arc<Self>,
+        target: Option<BusyTarget>,
+        deadline: Option<Instant>,
+        ack: Option<InteractionAck>,
+    ) {
         let Some(target) = target else {
             return;
         };
         let runtime = Arc::clone(self);
-        self.spawn(LANE_BUSY, async move {
+        let work = async move {
             if let Some(deadline) = deadline {
                 runtime
                     .answer_preview(
@@ -961,7 +984,8 @@ impl CommandRuntime {
                     "busy reply failed"
                 );
             }
-        });
+        };
+        self.spawn(LANE_BUSY, InteractionAck::track(ack, work));
     }
 
     /// Shares this runtime's pool, executor/pacing and onboarding gates with
@@ -1174,6 +1198,8 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let interaction = interaction.into_owned();
+                let ack =
+                    ingress.and_then(|(received, _)| self.interaction_ack(&interaction, received));
                 let is_ticket = matches!(
                     interaction.data.as_ref(),
                     Some(twilight_model::application::interaction::InteractionData::MessageComponent(component))
@@ -1189,13 +1215,15 @@ impl CommandRuntime {
                     let busy = self.busy_target(&interaction);
                     let interaction_id = interaction.id.get();
                     let user = interaction.author_id().map(|id| id.get());
-                    let admitted = tickets.try_spawn_component(user, |permit| async move {
-                        let _permit = permit;
-                        runtime.on_interaction(&interaction).await;
+                    let admitted = tickets.try_spawn_component(user, |permit| {
+                        InteractionAck::track(ack, async move {
+                            let _permit = permit;
+                            runtime.on_interaction(&interaction).await;
+                        })
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);
-                        self.reply_busy(busy, None);
+                        self.reply_busy(busy, None, ack);
                     }
                     admitted
                 } else {
@@ -1211,7 +1239,7 @@ impl CommandRuntime {
                     } else {
                         PreviewReceipt::now()
                     };
-                    self.admit_interaction(interaction, receipt)
+                    self.admit_interaction(interaction, receipt, ack)
                 }
             }
             Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),

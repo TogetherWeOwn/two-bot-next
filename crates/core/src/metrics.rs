@@ -665,6 +665,25 @@ pub const TICKET_LIFECYCLE_OUTCOMES: &[&str] = &[
 const BUCKETS_MICROS: &[u64] = &[
     1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
 ];
+const INTERACTION_ACK_BUCKETS_MICROS: &[u64] = &[50_000, 100_000, 250_000, 1_000_000, 3_000_000];
+
+/// Interaction kinds sampled by the shared command runtime.
+#[derive(Clone, Copy)]
+pub enum InteractionCommandKind {
+    Slash,
+    Component,
+}
+
+impl InteractionCommandKind {
+    const ALL: [Self; 2] = [Self::Slash, Self::Component];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Slash => "slash",
+            Self::Component => "component",
+        }
+    }
+}
 
 fn bounded_index(value: &str, allowed: &[&str]) -> usize {
     allowed
@@ -709,30 +728,50 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&mut self, duration: Duration) {
+    fn observe(&mut self, duration: Duration, bounds: &[u64]) {
         let micros = duration.as_micros().min(u64::MAX as u128) as u64;
         self.count = self.count.saturating_add(1);
         self.sum_micros = self.sum_micros.saturating_add(micros);
-        for (bucket, bound) in self.buckets.iter_mut().zip(BUCKETS_MICROS) {
+        for (bucket, bound) in self.buckets.iter_mut().zip(bounds) {
             if micros <= *bound {
                 *bucket = bucket.saturating_add(1);
             }
         }
     }
 
-    fn render(&self, out: &mut String, name: &str, help: &str) {
-        header(out, name, "histogram", help);
-        for (bucket, bound) in self.buckets.iter().zip(BUCKETS_MICROS) {
+    fn render(&self, out: &mut String, name: &str) {
+        header(out, name, "histogram", "");
+        self.render_series(out, name, "", BUCKETS_MICROS);
+    }
+
+    fn render_series(&self, out: &mut String, name: &str, labels: &str, bounds: &[u64]) {
+        let comma = if labels.is_empty() { "" } else { "," };
+        for (bucket, bound) in self.buckets.iter().zip(bounds) {
             writeln!(
                 out,
-                "{name}_bucket{{le=\"{}\"}} {bucket}",
+                "{name}_bucket{{{labels}{comma}le=\"{}\"}} {bucket}",
                 *bound as f64 / 1_000_000.0
             )
             .unwrap();
         }
-        writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", self.count).unwrap();
-        writeln!(out, "{name}_sum {}", self.sum_micros as f64 / 1_000_000.0).unwrap();
-        writeln!(out, "{name}_count {}", self.count).unwrap();
+        writeln!(
+            out,
+            "{name}_bucket{{{labels}{comma}le=\"+Inf\"}} {}",
+            self.count
+        )
+        .unwrap();
+        let labels = if labels.is_empty() {
+            String::new()
+        } else {
+            format!("{{{labels}}}")
+        };
+        writeln!(
+            out,
+            "{name}_sum{labels} {}",
+            self.sum_micros as f64 / 1_000_000.0
+        )
+        .unwrap();
+        writeln!(out, "{name}_count{labels} {}", self.count).unwrap();
     }
 }
 
@@ -770,6 +809,7 @@ struct Values {
     rsvp_refused: u64,
     latency_micros: Option<u64>,
     handler: Histogram,
+    interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
     voice_join_to_move: Histogram,
     voice_join_occupancy: [u64; 8],
     voice_ops: [[u64; 6]; 3],
@@ -1165,7 +1205,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .handler
-            .observe(duration);
+            .observe(duration, BUCKETS_MICROS);
+    }
+
+    /// Elapsed time from gateway reception to the first confirmed callback.
+    pub fn interaction_ack_latency(&self, kind: InteractionCommandKind, duration: Duration) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .interaction_ack[kind as usize]
+            .observe(duration, INTERACTION_ACK_BUCKETS_MICROS);
     }
 
     /// One adapter-visible REST attempt, including executor retries. No URL/body is retained.
@@ -1218,7 +1267,7 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .voice_join_to_move
-            .observe(elapsed);
+            .observe(elapsed, BUCKETS_MICROS);
     }
 
     /// One VOICE_STATE_UPDATE join by occupancy-at-join (seeding TEST).
@@ -2075,7 +2124,7 @@ impl Metrics {
             &mut out,
             "two_bot_automod_decisions_total",
             "counter",
-            "Terminal inspections.",
+            "Decisions.",
         );
         for (outcome, count) in AUTOMOD_DECISION_OUTCOMES
             .iter()
@@ -2117,16 +2166,25 @@ impl Metrics {
             .unwrap(),
             None => writeln!(out, "two_bot_gateway_latency_seconds NaN").unwrap(),
         }
-        values.handler.render(
-            &mut out,
-            "two_bot_handler_duration_seconds",
-            "Handler time.",
-        );
-        values.voice_join_to_move.render(
-            &mut out,
-            "two_bot_voice_join_to_move_seconds",
-            "Join-to-move time.",
-        );
+        values
+            .handler
+            .render(&mut out, "two_bot_handler_duration_seconds");
+        let interaction_ack = "two_bot_interaction_ack_seconds";
+        header(&mut out, interaction_ack, "histogram", "");
+        for (kind, histogram) in InteractionCommandKind::ALL
+            .into_iter()
+            .zip(&values.interaction_ack)
+        {
+            histogram.render_series(
+                &mut out,
+                interaction_ack,
+                &format!("kind=\"{}\"", kind.label()),
+                INTERACTION_ACK_BUCKETS_MICROS,
+            );
+        }
+        values
+            .voice_join_to_move
+            .render(&mut out, "two_bot_voice_join_to_move_seconds");
         header(
             &mut out,
             "two_bot_voice_join_occupancy_total",
@@ -2758,7 +2816,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_passes_total",
             "counter",
-            "Reconcile outcomes.",
+            "Passes.",
         );
         for (outcome, count) in EVENTSUB_RECONCILE_OUTCOMES
             .iter()
@@ -2774,7 +2832,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_actions_total",
             "counter",
-            "Reconcile mutations.",
+            "Mutations.",
         );
         for (action, count) in EVENTSUB_RECONCILE_ACTIONS
             .iter()
@@ -2790,7 +2848,7 @@ impl Metrics {
             &mut out,
             "two_bot_eventsub_reconcile_errors_total",
             "counter",
-            "Failures by error_class.",
+            "Failures.",
         );
         for (error_class, count) in EVENTSUB_RECONCILE_ERROR_CLASSES
             .iter()
@@ -2913,13 +2971,17 @@ impl Metrics {
 }
 
 fn header(out: &mut String, name: &str, kind: &str, help: &str) {
-    // Keep optional HELP for other families; these are covered in docs/metrics.md.
-    let family = name.trim_start_matches("two_bot_");
-    let documented = family == "rest_requests_total"
-        || ["voice_", "event_voice_", "job_", "gateway_"]
-            .iter()
-            .any(|&prefix| family.starts_with(prefix));
-    if !help.is_empty() && !documented {
+    // Retain HELP for AutoMod decisions, EventSub reconciliation, and the REST
+    // guard pause gauge. Full descriptions live in the metrics catalog.
+    let keep_help = matches!(
+        name,
+        "two_bot_automod_decisions_total"
+            | "two_bot_eventsub_reconcile_passes_total"
+            | "two_bot_eventsub_reconcile_actions_total"
+            | "two_bot_eventsub_reconcile_errors_total"
+            | "two_bot_rest_guard_global_pause_remaining_seconds"
+    );
+    if keep_help {
         writeln!(out, "# HELP {name} {help}").unwrap();
     }
     writeln!(out, "# TYPE {name} {kind}").unwrap();
@@ -2999,7 +3061,7 @@ mod tests {
     }
 
     #[test]
-    fn eventsub_and_automod_preview_fit_the_scrape_byte_budget() {
+    fn populated_metrics_fit_the_scrape_byte_budget() {
         let metrics = Metrics::default();
         let baseline = metrics.render(None);
         {
@@ -3007,6 +3069,11 @@ mod tests {
             values.eventsub_received = u64::MAX;
             values.eventsub_classified.fill(u64::MAX);
             values.automod_previews.fill(u64::MAX);
+            for ack in &mut values.interaction_ack {
+                ack.count = u64::MAX;
+                ack.sum_micros = u64::MAX;
+                ack.buckets.fill(u64::MAX);
+            }
         }
         let full = metrics.render_with_rest_guard(
             Some((u32::MAX, usize::MAX, u32::MAX)),
@@ -3024,8 +3091,8 @@ mod tests {
             },
         );
         // Leave room for other counters to grow without relaxing any consumer's
-        // 64 KiB cap. This fixture saturates EventSub classification, preview,
-        // pool and guard samples, not every process metric simultaneously.
+        // 64 KiB cap. This fixture saturates interaction ACK, EventSub
+        // classification, preview, pool and guard samples.
         assert!(
             full.len() < 65_536 - 1_024,
             "{} bytes leaves less than 1 KiB of scrape headroom",

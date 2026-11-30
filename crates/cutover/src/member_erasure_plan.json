@@ -1,6 +1,16 @@
 {
   "tables": [
     {
+      "table": "steam_member_games",
+      "columns": ["discord_user_id"],
+      "predicate": "guild_id = $1 AND discord_user_id = $2"
+    },
+    {
+      "table": "steam_member_links",
+      "columns": ["discord_user_id"],
+      "predicate": "guild_id = $1 AND discord_user_id = $2"
+    },
+    {
       "table": "starboard_starrers",
       "columns": ["user_id"],
       "predicate": "guild_id = $1::bigint AND user_id = $2::bigint"
@@ -327,6 +337,11 @@
     }
   ],
   "allowlist": [
+    {
+      "table": "steam_member_erasure_fences",
+      "column": "member_key",
+      "reason": "Guild-bound digest with an erasure cutoff prevents a stale web Steam link from recreating deleted rows. Stores no raw Discord or Steam ID."
+    },
     {
       "table": "starboard_config",
       "column": "updated_by",
