@@ -22,11 +22,12 @@ async fn guild_dispatches_follow_checkpoint_and_privacy() {
 }
 
 async fn exercise(pool: PgPool) {
+    let (guild, guild_number) = ("100000000000000001", 100_000_000_000_000_001);
     let db = CutoverDb::from_pool(pool.clone());
-    let store = GatewaySessionStore::new(pool.clone(), "1".into(), 0);
+    let store = GatewaySessionStore::new(pool.clone(), guild.into(), 0);
     let frames: Vec<(String, Value, Option<String>, Value)> =
         serde_json::from_str(include_str!("fixtures/guild_dispatch_capture.json")).unwrap();
-    let suppress = |user| opt_out_member(&db, "1", user, "fixture");
+    let suppress = |user| opt_out_member(&db, guild, user, "fixture");
     let rows = || {
         sqlx::query_as::<_, (String, Option<String>, Value)>(
             "SELECT event_type, user_id, jsonb_strip_nulls(jsonb_build_object(
@@ -47,12 +48,12 @@ async fn exercise(pool: PgPool) {
     for after_purge in [false, true] {
         for (kind, fields, _, _) in &frames {
             let mut fields = fields.clone();
-            fields["guild_id"] = json!("1");
+            fields["guild_id"] = json!(guild);
             let text = json!({"d":fields}).to_string();
-            assert!(GuildDispatchCapture::project(3, kind, &text).is_none());
+            assert!(GuildDispatchCapture::project(guild_number + 1, kind, &text).is_none());
             session.sequence += 1;
             for _ in 0..2 {
-                let extra = GuildDispatchCapture::project(1, kind, &text).unwrap();
+                let extra = GuildDispatchCapture::project(guild_number, kind, &text).unwrap();
                 store
                     .commit_dispatch_with_capture(
                         &session,
@@ -77,17 +78,16 @@ async fn exercise(pool: PgPool) {
         }
         assert_eq!(rows().await.unwrap(), expected);
         if !after_purge {
-            let ack = request_member_deletion(&pool, "1", "2", "fixture")
+            let ack = request_member_deletion(&pool, guild, "200000000000000002", "fixture")
                 .await
                 .unwrap();
             fulfill_user_deletion(&pool, &ack.request_id).await.unwrap();
-            assert!(rows()
-                .await
-                .unwrap()
+            let remaining = rows().await.unwrap();
+            assert!(remaining
                 .iter()
-                .all(|row| row.1.as_deref() != Some("2")));
-            suppress("2").await.unwrap();
-            suppress("3").await.unwrap();
+                .all(|row| row.1.as_deref() != Some("200000000000000002")));
+            suppress("200000000000000002").await.unwrap();
+            suppress("200000000000000003").await.unwrap();
         }
     }
 }
