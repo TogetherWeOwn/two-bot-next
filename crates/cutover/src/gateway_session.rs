@@ -407,13 +407,15 @@ impl GatewaySessionStore {
         // Read the checkpoint and privacy state after both locks are held.
         // Match dispatch_action: only this session's same or older sequence
         // is a replay. Replays skip the privacy lookup and all durable writes.
-        let (duplicate, suppressed_list, presence_opt, activity_opt, voice_opt): (
-            bool,
-            Vec<String>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ) = sqlx::query_as(
+        #[derive(sqlx::FromRow)]
+        struct DispatchState {
+            duplicate: bool,
+            suppressed_members: Vec<String>,
+            presence_enabled: Option<bool>,
+            activity_enabled: Option<bool>,
+            voice_enabled: Option<bool>,
+        }
+        let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
                 SELECT EXISTS (
                     SELECT 1 FROM gateway_sessions
@@ -423,7 +425,7 @@ impl GatewaySessionStore {
              SELECT duplicate,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
-                    ) END,
+                    ) END AS suppressed_members,
                     s.presence_enabled, s.activity_enabled, s.voice_enabled
              FROM checkpoint
              LEFT JOIN guild_analytics_settings s ON s.guild_id = $1 AND NOT duplicate",
@@ -434,7 +436,7 @@ impl GatewaySessionStore {
         .bind(sequence)
         .fetch_one(&mut *tx)
         .await?;
-        if duplicate {
+        if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
@@ -473,8 +475,12 @@ impl GatewaySessionStore {
         };
         // Without a settings row, every family is enabled. Suppressed members
         // skip every per-user write below; disabled families skip their events.
-        let suppressed: HashSet<String> = suppressed_list.into_iter().collect();
-        let (presence_on, activity_on, voice_on) = match (presence_opt, activity_opt, voice_opt) {
+        let suppressed: HashSet<String> = state.suppressed_members.into_iter().collect();
+        let (presence_on, activity_on, voice_on) = match (
+            state.presence_enabled,
+            state.activity_enabled,
+            state.voice_enabled,
+        ) {
             (Some(presence), Some(activity), Some(voice)) => (presence, activity, voice),
             _ => (true, true, true),
         };
@@ -485,6 +491,9 @@ impl GatewaySessionStore {
             None => false,
         };
         if let Some(capture) = capture.filter(|row| {
+            if row.extra.as_ref().is_some_and(|extra| extra.is_voice()) {
+                return voice_on;
+            }
             row.event_type == CAPTURE_AUDIT
                 || (activity_on
                     && row
