@@ -1059,6 +1059,14 @@ async fn run(cli_args: &[String]) {
                             std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
                         ),
                         channel_activity,
+                        guild_dispatch_capture: gateway_capture::deployment_guild(
+                            guild_id,
+                            std::env::var("TWO_EVENT_STORE_GUILD_METADATA")
+                                .ok()
+                                .as_deref(),
+                            std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+                        )
+                        .map(|guild| guild.get()),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     // Voice-room game names need GUILD_PRESENCES; record
