@@ -394,47 +394,46 @@ async fn measure(
     // The configuration bounds the total number of submissions. Pacing keeps
     // admitting work while earlier dispatches wait for their durable ack.
     let (submit, incoming) = mpsc::unbounded_channel();
+    let rate = config.messages_per_sec + config.voice_per_sec;
     let replay = async {
-        for second in 0..config.duration_secs {
-            let rate = config.messages_per_sec + config.voice_per_sec;
-            for slot in 0..rate {
-                let index = second * rate + slot;
-                let deadline = Duration::from_secs(second)
-                    + Duration::from_secs_f64(slot as f64 / rate as f64);
-                tokio::time::sleep_until((replay_started + deadline).into()).await;
-                sequence += 1;
-                let at_ms = EPOCH_MS + 1_000 + deadline.as_millis() as i64;
-                let stamp = gateway_timestamp(at_ms);
-                let (kind, data) = if slot < config.messages_per_sec {
-                    let id = 100 + messages % config.members;
-                    let channel = 10_000 + 2 * (messages % config.channels.div_ceil(2));
-                    messages += 1;
-                    ("MESSAGE_CREATE", message(id, channel, sequence, &stamp))
-                } else {
-                    let member_index = (voices % config.members) as usize;
-                    let connected = &mut voice_connected[member_index];
-                    *connected = !*connected;
-                    voices += 1;
-                    (
-                        "VOICE_STATE_UPDATE",
-                        voice(100 + member_index as u64, connected.then_some(10_001)),
-                    )
-                };
-                // Event construction/parsing and rate pacing are outside handler latency.
-                let event = dispatch(sequence, kind, data)?;
-                submit
-                    .send((
-                        kind,
-                        prepare_dispatch(&pipeline, event, sequence, at_ms, &mut expected),
-                    ))
-                    .map_err(|_| anyhow::anyhow!("dispatch collector closed before submission"))?;
-                if (index + 1).is_multiple_of(config.rest_every) {
-                    let started = Instant::now();
-                    executor
-                        .post_message("10000", "synthetic benchmark reply", Some(sequence))
-                        .await?;
-                    rest_latency.push(started.elapsed().as_secs_f64() * 1_000_000.0);
-                }
+        for index in 0..config.events() {
+            let second = index / rate;
+            let slot = index % rate;
+            let deadline =
+                Duration::from_secs(second) + Duration::from_secs_f64(slot as f64 / rate as f64);
+            tokio::time::sleep_until((replay_started + deadline).into()).await;
+            sequence += 1;
+            let at_ms = EPOCH_MS + 1_000 + deadline.as_millis() as i64;
+            let stamp = gateway_timestamp(at_ms);
+            let (kind, data) = if slot < config.messages_per_sec {
+                let id = 100 + messages % config.members;
+                let channel = 10_000 + 2 * (messages % config.channels.div_ceil(2));
+                messages += 1;
+                ("MESSAGE_CREATE", message(id, channel, sequence, &stamp))
+            } else {
+                let member_index = (voices % config.members) as usize;
+                let connected = &mut voice_connected[member_index];
+                *connected = !*connected;
+                voices += 1;
+                (
+                    "VOICE_STATE_UPDATE",
+                    voice(100 + member_index as u64, connected.then_some(10_001)),
+                )
+            };
+            // Event construction/parsing and rate pacing are outside handler latency.
+            let event = dispatch(sequence, kind, data)?;
+            submit
+                .send((
+                    kind,
+                    prepare_dispatch(&pipeline, event, sequence, at_ms, &mut expected),
+                ))
+                .map_err(|_| anyhow::anyhow!("dispatch collector closed before submission"))?;
+            if (index + 1).is_multiple_of(config.rest_every) {
+                let started = Instant::now();
+                executor
+                    .post_message("10000", "synthetic benchmark reply", Some(sequence))
+                    .await?;
+                rest_latency.push(started.elapsed().as_secs_f64() * 1_000_000.0);
             }
         }
         drop(submit);
