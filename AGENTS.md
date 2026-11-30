@@ -7,6 +7,20 @@ database and signed internal actions. A mistake here can moderate real
 members, leak a token, or corrupt shared data, so keep each change small,
 tested and reviewable.
 
+## Production facts
+
+Ground truth for measuring, optimizing or changing infra in this repo. Read this before any climb, cost/perf work or deploy change. Each fact cites the file and line on `main` it comes from; `t3-prodfacts` (server, hourly + before every climb/codepass) fails when a cited snippet no longer matches. If you change a cited config, update the fact in the same PR.
+
+- **Hosting/runtime:** the Rust bot runs as a single always-on Cloudflare Container (`lite`, max 1 instance, ENAM/US) behind a Worker + Durable Object wrapper (`wrangler/src/index.ts`). [`wrangler/wrangler.toml:1`] `one always-on Container behind a` [`wrangler/wrangler.toml:209`] `instance_type = "lite"` [`wrangler/wrangler.toml:210`] `max_instances = 1` [`wrangler/wrangler.toml:213`] `regions = ["ENAM"]`
+- **Image:** the container is the root `Dockerfile` (cargo release build, distroless runtime). [`wrangler/wrangler.toml:207`] `image = "../Dockerfile"` [`Dockerfile:43`] `RUN cargo build --release --locked` [`Dockerfile:73`] `FROM gcr.io/distroless/base-nossl-debian13:nonroot`
+- **Database:** production is PostgreSQL on PlanetScale (`two_bot`, AWS us-east-1), reached directly by sqlx from the container through the `DATABASE_URL` Worker secret (no Hyperdrive). [`.github/workflows/production-migrate.yml:6`] `PlanetScale main` [`wrangler/wrangler.toml:51`] `AWS us-east-1` [`wrangler/wrangler.toml:4`] `Secrets (DISCORD_TOKEN, DATABASE_URL) are set as Worker secrets` [`Cargo.toml:80`] `"postgres",`
+- **Shared DB:** two-web-next reads the bot database (counts views) via its read-only `BOT_DB` Hyperdrive, so bot schema changes can affect the website. [`README.md:46`] `the bot and two-web-next use the shared database`
+- **No D1/KV/R2/Hyperdrive:** the Worker declares none of these; the Durable Object's SQLite storage only backs the container wrapper and holds no bot data. [`wrangler/wrangler.toml`] !`d1_databases` [`wrangler/wrangler.toml`] !`kv_namespaces` [`wrangler/wrangler.toml`] !`r2_buckets` [`wrangler/wrangler.toml`] !`[[hyperdrive]]` [`wrangler/wrangler.toml:222`] `storage = "sqlite"`
+- **Redirect DB:** the go.two.gg redirect's optional `REDIRECT_DB` Hyperdrive is not declared; redirects run from the `REDIRECT_MAPPINGS_JSON` snapshot. [`wrangler/wrangler.toml:66`] `created by the Operator, not declared here yet`
+- **Where costs come from:** container instance-hours billed 24/7 (the DO keepalive stops it sleeping), plus PlanetScale Postgres load from the per-event dispatch transactions; Worker/DO request volume is small. [`wrangler/wrangler.toml:79`] `never lets the instance sleep` [`wrangler/wrangler.toml:232`] `KEEPALIVE_SECONDS = "60"`
+- **Deploy path:** `deploy-production.yml` auto-promotes after `deploy-staging`/`check` complete on main and on a daily cron, plus manual dispatch, rendering `wrangler/wrangler.toml` into the production config. [`.github/workflows/deploy-production.yml:61`] `workflows: [deploy-staging, check]` [`.github/workflows/deploy-production.yml:68`] `cron: "42 7 * * *"` [`.github/workflows/deploy-production.yml:1933`] `--config wrangler.toml --out "$config"`
+- **Environments:** `[env.staging]` (guild TWO Staging) and `[env.production]` (guild TogetherWeOwn) each repeat the full Container/DO wiring; staging deploys only by manual dispatch. [`wrangler/wrangler.toml:142`] `TWO_GUILD_NAME = "TWO Staging"` [`wrangler/wrangler.toml:233`] `TWO_GUILD_NAME = "TogetherWeOwn"` [`.github/workflows/deploy-staging.yml:8`] `Runs only on workflow_dispatch`
+
 ## Read first
 
 1. [`CONTRIBUTING.md`](CONTRIBUTING.md): commits, releases, local checks and database tests.
