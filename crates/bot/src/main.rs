@@ -712,6 +712,7 @@ async fn run(cli_args: &[String]) {
         let token = token.to_owned();
         let url = url.to_owned();
         let failure_slot = state.failure.clone();
+        let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
@@ -1092,6 +1093,15 @@ async fn run(cli_args: &[String]) {
                     pipeline.set_message_content_delivered(
                         intents.contains(twilight_gateway::Intents::MESSAGE_CONTENT),
                     );
+                    if let Some(grants) = preflight::boot_intent_grants(
+                        &token,
+                        db.pool(),
+                        activation.application_id(),
+                    )
+                    .await
+                    {
+                        let _ = privileged_intent_grants.set(grants);
+                    }
                     let shard = build_shard(token, intents, saved.as_ref(), gateway_url.as_deref());
                     info!(
                         msg = "gateway_connecting",

@@ -201,3 +201,8 @@ refused before HTTP, and preflight 429 cannot trigger a hidden resend.
 is the test-only HTTP seam. It rejects non-loopback hosts, URL paths, credentials
 and query strings before any request, so a token cannot be redirected to an
 arbitrary endpoint. Do not set this variable in a real deployment.
+
+## Live privileged intent grants
+
+`TWO_DISCORD_INTENT_PREFLIGHT=1` verifies the live application via `GET /applications/@me`.
+The boot probe reports three grant booleans in `/ops/summary`. `null` means unconfirmed.

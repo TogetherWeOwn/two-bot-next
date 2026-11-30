@@ -388,6 +388,45 @@ async fn read_discord_response(
     Ok(response)
 }
 
+pub(crate) const INTENT_PREFLIGHT_ENV: &str = "TWO_DISCORD_INTENT_PREFLIGHT";
+
+pub(crate) type PrivilegedIntentGrants = BTreeMap<&'static str, bool>;
+
+/// Once per opt-in boot, cache grant booleans for the protected ops summary.
+pub(crate) async fn boot_intent_grants(
+    token: &str,
+    pool: &sqlx::PgPool,
+    expected_id: Option<u64>,
+) -> Option<PrivilegedIntentGrants> {
+    if env(INTENT_PREFLIGHT_ENV) != "1" {
+        return None;
+    }
+    let expected_id = expected_id?;
+    let admission = PgSendAdmission::new(pool.clone(), token).ok()?;
+    let transport =
+        HyperTransport::with_admission(token.to_owned(), None, std::sync::Arc::new(admission))
+            .ok()?;
+    read_intent_grants(&transport, expected_id).await
+}
+
+async fn read_intent_grants(
+    transport: &HyperTransport,
+    expected_id: u64,
+) -> Option<PrivilegedIntentGrants> {
+    use twilight_http::routing::Route::GetCurrentUserApplicationInfo;
+    let request = Request::from_route(&GetCurrentUserApplicationInfo);
+    let application: Application = read_discord(transport, "application", Ok(request))
+        .await
+        .ok()?;
+    let flags = application.flags?;
+    (application.id.get() == expected_id).then(|| {
+        intent_checks(Intents::all(), flags)
+            .into_iter()
+            .map(|(status, name, _)| (name, status == Status::Pass))
+            .collect()
+    })
+}
+
 /// Privileged-intent rows: a requested intent the portal has not granted
 /// fails (Discord would close the gateway with 4014); a granted intent the
 /// runtime does not request warns.
@@ -436,6 +475,20 @@ fn intent_checks(intents: Intents, flags: ApplicationFlags) -> Vec<(Status, &'st
     .collect()
 }
 
+fn require_live_application(app: &Application, guild_id: u64, enabled: bool) -> Result<(), Check> {
+    use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
+    if enabled
+        && guild_id.to_string() == LIVE_GUILD_ID
+        && (app.id.to_string() != LIVE_BOT_APPLICATION_ID || app.flags.is_none())
+    {
+        return Err(Check::fail(
+            "application",
+            "live application identity or flags unavailable",
+        ));
+    }
+    Ok(())
+}
+
 async fn check_discord(
     client: &Client,
     transport: &HyperTransport,
@@ -457,6 +510,7 @@ async fn check_discord(
         "application",
         format!("application ID {}", app.id),
     );
+    require_live_application(&app, targets.guild_id, env(INTENT_PREFLIGHT_ENV) == "1")?;
     let flags = app.flags.unwrap_or_else(ApplicationFlags::empty);
     for (status, name, detail) in intent_checks(intents, flags) {
         report.add(status, name, detail);
@@ -802,6 +856,60 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn intent_grant_probe_reads_only_the_authenticated_application() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let flags =
+            ApplicationFlags::GATEWAY_PRESENCE_LIMITED | ApplicationFlags::GATEWAY_GUILD_MEMBERS;
+        let mut body = serde_json::json!({
+            "id": LIVE_BOT_APPLICATION_ID, "name": "fixture", "description": "",
+            "bot_public": true, "bot_require_code_grant": false, "verify_key": "fixture",
+            "flags": flags.bits()
+        });
+        let app: Application = serde_json::from_value(body.clone()).unwrap();
+        let guild = LIVE_GUILD_ID.parse().unwrap();
+        assert!(require_live_application(&app, guild, true).is_ok());
+        body["flags"] = serde_json::Value::Null;
+        let missing: Application = serde_json::from_value(body.clone()).unwrap();
+        assert!(require_live_application(&missing, guild, true).is_err());
+        assert!(require_live_application(&missing, guild, false).is_ok());
+        body["flags"] = serde_json::json!(flags.bits());
+        let body = body.to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            assert!(request.starts_with(b"GET /api/v10/applications/@me "));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let transport =
+            HyperTransport::with_proxy("fixture-token".to_owned(), Some(origin)).unwrap();
+        let grants = read_intent_grants(&transport, app.id.get()).await.unwrap();
+        assert_eq!(
+            grants,
+            BTreeMap::from([
+                ("Guild Members intent", true),
+                ("Presence intent", true),
+                ("Message Content intent", false),
+            ])
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn admission_query_guard_child() {
