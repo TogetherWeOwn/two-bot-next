@@ -152,8 +152,9 @@ mod tests {
         assert!(message(Id::new(20), Kind::MessageUpdate, &input.to_string()).is_none());
 
         let input = r#"{"d":{"guild_id":"10","channel_id":"11","id":"12"}}"#;
-        let edit = message(guild, Kind::MessageUpdate, input).expect("guild partial update");
-        assert!(edit.edited_at_ms.is_none());
+        let mut edit = message(guild, Kind::MessageUpdate, input).expect("guild partial update");
+        attribute_message(&mut edit, &InMemoryCache::new(), guild);
+        assert!(edit.edited_at_ms.is_none() && edit.user_id.is_none());
         let deletion = message(guild, Kind::MessageDelete, input).expect("guild delete");
         assert!(deletion.edited_at_ms.is_none());
         assert_eq!(deletion.message_id, Some(Id::new(12)));

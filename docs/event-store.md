@@ -79,8 +79,7 @@ Edits and deletes without a supplied actor need a retained matching create.
 lifecycle metadata for server activity and join-risk analysis. Guild creates
 include initial and recovered snapshots. Message edits and deletions keep
 erasable IDs and edit metadata. Counts use receipt time and share delivery keys
-with channel activity. Capture honors the guild activity switch and existing
-subscriptions.
+with channel activity. Capture honors guild activity settings and existing intents.
 
 ## Retention and erasure wiring
 

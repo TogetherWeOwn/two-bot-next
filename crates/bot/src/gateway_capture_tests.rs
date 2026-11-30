@@ -69,6 +69,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         let event = serde_json::from_value(payload).expect("member update");
         let mut dispatch = ReceivedDispatch::new(Event::MemberUpdate(Box::new(event)));
         dispatch.capture_guild = scope;
+        dispatch.lifecycle_guild = scope;
         tokio::task::block_in_place(|| {
             apply_dispatch(
                 &tokio::runtime::Handle::current(),
