@@ -198,8 +198,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv {
   TWO_AUTOMATIONS?: string;
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
-  // Explicit: not a TWO_* flag, so outside the flag allowlist. Validated as
-  // a snowflake before forwarding (see containerEnvVars below).
+  // containerEnvVars validates the application ID as a snowflake before forwarding it.
   DISCORD_APPLICATION_ID?: string;
   /**
    * Infrastructure ID protected from temporary-room deletion. Declared here
