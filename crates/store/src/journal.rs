@@ -239,10 +239,21 @@ pub async fn record_in(
     entry: &JournalEntry,
 ) -> Result<i64, JournalError> {
     entry.validate()?;
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO rollback_journal (table_name, row_identity, op, pre_image)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id",
+    // Return the appended ID even if the watermark already points to a
+    // later entry. PostgreSQL executes the watermark CTE in this statement.
+    let id = sqlx::query_scalar(
+        "WITH appended AS (
+             INSERT INTO rollback_journal (table_name, row_identity, op, pre_image)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id
+         ), advanced AS (
+             INSERT INTO rollback_watermarks (table_name, last_journal_id, updated_at)
+             SELECT $1, id, date_trunc('milliseconds', now()) FROM appended
+             ON CONFLICT (table_name) DO UPDATE SET
+               last_journal_id = GREATEST(rollback_watermarks.last_journal_id, EXCLUDED.last_journal_id),
+               updated_at = date_trunc('milliseconds', now())
+         )
+         SELECT id FROM appended",
     )
     .bind(&entry.table_name)
     .bind(&entry.row_identity)
@@ -250,7 +261,6 @@ pub async fn record_in(
     .bind(entry.pre_image.as_deref())
     .fetch_one(&mut **tx)
     .await?;
-    advance_in(&mut *tx, &entry.table_name, id).await?;
     Ok(id)
 }
 

@@ -182,6 +182,29 @@ async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
         watermark_for(&f.pool, "sticky_messages").await.unwrap(),
         Some(committed)
     );
+
+    // A lower journal ID can finish after a higher one. Appending must
+    // return its own ID while keeping the already advanced watermark.
+    let ahead = committed + 2;
+    advance_watermark(&f.pool, "sticky_messages", ahead)
+        .await
+        .unwrap();
+    let appended = record(
+        &f.pool,
+        &insert("sticky_messages", &identity(&["42", "1000"])),
+    )
+    .await
+    .unwrap();
+    let tail = entries_since(&f.pool, "sticky_messages", committed)
+        .await
+        .unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(appended, tail[0].id);
+    assert!(appended < ahead);
+    assert_eq!(
+        watermark_for(&f.pool, "sticky_messages").await.unwrap(),
+        Some(ahead)
+    );
     f.finish().await;
 }
 

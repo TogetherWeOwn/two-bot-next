@@ -9,9 +9,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
-use two_bot_core::gateway_session::{
-    dispatch_action, BootDirective, DispatchAction, GatewaySession, ResumePolicy,
-};
+use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
@@ -322,10 +320,37 @@ impl GatewaySessionStore {
             .bind(format!("gateway:{}:{}", self.guild_id, self.shard_id))
             .execute(&mut *tx)
             .await?;
-        let saved = self.read(&mut tx).await?;
-        if dispatch_action(saved.as_ref(), &session.session_id, session.sequence)
-            == DispatchAction::Duplicate
-        {
+        // Read the checkpoint and privacy state after both locks are held.
+        // Match dispatch_action: only this session's same or older sequence
+        // is a replay. Replays skip the privacy lookup and all durable writes.
+        let (duplicate, suppressed_list, presence_opt, activity_opt, voice_opt): (
+            bool,
+            Vec<String>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+        ) = sqlx::query_as(
+            "WITH checkpoint AS (
+                SELECT EXISTS (
+                    SELECT 1 FROM gateway_sessions
+                    WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq >= $4
+                ) AS duplicate
+             )
+             SELECT duplicate,
+                    CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
+                        SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
+                    ) END,
+                    s.presence_enabled, s.activity_enabled, s.voice_enabled
+             FROM checkpoint
+             LEFT JOIN guild_analytics_settings s ON s.guild_id = $1 AND NOT duplicate",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(&session.session_id)
+        .bind(sequence)
+        .fetch_one(&mut *tx)
+        .await?;
+        if duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
@@ -362,30 +387,8 @@ impl GatewaySessionStore {
         } else {
             None
         };
-        // Privacy gate, prefetched once for the whole batch in a single
-        // round-trip (pipeline budget): the suppressed member set plus the
-        // guild's analytics switches. A missing settings row means every
-        // category is enabled. Suppressed members drop every per-user write
-        // below; disabled families drop their events while other members'
-        // rows keep the aggregates counting. One statement (not two) keeps
-        // the per-dispatch statement count inside the pipeline benchmark
-        // tolerance; the LOCK above still serializes with concurrent
-        // opt-outs, so the combined snapshot is at least as fresh.
-        let (suppressed_list, presence_opt, activity_opt, voice_opt): (
-            Vec<String>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ) = sqlx::query_as(
-            "SELECT (SELECT COALESCE(array_agg(member_id), '{}'::text[]) \
-             FROM privacy_opt_outs WHERE guild_id = $1), \
-             s.presence_enabled, s.activity_enabled, s.voice_enabled \
-             FROM (SELECT 1) AS dummy \
-             LEFT JOIN guild_analytics_settings s ON s.guild_id = $1",
-        )
-        .bind(&self.guild_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        // Without a settings row, every family is enabled. Suppressed members
+        // skip every per-user write below; disabled families skip their events.
         let suppressed: HashSet<String> = suppressed_list.into_iter().collect();
         let (presence_on, activity_on, voice_on) = match (presence_opt, activity_opt, voice_opt) {
             (Some(presence), Some(activity), Some(voice)) => (presence, activity, voice),
