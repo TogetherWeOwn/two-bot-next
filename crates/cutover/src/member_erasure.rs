@@ -188,7 +188,7 @@ pub async fn schema_gaps(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::E
 /// API above still reports it because the retired table has no guild
 /// attribution. Only a proven empty table can satisfy runtime coverage.
 /// Recent history belongs in the guild-scoped event_store plan. History
-/// beyond its 90-day window may persist only as anonymous daily/channel counts.
+/// beyond its 30-day window may persist only as anonymous daily/channel counts.
 pub(crate) async fn privacy_coverage_gaps(
     tx: &mut Transaction<'_, Postgres>,
     dry_run: bool,

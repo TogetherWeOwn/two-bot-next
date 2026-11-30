@@ -87,7 +87,7 @@ mod tests {
                 "MESSAGE_CREATE",
                 GUILD,
                 CHANNEL,
-                midnight - Duration::days(91),
+                midnight - Duration::days(31),
                 "activity",
             ),
             ("MESSAGE_CREATE", GUILD, CHANNEL, midnight, "legacy"),
@@ -108,7 +108,7 @@ mod tests {
                 .is_empty());
         }
         assert!(
-            daily_counts(&db, GUILD, CHANNEL, day - Duration::days(91), Some("1"))
+            daily_counts(&db, GUILD, CHANNEL, day - Duration::days(31), Some("1"))
                 .await
                 .unwrap()
                 .is_empty()

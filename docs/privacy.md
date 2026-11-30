@@ -305,11 +305,11 @@ holds a writer-excluding lock through commit and dry run uses a read-only
 snapshot. Populated or unverifiable history defers the drains while
 independent age expiry continues.
 
-A future bounded history catch-up must route metadata up to 90 days old
-through guild-scoped `event_store`, subject to its expiry, opt-out and
-erasure rules. History older than 90 days may contribute directly to
-anonymous daily counts by channel, with no persisted author ID or
-per-message row. Future capture and catch-up implementations require
+Bounded history catch-up routes metadata through guild-scoped `event_store`
+within the 30-day raw window, reserving one 15-minute sweep interval. Opt-out
+and erasure rules apply. History at or beyond the cutoff may contribute
+directly to anonymous daily counts by channel, with no persisted author ID
+or per-message row. Future capture and catch-up implementations require
 separate default-off environment gates. Enable them only after Privacy
 Policy v10 is live.
 
@@ -415,11 +415,11 @@ skip the insert while the guild is live (replaying it would queue a live guild
 for the next `execute` run). Run the default dry run first and confirm the
 guild is still gone before executing.
 
-The retention job expires raw `event_store` captures by the source
-`event_time`. Presence and voice captures (`PRESENCE_UPDATE`,
-`VOICE_STATE_UPDATE`, `VOICE_SERVER_UPDATE`) expire at 30 days. Cached
-Discord audit entries (`GUILD_AUDIT_LOG_ENTRY_CREATE`) expire at 45 days.
-All remaining families expire at 90 days. The 15-minute lifecycle selects
+The retention job expires `event_store` captures by the source
+`event_time`. Raw captures expire at 30 days. Cached Discord audit entries
+(`GUILD_AUDIT_LOG_ENTRY_CREATE`) expire at 45 days. Per-member poll vote
+captures (`MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`) have a
+90-day window. The 15-minute lifecycle selects
 rows at or before `next_sweep_deadline - retention_window` (inclusive UTC),
 so a row can expire up to one cadence early. Insertion time cannot extend
 the window.
@@ -431,7 +431,8 @@ per day at the scheduled cadence. Dry run reports the full eligible
 backlog, and execute logs `retention_raw_expiry_batch_limit_reached` if
 every batch fills. Failed batches roll back and retry on a later tick.
 Earlier commits in a failed tick appear in its per-batch logs. The
-`analytics_raw_deleted` field counts the 90-day class.
+`analytics_raw_deleted` field counts raw captures outside the separately
+reported presence, voice and audit classes, plus expired poll votes.
 
 The guild-scoped erasure manifest covers all four raw identity columns,
 including those on cached audit entries. Anonymous rows expire by age

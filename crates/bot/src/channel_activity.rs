@@ -14,6 +14,7 @@ use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW
 type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
 const BATCH: usize = 128;
+const BATCH_LINGER: Duration = Duration::from_secs(1);
 const MAX_THREADS: usize = 1_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -202,13 +203,36 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
 
 async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver<Row>) {
     let mut rows = Vec::with_capacity(BATCH);
-    while receiver.recv_many(&mut rows, BATCH).await != 0 {
+    while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if !matches!(result, Ok(Ok(()))) {
             two_bot_core::metrics::global().db_error("other");
         }
         rows.clear();
     }
+}
+
+async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) -> bool {
+    if receiver.recv_many(rows, BATCH).await == 0 {
+        return false;
+    }
+
+    // Start the deadline with the first rows. Later arrivals cannot extend it.
+    let deadline = tokio::time::sleep(BATCH_LINGER);
+    tokio::pin!(deadline);
+    while rows.len() < BATCH {
+        let remaining = BATCH - rows.len();
+        let received = tokio::select! {
+            biased;
+            () = &mut deadline => break,
+            received = receiver.recv_many(rows, remaining) => received,
+        };
+        if received == 0 {
+            // The producer dropped its sender and the queue is drained.
+            break;
+        }
+    }
+    true
 }
 
 async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Error> {
@@ -254,7 +278,10 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use serde_json::{json, Value};
+    use std::pin::pin;
+    use tokio::time::{advance, Instant};
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
         CutoverDb,
@@ -270,6 +297,76 @@ mod tests {
             .unwrap()
             .append(&mut extra.as_object().unwrap().clone());
         json!({"d": data}).to_string()
+    }
+
+    fn queue() -> (Capture, mpsc::Receiver<Row>) {
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        let guild = GUILD.parse().unwrap();
+        (Capture { guild, sender }, receiver)
+    }
+
+    fn enqueue(capture: &Capture, sequences: std::ops::Range<u64>) {
+        let text = packet(json!({"author": {"id": USER}}));
+        for sequence in sequences {
+            assert!(capture.observe(Kind::MessageUpdate, &text, "session", sequence, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_batch_lingers_from_the_first_row() {
+        let (capture, mut receiver) = queue();
+        let mut rows = Vec::new();
+        enqueue(&capture, 0..1);
+        let started = Instant::now();
+        {
+            let mut batch = pin!(receive_batch(&mut receiver, &mut rows));
+            assert!(batch.as_mut().now_or_never().is_none());
+            for sequence in 1..5 {
+                advance(BATCH_LINGER / 5).await;
+                enqueue(&capture, sequence..sequence + 1);
+                assert!(batch.as_mut().now_or_never().is_none());
+            }
+            let upper_bound = started + BATCH_LINGER + Duration::from_millis(10);
+            assert!(tokio::time::timeout_at(upper_bound, batch).await.unwrap());
+        }
+        assert!(started.elapsed() >= BATCH_LINGER);
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_batch_flushes_at_the_row_limit() {
+        let (capture, mut receiver) = queue();
+        let mut rows = Vec::new();
+        enqueue(&capture, 0..1);
+        let started = Instant::now();
+        {
+            let mut batch = pin!(receive_batch(&mut receiver, &mut rows));
+            assert!(batch.as_mut().now_or_never().is_none());
+            enqueue(&capture, 1..BATCH as u64 + 1);
+            assert_eq!(batch.as_mut().now_or_never(), Some(true));
+        }
+        assert_eq!(Instant::now(), started);
+        assert_eq!(rows.len(), BATCH);
+        assert_eq!(receiver.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_flushes_a_partial_batch_without_waiting() {
+        let (capture, mut receiver) = queue();
+        let mut rows = Vec::new();
+        enqueue(&capture, 0..1);
+        let started = Instant::now();
+        {
+            let mut batch = pin!(receive_batch(&mut receiver, &mut rows));
+            assert!(batch.as_mut().now_or_never().is_none());
+            enqueue(&capture, 1..2);
+            drop(capture);
+            assert_eq!(batch.as_mut().now_or_never(), Some(true));
+        }
+        assert_eq!(Instant::now(), started);
+        assert_eq!(rows.len(), 2);
+        rows.clear();
+        assert!(!receive_batch(&mut receiver, &mut rows).await);
     }
 
     #[tokio::test]
@@ -339,7 +436,7 @@ mod tests {
             );
             let invalid: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store e WHERE
                 to_jsonb(e)::text LIKE '%never-store-this%' OR dedup_key LIKE '%secret-session%'
-                OR event_time < now() - interval '90 days'
+                OR event_time < now() - interval '30 days'
                 OR (user_id IS NULL AND (thread_id IS NOT NULL OR message_id IS NOT NULL))
                 OR (event_type LIKE 'MESSAGE_REACTION_%' AND (message_id IS NOT NULL OR target_id IS NOT NULL))")
                 .fetch_one(&pool).await.unwrap();

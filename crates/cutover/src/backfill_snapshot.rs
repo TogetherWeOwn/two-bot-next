@@ -376,13 +376,15 @@ impl Snapshot {
         subject: Option<Snowflake>,
     ) -> Result<(Vec<SnapshotRow>, Option<Cursor>)> {
         let name = self.resource.name;
-        if matches!(name, "onboarding" | "welcome-screen") {
-            return Ok((self.start_channels(doc)?, None));
+        if name == "onboarding" && wire_id(&doc["guild_id"])?.get() != self.guild.get() {
+            return Err(INVALID);
         }
         let list = match name {
             "audit-log" => &doc["audit_log_entries"],
             "soundboard" | "pins" => &doc["items"],
             "poll-voters" => &doc["users"],
+            "onboarding" => &doc["default_channel_ids"],
+            "welcome-screen" => &doc["welcome_channels"],
             _ if self.resource.kind == "SNAPSHOT_THREAD" => &doc["threads"],
             _ => doc,
         };
@@ -460,6 +462,8 @@ impl Snapshot {
             "members" | "bans" | "scheduled-users" => wire_id(&value["user"]["id"])?,
             "soundboard" => wire_id(&value["sound_id"])?,
             "pins" => wire_id(&value["message"]["id"])?,
+            "onboarding" => wire_id(value)?,
+            "welcome-screen" => wire_id(&value["channel_id"])?,
             _ => wire_id(&value["id"])?,
         };
         let user = match name {
@@ -486,6 +490,10 @@ impl Snapshot {
                 row.action_type = Some(enum_value(&value["action_type"])?);
             }
             "roles" => row.permission_allow = Some(permission(&value["permissions"])?),
+            "onboarding" | "welcome-screen" => {
+                row.channel_id = Some(object);
+                row.target_id = None;
+            }
             _ if name == "channels" || is_thread => {
                 row.channel_id = Some(object);
                 row.target_id = None;
@@ -570,34 +578,6 @@ impl Snapshot {
             });
         }
         Ok(())
-    }
-
-    fn start_channels(&self, doc: &Value) -> Result<Vec<SnapshotRow>> {
-        let onboarding = self.resource.name == "onboarding";
-        if onboarding && wire_id(&doc["guild_id"])?.get() != self.guild.get() {
-            return Err(INVALID);
-        }
-        let field = if onboarding {
-            "default_channel_ids"
-        } else {
-            "welcome_channels"
-        };
-        let channels = doc[field].as_array().ok_or(INVALID)?;
-        let mut rows = Vec::with_capacity(channels.len());
-        for entry in channels {
-            let id = wire_id(if onboarding {
-                entry
-            } else {
-                &entry["channel_id"]
-            })?;
-            rows.push(SnapshotRow {
-                event_type: self.resource.kind,
-                key: id.to_string(),
-                channel_id: Some(id),
-                ..SnapshotRow::default()
-            });
-        }
-        Ok(rows)
     }
 }
 
