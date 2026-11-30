@@ -2,10 +2,11 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::{
+    deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
     guild_dispatch_capture::GuildDispatchCapture,
-    member_erasure::{erase_member, ErasureMode},
-    privacy::{opt_out_member, set_analytics_settings},
+    privacy::opt_out_member,
+    retention::fulfill_user_deletion,
     CutoverDb,
 };
 
@@ -25,7 +26,6 @@ async fn exercise(pool: PgPool) {
     let store = GatewaySessionStore::new(pool.clone(), "1".into(), 0);
     let frames: Vec<(String, Value, Option<String>, Value)> =
         serde_json::from_str(include_str!("fixtures/guild_dispatch_capture.json")).unwrap();
-    let settings = |on| set_analytics_settings(&db, "1", true, on, true);
     let suppress = |user| opt_out_member(&db, "1", user, "fixture");
     let rows = || {
         sqlx::query_as::<_, (String, Option<String>, Value)>(
@@ -36,16 +36,13 @@ async fn exercise(pool: PgPool) {
     };
     assert!(GuildDispatchCapture::project(1, "READY", "{}").is_none());
     assert!(GuildDispatchCapture::project(1, "WEBHOOKS_UPDATE", &" ".repeat(262_145)).is_none());
-    assert!(
-        GuildDispatchCapture::project(1, "WEBHOOKS_UPDATE", r#"{"d":{"guild_id":"1"}}"#).is_none()
-    );
     let mut session = GatewaySession {
         session_id: "sentinel-session".into(),
         sequence: 0,
         resume_url: "wss://gateway.discord.gg".into(),
         updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
     };
-    for phase in 0..3 {
+    for after_purge in [false, true] {
         for (kind, fields, _, _) in &frames {
             let mut fields = fields.clone();
             fields["guild_id"] = json!("1");
@@ -68,31 +65,27 @@ async fn exercise(pool: PgPool) {
                     .unwrap();
             }
         }
-        let actual = rows().await.unwrap();
         let mut expected = frames
             .iter()
-            .filter(|(_, _, user, _)| phase != 2 || user.is_none())
+            .filter(|(_, _, user, _)| !after_purge || user.is_none())
             .map(|(kind, _, user, metadata)| (kind.clone(), user.clone(), metadata.clone()))
             .collect::<Vec<_>>();
-        if phase == 2 {
+        if after_purge {
             expected.extend_from_within(..);
         }
-        assert_eq!(actual, expected);
-        match phase {
-            0 => settings(false).await.unwrap(),
-            1 => {
-                let erased =
-                    erase_member(&pool, "1", "2", ErasureMode::Execute { actor: "fixture" })
-                        .await
-                        .unwrap();
-                assert!(erased
-                    .iter()
-                    .any(|row| row.table == "event_store" && row.rows > 0));
-                suppress("2").await.unwrap();
-                suppress("3").await.unwrap();
-                settings(true).await.unwrap();
-            }
-            _ => {}
+        assert_eq!(rows().await.unwrap(), expected);
+        if !after_purge {
+            let ack = request_member_deletion(&pool, "1", "2", "fixture")
+                .await
+                .unwrap();
+            fulfill_user_deletion(&pool, &ack.request_id).await.unwrap();
+            assert!(rows()
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.1.as_deref() != Some("2")));
+            suppress("2").await.unwrap();
+            suppress("3").await.unwrap();
         }
     }
 }

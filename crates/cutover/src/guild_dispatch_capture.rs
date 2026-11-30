@@ -3,10 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use twilight_model::{
-    id::{marker::GenericMarker, Id},
-    util::Timestamp,
-};
+use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
 type Snowflake = Id<GenericMarker>;
@@ -42,8 +39,8 @@ struct Payload {
     soundboard_sounds: Option<Vec<Resource>>,
     rule_id: Option<Snowflake>,
     action: Option<Action>,
-    matched_keyword: Option<String>,
-    last_pin_timestamp: Option<Timestamp>,
+    #[serde(alias = "rule_trigger_type")]
+    trigger_type: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -57,14 +54,12 @@ enum Metadata {
     },
     Rule {
         rule_id: Snowflake,
+        trigger_type: u8,
     },
     Action {
         rule_id: Snowflake,
         action_type: u8,
-        matched_keyword: bool,
-    },
-    Pins {
-        last_pin_timestamp: Option<Timestamp>,
+        trigger_type: u8,
     },
     Empty {},
 }
@@ -104,34 +99,29 @@ impl GuildDispatchCapture {
             },
             "AUTO_MODERATION_RULE_CREATE"
             | "AUTO_MODERATION_RULE_UPDATE"
-            | "AUTO_MODERATION_RULE_DELETE" => {
-                |d| Some((Some(d.creator_id?), Metadata::Rule { rule_id: d.id? }))
-            }
+            | "AUTO_MODERATION_RULE_DELETE" => |d| {
+                Some((
+                    Some(d.creator_id?),
+                    Metadata::Rule {
+                        rule_id: d.id?,
+                        trigger_type: d.trigger_type?,
+                    },
+                ))
+            },
             "AUTO_MODERATION_ACTION_EXECUTION" => |d| {
                 Some((
                     Some(d.user_id?),
                     Metadata::Action {
                         rule_id: d.rule_id?,
                         action_type: d.action?.kind,
-                        matched_keyword: d
-                            .matched_keyword
-                            .is_some_and(|keyword| !keyword.is_empty()),
+                        trigger_type: d.trigger_type?,
                     },
                 ))
             },
             "GUILD_BAN_ADD" | "GUILD_BAN_REMOVE" => {
                 |d| Some((Some(d.user?.id), Metadata::Empty {}))
             }
-            "CHANNEL_PINS_UPDATE" => |d| {
-                d.channel_id?;
-                Some((
-                    None,
-                    Metadata::Pins {
-                        last_pin_timestamp: d.last_pin_timestamp,
-                    },
-                ))
-            },
-            "WEBHOOKS_UPDATE" => |d| {
+            "CHANNEL_PINS_UPDATE" | "WEBHOOKS_UPDATE" => |d| {
                 d.channel_id?;
                 Some((None, Metadata::Empty {}))
             },

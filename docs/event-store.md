@@ -78,7 +78,7 @@ Edits and deletes without a supplied actor need a retained matching create.
 ## Additional guild dispatches
 
 `TWO_EVENT_STORE_GUILD_METADATA=1` with `TWO_RETENTION_MODE=execute` enables
-expression, integration, webhook, AutoMod, ban and pin metadata for 90 days.
+30-day expression, integration, webhook, AutoMod, ban and pin metadata for server operations and moderation analytics. Activate only after the published policy covers these categories.
 When changing subscriptions, use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-first-production-boot).
 
 ## Retention and erasure wiring
