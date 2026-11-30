@@ -5,8 +5,8 @@
 //! only — `events` (with the reviewed `member_erasure` predicate, so rows
 //! that merely mention the snowflake in serialized metadata go too),
 //! the `members` projection row, `invite_snapshots` rows attributing
-//! invites to them, analytics captures in `event_store`, and
-//! `community_facts` rows (actor, metadata,
+//! invites to them, analytics captures in `event_store`, Steam links and
+//! games, and `community_facts` rows (actor, metadata,
 //! source-event and idempotency matches from the same reviewed plan) —
 //! then installs the `(guild_id, member_id)` suppression
 //! row that makes every gated write seam drop future per-user persistence
@@ -43,12 +43,14 @@ use crate::retention::CAPTURE_AUDIT;
 /// `community_facts` joins the set so an opted-out member's message, voice
 /// and join facts leave with the funnel rows; its predicate is the reviewed
 /// erasure-plan entry for that table.
-const PURGE_TABLES: [&str; 5] = [
+const PURGE_TABLES: [&str; 7] = [
     "events",
     "members",
     "invite_snapshots",
     "community_facts",
     "event_store",
+    "steam_member_games",
+    "steam_member_links",
 ];
 
 fn valid_identity(guild: &str, member: &str) -> bool {

@@ -174,7 +174,8 @@ When your opt-out runs, the bot:
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
    It also deletes raw `event_store` analytics captures that name you as
-   the user, actor, target or inviter.
+   the user, actor, target or inviter, and any [Steam snapshot](#private-steam-activity-import)
+   rows imported for you in that guild.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -182,9 +183,9 @@ When your opt-out runs, the bot:
    sending one would persist per-user state), community-facts writes
    (message facts follow the activity switch, voice facts the voice switch,
    join/rules facts are suppression-only), invite-attribution writes
-   (invite use counts keep counting, with the inviter field blanked), and
-   the standalone capture's counter baseline. The raw `event_store` write
-   guard drops attributed analytics rows for the suppressed pair, including
+   (invite use counts keep counting, with the inviter field blanked),
+   the standalone capture's counter baseline, and the Steam snapshot import.
+   The raw `event_store` write guard drops attributed analytics rows for the suppressed pair, including
    replayed or backfilled writes. Cached Discord audit entries retain their
    separate safety purpose. A join attributed to your
    invite keeps the joiner's row but with your inviter field blanked.
@@ -388,7 +389,8 @@ the same deletion-request ledger the scheduler drains — never the narrower opt
 purge. Status and completion-receipt reads use the same authenticated pair plus
 the request id, without the interaction token. Receipts name the erasable rows
 in the member erasure plan, disclose the retained `retention_deletion_requests`
-request/receipt ledger and `privacy_opt_out_audit (member_id, actor)`, and do not
+request/receipt ledger, `privacy_opt_out_audit (member_id, actor)` and the Steam
+erasure cutoff, and do not
 claim the guild-purge queue. When the database is behind the binary (an unapplied migration or grant),
 the gateway acks dispatches whose queue write hits the schema gap instead of
 crash-looping, with one exception: a missing grant (`42501`) on an available
@@ -450,6 +452,7 @@ The manifest explicitly retains these control-plane records:
 | `admin_api_tokens.holder_id`, `issued_by` | Named human/AI credential principal (which may identify a member) and issuing-operator attribution. Guild-local activity erasure must not rewrite holders or silently change cross-guild grants. Separate authorized credential revocation/retention disposition is required; see the [registry contract](admin-registry.md). |
 | `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. |
 | `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. |
+| `steam_member_erasure_fences` (guild, digest, cutoff) | Guild-scoped suppression for a previously linked Steam account. The digest and timestamp prevent an old web snapshot from recreating the erased link or games. A newly linked, opted-in Steam account can return after the cutoff. |
 | `guild_analytics_settings` | Per-guild ingestion switches (presence/activity/voice). Guild configuration, not member activity; no member IDs stored. |
 | `event_social_deliveries` | Public website event key, retry timestamp and pending public promotion copy. No member fields or Discord IDs. The bot clears the copy on delivery and retains the key for deduplication. |
 | `moderation_idempotency` rows with `done` / `operator_released` | Indefinite replay fence for an uncertain Discord mutation. It retains the guild-scoped caller key, which may itself be a member snowflake and therefore remains as identity-bearing data, plus action, fixed `claim_token` and `request_hash` markers, generic result and timestamps. The obsolete ownership token and actor-derived request hash are replaced, and the original hash is redacted from inspection/audit snapshots. |
@@ -621,3 +624,66 @@ implementation pass: fix the implementation instead.
 
 The bootstrap database must already exist; the fixture creates/drops only its own
 unique test database. Never use a staging/production binding for these tests.
+
+## Private Steam activity import
+
+The bot can copy opted-in Steam links and games from TWO web into its own
+Postgres database for internal analytics. Keep the importer disabled in
+production until Privacy v10 with the Steam-join wording is live. The import
+and rollups are for internal use only. Public pages, Discord commands,
+advertising, and third parties have no access to the joined data. The snapshot
+covers links, games, and playtime. It excludes wishlists, achievements, and
+Steam friends and their activity.
+
+### Configuration
+
+| Process binding | Purpose |
+| --- | --- |
+| `TWO_BOT_STEAM_IMPORT_ENABLED` | Exact value `true` enables the scheduled and manual importer. It defaults to off. |
+| `TWO_BOT_STEAM_SOURCE_DATABASE_URL` | Worker secret with the read-only `two_bot_reader` connection to the matching TWO web database. The source connection requires verified TLS. |
+| `TWO_BOT_STEAM_IMPORT_HOUR_UTC` | Hour from 0 to 23 for the daily run. Set it three hours after the web sync starts, wrapping at midnight. |
+| `DATABASE_URL`, `GUILD_ID` | The bot's normal destination and managed guild bindings. |
+
+Apply the bot migration and role plan before enabling the importer. Use the
+matching environment on both sides. The Worker forwards the Steam connection
+secret only while the enable flag is set. A missing or invalid hour parks the
+scheduled job. The first scheduled refresh is at the next configured UTC slot.
+For an immediate refresh, run `two-bot steam-import run-once` with the same
+environment and enable flag. The manual command needs no schedule hour and
+reports only row counts or a fixed error.
+
+### Snapshot and privacy
+
+The reader uses one read-only, repeatable-read transaction. It requires
+one `bot_v1.contract_meta` row with version `1.0` and a populated
+`applied_at`, then selects the named columns of `bot_v1.member_steam_link`
+and `bot_v1.member_steam_games`. Extra columns are ignored. A refresh exceeding
+10,000 links or 250,000 games refuses the entire snapshot. An unsupported
+version, invalid snapshot or database failure leaves the previous committed
+snapshot intact. An empty valid snapshot clears the guild's copies.
+
+Scheduled and manual imports share a guild lock. At replacement time the bot
+checks local opt-outs, pending deletion requests, and erasure cutoffs even if
+the source view still contains the member. A successful refresh removes
+copies of all rows that disappeared from the web views. `/privacy opt-out`
+deletes both copies and suppression blocks new imports for that guild and
+member. Fulfillment of `/privacy delete` and operator member erasure delete
+both copies and record a guild-scoped digest with a cutoff, without retaining
+the raw Discord or Steam ID in that record. An old linked account cannot
+reappear from a stale web read. A fresh opted-in web link dated after the
+cutoff can return if local analytics consent permits it.
+
+### Internal rollups
+
+Run [the rollup query](../sql/steam_activity_rollup.sql) on the bot database
+with a bound guild snowflake as `$1` and a Steam app ID as `$2`. Pass NULL as
+`$2` for per-game totals across the guild. An app ID returns that game's
+total and its per-member rows. The query reads the current copies and
+Discord records, so a purge requires no separate rollup deletion.
+
+The query reports owners, recent Steam players and Steam minutes. Discord
+signals cover the last 14 days of captured presence and completed voice
+sessions with known starts. The Discord playing count measures observed
+playing activity among Steam owners across Discord games. Steam app IDs and
+Discord application IDs use different namespaces. Recent Steam minutes
+reflect the source member's last sync, and missing recent minutes remain NULL.

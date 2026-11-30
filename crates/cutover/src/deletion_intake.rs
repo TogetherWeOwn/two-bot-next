@@ -101,6 +101,7 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 /// it names scopes and tables, never a member id.
 const RETAINED_LIMITS: &str = "Retained control-plane exceptions: privacy_opt_outs suppression \
     tombstone; privacy_opt_out_audit (member_id, actor) purge receipts; \
+    steam_member_erasure_fences guild-scoped digest and cutoff; \
     retention_deletion_requests request/receipt ledger; operator-released \
     moderation_idempotency replay fence and its executions; guild_settings, \
     guild_settings_audit, audit_kill_switch, member_erasure_audit; moderation, \

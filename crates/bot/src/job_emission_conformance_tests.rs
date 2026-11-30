@@ -60,7 +60,7 @@ fn has_framework_marker(source: &str) -> bool {
 }
 
 /// Emitter sources read at compile time so the suite is fully offline.
-const EMITTER_SOURCES: [(&str, &str); 12] = [
+const EMITTER_SOURCES: [(&str, &str); 13] = [
     ("website_jobs.rs", include_str!("website_jobs.rs")),
     ("settings_jobs.rs", include_str!("settings_jobs.rs")),
     ("community_jobs.rs", include_str!("community_jobs.rs")),
@@ -76,11 +76,12 @@ const EMITTER_SOURCES: [(&str, &str); 12] = [
     ("automod_gateway.rs", include_str!("automod_gateway.rs")),
     ("gateway_metrics.rs", include_str!("gateway_metrics.rs")),
     ("voice_snapshot.rs", include_str!("voice_snapshot.rs")),
+    ("steam_jobs.rs", include_str!("steam_jobs.rs")),
 ];
 
 /// Every scrape job with a supervised emitter, paired with the file that
 /// schedules it. The file must name the job and keep the framework marker.
-const LIVE_JOB_EMITTERS: [(&str, &str); 15] = [
+const LIVE_JOB_EMITTERS: [(&str, &str); 16] = [
     ("counter", "website_jobs.rs"),
     ("rank", "website_jobs.rs"),
     ("scheduled_events", "website_jobs.rs"),
@@ -96,12 +97,13 @@ const LIVE_JOB_EMITTERS: [(&str, &str); 15] = [
     ("automod_expiry", "automod_gateway.rs"),
     ("lfg_sweep", "lfg_jobs.rs"),
     ("voice_heat", "voice_snapshot.rs"),
+    ("steam_import", "steam_jobs.rs"),
 ];
 
 /// Every `website_jobs.rs` call that schedules a live job. Naming the job in
 /// its defining file is not enough: a registration that stops being called
 /// must fail here even while the name still appears elsewhere.
-const REGISTER_CALLS: [&str; 9] = [
+const REGISTER_CALLS: [&str; 10] = [
     "crate::lfg_jobs::register(",
     "crate::settings_jobs::job(",
     "scheduled_jobs::register(",
@@ -111,6 +113,7 @@ const REGISTER_CALLS: [&str; 9] = [
     "member_runtime::sweep_job(",
     ".recovery_job()",
     "automod_gateway::expiry_job(",
+    "crate::steam_jobs::register(",
 ];
 
 /// Sinks that prove a scheduled job actually reaches `registered`, the vec
@@ -118,7 +121,7 @@ const REGISTER_CALLS: [&str; 9] = [
 /// or `drop(...)` keeps the call while the job never registers, so each entry
 /// pins the sink together with the call, matched against the source with
 /// full-line `//` comments removed.
-const REGISTER_SINKS: [&str; 9] = [
+const REGISTER_SINKS: [&str; 10] = [
     "registered.push(heat::job(",
     "registered.push(crate::settings_jobs::job(",
     "registered.push(Job {",
@@ -128,6 +131,7 @@ const REGISTER_SINKS: [&str; 9] = [
     "registered.push(crate::automod_gateway::expiry_job(",
     "registered.push(service.recovery_job())",
     "Some(job) => registered.push(job)",
+    "registered.extend(crate::steam_jobs::register(",
 ];
 
 /// Entries the shared `NAMES` loop schedules. Pinned inside the array block

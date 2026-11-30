@@ -54,6 +54,7 @@ OPTIONAL_SECRET_BINDINGS = {
     # secret only; a committed var would publish the bearer.
     "MCP_TOKEN",
     "OWNERSHIP_CONTROL_TOKEN",
+    "TWO_BOT_STEAM_SOURCE_DATABASE_URL",
 }
 # TOG-22861 workers.dev break-glass: staging and production serve the public
 # suffix until a custom domain and Access app exist. Every named environment

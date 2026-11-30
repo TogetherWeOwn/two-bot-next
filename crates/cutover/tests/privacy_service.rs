@@ -74,7 +74,7 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
     let counts = opt_out_member(&db, GUILD, MEMBER, "operator:privacy-review")
         .await
         .expect("service opt-out commits");
-    assert_eq!(counts.len(), 5);
+    assert_eq!(counts.len(), 7);
     let purged: i64 = counts.iter().map(|c| c.rows).sum();
     assert_eq!(purged, 2, "one events row plus one members row");
 
