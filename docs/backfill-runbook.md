@@ -342,6 +342,10 @@ Set `TWO_DISCORD_SNAPSHOT_BACKFILL=1` and run both the CLI and retention worker 
 `TWO_RETENTION_MODE=execute`. Live guild runs require `--allow-live-guild`.
 IDs and u128 masks expire after 30 days and honor opt-out and deletion history.
 
+Resume a paged guild inventory with its printed cursor. Scheduled users require
+`--event ID`. Audit snapshots expire 45 days after Discord's entry time.
+[Resource selectors](../crates/cutover/src/backfill_snapshot/inventory.rs)
+
 ## Verification
 
 Verified read-only against the tree at this PR's head; no Discord call,

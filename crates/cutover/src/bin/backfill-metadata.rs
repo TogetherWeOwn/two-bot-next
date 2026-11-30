@@ -25,7 +25,7 @@ async fn run() -> Result<(), String> {
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
-                   For a configuration snapshot, use --snapshot roles or --snapshot channels.");
+                   For a snapshot, use --snapshot RESOURCE [--cursor ID]. See the backfill runbook.");
         return Ok(());
     }
     let snapshot = args.has("snapshot");
@@ -64,8 +64,9 @@ async fn run() -> Result<(), String> {
     let scope = match scope {
         Scope::History(scope) => scope,
         Scope::Snapshot(snapshot) => {
-            snapshot.run(db.pool(), &rest).await?;
-            eprintln!("{} Discord requests. Snapshot complete.", rest.requests());
+            if let Some(cursor) = snapshot.run(db.pool(), &rest).await? {
+                eprintln!("Continue with --cursor={cursor}");
+            }
             return Ok(());
         }
     };

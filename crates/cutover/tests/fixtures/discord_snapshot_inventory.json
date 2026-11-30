@@ -1,0 +1,16 @@
+[
+  ["audit-log",[],{"audit_log_entries":[{"id":"1500000000000000000","user_id":"2","target_id":"3","action_type":10,"reason":"sentinel"}]},1],
+  ["members",[],[{"user":{"id":"7","username":"sentinel"},"roles":["8"]}],1],
+  ["bans",[],[{"user":{"id":"9"},"reason":"sentinel"}],1],
+  ["emojis",[],[{"id":"10","name":"sentinel"}],1],
+  ["stickers",[],[{"id":"11","description":"sentinel"}],1],
+  ["soundboard",[],{"items":[{"sound_id":"12","name":"sentinel"}]},1],
+  ["automod",[],[{"id":"13","guild_id":"1","creator_id":"14","trigger_type":1,"content":"sentinel","matched_keyword":"sentinel","matched_content":"sentinel","trigger_metadata":{"keyword_filter":["sentinel"]}}],1],
+  ["integrations",[],[{"id":"15","user":{"id":"16"},"account":{"id":"sentinel"}}],1],
+  ["webhooks",[],[{"id":"17","type":1,"token":"sentinel"}],1],
+  ["scheduled-events",[],[{"id":"18","status":1,"entity_type":2,"description":"sentinel"}],1],
+  ["scheduled-users",["--event=18"],[{"guild_scheduled_event_id":"18","user":{"id":"19","username":"sentinel"}}],1],
+  ["invites",[],[{"code":"sentinel","channel":{"id":"20"},"inviter":{"id":"21"}}],1],
+  ["onboarding",[],{"guild_id":"1","default_channel_ids":["28"],"prompts":[{"title":"sentinel"}]},1],
+  ["welcome-screen",[],{"description":"sentinel","welcome_channels":[{"channel_id":"29","description":"sentinel"}]},1]
+]
