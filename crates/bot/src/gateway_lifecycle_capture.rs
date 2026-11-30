@@ -49,6 +49,7 @@ pub(crate) fn message(guild: Id<GuildMarker>, kind: Kind, text: &str) -> Option<
         channel_id: Some(d.channel_id),
         message_id: Some(d.id),
         user_id: d.author.map(|author| author.id),
+        message_edited: (kind == Kind::MessageUpdate).then_some(d.edited_timestamp.is_some()),
         edited_at_ms: d
             .edited_timestamp
             .map(|ts| ts.as_micros().div_euclid(1_000)),
@@ -164,15 +165,13 @@ mod tests {
 
     #[test]
     fn guild_removal_capture_excludes_temporary_unavailability() {
-        use twilight_model::gateway::payload::incoming::GuildDelete;
-
-        let guild = Id::new(10);
         for unavailable in [false, true] {
-            let event = Event::GuildDelete(GuildDelete {
-                id: guild,
-                unavailable: Some(unavailable),
-            });
-            assert_eq!(dispatch(guild, &event).len(), usize::from(!unavailable));
+            let payload = json!({"id": "10", "unavailable": unavailable});
+            let event = Event::GuildDelete(serde_json::from_value(payload).expect("guild delete"));
+            assert_eq!(
+                dispatch(Id::new(10), &event).len(),
+                usize::from(!unavailable)
+            );
         }
     }
 
