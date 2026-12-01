@@ -187,8 +187,6 @@ class RequiredChecksReportTests(unittest.TestCase):
                   if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"]
         self.assertEqual(step["env"]["TWO_TEST_DATABASE_URL"],
                          "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
-        self.assertEqual(step["if"], "always() && !cancelled() && steps.prepare_test_databases.outcome"
-                         " == 'success' && steps.verify_disposable_postgres.outcome == 'success'")
         block = step["run"].split("if selected sweep-ignored; then\n", 1)[1].split("\n          fi\n", 1)[0]
         sweep = re.sub(r"\\\n\s*", "", block).strip()
         self.assertTrue(sweep.startswith('test_run "$COV" llvm-cov --workspace --lib --bins --tests'), sweep)

@@ -77,9 +77,8 @@ _FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
 
 
 def ignored_fns(source):
-    """Names of functions marked ``#[ignore]``, scanning line by line: after
-    the attribute, only blank, attribute and comment lines may precede the
-    ``fn``; anything else drops the marker, so an unparsed test never routes."""
+    """``#[ignore]``d fn names; only blank, attribute or comment lines may
+    separate the marker from its ``fn`` (else no name, so no route)."""
     names, pending = [], False
     for line in source.splitlines():
         text = line.strip()
@@ -264,28 +263,38 @@ def executable_block_text(body):
     return "\n".join(kept)
 
 
+LEGS_STEP = "      - name: Patch coverage legs (shard instrumented run, no report)\n"
+LEGS_IF = ("        if: always() && !cancelled() && steps.prepare_test_databases.outcome == 'success'"
+           " && steps.verify_disposable_postgres.outcome == 'success'\n")
+
+
 def sweep_skip_lists(text):
-    """Return the ``--skip`` list of the coverage ``sweep-ignored`` leg when
-    ``text`` runs it as the exact gating line the planner describes
-    (``test_run "$COV" llvm-cov ...``); any other wording earns no route."""
+    """``--skip`` list of the planner's exact ``sweep-ignored`` line, run right
+    after ``if selected sweep-ignored; then`` by the coverage-shard legs step
+    under its pinned condition and without ``continue-on-error``; else none."""
     spec = importlib.util.spec_from_file_location(
         "plan_coverage_shards", Path(__file__).with_name("plan-coverage-shards.py"))
     planner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(planner)
     [leg] = [leg for leg in planner.FULL_LEGS if leg["id"] == "sweep-ignored"]
     command = 'test_run "$COV" ' + leg["command"].removeprefix("cargo ")
-    lines = {" ".join(line.split()) for body in extract_run_blocks(text)
-             for line in _logical_lines(body)}
-    return [re.findall(r"--skip (\S+)", command)] if command in lines else []
+    job = re.split(r"\n  [\w-]+:\n", text.partition("\n  coverage-shard:\n")[2], maxsplit=1)[0]
+    head, _, step = job.partition(LEGS_STEP)
+    step = step.split("\n      - ", 1)[0]
+    if "continue-on-error" in head.split("\n    steps:\n")[0] + step or LEGS_IF not in step.split("run:")[0]:
+        return []
+    lines = [" ".join(line.split()) for body in extract_run_blocks(step) for line in _logical_lines(body)]
+    found = any(pair == ("if selected sweep-ignored; then", command) for pair in zip(lines, lines[1:]))
+    return [re.findall(r"--skip (\S+)", command)] if found else []
 
 
 def sweep_runs_ignored_test(source, skips):
-    """True when a sweep with ``skips`` still runs an ``#[ignore]``d test in
-    ``source``. libtest skips a test whose path contains a filter, so a filter
-    skips any function whose name contains its last segment, and one that
-    matches a module name skips the whole file. Unparsed tests never route."""
-    # The sweep enables only the `db` features; other gated files may not build.
-    if set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}:
+    """True when the sweep runs an ``#[ignore]``d test of ``source``; a skip
+    filter hides any fn containing its last segment, or the file via a mod."""
+    # The sweep enables only `db` features and llvm-cov sets `cfg(coverage)`.
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    if (set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}
+            or re.search(r"cfg(?:_attr)?\([^\n]*coverage", source)):
         return False
     needles = [skip.rstrip(":").rsplit("::", 1)[-1] for skip in skips]
     if any(needle in module for needle in needles

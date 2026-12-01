@@ -258,9 +258,7 @@ FULL_LEGS = [
 ]
 
 # Minimal always-on set for docs-only / no-crate changes: both workspace
-# sweeps. The ignored sweep is the per-head gate for the `--ignored` database
-# suites the plain ignored-db lanes no longer repeat, so a Rust-selected run
-# never skips it. Dedicated core/discord/cutover legs stay out so leaf-crate
+# sweeps, which gate every Rust run. Dedicated core/discord/cutover legs stay out so leaf-crate
 # changes select no dedicated legs (acceptance contract).
 ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 

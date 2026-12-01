@@ -1672,12 +1672,11 @@ jobs:
           # Invite saturation runs on every Rust run, here or in its own leg.
           selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
-          # The ignored sweep is the per-head gate for the `--ignored` database
-          # suites (the plain ignored-db lanes no longer repeat them), so it is
-          # --no-fail-fast and fails the step like sweep-nonignored. It runs on
-          # every Rust run (an always-on planner leg). MEMBER_TESTDB is
-          # exported up front (see above) so the member-moderation suite runs
-          # green here. Skip every ignored test that cannot pass in this sweep. Exact-URL suites refuse its two_bot_test_ci URL
+          # The ignored sweep gates the `--ignored` database suites on every
+          # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
+          # member-moderation suite runs green here.
+          # Skip every other ignored test that cannot pass in this sweep, for
+          # the same reason. Exact-URL suites refuse its two_bot_test_ci URL
           # and keep a fail-closed agent_test run (a re-run below or their own
           # lane). The 15 quarantined red backfill acceptance tests below run
           # in NO lane — skipped here, in the store lane and in the nightly
@@ -2493,8 +2492,7 @@ jobs:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    # The serial gateway suites moved to the gating coverage sweep; the
-    # remaining exact-URL suites finish well inside this cap.
+    # Exact-URL suites and the lifecycle run only; retain a hard cap.
     timeout-minutes: 30
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -2758,14 +2756,9 @@ jobs:
       - name: Generate command reference before runtime test compilation
         run: python3 scripts/generate_command_reference.py
 
-      # The broad `--ignored` and `--include-ignored` runtime suites that
-      # used to run here (onboarding, raid, join-risk, containment, gateway,
-      # command runtime, feeds, cutover stores, restore drills, community
-      # capture) run once per head in the gating coverage `sweep-ignored` and
-      # `sweep-nonignored` legs. `crates/bot` has no features, so the old
-      # `--all-features` re-runs built the same binary. This lane keeps only
-      # the suites pinned to the exact agent_test URL and the 60 s lifecycle
-      # budget.
+      # The gating coverage sweeps run every other runtime suite (crates/bot
+      # has no features, so `--all-features` re-ran the same binary). Keep the
+      # exact agent_test URL suites and the 60 s lifecycle budget.
       - name: Raid cohort query (CI service container only)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test

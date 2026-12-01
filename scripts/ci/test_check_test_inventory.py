@@ -209,11 +209,13 @@ class FixtureTests(unittest.TestCase):
             gate.EXEMPT = real_exempt
         self.assertTrue(any("plain" in error for error in errors), errors)
 
-    def sweep_errors(self, sweep, source="#[ignore]\n#[test]\nfn db_round_trip() {}\n"):
+    def sweep_errors(self, sweep, source="#[ignore]\n#[test]\nfn db_round_trip() {}\n", step=None):
         files = base_files()
         files["crates/my-crate/tests/db_store.rs"] = source
         files[".github/workflows/check.yml"] = CHECK_YML.replace(
-            "cargo test -p my-crate --test db_store --locked -- --ignored", sweep)
+            "cargo test -p my-crate --test db_store --locked -- --ignored", "true") + (step or (
+                "  coverage-shard:\n    steps:\n" + gate.LEGS_STEP + "        id: legs\n" + gate.LEGS_IF
+                + "        run: |\n          if selected sweep-ignored; then\n          " + sweep + "\n          fi\n"))
         tmp, root = make_root(files)
         try:
             return gate.check(root)
@@ -234,9 +236,20 @@ class FixtureTests(unittest.TestCase):
         ):
             with self.subTest(line=line[-40:]):
                 self.assertEqual(self.sweep_errors(line) == [], routed, self.sweep_errors(line))
+        legs = "  coverage-shard:\n    steps:\n" + gate.LEGS_STEP
+        for step in (  # wrong condition, tolerated failure, not under the leg selector, other job
+            legs + "        if: false\n        run: |\n          if selected sweep-ignored; then\n          " + sweep + "\n",
+            legs + gate.LEGS_IF + "        continue-on-error: true\n        run: |\n          if selected sweep-ignored; then\n          " + sweep + "\n",
+            legs + gate.LEGS_IF + "        run: |\n          if false; then\n          " + sweep + "\n",
+            "  nightly:\n    steps:\n" + gate.LEGS_STEP + gate.LEGS_IF + "        run: |\n          if selected sweep-ignored; then\n          " + sweep + "\n",
+        ):
+            with self.subTest(step=step[-60:]):
+                self.assertTrue(self.sweep_errors(sweep, step=step))
         for routed, source in (
             (True, '#![cfg(feature = "db")]\n#[ignore = "needs [db]"]\n#[tokio::test]\n// x\nasync fn kept() {}\n'),
             (False, '#![cfg(feature = "extra")]\n#[ignore]\n#[test]\nfn kept() {}\n'),
+            (False, '#![cfg(not(coverage))]\n#[ignore]\n#[test]\nfn kept() {}\n'),
+            (False, "/*\n#[ignore]\n#[test]\nfn kept() {}\n*/\n"),
             (False, f"#[ignore]\n#[test]\nfn {skips[1]}() {{}}\n"),
             (False, "#[ignore]\nconst NOT_A_TEST: u8 = 0;\n"),
         ):
