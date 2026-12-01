@@ -7,6 +7,7 @@
     "ends_at": "2026-12-01T20:30:00-05:00",
     "timezone": "America/New_York",
     "game": "Deep Rock Galactic",
+    "platforms": "PC, PS5 and Xbox",
     "status": "published",
     "going_count": 12,
     "location": "Venue only"
@@ -21,20 +22,27 @@
       "starts_at": "2026-12-01T23:30:00.000Z",
       "timezone": "America/New_York",
       "game": "Deep Rock Galactic",
-      "url": "https://togetherweown.com/events/01H00000000000000000000000?share=1"
+      "url": "https://togetherweown.com/events/01H00000000000000000000000?source=fb_page_event"
+    },
+    "facebook_post": {
+      "day_date": "Tuesday, Dec 1",
+      "time_central": "5:30 PM Central",
+      "time_utc": "23:30 UTC",
+      "platforms": "PC, PS5 and Xbox",
+      "short_description": "Drop in for a round of Deep Rock Galactic."
     },
     "facebook_kit": {
       "title": "Co-op Night",
-      "description": "Drop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?share=1",
+      "description": "Drop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?source=fb_page_event",
       "timezone": "America/Chicago",
       "starts_at": "2026-12-01 17:30 CST",
       "ends_at": "2026-12-01 19:30 CST",
-      "event_url": "https://togetherweown.com/events/01H00000000000000000000000?share=1",
+      "event_url": "https://togetherweown.com/events/01H00000000000000000000000?source=fb_page_event",
       "cover_url": "https://togetherweown.com/og-1200x630.png",
       "cover_crop": "1920 × 1005 px",
       "create_event_url": "https://www.facebook.com/events/create/?host_id=100069899106946",
       "page_events_url": "https://www.facebook.com/TogetherWeOwn/events/",
-      "copy_text": "Open Facebook as the TogetherWeOwn Page, then open Create Event.\nCreate Event: https://www.facebook.com/events/create/?host_id=100069899106946\nPage Events: https://www.facebook.com/TogetherWeOwn/events/\n\nTitle: Co-op Night\nStart: 2026-12-01 17:30 CST\nEnd: 2026-12-01 19:30 CST\nCover: https://togetherweown.com/og-1200x630.png (1920 × 1005 px recommended)\n\nDescription:\nDrop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?share=1"
+      "copy_text": "Open Facebook as the TogetherWeOwn Page, then open Create Event.\nCreate Event: https://www.facebook.com/events/create/?host_id=100069899106946\nPage Events: https://www.facebook.com/TogetherWeOwn/events/\n\nTitle: Co-op Night\nStart: 2026-12-01 17:30 CST\nEnd: 2026-12-01 19:30 CST\nCover: https://togetherweown.com/og-1200x630.png (1920 × 1005 px recommended)\n\nDescription:\nDrop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?source=fb_page_event"
     }
   }
 }

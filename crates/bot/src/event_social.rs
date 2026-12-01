@@ -59,6 +59,7 @@ struct PublicEvent {
     ends_at: Option<String>,
     timezone: String,
     game: Option<String>,
+    platforms: Option<Value>,
     status: String,
 }
 
@@ -85,7 +86,7 @@ impl PublicEvent {
         }
         let description = public_copy(self.description.as_deref().unwrap_or_default(), 280);
         let event_key = self.event_key;
-        let url = format!("{ORIGIN}/events/{event_key}?share=1");
+        let url = format!("{ORIGIN}/events/{event_key}?source=fb_page_event");
         let mut event = json!({
             "key": event_key, "title": title, "description": description,
             "starts_at": format_iso_millis(start), "timezone": self.timezone, "url": url,
@@ -98,11 +99,61 @@ impl PublicEvent {
             event["game"] = game.into();
         }
         let mut body = json!({"type": "event.published", "id": event_key, "event": event});
+        let platforms = self.platforms.as_ref().and_then(Value::as_str);
+        if let Some(fields) = facebook_post(start, &description, platforms) {
+            body["facebook_post"] = fields;
+        }
         let end = self.ends_at.as_deref().and_then(parse_iso_millis);
         if let Some(kit) = facebook_kit(&title, &description, start, end, &url) {
             body["facebook_kit"] = kit;
         }
         Some((event_key, body.to_string()))
+    }
+}
+
+fn facebook_post(start: i64, description: &str, platforms: Option<&str>) -> Option<Value> {
+    let utc = OffsetDateTime::from_unix_timestamp(start.div_euclid(1_000)).ok()?;
+    let local = central_local(utc)?;
+    let month: String = local.month().to_string().chars().take(3).collect();
+    let hour = (local.hour() + 11) % 12 + 1;
+    let period = if local.hour() < 12 { "AM" } else { "PM" };
+    let platforms = platforms
+        .map(|value| public_copy(value, 100))
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty());
+    Some(json!({
+        "day_date": format!("{}, {month} {}", local.weekday(), local.day()),
+        "time_central": format!("{hour}:{:02} {period} Central", local.minute()),
+        "time_utc": format!("{:02}:{:02} UTC", utc.hour(), utc.minute()),
+        "platforms": platforms,
+        "short_description": first_sentence(description),
+    }))
+}
+
+fn first_sentence(description: &str) -> String {
+    let mut sentence = String::new();
+    let mut length = 0;
+    for word in description.split_whitespace() {
+        let separator = usize::from(!sentence.is_empty());
+        // Leave room for a period when the last complete word is unpunctuated.
+        let next_length = length + separator + word.chars().count();
+        if next_length >= 199 {
+            break;
+        }
+        if separator != 0 {
+            sentence.push(' ');
+        }
+        sentence.push_str(word);
+        length = next_length;
+        if word.ends_with(['.', '!', '?']) {
+            return sentence;
+        }
+    }
+    let unpunctuated = sentence.trim_end_matches([',', ';', ':', '-', '–', '—']);
+    if unpunctuated.is_empty() {
+        String::new()
+    } else {
+        format!("{unpunctuated}.")
     }
 }
 
@@ -154,18 +205,24 @@ fn facebook_kit(
 }
 
 fn central_time(ms: i64) -> Option<String> {
-    let seconds = ms.div_euclid(1_000);
-    let offset = offset_minutes(CENTRAL_ZONE, seconds)?;
-    let label = if offset == -300 { "CDT" } else { "CST" };
-    let local = OffsetDateTime::from_unix_timestamp(seconds)
-        .ok()?
-        .checked_to_offset(UtcOffset::from_whole_seconds(offset * 60).ok()?)?;
+    let utc = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1_000)).ok()?;
+    let local = central_local(utc)?;
+    let label = if local.offset().whole_hours() == -5 {
+        "CDT"
+    } else {
+        "CST"
+    };
     Some(format!(
         "{} {:02}:{:02} {label}",
         local.date(),
         local.hour(),
         local.minute()
     ))
+}
+
+fn central_local(utc: OffsetDateTime) -> Option<OffsetDateTime> {
+    let offset = offset_minutes(CENTRAL_ZONE, utc.unix_timestamp())?;
+    utc.checked_to_offset(UtcOffset::from_whole_seconds(offset * 60).ok()?)
 }
 
 fn public_copy(value: &str, limit: usize) -> String {
