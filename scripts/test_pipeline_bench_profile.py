@@ -118,6 +118,18 @@ class ProfileDiffTest(unittest.TestCase):
             self.invalid(report(), bad, "counter identity")
         for commits in (0, 901):
             self.invalid(report(), report(commits=commits), "commits")
+
+    def test_implicit_commit_has_one_statement_and_no_begin_exchange(self):
+        implicit = report(server={"1": 900}, per_event={"MESSAGE_CREATE": [600, 600],
+                                                        "VOICE_STATE_UPDATE": [300, 300]})
+        implicit["evidence"].update(sqlx_statements=900, begin_exchanges=0,
+                                    implicit_commits=900, server_statement_calls=900)
+        implicit["metrics"]["db_round_trips_per_event"] = 1.0
+        self.assertEqual(profile.qualify(implicit)["metric"], 1.0)
+        for field in ("commits", "sqlx_statements", "begin_exchanges", "server_xact_commit", "implicit_commits"):
+            bad = copy.deepcopy(implicit)
+            bad["evidence"][field] += 1
+            self.invalid(implicit, bad)
         bad = report(sqlx=1, commits=1, server={"1": 2},
                      per_event={"MESSAGE_CREATE": [600, 1], "VOICE_STATE_UPDATE": [300, 1]})
         self.invalid(report(), bad, "diagnostics missing")

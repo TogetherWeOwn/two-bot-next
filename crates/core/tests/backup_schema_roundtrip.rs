@@ -521,6 +521,7 @@ fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
             .collect::<Vec<_>>(),
         vec![
             ("event_store", "trg_event_store_check_opt_out"),
+            ("gateway_sessions", "gateway_00_lock_funnel_tables"),
             ("gateway_sessions", "gateway_apply_funnel"),
             ("guild_settings", "trg_guild_settings_revision"),
             ("guild_settings", "trg_guild_settings_version"),

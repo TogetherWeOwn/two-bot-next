@@ -91,23 +91,23 @@ impl GatewaySessionStore {
             write.append(&mut events, &mut touches);
         }
 
-        let mut tx = self.pool.begin().await?;
-        // Keep the opt-out lock order before the trigger takes the shard lock.
-        sqlx::query(
-            "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE",
-        )
-        .execute(&mut *tx)
-        .await?;
+        // SQLx drains the response through ReadyForQuery, including deferred
+        // constraint errors from the server's implicit commit.
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
-            "WITH gateway_funnel_input AS MATERIALIZED (
-                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true)
+            "WITH gateway_funnel_input_implicit AS MATERIALIZED (
+                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
+                       set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
              )
              INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input
+             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input_implicit
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url, updated_at = EXCLUDED.updated_at
-             RETURNING nullif(current_setting('two_bot.gateway_funnel_reply', true), '')::jsonb",
+             RETURNING coalesce(
+                CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
+                     THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
+                'missing gateway funnel lock or receipt'
+             )::jsonb",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
@@ -116,13 +116,11 @@ impl GatewaySessionStore {
         .bind(self.resume_policy.normalize(&cursor.resume_url))
         .bind(cursor.updated_at_ms)
         .bind(sqlx::types::Json(json!({"events": events, "touches": touches})))
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?;
         let Some(sqlx::types::Json(reply)) = reply else {
-            tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
-        tx.commit().await?;
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",
