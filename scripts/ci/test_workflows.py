@@ -6917,10 +6917,7 @@ class WorkflowTests(unittest.TestCase):
             "Measure metrics RSS (local fixtures only)":
                 "cargo run -p two-bot-core --example metrics_rss --locked"})
         self.assertLess(names.index("prepare gateway lifecycle acceptance"), names.index(legs["name"]))
-        self.assertIn("' sweep-nonignored '", steps[names.index("Prepare synthetic RSVP reply capture")]["if"])
-        self.assertEqual(legs["env"]["RSVP_REPLY_CAPTURE_DIR"],
-                         "${{ steps.rsvp_reply_capture.outputs.directory }}")
-        self.assertIn("unset RSVP_REPLY_CAPTURE_DIR", run)
+        self.assertNotIn("RSVP_REPLY_CAPTURE_DIR", str(job))
 
     def test_invite_saturation_isolation_in_both_lanes(self):
         suite = "invite_uses_saturation_acceptance"
@@ -12478,6 +12475,8 @@ for (const optIn of ["false", "true"]) {
         import tomllib
         config = tomllib.loads((ROOT / ".config/nextest.toml").read_text(encoding="utf-8"))
         profile = config["profile"]["ci"]
+        # The lane only runs weekly now, so pin the JUnit path it copies.
+        self.assertEqual(profile["junit"]["path"], "junit.xml")
         self.assertEqual(profile.get("retries"), 1)
         self.assertIs(profile.get("fail-fast"), False)
 
