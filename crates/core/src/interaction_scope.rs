@@ -20,6 +20,7 @@
 
 use std::{
     future::Future,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -268,14 +269,20 @@ impl Drop for Completion {
             );
         }
         if let Some(hook) = COMPLETION_HOOK.get() {
-            hook(&InteractionSummary {
+            let summary = InteractionSummary {
                 kind: meta.kind,
                 command: &meta.command,
                 command_static: meta.command_static,
                 outcome,
                 error_class,
                 duration,
-            });
+            };
+            // This runs in Drop, possibly while the flow is already
+            // unwinding: a panicking observer must never become a double
+            // panic (process abort) or fail the flow it is observing.
+            if std::panic::catch_unwind(AssertUnwindSafe(|| hook(&summary))).is_err() {
+                tracing::error!(msg = "interaction_completion_hook_panicked");
+            }
         }
     }
 }
@@ -346,6 +353,29 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_completion_hook_is_contained() {
+        fn hook(summary: &InteractionSummary<'_>) {
+            if summary.command == "hook-panics" {
+                panic!("observer bug");
+            }
+        }
+        // The hook is process-global and set once; other tests' flows
+        // reach it too and pass through untouched.
+        // No other core test installs a hook; if one ever does, this test
+        // cannot install its own and has nothing to prove.
+        if !set_completion_hook(hook) {
+            return;
+        }
+        let mut meta = meta(9);
+        meta.command = "hook-panics".into();
+        assert_eq!(
+            run(meta, async { 7 }).await,
+            7,
+            "the flow's result survives"
+        );
     }
 
     #[test]
