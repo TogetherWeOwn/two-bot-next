@@ -13,8 +13,8 @@
 //! * one `interaction_completed` line with `duration_ms`, `outcome` and
 //!   `error_class`, emitted when the flow finishes, panics or is cancelled.
 //!
-//! The success path adds no `.await`, I/O or locking: one span and one small
-//! allocation per flow.
+//! The success path adds no `.await`, I/O or locking: one span and two small
+//! allocations (state and the boxed work) per flow.
 
 use std::{
     future::Future,
@@ -142,6 +142,9 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
     // The catch is at this flow's own poll boundary (a sibling's panic in an
     // enclosing select! reports this pending flow as cancelled) and wraps an
     // owning block, so the work's own drop after Ready is inside it too.
+    // Boxed once so the wrapper layers move a pointer, not a large handler
+    // future (debug builds otherwise copy it across every layer's stack).
+    let work = Box::pin(work);
     let flow = async move {
         match AssertUnwindSafe(async move { work.await })
             .catch_unwind()
