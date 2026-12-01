@@ -13,7 +13,10 @@ test("every locked ws copy is at or above the patched 8.23.0", () => {
     .map(([, entry]) => entry.version ?? "");
   assert.ok(versions.length > 0, "ws is no longer locked; drop this pin with its override");
   for (const version of versions) {
-    const [major, minor] = version.split(".").map(Number);
+    // A prerelease such as 8.23.0-rc.1 sorts below 8.23.0, so only releases pass.
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+    assert.ok(match, `ws ${version} is not a plain release`);
+    const [major, minor] = [Number(match?.[1]), Number(match?.[2])];
     assert.ok(major > 8 || (major === 8 && minor >= 23), `ws ${version} is below 8.23.0`);
   }
 });
