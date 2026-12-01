@@ -193,7 +193,7 @@ where
         .with_ansi(false)
         .log_internal_errors(false)
         .with_writer(writer);
-    let failures = FlowFailures.with_filter(LevelFilter::WARN);
+    let failures = FlowFailures.with_filter(filter_fn(FlowFailures::marks));
     match format {
         LogFormat::Json => Box::new(
             tracing_subscriber::registry()
@@ -218,19 +218,27 @@ const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
     None => "unknown",
 };
 
-/// A WARN/ERROR event from workspace code inside a member flow marks that
-/// flow failed (see `two_bot_core::interaction_scope`): its outcome becomes
-/// `failed` with the emitting module as `error_class`, and the member's
-/// later replies show the flow's `Ref:`. Dependency events (sqlx, hyper) do
-/// not count. Filtered to WARN+ so verbose callsites stay disabled.
+/// Marks the current member flow failed (see `two_bot_core::interaction_scope`):
+/// its outcome becomes `failed` with the emitting module as `error_class`, and
+/// later replies show the flow's `Ref:`. Only workspace (`two_bot*`) ERROR
+/// events, or WARN events that opt in with a `failure` field, count. A
+/// diagnostic WARN on a successful path (a rate-limit clock note) never does.
+/// The static per-callsite filter keeps every other callsite disabled.
 struct FlowFailures;
+
+impl FlowFailures {
+    fn marks(metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target().starts_with("two_bot")
+            && (*metadata.level() == tracing::Level::ERROR
+                || (*metadata.level() == tracing::Level::WARN
+                    && metadata.fields().field("failure").is_some()))
+    }
+}
 
 impl<S: Subscriber> Layer<S> for FlowFailures {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        let target = event.metadata().target();
-        if target.starts_with("two_bot") {
-            two_bot_core::interaction_scope::record_failure(target);
-        }
+        two_bot_core::interaction_scope::record_failure(event.metadata().target());
     }
 }
 
@@ -671,27 +679,31 @@ mod tests {
         };
         run(meta, async {
             tracing::info!(msg = "job_started");
-            assert_eq!(failed_reference(), None, "INFO never marks a failure");
-            tracing::warn!(msg = "lfg_save_failed", reason = "database");
+            // A diagnostic WARN on a successful path (the rate-limit guard's
+            // clock note) and dependency errors never mark the flow failed.
+            tracing::warn!(msg = "bucket_reset_in_past");
+            tracing::error!(target: "sqlx::query", "pool timed out");
+            assert_eq!(failed_reference(), None, "diagnostics never mark");
+            tracing::warn!(msg = "lfg_save_failed", reason = "database", failure = true);
             assert_eq!(failed_reference(), Some(Reference::from_snowflake(id)));
         })
         .await;
         // Outside the flow, an explicit interaction_id still derives `ref`.
         tracing::warn!(msg = "busy_reply_failed", interaction_id = id.to_string());
         let lines = capture.lines();
-        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert_eq!(lines.len(), 6, "{lines:#?}");
         for line in &lines {
             assert_eq!(line["ref"], reference.as_str());
             assert_eq!(line["interaction_id"], id.to_string());
             assert!(line["build_sha"].is_string());
         }
-        for line in &lines[..3] {
+        for line in &lines[..5] {
             assert_eq!(line["version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(line["command"], "lfg create");
             assert_eq!(line["guild_id"], "456");
         }
-        assert_eq!(lines[1]["msg"], "lfg_save_failed");
-        let completed = &lines[2];
+        assert_eq!(lines[3]["msg"], "lfg_save_failed");
+        let completed = &lines[4];
         assert_eq!(completed["msg"], "interaction_completed");
         assert_eq!(completed["kind"], "slash");
         assert_eq!(completed["outcome"], "failed");

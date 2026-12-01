@@ -1209,7 +1209,7 @@ async fn preview_shared_dispatch_yields_before_busy_admission() {
     let reply: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(reply["type"], 4);
     assert_eq!(reply["data"]["flags"], 64);
-    crate::interaction_admission::assert_busy_reply(&reply["data"]["content"]);
+    crate::interaction_admission::assert_busy_reply(&requests[0].path, &reply["data"]["content"]);
 }
 
 // Both gateway consumers see the slash, but only onboarding may acknowledge.

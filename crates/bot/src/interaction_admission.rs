@@ -33,16 +33,18 @@ pub(crate) const BUSY_REPLY: &str = "The bot is busy right now. Try again in a f
 
 /// A busy callback is a member-visible failure: [`BUSY_REPLY`] followed by
 /// the interaction's `Ref:` line (`two_bot_core::interaction_scope`).
+/// `path` is the callback route; its interaction id fixes the exact reference.
 #[cfg(test)]
-pub(crate) fn assert_busy_reply(content: &serde_json::Value) {
-    let content = content.as_str().unwrap_or_default();
-    let reference = content
-        .strip_prefix(BUSY_REPLY)
-        .and_then(|rest| rest.strip_prefix("\n-# Ref: "));
-    assert!(
-        reference.is_some_and(|r| two_bot_core::reference::Reference::parse(r).is_some()),
-        "busy reply with a reference line: {content:?}"
-    );
+pub(crate) fn assert_busy_reply(path: &str, content: &serde_json::Value) {
+    let id = path
+        .split('/')
+        .skip_while(|segment| *segment != "interactions")
+        .nth(1)
+        .and_then(|id| id.parse::<u64>().ok());
+    assert!(id.is_some(), "callback path names the interaction: {path}");
+    let reference = two_bot_core::reference::Reference::from_snowflake(id.unwrap_or_default());
+    let expected = format!("{BUSY_REPLY}\n-# Ref: {reference}");
+    assert_eq!(content.as_str(), Some(expected.as_str()));
 }
 
 /// Per-member count of admitted interactions.

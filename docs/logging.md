@@ -119,9 +119,12 @@ It adds no `.await` or I/O to the dispatch path.
   13 uppercase Crockford base-32 characters. `Reference::parse` accepts what a
   member types (lowercase, hyphens/spaces, `I`/`L` for 1, `O` for 0, a
   leading `Ref:`) and a decimal snowflake, so either form finds the flow.
-- A flow is failed when its handler errors or panics, it is shed as busy, or
-  workspace code (`two_bot*` targets, never dependencies) logs WARN or ERROR
-  inside it. The first failure's class is kept as `error_class`.
+- A flow is failed when its handler errors or panics, it is shed as busy,
+  help or a store read cannot answer, or workspace code (`two_bot*` targets,
+  never dependencies) logs an ERROR inside it. A WARN counts only when it
+  opts in with a `failure` field (`tracing::warn!(failure = true, ...)`), so
+  diagnostic warnings on successful paths (such as rate-limit clock notes)
+  never mark a flow. The first failure's class is kept as `error_class`.
 - After a failure, every reply the executor sends for that flow (a new
   callback message, an edit of the original, or a followup) ends with the Discord subtext line `-# Ref: <ref>`. Updates of
   an existing component message and deferrals are never decorated, and the
