@@ -184,7 +184,7 @@ within their budgets. The required check must use reviewed gate policy and
 fail closed on missing or incomplete measurements. Fixture coverage of the
 HARD exit codes is one part of that evidence.
 
-## Scanner dependency triage (review by 2026-11-16)
+## Scanner dependency triage
 
 The hash-pinned `scripts/ci/semgrep-requirements.txt` targets CI's CPython 3.11
 on Linux x86_64 in the Bookworm job container, not the bot or Worker runtime.
@@ -216,23 +216,21 @@ CI always uses the default installed bundle so reverting the dependency pin
 restores G3 and fails the required lane. This is a targeted trust-anchor regression,
 not a general Python dependency advisory audit.
 
-Rechecked 2026-11-01: the latest Semgrep release, 1.183.0, still requires
-`mcp==1.29.0` and `opentelemetry-api~=1.37.0`. A resolver proof
-(`uv pip compile` with `semgrep>=1.180.0` plus the patched `mcp` or
-`opentelemetry-api` pin) fails as unsatisfiable, and forcing either patch
-backtracks to Semgrep 1.136.0/1.79.0, so no current Semgrep admits a patched
-graph. Five medium Dependabot alerts therefore stay open against this CI-only
-lockfile: MCP
-[GHSA-w4fh-qvv9-3v23](https://github.com/advisories/GHSA-w4fh-qvv9-3v23),
-[GHSA-5h93-6whr-6q8j](https://github.com/advisories/GHSA-5h93-6whr-6q8j),
-[GHSA-rwrf-2pqf-9j8j](https://github.com/advisories/GHSA-rwrf-2pqf-9j8j) and
-[GHSA-84m7-p3x7-pcfv](https://github.com/advisories/GHSA-84m7-p3x7-pcfv)
-(all fixed in `mcp` 1.30.0) and
-[OpenTelemetry GHSA-xcq7-p3pf-p88h](https://github.com/advisories/GHSA-xcq7-p3pf-p88h)
-(fixed in `opentelemetry-api` 1.45.1). Upstream tracks the same dead end in
-semgrep/semgrep#11992 and #12018; the bump PR #12020 closed unmerged on
-2026-10-29. Keep the alerts visible; do not override dependency constraints
-or remove hashes to force an incompatible graph.
+Rechecked on 2026-12-01. Semgrep 1.187.0, the latest release, keeps the same
+constraints as the locked 1.183.0. All eight Dependabot alerts remain open
+against the CI lockfile.
+
+| Package | Semgrep constraint | Patched minimum | Open advisories | Upstream tracking |
+| --- | --- | --- | --- | --- |
+| `mcp` | `==1.29.0` | `1.30.0` | [GHSA-qx49-fqc8-xw99](https://github.com/advisories/GHSA-qx49-fqc8-xw99) (high), [GHSA-w4fh-qvv9-3v23](https://github.com/advisories/GHSA-w4fh-qvv9-3v23), [GHSA-5h93-6whr-6q8j](https://github.com/advisories/GHSA-5h93-6whr-6q8j), [GHSA-rwrf-2pqf-9j8j](https://github.com/advisories/GHSA-rwrf-2pqf-9j8j), [GHSA-84m7-p3x7-pcfv](https://github.com/advisories/GHSA-84m7-p3x7-pcfv) (four medium) | [semgrep/semgrep#11992](https://github.com/semgrep/semgrep/issues/11992) |
+| `opentelemetry-api` | `~=1.37.0` | `1.45.2` | [GHSA-xcq7-p3pf-p88h](https://github.com/advisories/GHSA-xcq7-p3pf-p88h) (fixed in `1.45.1`), [GHSA-mf5v-w3w3-f6cg](https://github.com/advisories/GHSA-mf5v-w3w3-f6cg) (fixed in `1.45.2`), both medium | [semgrep/semgrep#12018](https://github.com/semgrep/semgrep/issues/12018) |
+| `wcmatch` | `~=8.3` | `11.2` | [GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf) (medium) | [semgrep/semgrep#12098](https://github.com/semgrep/semgrep/issues/12098) |
+
+On the CI target, `uv pip compile` with `semgrep>=1.183.0` and each patched
+minimum individually is unsatisfiable. Resolving all three patched minimums
+with any Semgrep version is also unsatisfiable because every Semgrep release
+with a compatible wheel requires `wcmatch` below 9. Keep the alerts open
+and retain Semgrep's dependency constraints and wheel hashes.
 
 Regenerating the lockfile (CPython 3.11 / Linux x86_64, Bookworm glibc):
 
@@ -272,16 +270,13 @@ python3.11 -m pip --isolated --disable-pip-version-check --no-cache-dir install 
 PYTHONPATH="$SCRATCH/installed" python3.11 scripts/ci/check-semgrep-trust-store.py
 ```
 
-Bounded mitigation: use this environment only for the existing one-shot
-`semgrep scan` with vendored rules. Do not use it as an MCP client or server
-(including Streamable HTTP/SSE transports) or as an inbound instrumented HTTP
-service. The advisories cover MCP server, MCP client-transport and
-schema-validation, and inbound trace-header paths; the existing scan exercises
-none of them. This is a reachability assessment, not a claim that
-the packages are patched. CI maintainers must re-check upstream constraints by
-**2026-11-16** and upgrade the compatible graph when available. Reassess sooner
-if scanner invocation or advisory scope changes. No scan gate or permission
-is relaxed by this mitigation.
+Use this environment only for the existing one-shot `semgrep scan` with
+vendored rules. The scan leaves the MCP client and server, including Streamable
+HTTP and SSE, and the instrumented inbound HTTP service paths unused. The
+`wcmatch` advisory concerns path matching and remains open alongside the MCP
+and OpenTelemetry alerts. CI maintainers must recheck constraints on the
+next Semgrep release and whenever the scanner invocation or advisory scope changes,
+and upgrade as soon as upstream publishes a compatible graph.
 
 ## Semgrep backlog (30 `panic!` hits, grandfathered until 2027-01-15)
 
