@@ -41,7 +41,7 @@ const COMPONENT_LABELS: &[(&str, &str)] = &[
 fn component_label(custom_id: &str) -> &'static str {
     COMPONENT_LABELS
         .iter()
-        .find(|(prefix, label)| custom_id.starts_with(prefix) || custom_id == *label)
+        .find(|(prefix, _)| custom_id.starts_with(prefix))
         .map_or("other", |(_, label)| label)
 }
 
@@ -197,6 +197,26 @@ mod tests {
             3,
             serde_json::json!({"custom_id": "two:lfg:SENTINEL_ID", "component_type": 2, "values": []}),
         );
+        let grouped = interaction(
+            2,
+            serde_json::json!({"id": "5556", "name": "voice", "type": 1, "options": [{
+                "name": "room", "type": 2, "options": [{
+                    "name": "rename", "type": 1,
+                    "options": [{"name": "name", "type": 3, "value": "SENTINEL_VALUE"}],
+                }],
+            }]}),
+        );
+        let modal = interaction(
+            5,
+            serde_json::json!({"custom_id": "two:voice:name:SENTINEL_ID", "components": []}),
+        );
+        let grouped = interaction_meta(&grouped).expect("grouped slash flow");
+        assert_eq!(grouped.command, "voice room rename");
+        let modal = interaction_meta(&modal).expect("modal flow");
+        assert_eq!(
+            (modal.kind, modal.command.as_str()),
+            (FlowKind::Modal, "modal:two:voice")
+        );
         let slash = interaction_meta(&slash).expect("slash flow");
         let component = interaction_meta(&component).expect("component flow");
         assert_eq!(
@@ -205,13 +225,66 @@ mod tests {
         );
         assert_eq!(component.command, "component:two:lfg");
         assert_eq!(component.command_static, Some("two:lfg"));
-        for meta in [slash, component] {
+        for meta in [slash, component, grouped, modal] {
             assert_eq!(meta.source_id, 1_445_123_456_789_012_345);
             let shown = format!("{meta:?}");
             for sentinel in ["SENTINEL_TOKEN", "SENTINEL_VALUE", "SENTINEL_ID"] {
                 assert!(!shown.contains(sentinel), "{sentinel} leaked: {shown}");
             }
         }
+    }
+
+    fn meta() -> FlowMeta {
+        FlowMeta {
+            source_id: 42,
+            guild_id: None,
+            kind: FlowKind::Slash,
+            command: "rank".into(),
+            command_static: Some("rank"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_helpers_decorate_only_failed_flows() {
+        use two_bot_core::reference::Reference;
+        let line = format!("-# Ref: {}", Reference::from_snowflake(42));
+        let callback = |kind| InteractionResponse {
+            kind,
+            data: Some(twilight_model::http::interaction::InteractionResponseData {
+                content: Some("Saved.".into()),
+                ..Default::default()
+            }),
+        };
+        in_flow(Some(meta()), async {
+            assert!(matches!(reply_content("Saved."), Cow::Borrowed("Saved.")));
+            assert!(matches!(
+                raw_reply_content("@everyone"),
+                Cow::Borrowed("@everyone")
+            ));
+            let before =
+                reply_response(callback(InteractionResponseType::ChannelMessageWithSource));
+            assert_eq!(
+                before.data.and_then(|data| data.content).as_deref(),
+                Some("Saved.")
+            );
+            interaction_scope::record_failure("test_failure");
+            assert_eq!(reply_content("Failed."), format!("Failed.\n{line}"));
+            assert_eq!(
+                raw_reply_content("@everyone"),
+                format!("@\u{200b}everyone\n{line}")
+            );
+            let after = reply_response(callback(InteractionResponseType::ChannelMessageWithSource));
+            assert_eq!(
+                after.data.and_then(|data| data.content),
+                Some(format!("Saved.\n{line}"))
+            );
+            let update = reply_response(callback(InteractionResponseType::UpdateMessage));
+            assert_eq!(
+                update.data.and_then(|data| data.content).as_deref(),
+                Some("Saved.")
+            );
+        })
+        .await;
     }
 
     #[test]
@@ -226,5 +299,10 @@ mod tests {
         assert_eq!(component_label("two:onboarding:games"), "two:onboarding");
         assert_eq!(component_label("anything a client sent"), "other");
         assert_eq!(component_label(""), "other");
+        assert_eq!(
+            component_label("help"),
+            "other",
+            "a bare label is not a prefix"
+        );
     }
 }
