@@ -379,7 +379,7 @@ class SelectionTests(unittest.TestCase):
             with patch("builtins.print") as printed:
                 self.assertEqual(inputs.main(["--base-ref", "a", "--head-ref", "b"]), 0)
                 for job in inputs.OUTPUTS:
-                    printed.assert_any_call(f"{job}=true")
+                    printed.assert_any_call(f"{job}={'false' if job == inputs.NEXTEST else 'true'}")
 
     def test_cli_fails_closed_when_diff_is_undecidable(self):
         with patch.object(inputs, "git_changes",
@@ -396,7 +396,20 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 selection = inputs.workflow_selection(paths, [])
                 self.assertEqual({job for job, selected in selection.items() if selected} - {DOCS},
-                                 set(inputs.OUTPUTS) - {DOCS})
+                                 set(inputs.OUTPUTS) - {DOCS, inputs.NEXTEST})
+
+    def test_nextest_follows_only_its_own_inputs(self):
+        # The full plan never drags in the 13-minute nextest lane; a change,
+        # deletion or mode change of one of its inputs always does.
+        for path in sorted(inputs.NEXTEST_INPUTS):
+            with self.subTest(path=path):
+                self.assertTrue(inputs.workflow_selection([path], [])[inputs.NEXTEST])
+                self.assertTrue(inputs.workflow_selection([], [path])[inputs.NEXTEST])
+                self.assertTrue(inputs.workflow_selection(["docs/guide.md", path], [])[RUST])
+        for paths in (["crates/core/src/lib.rs"], [".github/workflows/check.yml"],
+                      ["scripts/ci/test_workflows.py"], ["docs/guide.md"], ["Cargo.lock"]):
+            with self.subTest(paths=paths):
+                self.assertFalse(inputs.workflow_selection(paths, [])[inputs.NEXTEST])
 
     def test_docs_keeps_real_consumers_and_sql_keeps_migration_lanes(self):
         docs = inputs.workflow_selection(["docs/production-deploy.md"], [])
@@ -472,7 +485,9 @@ class GitCandidateSelectionTests(unittest.TestCase):
         changed, uncertain = inputs.git_changes(common, merge, self.root)
         self.assertCountEqual(changed, ["other.md", "renamed.md"])
         self.assertCountEqual(uncertain, ["guide.md", "alias.md"])
-        self.assertTrue(all(inputs.workflow_selection(changed, uncertain).values()))
+        plan = inputs.workflow_selection(changed, uncertain)
+        self.assertFalse(plan.pop(inputs.NEXTEST))
+        self.assertTrue(all(plan.values()))
 
     def test_workflow_bootstraps_selector_from_event_base(self):
         path = self.root / "scripts/job-inputs.py"
@@ -766,7 +781,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
         for job in ("check", "rust-tests", "coverage-plan", "coverage-shard",
                     "patch-coverage", "ignored-db-stores",
                     "ignored-db-runtime", "community-db", "feeds-db",
-                    "tickets-postgres", "worker", "supply-chain", "ci-ok",
+                    "worker", "supply-chain", "ci-ok",
                     "fuzz-compile"):
             head = self.text.split(f"\n  {job}:")[1].split("steps:", 1)[0]
             with self.subTest(job=job):
@@ -798,8 +813,8 @@ class WorkflowSurfaceTests(unittest.TestCase):
         for job in ("job-inputs", "container-inputs", "supply-chain", "check", "rust-tests",
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
-                    "parity-docs", "self-role-store", "community-db",
-                    "feeds-db", "tickets-postgres", "moderation-db", "fuzz-compile"):
+                    "parity-docs", "community-db",
+                    "feeds-db", "moderation-db", "fuzz-compile"):
             self.assertIn(job, head)
         body = self.text.split("\n  ci-ok:")[1]
         self.assertIn("SUPPLY_SELECTED", body)

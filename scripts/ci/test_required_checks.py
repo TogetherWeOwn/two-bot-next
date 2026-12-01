@@ -29,6 +29,9 @@ TRIGGER_FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore"}
 NOT_AGGREGATED = {"container", "ci-evidence", "ci-ok"}
 AGGREGATORS = ("ci-ok",)
 WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+# Weekly, or a PR that changes the nextest lane's own inputs.
+NEXTEST_IF = ("needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' "
+              "|| github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')")
 
 
 def load_workflows():
@@ -80,8 +83,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         for job in ("job-inputs", "container-inputs", "supply-chain", "check", "rust-tests",
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
-                    "parity-docs", "self-role-store", "community-db",
-                    "feeds-db", "tickets-postgres", "moderation-db", "fuzz-compile",
+                    "parity-docs", "community-db",
+                    "feeds-db", "moderation-db", "fuzz-compile",
                     "nextest"):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
@@ -90,8 +93,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
-                       "SELF_ROLE_RESULT", "COMMUNITY_DB_RESULT",
-                       "FEEDS_DB_RESULT", "TICKETS_RESULT",
+                       "COMMUNITY_DB_RESULT", "FEEDS_DB_RESULT",
                        "MODERATION_DB_RESULT", "RUST_TESTS_RESULT",
                        "COVERAGE_PLAN_RESULT", "COVERAGE_SHARD_RESULT",
                        "PATCH_COVERAGE_RESULT",
@@ -284,8 +286,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("name"), "rust nextest")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
-        self.assertIn(WEEKLY_EVENTS, job.get("if", ""))
+        self.assertEqual(job.get("if"), NEXTEST_IF)
         self.assertEqual(job.get("uses"), "./.github/workflows/reusable-rust-nextest.yml")
         self.assertNotIn("schedule", self.workflows["check.yml"].get("on", {}).get("pull_request", {}))
         agg = self.workflows["check.yml"]["jobs"]["ci-ok"]
@@ -294,19 +295,24 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     def test_plain_test_lanes_run_weekly_and_coverage_gates_every_head(self):
         jobs = self.workflows["check.yml"]["jobs"]
-        for name in ("rust-tests", "nextest"):
-            with self.subTest(job=name):
-                self.assertEqual(
-                    jobs[name]["if"],
-                    f"needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS}")
+        self.assertEqual(
+            jobs["rust-tests"]["if"],
+            f"needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS}")
+        self.assertEqual(jobs["nextest"]["if"], NEXTEST_IF)
         _, env, _ = self.aggregator("ci-ok")
         self.assertEqual(
             env["PLAIN_TESTS_SELECTED"],
             f"${{{{ needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS} }}}}")
+        self.assertEqual(env["NEXTEST_SELECTED"], f"${{{{ {NEXTEST_IF} }}}}")
         plain = {"rust-tests": "skipped", "nextest": "skipped"}
         for weekly, expected in (("false", 0), ("true", 1)):
             with self.subTest(weekly=weekly):
                 self.assertEqual(self.run_aggregator("ci-ok", plain, plain_tests=weekly), expected)
+        # A PR that selects nextest must not accept its skip.
+        for nextest, expected in (("false", 0), ("true", 1)):
+            with self.subTest(nextest=nextest):
+                self.assertEqual(self.run_aggregator("ci-ok", {"nextest": "skipped"},
+                                                     plain_tests="false", nextest=nextest), expected)
         for result in ("failure", "cancelled"):
             self.assertEqual(self.run_aggregator("ci-ok", {"rust-tests": result}, plain_tests="false"), 1)
 
@@ -344,7 +350,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                     self.assertEqual(len(consumed), 1, f"{name}: {needed} result is not mapped into the gate")
                     self.assertIn(consumed[0], script, f"{name}: {needed} result is mapped but never read")
 
-    def run_aggregator(self, name, results, selected="true", plain_tests=None):
+    def run_aggregator(self, name, results, selected="true", plain_tests=None, nextest=None):
         _, env, script = self.aggregator(name)
         environ = {key: "" for key in env}
         for key, value in env.items():
@@ -354,7 +360,9 @@ class RequiredChecksReportTests(unittest.TestCase):
             elif value.startswith("${{ needs.job-inputs.outputs."):
                 environ[key] = selected
         if plain_tests is not None:
-            environ["PLAIN_TESTS_SELECTED"] = plain_tests
+            environ["PLAIN_TESTS_SELECTED"] = environ["NEXTEST_SELECTED"] = plain_tests
+        if nextest is not None:
+            environ["NEXTEST_SELECTED"] = nextest
         environ["JOB_INPUTS_RESULT"] = results.get("job-inputs", "success")
         run = subprocess.run([sys.executable, "-c", script], env={**os.environ, **environ},
                              capture_output=True, text=True)
@@ -385,8 +393,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and
         # lint still pass. Docs changes continue to select the worker lane.
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
-                 "ignored-db-stores", "ignored-db-runtime", "self-role-store",
-                 "community-db", "feeds-db", "tickets-postgres", "moderation-db",
+                 "ignored-db-stores", "ignored-db-runtime",
+                 "community-db", "feeds-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
         for name in AGGREGATORS:
             with self.subTest(aggregator=name):

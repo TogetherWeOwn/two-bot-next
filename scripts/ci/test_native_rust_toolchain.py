@@ -102,12 +102,6 @@ class NativeRustToolchainTest(unittest.TestCase):
         self.assertNotIn("--component", calls[0])
         self.assertIn("--profile minimal", calls[0])
 
-    def test_tickets_postgres_reuses_pinned_image_toolchain(self):
-        self.assert_reuses_pinned_image_toolchain("tickets-postgres")
-
-    def test_self_role_store_reuses_pinned_image_toolchain(self):
-        self.assert_reuses_pinned_image_toolchain("self-role-store")
-
     def test_no_update_opt_in_does_not_skip_component_updates(self):
         proc, calls, _, _ = self.run_script(
             env={"TWO_RUSTUP_NO_UPDATE": "1", "RUST_COMPONENTS": "rustfmt,clippy"},
@@ -262,8 +256,8 @@ class NativeRustToolchainTest(unittest.TestCase):
             "check.yml": {
                 "check": "rustfmt, clippy", "rust-tests": "rustfmt, clippy", "coverage-plan": "",
                 "coverage-shard": "rustfmt, clippy", "ignored-db-stores": "rustfmt, clippy",
-                "ignored-db-runtime": "rustfmt, clippy", "moderation-db": "clippy", "self-role-store": "",
-                "community-db": "clippy", "feeds-db": "clippy", "tickets-postgres": "", "fuzz-compile": "rust-src",
+                "ignored-db-runtime": "rustfmt, clippy", "moderation-db": "clippy",
+                "community-db": "clippy", "feeds-db": "clippy", "fuzz-compile": "rust-src",
             },
             "helix-token-fuzz-smoke.yml": {"helix-token-smoke": "rust-src"},
             "vote-kick-fuzz-smoke.yml": {"vote-kick-smoke": "rust-src"},

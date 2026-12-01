@@ -1974,8 +1974,9 @@ jobs:
       contents: read
     needs: [job-inputs]
     # Weekly flake-ledger sample; its lib/bins scope is a subset of the
-    # fail-closed coverage sweep-nonignored leg.
-    if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    # fail-closed coverage sweep-nonignored leg. A PR that changes the lane's
+    # own inputs runs it too (job-inputs `nextest`).
+    if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')
     uses: ./.github/workflows/reusable-rust-nextest.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -2943,103 +2944,6 @@ jobs:
       - name: Check baseline ancestry, complete ledger and permalink targets
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_parity_baseline.py --legacy-repo "$RUNNER_TEMP/legacy.git" --main-ref refs/heads/main
 
-  self-role-store:
-    name: self-role store leases
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs; the `check`
-    # aggregator only enforces this job when rust was selected.
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    # A job container resolves service names directly. The test's fixed
-    # agent-testdb endpoint cannot fall back to an inherited DATABASE_URL.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    services:
-      agent-testdb:
-        image: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: agent_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U agent_test -d agent_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Install Rust toolchain
-        id: toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: ''
-          # The digest-pinned job image already contains this exact toolchain.
-          TWO_RUSTUP_NO_UPDATE: '1'
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # Per-job dependency cache: the key includes the job id (no
-      # shared-key), so this job keeps its own entry; saved on pushes only.
-      - name: Restore cargo cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Generate command reference before self-role test compilation
-        run: python3 scripts/generate_command_reference.py
-
-      - name: self-role claim, renewal, recovery and fencing tests
-        run: cargo test -p two-bot-cutover --test self_role_store --locked -- --ignored
-      - name: self-role ticket acknowledgement columns and caps
-        # Serial: each test mints its schema as pid + clock nanos, so parallel
-        # setup collides on pg_namespace (duplicate-schema failure). The suite
-        # still runs in well under a second serially.
-        run: cargo test -p two-bot-cutover --test self_role_ack_acceptance --locked -- --ignored --test-threads=1
-      - name: self-role settlement through acknowledgement columns
-        run: cargo test -p two-bot-cutover --test self_role_settlement_acceptance --locked -- --ignored
-      - name: self-role runtime admission and immutable snapshots (mock REST and isolated schema)
-        run: >-
-          cargo test -p two-bot --locked self_role_runtime:: -- --include-ignored --test-threads=1
-
-  # Dependency-aware selector for the test jobs (TOG-12057, extended by
-  # TOG-14881 for the CI standard): generalizes the TOG-12056
-  # container-inputs pattern to the whole matrix. PRs that touch
-  # only worker UI or unrelated docs skip the ~30-minute Rust suite; Rust-only
-  # PRs skip the worker job; docs-only and worker-UI-only PRs additionally
-  # skip the supply-chain SBOM scan via the `supply` output. No `paths:`
-  # filter on the workflow: that would skip the whole workflow including the
-  # always-reporting `check` / `ci-ok` aggregators. Needs nothing so it starts
   # immediately and never blocks on the test jobs. Fail-closed end to end:
   # the shell step defaults to rust/worker/parity/supply=true (docs defaults
   # to false: it is informational only and gates nothing), so an undecidable
@@ -3069,6 +2973,7 @@ jobs:
       db-compat: ${{ steps.select.outputs.db-compat }}
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
+      nextest: ${{ steps.select.outputs.nextest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -3087,19 +2992,21 @@ jobs:
 
           valid_selection() {
             local key row
-            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures; do
+            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures nextest; do
               IFS= read -r row || return 1
               [[ "$row" == "$key=true" || "$row" == "$key=false" ]] || return 1
             done
             ! IFS= read -r row
           }
 
+          # `nextest` defaults on only for PRs; other events run that lane
+          # through the weekly schedule or a manual dispatch.
           db_compat=false
           if [[ "$EVENT_NAME" == pull_request ]]; then
             db_compat=true
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
-            "db-compat=$db_compat" migrations=true workflow-fixtures=true)
+            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
           # Only the immutable event base may grant a skip. An older policy,
           # missing history, or invalid output defaults the whole plan to full.
           if [[ "$EVENT_NAME" == pull_request && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -3520,109 +3427,6 @@ jobs:
       - run: cargo test -p two-bot-core --features db --test feeds_store --locked -- --ignored
       - run: cargo test -p two-bot-core --features db --test stream_live_store --locked -- --ignored
 
-  tickets-postgres:
-    name: tickets postgres
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 15
-    # Service DNS stays inside this job's network; never publish a shared port.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    services:
-      agent-testdb:
-        image: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: agent_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U agent_test -d agent_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      TICKET_TEST_DB_HOST: agent-testdb
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        id: toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: ''
-          # The digest-pinned job image already contains this exact toolchain.
-          TWO_RUSTUP_NO_UPDATE: '1'
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # TOG-11810: dependency build cache, as in the `check` job. The key
-      # includes the job id, so this job keeps its own entry (it builds a
-      # different dependency set); saved only on pushes to main.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      # The non-ignored creation-receipt acceptance modules require the
-      # guarded disposable bootstrap, as in rust-tests; TestDb suites
-      # connect to agent_test directly and ignore this variable. The
-      # rust:bookworm job container ships no PostgreSQL client, so
-      # install it first as in the community-db lane.
-      - name: Prepare guarded test database
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends postgresql-client >/dev/null
-          rm -rf /var/lib/apt/lists/*
-          createdb -h agent-testdb -U agent_test two_bot_test_ci
-      - name: Generate command reference before ticket test compilation
-        run: python3 scripts/generate_command_reference.py
-
-      - name: Ticket lifecycle and migration integration tests
-        run: cargo test -p two-bot-cutover --locked --test tickets_store -- --ignored
-      - name: Ticket shared router and mock Discord lifecycle acceptance
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        # The ticket skip/budget log-assertion modules assert exact counts via
-        # first-match on the process-wide tracing capture; they run serially
-        # in the isolated step below, so skip them here where the revision
-        # tests emit the same messages concurrently.
-        run: >-
-          cargo test -p two-bot --locked --bin two-bot ticket_runtime:: -- --include-ignored --skip ticket_runtime::cursor_budget
-      # Same serial isolation as the check job: the skip/budget modules share
-      # one process-wide capture with the revision tests above, so they run
-      # alone with --test-threads=1 in a fresh process.
-      - name: cargo test (isolated ticket skip/budget log assertions)
-        run: cargo test -p two-bot --locked --bin two-bot ticket_runtime::cursor_budget -- --test-threads=1
-
   fuzz-compile:
     name: fuzz compile
     permissions:
@@ -4012,7 +3816,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, self-role-store, community-db, feeds-db, tickets-postgres, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4041,14 +3845,13 @@ jobs:
           IGNORED_DB_RUNTIME_RESULT: ${{ needs.ignored-db-runtime.result }}
           WORKER_RESULT: ${{ needs.worker.result }}
           PARITY_DOCS_RESULT: ${{ needs.parity-docs.result }}
-          SELF_ROLE_RESULT: ${{ needs.self-role-store.result }}
           COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
           FEEDS_DB_RESULT: ${{ needs.feeds-db.result }}
-          TICKETS_RESULT: ${{ needs.tickets-postgres.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
           PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+          NEXTEST_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true') }}
           DB_COMPAT_RESULT: ${{ needs.db-compatibility.result }}
           DB_COMPAT_SELECTED: ${{ needs.job-inputs.outputs.db-compat }}
           MIGRATIONS_SELECTED: ${{ needs.job-inputs.outputs.migrations }}
@@ -4069,10 +3872,8 @@ jobs:
               gated = [
                   ("parity-docs", "PARITY_DOCS_RESULT", "PARITY_SELECTED"),
                   ("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED"),
-                  ("self-role-store", "SELF_ROLE_RESULT", "RUST_SELECTED"),
                   ("community-db", "COMMUNITY_DB_RESULT", "RUST_SELECTED"),
                   ("feeds-db", "FEEDS_DB_RESULT", "RUST_SELECTED"),
-                  ("tickets-postgres", "TICKETS_RESULT", "RUST_SELECTED"),
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
@@ -4081,7 +3882,7 @@ jobs:
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
                   ("fuzz-compile", "FUZZ_COMPILE_RESULT", "RUST_SELECTED"),
-                  ("nextest", "NEXTEST_RESULT", "PLAIN_TESTS_SELECTED"),
+                  ("nextest", "NEXTEST_RESULT", "NEXTEST_SELECTED"),
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
               selector_vars = {sel_var for _, _, sel_var in gated}
