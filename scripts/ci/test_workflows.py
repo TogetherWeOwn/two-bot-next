@@ -52,7 +52,6 @@ PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
     "codeql.yml": {"analyze"},
-    "codeql-ready.yml": {"rerun"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "moderation-db", "parity-docs", "self-role-store", "job-inputs", "container-inputs", "container",
@@ -12772,48 +12771,46 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("local disk", flat)
         self.assertNotIn("adds no cache footprint", flat)
 
-    def test_codeql_analyses_main_only(self):
-        # PRs are judged by the trusted copy an org ruleset requires from
-        # TogetherWeOwn/.github. This copy builds main's baseline, and its
-        # path, job id, matrix and category must match the trusted copy.
+    def test_codeql_analyses_every_configuration_on_every_ready_pr(self):
+        # The `baseline-codeql` ruleset waits for every configuration main
+        # has. A trigger-level path filter blocks the PRs it skips forever.
         workflow = self.workflows["codeql.yml"]
         on = workflow["on"]
-        self.assertEqual(set(on), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(set(on), {"pull_request", "push", "schedule", "workflow_dispatch"})
+        # Every main push is analysed: it is the PR comparison baseline.
         self.assertEqual(on["push"], {"branches": ["main"]})
+        self.assertEqual(on["pull_request"], {
+            "branches": ["main"],
+            "types": ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
+        })
+        self.assertEqual(workflow["concurrency"]["cancel-in-progress"],
+                         "${{ github.event_name == 'pull_request' }}")
+        # Main runs, reruns, drafts and metadata-only edits leave the shared
+        # group: no main SHA is dropped, and neither a skipped event nor a
+        # rerun of an older head can cancel or displace the current scan.
+        self.assertEqual(workflow["concurrency"]["group"],
+                         "codeql-${{ github.event.pull_request.number || github.ref }}-${{ "
+                         "(github.event_name != 'pull_request' || github.run_attempt != '1' "
+                         "|| github.event.pull_request.draft "
+                         "|| (github.event.action == 'edited' "
+                         "&& !github.event.changes.base.ref.from)) && github.run_id || 'scan' }}")
         self.assertEqual(on["schedule"], [{"cron": "41 5 * * 1"}])
-        self.assertEqual(workflow["concurrency"],
-                         {"group": "codeql-${{ github.ref }}", "cancel-in-progress": "true"})
         job = workflow["jobs"]["analyze"]
-        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         # The matrix is part of each configuration's key: keep it to language.
         self.assertEqual(job["strategy"]["matrix"],
                          {"language": ["actions", "javascript-typescript", "python", "rust"]})
+        self.assertEqual(job["if"], "(github.event_name != 'pull_request' && github.ref == 'refs/heads/main') "
+                                    "|| (github.event_name == 'pull_request' && !github.event.pull_request.draft "
+                                    "&& (github.event.action != 'edited' || github.event.changes.base.ref.from))")
         uses = [step.get("uses", "").split("@")[0] for step in job["steps"]]
         self.assertEqual(uses, ["actions/checkout", "github/codeql-action/init", "github/codeql-action/analyze"])
         for step in job["steps"]:
             self.assertNotIn("if", step)
+        # Scan the event's default ref (the PR merge commit), never a chosen ref.
         self.assertEqual(job["steps"][0]["with"], {"persist-credentials": "false"})
         self.assertEqual(job["steps"][1]["with"], {"languages": "${{ matrix.language }}", "build-mode": "none"})
         self.assertEqual(job["steps"][2]["with"], {"category": "/language:${{ matrix.language }}"})
-
-    def test_codeql_ready_only_reruns_a_held_trusted_run(self):
-        # Required workflows ignore `ready_for_review`; the trusted gate
-        # cancels draft runs, so marking a PR ready reruns the held run.
-        workflow = self.workflows["codeql-ready.yml"]
-        self.assertEqual(workflow["on"], {"pull_request": {"branches": ["main"], "types": ["ready_for_review"]}})
-        job = workflow["jobs"]["rerun"]
-        self.assertEqual(job["if"], "github.event.pull_request.head.repo.full_name == github.repository")
-        self.assertEqual(job["timeout-minutes"], "5")
-        [step] = job["steps"]
-        self.assertNotIn("uses", step)
-        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}",
-                                       "HEAD_SHA": "${{ github.event.pull_request.head.sha }}"})
-        run = step["run"]
-        self.assertIn('select(.path == ".github/workflows/codeql.yml"', run)
-        self.assertIn('contains("/required_workflows/")', run)
-        self.assertIn('if [ "$conclusion" = cancelled ]; then', run)
-        self.assertEqual(run.count("gh run rerun"), 1)
 
     def test_minimal_grants_and_no_persisted_checkout_credentials(self):
         for name, workflow in self.workflows.items():
@@ -12845,9 +12842,6 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("codeql.yml", "analyze"):
                         # Upload CodeQL results to code scanning.
                         expected["security-events"] = "write"
-                    elif (name, job_id) == ("codeql-ready.yml", "rerun"):
-                        # Rerun the trusted CodeQL run held while the PR was a draft.
-                        expected["actions"] = "write"
                     elif (name, job_id) == ("test-guard.yml", "test-guard"):
                         # Marker-label actor audit via the issue-events API.
                         expected["pull-requests"] = "read"
