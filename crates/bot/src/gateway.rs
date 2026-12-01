@@ -1131,6 +1131,11 @@ fn refresh_channel_classifier_from_poller<I: InviteSource>(
 /// interaction completion, serialize any onboarding job and commit the
 /// checkpoint — or record the first failure as a typed error and skip the
 /// commit so the cursor stays unchanged.
+///
+/// Extracted verbatim from the `dispatch_bounded` worker closure so tests can
+/// drive a failing dispatch through the real worker path: restoring a `panic!`
+/// at any failure site below fails the worker-level test instead of slipping
+/// through constructor-only coverage.
 #[allow(clippy::too_many_arguments)]
 fn apply_dispatch<I: InviteSource>(
     handle: &tokio::runtime::Handle,
@@ -1454,15 +1459,10 @@ fn apply_dispatch<I: InviteSource>(
             (legacy, extra) => legacy.or_else(|| extra.map(|row| *row)),
         };
         if let Some(group) = group {
-            if !FunnelDispatch::compatible(&batch)
-                || durable_job.is_some()
-                || capture.is_some()
-                || !lifecycle.is_empty()
-            {
+            let funnel_only = durable_job.is_none() && capture.is_none() && lifecycle.is_empty();
+            if !funnel_only || !FunnelDispatch::compatible(&batch) {
                 two_bot_core::metrics::global().checkpoint_failure("pre_commit");
-                return Err(sqlx::Error::Protocol(
-                    "gateway checkpoint barrier reached the dispatch group".into(),
-                ));
+                return Err(sqlx::Error::Protocol("invalid grouped checkpoint".into()));
             }
             *group = Some(PendingGatewayCommit {
                 write: FunnelDispatch {
@@ -1711,6 +1711,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     voice: Option<Arc<dyn VoiceEventSink>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), sqlx::Error> {
+    let store = store.for_ordered_gateway();
     let ShardState {
         readiness: state,
         snapshot_owner: live,

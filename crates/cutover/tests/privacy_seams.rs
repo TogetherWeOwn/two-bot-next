@@ -454,6 +454,7 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
         return;
     };
     let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
+    let store = store.for_ordered_gateway();
     let mut session = GatewaySession {
         session_id: "previous-session".into(),
         sequence: 10,
@@ -547,6 +548,12 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     .await
     .unwrap());
 
+    session.sequence = u64::MAX;
+    tokio::select! {
+        biased;
+        result = tokio::task::unconstrained(store.commit_dispatch(&session, FunnelBatch::default())) => assert!(matches!(result, Err(sqlx::Error::Decode(_)))),
+        _ = std::future::ready(()) => panic!("a solo checkpoint delayed validation"),
+    }
     db.close().await;
     test_db.close().await.unwrap();
 }

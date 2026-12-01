@@ -209,6 +209,7 @@ pub struct GatewaySessionStore {
     shard_id: i32,
     resume_policy: ResumePolicy,
     writer: Arc<FunnelWriter>,
+    wait_for_pair: bool,
 }
 
 impl GatewaySessionStore {
@@ -219,7 +220,14 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
+            wait_for_pair: true,
         }
+    }
+
+    /// The ordered worker supplies complete pairs explicitly.
+    pub fn for_ordered_gateway(mut self) -> Self {
+        self.wait_for_pair = false;
+        self
     }
 
     pub fn with_resume_policy(mut self, policy: ResumePolicy) -> Self {
@@ -416,13 +424,21 @@ impl GatewaySessionStore {
             && lifecycle.is_empty()
             && FunnelDispatch::compatible(&batch)
         {
-            return self
-                .submit_funnel(FunnelDispatch {
-                    session: session.clone(),
-                    batch,
-                })
-                .await
-                .map(|action| (action, None));
+            let write = FunnelDispatch {
+                session: session.clone(),
+                batch,
+            };
+            if self.wait_for_pair {
+                return self.submit_funnel(write).await.map(|action| (action, None));
+            }
+            let outcomes = self.commit_funnel_group(vec![write]).await?;
+            return outcomes
+                .into_iter()
+                .next()
+                .map(|action| (action, None))
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
+                });
         }
         let _turn = self.writer.barrier().await;
         let sequence =
