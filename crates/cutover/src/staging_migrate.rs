@@ -42,12 +42,13 @@ use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 #[path = "release_schema_transaction.rs"]
 mod release_schema_transaction;
 pub use release_schema_transaction::{
-    apply_release_schema, classify_interrupted_release, confirm_release_pre,
+    apply_expansion, apply_release_schema, classify_interrupted_release, confirm_release_pre,
     recover_release_schema, release_verification_sql, undo_release_schema, AppliedRelease,
     InterruptedRelease,
 };
 use release_schema_transaction::{
-    cutover_pending, release_pending, retained_fence, source_is_release,
+    cutover_pending, expansion_pending, release_pending, retained_fence, source_is_release,
+    touches_expansion,
 };
 
 /// Fixed binding names; each value is a secret and is never echoed.
@@ -1643,6 +1644,15 @@ async fn run_on_pool(
     let store_pending = reconcile(&store_before, &store).map_err(RunError::Refused)?;
     let bundle = release_pending(&pending, &store_pending);
     let protected_bundle = req.target == Target::Production && bundle;
+    let protected_expansion =
+        req.target == Target::Production && expansion_pending(&pending, &store_pending);
+    if req.apply
+        && req.target == Target::Production
+        && touches_expansion(&pending, &store_pending)
+        && !protected_expansion
+    {
+        return refuse("production expansion requires the exact protected bundle");
+    }
     let mut release_fence = if !req.apply && bundle && pending == cutover_pending(true) {
         Some(retained_fence(&mut conn).await?)
     } else {
@@ -1697,6 +1707,20 @@ async fn run_on_pool(
         after = release.cutover;
         store_after = release.store;
         release_fence = Some(release.attendance_fence_sha256);
+        applied = after.len() - before.len();
+        store_applied = store_after.len() - store_before.len();
+    } else if req.apply && protected_expansion {
+        let Some(plan) = producing_plan.as_ref() else {
+            return refuse("production expansion requires the producing plan");
+        };
+        check_ledgers(plan, &before, &store_before)?;
+        (after, store_after) = apply_expansion(
+            pool,
+            (&cutover, &store),
+            (&before, &store_before),
+            &plan["audit"]["verify_findings"],
+        )
+        .await?;
         applied = after.len() - before.len();
         store_applied = store_after.len() - store_before.len();
     } else if req.apply {
