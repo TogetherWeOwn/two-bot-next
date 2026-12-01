@@ -11638,6 +11638,10 @@ async fn schedule_list_count_failure_marks_only_the_failing_page() {
         interaction_scope::{run, FlowKind, FlowMeta},
         reference::Reference,
     };
+    // The production subscriber, so a WARN that opted in would mark too.
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let db = TestDb::new().await;
     seed_over_cap_schedule_rows(&db).await;
     fail_scheduled_selects_matching(&db, "%count(*)%").await;
@@ -11664,6 +11668,18 @@ async fn schedule_list_count_failure_marks_only_the_failing_page() {
             Reference::from_snowflake(2)
         )
     );
+    let outcome = |id: u64| {
+        capture
+            .lines()
+            .into_iter()
+            .find(|line| {
+                line["msg"] == "interaction_completed"
+                    && line["ref"] == Reference::from_snowflake(id).to_string()
+            })
+            .map(|line| line["outcome"].clone())
+    };
+    assert_eq!(outcome(1), Some("ok".into()), "page 1 is a success");
+    assert_eq!(outcome(2), Some("failed".into()), "the deep page failed");
     mock.shutdown().await;
     db.close().await;
 }

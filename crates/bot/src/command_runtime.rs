@@ -2095,13 +2095,20 @@ impl CommandRuntime {
         let reply = match tickets.execute(interaction, action).await {
             Ok(reply) => reply,
             Err(error) => {
-                // Operational failures show a Ref:; domain refusals
-                // (already claimed, not open, no ticket) stay unmarked.
+                // Failures answered with the generic retry copy show a Ref:
+                // (storage, timeout, lane, REST, missing evidence); domain
+                // refusals (already claimed or closing, not open, no
+                // ticket) stay unmarked.
                 use crate::ticket_runtime::Failure;
-                if matches!(
-                    error,
-                    Failure::Store(_) | Failure::Timeout | Failure::LaneBusy | Failure::Rest(_)
-                ) {
+                if error.is_storage_failure()
+                    || matches!(
+                        error,
+                        Failure::Timeout
+                            | Failure::LaneBusy
+                            | Failure::Rest(_)
+                            | Failure::InvalidEvidence
+                    )
+                {
                     two_bot_core::interaction_scope::record_failure("ticket_action");
                 }
                 let action_token = ticket_action_token(action);

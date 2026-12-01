@@ -368,6 +368,11 @@ pub(crate) async fn privacy_command(
                     finish(executor, interaction, reply).await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion request failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -402,6 +407,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -432,6 +442,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion receipt failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
