@@ -6900,7 +6900,7 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         for shards, code in (([["sweep-nonignored"], ["sweep-ignored"]], 0), ([["sweep-ignored"]], 1),
-                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1)):
+                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1), ([["sweep-nonignored"]], 1)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": sum(shards, []), "shards": shards, "widened": True, "reason": "t"}))
@@ -6995,7 +6995,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(step["env"]["SHARD_LEGS"], "${{ matrix.legs }}")
         self.assertEqual(step["env"]["SHARD_INDEX"], "${{ matrix.shard_index }}")
-        self.assertIn("--ignore-run-fail", step["run"])
+        self.assertNotIn("--ignore-run-fail", step["run"])
         self.assertIn("--features two-bot-core/db", step["run"])
         self.assertIn("--lib --bins --tests", step["run"])
         self.assertIn(
@@ -7042,10 +7042,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
         # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the ignored sweep: otherwise the suite prints
-        # 32 FAILED lines in a tolerated sweep that the flake ledger
-        # misattributes as real flakes. The dedicated re-run below stays the
-        # fail-closed gate.
+        # export must precede the gating ignored sweep.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7089,15 +7086,15 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("--no-report", sweep)
                 self.assertIn("--features two-bot-core/db", sweep)
                 self.assertIn("--locked", sweep)
-        # The non-ignored sweep is the gating test run (test_run); the ignored
-        # sweep only measures suites the ignored-db lanes run fail-closed.
+        # The non-ignored sweep is the gating test run (test_run); so is the
+        # ignored sweep, the per-head gate of the ignored database suites.
         [gating] = [run for run in sweeps if "-- --ignored" not in run]
         self.assertTrue(gating.startswith("test_run "), gating)
         self.assertIn("--no-fail-fast", gating)
         self.assertNotIn("--ignore-run-fail", gating)
         ignored_sweeps = [run for run in sweeps if "-- --ignored" in run]
-        self.assertTrue(ignored_sweeps[0].startswith("cov_run "), ignored_sweeps[0])
-        self.assertIn("--ignore-run-fail", ignored_sweeps[0])
+        self.assertTrue(ignored_sweeps[0].startswith("test_run "), ignored_sweeps[0])
+        self.assertNotIn("--ignore-run-fail", ignored_sweeps[0])
         self.assertEqual(len(ignored_sweeps), 1)
         self.assertIn("--test-threads=1", ignored_sweeps[0])
         self.assertIn("--skip regenerate_reference_docs", ignored_sweeps[0])
@@ -7174,7 +7171,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(member_exports), 1)
         ignored_sweep_index = next(
             index for index, line in enumerate(logical_lines)
-            if line.startswith("cov_run ")
+            if line.startswith("test_run ")
             and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         )
@@ -7428,7 +7425,7 @@ class WorkflowTests(unittest.TestCase):
         )
         [sweep] = [
             line for line in shell_logical_lines(step["run"])
-            if line.startswith("cov_run ") and "--workspace --lib --bins --tests" in line
+            if line.startswith("test_run ") and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         ]
         sweep_skips = re.findall(r"--skip (\S+)", sweep)
@@ -7574,7 +7571,7 @@ class WorkflowTests(unittest.TestCase):
         )
         [coverage_sweep] = [
             line for line in shell_logical_lines(coverage_step["run"])
-            if line.startswith("cov_run ") and "--workspace --lib --bins --tests" in line
+            if line.startswith("test_run ") and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         ]
         coverage_skips = set(re.findall(r"--skip (\S+)", coverage_sweep))

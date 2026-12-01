@@ -66,7 +66,7 @@ FULL_LEGS = [
         "id": "sweep-ignored",
         "command": (
             "cargo llvm-cov --workspace --lib --bins --tests "
-            "--features two-bot-core/db --locked --ignore-run-fail "
+            "--features two-bot-core/db --locked --no-fail-fast "
             "--no-report -- --ignored --test-threads=1 --skip regenerate_reference_docs "
             "--skip flags_are_guild_scoped_half_open_deduplicated_and_activity_protected "
             "--skip list_is_guild_scoped_selector_shaped_and_read_only "
@@ -257,10 +257,10 @@ FULL_LEGS = [
     },
 ]
 
-# Minimal always-on set for docs-only / no-crate changes: the non-ignored
-# sweep only. Dedicated core/discord/cutover legs stay out so leaf-crate
+# Minimal always-on set for docs-only / no-crate changes: both workspace
+# sweeps, which gate every Rust run. Dedicated core/discord/cutover legs stay out so leaf-crate
 # changes select no dedicated legs (acceptance contract).
-ALWAYS_ON_LEGS = ["sweep-nonignored"]
+ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 
 _CRATE_DIRS = {
     "core": "two-bot-core",

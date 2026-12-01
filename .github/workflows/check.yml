@@ -640,7 +640,7 @@ jobs:
       contents: read
     needs: [job-inputs]
     # Weekly uninstrumented superset audit. Per head, the coverage shard's
-    # fail-closed sweep-nonignored leg is the one gating test run.
+    # fail-closed sweep legs are the gating test runs.
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # Boat's public-repo allowlist checks both actors. Keep the shared main
     # cache writer on GitHub-hosted runners by using Boat only on eligible PRs.
@@ -1172,7 +1172,8 @@ jobs:
           legs = plan["legs"]
           shards = plan["shards"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
-          assert sum(shard.count("sweep-nonignored") for _, shard in nonempty) == 1, shards
+          for sweep in ("sweep-nonignored", "sweep-ignored"):
+              assert sum(shard.count(sweep) for _, shard in nonempty) == 1, shards
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1625,8 +1626,7 @@ jobs:
           export MEMBER_TESTDB=agent-testdb
           # Main sweep under the bootstrap URL: non-ignored tests first at
           # full parallelism, then ignored tests serially. The ignored stores
-          # share tables and locks, so parallel runs race and
-          # --ignore-run-fail would then drop their coverage silently. The raid
+          # share tables and locks, so parallel runs would race. The raid
           # and reengagement list suites, the stream go-live ledger suite, the
           # internal-events DB test, the legacy-verify/TLS-fence/migrate
           # suites and the mutation-429 suite require the exact agent_test
@@ -1672,10 +1672,9 @@ jobs:
           # Invite saturation runs on every Rust run, here or in its own leg.
           selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
-          # MEMBER_TESTDB is exported up front (see above): the ignored sweep's
-          # member-moderation suite runs green here instead of printing 32
-          # FAILED lines that the flake ledger misattributes as real flakes.
-          # The dedicated re-run below stays the fail-closed gate.
+          # The ignored sweep gates the `--ignored` database suites on every
+          # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
+          # member-moderation suite runs green here.
           # Skip every other ignored test that cannot pass in this sweep, for
           # the same reason. Exact-URL suites refuse its two_bot_test_ci URL
           # and keep a fail-closed agent_test run (a re-run below or their own
@@ -1708,8 +1707,8 @@ jobs:
           # below after TWO_TEST_DATABASE_URL is pinned to agent_test.
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
           if selected sweep-ignored; then
-          cov_run "$COV" llvm-cov --workspace --lib --bins --tests \
-            --features two-bot-core/db --locked --ignore-run-fail \
+          test_run "$COV" llvm-cov --workspace --lib --bins --tests \
+            --features two-bot-core/db --locked --no-fail-fast \
             --no-report -- --ignored --test-threads=1 --skip regenerate_reference_docs \
             --skip flags_are_guild_scoped_half_open_deduplicated_and_activity_protected \
             --skip list_is_guild_scoped_selector_shaped_and_read_only \
@@ -1769,7 +1768,6 @@ jobs:
           fi
           # These guards require agent_test rather than the sweep's bootstrap;
           # mutation-429 also requires this exact omitted-password spelling.
-          # Do not let --ignore-run-fail in the sweep hide their coverage.
           if selected core-stream_live_store; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test stream_live_store -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -1826,8 +1824,8 @@ jobs:
           cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Keep the fail-closed starboard replay with the ignored sweep's
-          # shard, not every shard. Its exact-URL fixtures cannot rely on
-          # the broad sweep's --ignore-run-fail measurement.
+          # shard, not every shard. Its exact-URL fixtures refuse the broad
+          # sweep's bootstrap URL.
           if selected_any sweep-ignored; then
           cov_run env TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test "$COV" llvm-cov --no-report -p two-bot-store --locked --test starboard_store --test starboard_api --test starboard_config_updated_at -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -2494,8 +2492,8 @@ jobs:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    # The serial gateway suites can exceed 30 minutes on PRs; retain a hard cap.
-    timeout-minutes: 60
+    # Exact-URL suites and the lifecycle run only; retain a hard cap.
+    timeout-minutes: 30
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
     # No database host port is published.
@@ -2758,43 +2756,10 @@ jobs:
       - name: Generate command reference before runtime test compilation
         run: python3 scripts/generate_command_reference.py
 
-      - name: onboarding shared runtime acceptance (mock Discord and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked onboarding_ -- --include-ignored
-
-      - name: raid runtime acceptance (mock Discord and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked raid_runtime_ -- --include-ignored
-
-      - name: join-risk runtime acceptance (mock Discord and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked join_risk_runtime_ -- --include-ignored
-
-      - name: containment runtime acceptance (mock Discord and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked --lib --bins containment_worker_ -- --include-ignored
-
-      # The shared observer is outside the runtime-name filters above.
-      - name: hot-path query observer acceptance (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked --lib --bins hotpath_settings_test_support::queries::observer_sees_actual_rows_and_rejects_unbounded_control -- --include-ignored --test-threads=1
-
-      # Fail-closed gate for the fail-open refusal acceptance: the
-      # `fail_open_containment_acceptance` tests are `#[ignore]`d and their
-      # paths do not match the `containment_worker_` filter above, so without
-      # this step a revert of the outcome-unknown + metrics change stays
-      # green. The protected acceptance file owns the test names; this step
-      # selects them by module path instead of renaming them.
-      - name: containment fail-open refusal acceptance (mock Discord and CI service only)
-        run: cargo test -p two-bot --locked --lib --bins fail_open_containment_acceptance -- --include-ignored
-
-      - name: containment worker-path soak (mock Discord and CI service only)
-        run: cargo test -p two-bot --locked --test containment_worker_soak -- --include-ignored
+      # The gating coverage sweeps run every other runtime suite (crates/bot
+      # has no features, so `--all-features` re-ran the same binary). Keep the
+      # exact agent_test URL suites, the 60 s lifecycle budget and the two
+      # binary-harness filters the required-check pins claim.
 
       # The evidence filter is its own step on purpose: `containment_worker_`
       # does not substring-match `containment_runtime_evidence_*`, so these
@@ -2826,23 +2791,6 @@ jobs:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
         run: cargo test -p two-bot-cutover --test game_activity_report_db --locked
 
-      - name: settings database regressions (CI service only)
-        run: cargo test -p two-bot-cutover --test settings_db --locked -- --ignored
-
-      - name: voice room store regressions (CI service only)
-        run: cargo test -p two-bot-cutover --test voice_rooms_store --locked -- --ignored
-
-      - name: Voice configuration store (CI service container only)
-        run: cargo test -p two-bot-cutover --test voice_config_store --locked -- --ignored
-
-      - name: Voice create admission store (isolated DBs, CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-cutover --test voice_create_admission_store --locked -- --ignored
-
-      - name: legacy copy acceptance (two owned databases on CI service only)
-        run: cargo test -p two-bot-cutover --test legacy_copy_db --locked -- --ignored
-
       - name: Legacy verification acceptance (two disposable CI databases)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
@@ -2858,63 +2806,12 @@ jobs:
           TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
         run: cargo test -p two-bot-cutover --test staging_migrate_db --locked -- --ignored
 
-      # Ignored-DB audit: every #[ignore]d store test file is routed to a step
-      # in this job. These three had no step, so they silently never ran. The
-      # doc-regeneration test in reference_docs.rs stays unrouted on purpose:
-      # it rewrites committed files and must only run as an explicit manual
-      # regen, never in CI.
-      - name: invite store atomicity (CI service container only)
-        run: cargo test -p two-bot-cutover --locked --test invite_store -- --ignored
-
-      - name: member-list catch-up acceptance (CI service container only)
-        run: cargo test -p two-bot-cutover --locked --test member_list_catchup -- --ignored
-
-      - name: cutover reward ladder lib regression (CI service container only)
-        run: cargo test -p two-bot-cutover --locked --lib -- --ignored
-
-      - name: Gateway restart and transaction tests (CI service only)
-        run: cargo test -p two-bot --locked gateway_tests -- --ignored --test-threads=1
-
-      - name: Command runtime acceptance tests (sticky, feeds and leveling, CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked command_runtime_tests -- --ignored --test-threads=1
-
-      - name: Managed feed poller acceptance (CI service and REST doubles only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked feed_jobs -- --ignored --test-threads=1
+      # Build first: the 60 s budget times the lifecycle, not compilation.
+      - name: Build real binary lifecycle acceptance
+        run: cargo test -p two-bot --locked --test alive --no-run
 
       - name: Real binary lifecycle acceptance (CI service only, under 60 s)
         run: timeout 60s cargo test -p two-bot --locked --test alive -- --ignored --nocapture
-
-      - name: All-feature gateway policy and recovery (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --all-features --locked gateway_tests -- --include-ignored --test-threads=1
-
-      - name: All-feature binary lifecycle acceptance (CI service only, under 60 s)
-        run: timeout 60s cargo test -p two-bot --all-features --locked --test alive -- --ignored --nocapture
-
-      - name: Consecutive retained restore drills (actual CLI, CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked --test restore_drill -- --ignored --nocapture
-
-      - name: Community scorecard captured-stream coverage (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked --bin two-bot scorecard_marks_only_captured_streams -- --ignored
-
-      - name: Member join fact capture round trip (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot --locked --bin two-bot member_join_fact_round_trip_dedupes -- --ignored
-
-      - name: Community rules_accepted capture (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-discord --features db --locked --test community_facts_capture -- --ignored --test-threads=1
 
       # Post-suite storage evidence: max_wal_size is a soft target, so the
       # pre-suite report cannot show peak WAL. This always-runs report brackets

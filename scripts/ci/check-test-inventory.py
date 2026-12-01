@@ -12,7 +12,7 @@ Coverage rules, in order:
    in ``check.yml`` or ``nightly.yml``: a ``--test <name>`` (or
    ``--test=<name>``) argument in a non-echo, non-comment shell command, or
    membership in an explicit ``for <var> in <list>`` loop whose body runs
-   ``--test "$<var>"``. A name that appears only in display text (a step or
+   ``--test "$<var>"``, or the gating sweep (:func:`sweep_skip_lists`). A name that appears only in display text (a step or
    job ``name:``), an ``env:`` value, an ``if:`` expression, a comment, an
    ``echo``/``printf`` line, or a ``--skip`` argument is a mention, not a
    route, and the target is orphaned.
@@ -37,6 +37,7 @@ routed only through such a shape should be switched to an explicit
 """
 
 import argparse
+import importlib.util
 import re
 import sys
 import tomllib
@@ -70,6 +71,23 @@ _LOOP_RE = re.compile(
 # cargo (directly, or via the cov_run llvm-cov wrapper); a `node --test`
 # script or a grep for the literal text must not count.
 _INVOCATION_RE = re.compile(r"\b(?:cargo|llvm-cov)\b")
+_FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
+
+
+def ignored_fns(source):
+    """``#[ignore]``d fn names; only blank, attribute or comment lines may
+    separate the marker from its ``fn`` (else no name, so no route)."""
+    names, pending = [], False
+    for line in source.splitlines():
+        text = line.strip()
+        if text.startswith("#[ignore"):
+            pending = True
+        elif pending and not (not text or text.startswith(("#[", "//"))):
+            match = _FN_RE.match(text)
+            if match:
+                names.append(match.group(1))
+            pending = False
+    return names
 
 
 def extract_run_blocks(text):
@@ -243,6 +261,59 @@ def executable_block_text(body):
     return "\n".join(kept)
 
 
+SWEEP_RE = re.compile(r"cargo llvm-cov --workspace --lib --bins --tests --features two-bot-core/db --locked"
+                      r" --no-fail-fast --no-report -- --ignored --test-threads=1(?: --skip [\w:]+)+")
+LEGS_STEP = "      - name: Patch coverage legs (shard instrumented run, no report)\n"
+LEGS_IF = ("        if: always() && !cancelled() && steps.prepare_test_databases.outcome == 'success'"
+           " && steps.verify_disposable_postgres.outcome == 'success'\n")
+
+
+def sweep_skip_lists(text):
+    """``--skip`` list of the planner's exact ``sweep-ignored`` line, run right
+    after ``if selected sweep-ignored; then`` by the coverage-shard legs step
+    under its pinned condition and without ``continue-on-error``; else none."""
+    spec = importlib.util.spec_from_file_location(
+        "plan_coverage_shards", Path(__file__).with_name("plan-coverage-shards.py"))
+    planner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(planner)
+    [leg] = [leg for leg in planner.FULL_LEGS if leg["id"] == "sweep-ignored"]
+    if not SWEEP_RE.fullmatch(leg["command"]):  # no positional filter or narrowing flag
+        return []
+    command = 'test_run "$COV" ' + leg["command"].removeprefix("cargo ")
+    job = re.split(r"\n  [\w-]+:\n", text.partition("\n  coverage-shard:\n")[2], maxsplit=1)[0]
+    head, _, step = job.partition(LEGS_STEP)
+    step = step.split("\n      - ", 1)[0]
+    if "continue-on-error" in head.split("\n    steps:\n")[0] + step or LEGS_IF not in step.split("run:")[0]:
+        return []
+    depth, lines = 0, [" ".join(_strip_inline_comment(line).split())
+                       for body in extract_run_blocks(step) for line in _logical_lines(body)]
+    for line, following in zip(lines, lines[1:]):  # reachable only at top level
+        if depth == 0 and (line, following) == ("if selected sweep-ignored; then", command):
+            return [re.findall(r"--skip (\S+)", command)]
+        if depth == 0 and re.match(r"(?:exit|return)\b", line):
+            return []
+        code = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', line)  # quoted words never nest
+        depth += (len(re.findall(r"\b(?:then|do|case)\b|\{$|<<", code))
+                  - len(re.findall(r"\b(?:fi|done|esac)\b|^\}$", code)))
+    return []
+
+
+def sweep_runs_ignored_test(source, skips):
+    """True when the sweep runs an ``#[ignore]``d test of ``source``; a skip
+    filter hides any fn containing its last segment, or the file via a mod."""
+    # The sweep enables only `db` features and llvm-cov sets `cfg(coverage)`;
+    # block comments can hide tests, so a file with either is not credited.
+    if (set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}
+            or "/*" in source or re.search(r"\bcoverage\b", source)):
+        return False
+    needles = [skip.rstrip(":").rsplit("::", 1)[-1] for skip in skips]
+    if any(needle in module for needle in needles
+           for module in re.findall(r"\bmod\s+(\w+)", source)):
+        return False
+    return any(not any(needle in name for needle in needles)
+               for name in ignored_fns(source))
+
+
 def routed_targets(*workflow_texts):
     """Return (executably routed target names, executable texts per workflow)."""
     routed = set()
@@ -285,15 +356,21 @@ def check(root=ROOT):
     check_exec = executable_texts[0]
     nightly_exec = executable_texts[1] if len(executable_texts) > 1 else ""
     blanket_routed = bool(_BLANKET_RE.search(check_exec))
+    sweeps = sweep_skip_lists(check_yml)
 
     for path in sorted(root.glob("crates/*/tests/*.rs")):
         name = path.stem
-        has_ignored = bool(re.search(r"#\[ignore", path.read_text(errors="replace")))
+        source = path.read_text(errors="replace")
+        has_ignored = bool(re.search(r"#\[ignore", source))
         if name in EXEMPT:
             if not EXEMPT[name].strip():
                 errors.append(f"{name}: exemption reason is empty")
             continue
         if name in routed:
+            continue
+        manifest = path.parents[1] / "Cargo.toml"
+        if (has_ignored and manifest.is_file() and "required-features" not in manifest.read_text()
+                and any(sweep_runs_ignored_test(source, skips) for skips in sweeps)):
             continue
         if not has_ignored and blanket_routed:
             continue

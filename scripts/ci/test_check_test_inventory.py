@@ -20,6 +20,13 @@ SPEC = importlib.util.spec_from_file_location(
 )
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
+PLANNER_SPEC = importlib.util.spec_from_file_location(
+    "planner", Path(__file__).with_name("plan-coverage-shards.py"))
+PLANNER = importlib.util.module_from_spec(PLANNER_SPEC)
+PLANNER_SPEC.loader.exec_module(PLANNER)
+COMMAND = next(leg["command"] for leg in PLANNER.FULL_LEGS if leg["id"] == "sweep-ignored")
+SWEEP = 'test_run "$COV" ' + COMMAND.removeprefix("cargo ")
+SKIPS = COMMAND.split(" --skip ")[1:]
 
 
 CHECK_YML = """jobs:
@@ -56,6 +63,7 @@ def base_files():
         ".github/workflows/nightly.yml": NIGHTLY_YML,
         "fuzz/Cargo.toml": '[[bin]]\nname = "wiggle"\npath = "fuzz_targets/wiggle.rs"\n',
         "fuzz/fuzz_targets/wiggle.rs": "// target\n",
+        "crates/my-crate/Cargo.toml": '[package]\nname = "my-crate"\n',
         "crates/my-crate/tests/plain.rs": "#[test]\nfn it() {}\n",
         "crates/my-crate/tests/db_store.rs": "#[ignore]\n#[test]\nfn it() {}\n",
     }
@@ -208,6 +216,49 @@ class FixtureTests(unittest.TestCase):
         finally:
             gate.EXEMPT = real_exempt
         self.assertTrue(any("plain" in error for error in errors), errors)
+
+    def sweep_errors(self, line=None, source="#[ignore]\n#[test]\nfn db_round_trip() {}\n", run=None,
+                     head=None, manifest=""):
+        files = base_files()
+        files["crates/my-crate/tests/db_store.rs"] = source
+        files["crates/my-crate/Cargo.toml"] += manifest
+        run = run or "if selected sweep-ignored; then\n{}\nfi".format(line or SWEEP)
+        body = "".join(f"          {row}\n" for row in run.splitlines())
+        files[".github/workflows/check.yml"] = CHECK_YML.replace(
+            "cargo test -p my-crate --test db_store --locked -- --ignored", "true") + (
+            "  coverage-shard:\n    steps:\n" + gate.LEGS_STEP + (head or gate.LEGS_IF) + "        run: |\n" + body)
+        tmp, root = make_root(files)
+        try:
+            return gate.check(root)
+        finally:
+            tmp.cleanup()
+
+    def test_sweep_credit_needs_the_exact_reachable_gating_line(self):
+        self.assertTrue(gate.SWEEP_RE.fullmatch(COMMAND))
+        for narrowed in (COMMAND + " voice", COMMAND.replace("--workspace", "--workspace --exclude x"),
+                         COMMAND.replace("--ignored", "--ignored --list")):
+            self.assertIsNone(gate.SWEEP_RE.fullmatch(narrowed), narrowed)
+        self.assertEqual(self.sweep_errors(), [])
+        block = "if selected sweep-ignored; then\n" + SWEEP + "\nfi"
+        for case in (
+            {"line": SWEEP + " || true"}, {"line": "false && " + SWEEP}, {"line": "echo " + SWEEP},
+            {"line": SWEEP + " --skip ''"}, {"line": SWEEP + " --skip db_round"},
+            {"line": SWEEP.replace("test_run", "cov_run").replace("--no-fail-fast", "--ignore-run-fail")},
+            {"run": "if false; then\n" + block + "\nfi"}, {"run": "cat <<'SH'\n" + block + "\nSH"},
+            {"run": "exit 0\n" + block}, {"run": "unused() {\n" + block + "\n}"},
+            {"run": 'echo "setup done"\nif false; then\n' + block + "\nfi"},
+            {"head": "        if: false\n"}, {"head": gate.LEGS_IF + "        continue-on-error: true\n"},
+            {"manifest": '[[test]]\nname = "db_store"\nrequired-features = ["x"]\n'},
+            {"source": '#![cfg(feature = "extra")]\n#[ignore]\n#[test]\nfn kept() {}\n'},
+            {"source": "#![cfg(all(\n    not(coverage)))]\n#[ignore]\n#[test]\nfn kept() {}\n"},
+            {"source": "/* /* */\n#[ignore]\n#[test]\nfn kept() {}\n*/\n"},
+            {"source": f"#[ignore]\n#[test]\nfn {SKIPS[1]}() {{}}\n"},
+            {"source": "#[ignore]\nconst NOT_A_TEST: u8 = 0;\n"},
+        ):
+            with self.subTest(case=case):
+                self.assertTrue(any("db_store" in error for error in self.sweep_errors(**case)))
+        two = '#![cfg(feature = "db")]\n#[ignore = "needs [db]"]\n#[tokio::test]\n// x\nasync fn kept() {}\n'
+        self.assertEqual(self.sweep_errors(source=two), [])
 
 
 class RealTreeTests(unittest.TestCase):

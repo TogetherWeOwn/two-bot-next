@@ -170,9 +170,13 @@ class RequiredChecksReportTests(unittest.TestCase):
             self.assertEqual(len(versions), 1, name)
         self.assertEqual(parser_versions("fuzz/Cargo.lock"), runtime)
 
-    def test_ignored_db_runtime_has_bounded_time_for_serial_suites(self):
+    def test_ignored_db_runtime_has_bounded_time(self):
         job = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]
-        self.assertEqual(str(job.get("timeout-minutes")), "60")
+        self.assertEqual(str(job.get("timeout-minutes")), "30")
+        # The 60 s lifecycle budget must not include compiling the binary.
+        runs = [step.get("run", "") for step in job["steps"]]
+        timed = runs.index("timeout 60s cargo test -p two-bot --locked --test alive -- --ignored --nocapture")
+        self.assertEqual(runs[timed - 1], "cargo test -p two-bot --locked --test alive --no-run")
 
     def test_ignored_db_runtime_routes_claimed_ignored_tests(self):
         # These two filters are the only required-lane coverage for eleven
@@ -198,6 +202,70 @@ class RequiredChecksReportTests(unittest.TestCase):
             frontier[0].get("run"),
             "cargo test -p two-bot --locked --lib --bins configured_database_reports_seeded_family_frontier -- --include-ignored",
         )
+
+        # Each filter substring must still match its ignored test fns in the
+        # source tree: a renamed test would otherwise keep every gate green
+        # while the required lane runs an empty filter.
+        sources = [path.read_text(encoding="utf-8", errors="replace")
+                   for path in (ROOT / "crates").rglob("*.rs")]
+        evidence_fns = [name for body in sources
+                        for name in re.findall(r"fn (containment_runtime_evidence_\w+)", body)]
+        self.assertEqual(len(evidence_fns), 10, sorted(set(evidence_fns)))
+        frontier_fns = [name for body in sources
+                        for name in re.findall(r"fn (configured_database_reports_seeded_family_frontier)\b", body)]
+        self.assertEqual(frontier_fns, ["configured_database_reports_seeded_family_frontier"])
+
+    def test_no_rust_source_gates_on_coverage(self):
+        # llvm-cov sets `cfg(coverage)`; a gate on it could drop tests from the
+        # instrumented sweeps that replaced the plain ignored-db runs.
+        cfg = re.compile(r"\bcfg(?:_attr)?!?\s*(\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))")
+        gated = [str(path) for path in [*ROOT.glob("crates/**/*.rs"), *ROOT.glob("src/**/*.rs")]
+                 for match in cfg.finditer(path.read_text(errors="replace"))
+                 if re.search(r"\bcoverage", match.group(1))]
+        self.assertEqual(gated, [])
+        self.assertTrue(cfg.search("#![cfg(all(\n    not(coverage)))]"))
+
+    def test_gating_ignored_sweep_routes_claimed_ignored_tests(self):
+        # The coverage `sweep-ignored` leg is the only required run of these
+        # eleven ignored tests: it must gate, run on every Rust run, use the
+        # frontier's guarded URL and skip none of them.
+        job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        [step] = [step for step in job["steps"]
+                  if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"]
+        self.assertEqual(step["env"]["TWO_TEST_DATABASE_URL"],
+                         "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
+        block = step["run"].split("if selected sweep-ignored; then\n", 1)[1].split("\n          fi\n", 1)[0]
+        sweep = re.sub(r"\\\n\s*", "", block).strip()
+        self.assertTrue(sweep.startswith('test_run "$COV" llvm-cov --workspace --lib --bins --tests'), sweep)
+        self.assertIn("--no-fail-fast", sweep)
+        self.assertNotIn("--ignore-run-fail", sweep)
+        self.assertIn("-- --ignored --test-threads=1", sweep)
+        # Run the whole legs step on an ignored-only shard with stubbed tools: a
+        # failing sweep must still write LCOV and then fail the step.
+        with tempfile.TemporaryDirectory() as temp:
+            for name, body in (("rustup", ""), ("curl", ""), ("sha256sum", "cat >/dev/null"),
+                               ("tar", 'cp "$COV_STUB" "$RUNNER_TEMP/cargo-llvm-cov"'),
+                               ("cov", '[[ "$*" != *--output-path* ]] || echo SF:x > "${@: -1}"\n'
+                                       '[[ -z "$FAIL" || "$*" != *"--workspace --lib"*"-- --ignored"* ]]')):
+                Path(temp, name).write_text(f"#!/bin/bash\n{body}\n")
+                Path(temp, name).chmod(0o755)
+            for fail, code in (("", 0), ("1", 1)):
+                run = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True, timeout=60,
+                                     env=dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", FAIL=fail,
+                                              COV_STUB=f"{temp}/cov", RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp,
+                                              SHARD_LEGS="sweep-ignored", SHARD_INDEX="1",
+                                              PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch"))
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertTrue(Path(temp, "lcov-shard-1.info").read_text())
+        planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
+        self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
+        skips = re.findall(r"--skip (\S+)", sweep)
+        # libtest skips a test whose full path contains the filter.
+        evidence = re.findall(r"fn (containment_runtime_evidence_\w+)", "\n".join(
+            path.read_text(errors="replace") for path in (ROOT / "crates").rglob("*.rs")))
+        for path in ["ops_backfill::tests::configured_database_reports_seeded_family_frontier",
+                     *(f"containment_runtime_evidence_tests::{name}" for name in evidence)]:
+            self.assertFalse([skip for skip in skips if skip in path], path)
 
         # Each filter substring must still match its ignored test fns in the
         # source tree: a renamed test would otherwise keep every gate green
