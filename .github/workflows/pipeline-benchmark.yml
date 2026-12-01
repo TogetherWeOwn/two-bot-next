@@ -1,25 +1,15 @@
 name: pipeline benchmark
 
-# Evidence job, deliberately not a required PR check. Reused by nightly.
+# Temporary, manually dispatched latency diagnostic. This branch is never merged.
 on:
   workflow_dispatch:
-  workflow_call:
-  pull_request:
-    paths:
-      - 'Cargo.lock'
-      - '.github/workflows/pipeline-benchmark.yml'
-      - 'crates/discord/examples/pipeline_bench.rs'
-      - 'crates/testsupport/src/pipeline_integrity.rs'
-      - 'crates/testsupport/tests/pipeline_integrity.rs'
-      - 'crates/cutover/tests/pipeline_durability.rs'
-      - 'scripts/*pipeline_bench*'
-      - 'docs/pipeline-benchmark-baseline.json'
+    inputs:
+      trace_timing:
+        description: "Collect per-stage checkpoint timing"
+        type: boolean
+        default: true
 
 permissions: {}
-
-concurrency:
-  group: ${{ github.workflow }}-pipeline-benchmark-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   benchmark:
@@ -28,7 +18,7 @@ jobs:
       contents: read
     # Runner routing: see the note on `check` in check.yml.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     # Service DNS and loopback stay job-private; no shared host port is published.
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -49,11 +39,15 @@ jobs:
           --health-cmd "pg_isready -U agent_test -d two_bot_test_pipeline_bench"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      CONTROL_SHA: 43258539400d4eb4309954bba797cf214f8e4450
+      CANDIDATE_SHA: 59da91bea5766901f48f45a523c3228ec51b9a6b
+      TRACE_TIMING: ${{ inputs.trace_timing }}
       TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_pipeline_bench
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Job-container prerequisites
         run: |
           # On hosted/overflow runners the job container's root does not own
@@ -78,38 +72,43 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-pipeline-bench-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Comparator and source-receipt regressions
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test*pipeline_bench*.py' -v
-      - name: Benchmark fixture and guard regressions (CI job container only)
+      - name: Build both pinned sources before measuring
+        shell: bash
         run: |
-          cargo test -p two-bot-discord --example pipeline_bench --locked
-          cargo test -p two-bot-testsupport --lib --locked -- --test-threads=1
-          cargo test -p two-bot-testsupport --test pipeline_integrity --locked -- --test-threads=1
-          cargo test -p two-bot-cutover --test pipeline_durability --locked --no-run
-          timeout 120s cargo test -p two-bot-cutover --test pipeline_durability --locked -- --test-threads=1
-      - name: Build benchmark (CI job container only)
-        run: cargo build -p two-bot-discord --example pipeline_bench --locked
-      - name: Measure bounded synthetic pipeline
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/latency-sources" "$RUNNER_TEMP/latency-bin" "$GITHUB_WORKSPACE/latency-results"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for label in main pr; do
+            if [ "$label" = main ]; then sha="$CONTROL_SHA"; else sha="$CANDIDATE_SHA"; fi
+            src="$RUNNER_TEMP/latency-sources/$label"
+            git worktree add --detach "$src" "$sha"
+            git -C "$src" rev-parse HEAD | tee "latency-results/$label-revision.txt"
+            if [ "$TRACE_TIMING" = true ]; then
+              python3 scripts/pipeline_latency_probe.py "$src"
+            fi
+            (cd "$src" && cargo build --locked -p two-bot-discord --example pipeline_bench)
+            cp "$CARGO_TARGET_DIR/debug/examples/pipeline_bench" "$RUNNER_TEMP/latency-bin/$label"
+          done
+      - name: Measure main and PR back to back with one PostgreSQL service
+        shell: bash
         run: |
-          timeout 240s target/debug/examples/pipeline_bench > pipeline-benchmark.json
-          python3 -m json.tool pipeline-benchmark.json
-      - name: Validate independent counter and profile evidence
-        run: python3 scripts/pipeline_bench_profile.py pipeline-benchmark.json pipeline-benchmark.json
-      - name: Compare committed baseline
-        # The first evidence run bootstraps the measured baseline; no invented numbers.
-        if: hashFiles('docs/pipeline-benchmark-baseline.json') != ''
-        run: python3 scripts/compare_pipeline_bench.py pipeline-benchmark.json
-      - name: Record actual source and separate PR head
-        if: always()
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: sh scripts/pipeline_bench_revision.sh
+          set -euo pipefail
+          if [ "$TRACE_TIMING" = true ]; then export TWO_TEST_CHECKPOINT_LATENCY=1; fi
+          for label in main pr; do
+            timeout 240s "$RUNNER_TEMP/latency-bin/$label" > "latency-results/$label.json"
+          done
+          python3 scripts/compare_pipeline_latency_probe.py latency-results
+      - name: Verify crash replay for both sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          for label in main pr; do
+            (cd "$RUNNER_TEMP/latency-sources/$label" && timeout 600s cargo test --locked -p two-bot-cutover --test pipeline_durability -- --test-threads=1) | tee "latency-results/$label-durability.txt"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: pipeline-benchmark
-          path: |
-            pipeline-benchmark.json
-            pipeline-benchmark-revision.txt
-            pipeline-benchmark-pr-head.txt
-          retention-days: 14
+          name: checkpoint-latency-comparison
+          path: latency-results/
+          retention-days: 7
