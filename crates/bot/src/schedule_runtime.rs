@@ -376,11 +376,7 @@ pub(crate) async fn schedule_remove(
     let channel_id = match get_scheduled(pool, guild_id, &id).await {
         Ok(row) => row.map(|row| row.channel_id),
         Err(err) => {
-            tracing::warn!(
-                failure = true,
-                reason = db_class(&err),
-                "schedule remove read failed"
-            );
+            tracing::warn!(reason = db_class(&err), "schedule remove read failed");
             None
         }
     };
@@ -506,11 +502,7 @@ pub(crate) async fn schedule_list(
                     Ok(total) => Some(total),
                     Err(err) => {
                         let class = db_class(&err);
-                        tracing::warn!(
-                            failure = true,
-                            reason = class,
-                            "schedule list count failed"
-                        );
+                        tracing::warn!(reason = class, "schedule list count failed");
                         count_failure_class = Some(class);
                         None
                     }
@@ -656,6 +648,7 @@ pub(crate) async fn schedule_list(
                             &now_iso,
                         )
                         .await;
+                        two_bot_core::interaction_scope::record_failure("schedule_list_count");
                         finish(executor, interaction, STORE_FAILURE_REPLY).await;
                         return;
                     }

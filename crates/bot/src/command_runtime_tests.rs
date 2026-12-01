@@ -2494,8 +2494,8 @@ async fn unconfirmed_help_does_not_invent_a_live_registry() {
     mock.shutdown().await;
 }
 
-/// Inside a flow (as every admitted interaction runs) the same unconfirmed
-/// help answer is a member-visible failure: exact `Ref:` on the wire and a
+/// Inside a flow (as every admitted interaction runs) the unconfirmed `/help
+/// command:` answer is a member-visible failure: exact `Ref:` on the wire and a
 /// `failed` completion line carrying the same reference.
 #[tokio::test]
 async fn unconfirmed_help_in_a_flow_shows_its_reference_and_fails_the_flow() {
@@ -2504,7 +2504,9 @@ async fn unconfirmed_help_in_a_flow_shows_its_reference_and_fails_the_flow() {
         tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
-    let interaction = slash("help", Some(CHANNEL), Vec::new());
+    // With a selector, as production routes it here (no discovery ingress).
+    let selector = option("command", CommandOptionValue::String("rank".into()));
+    let interaction = slash("help", Some(CHANNEL), vec![selector]);
     let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
     two_bot_discord::flow::in_interaction_flow(&interaction, runtime.on_interaction(&interaction))
         .await;
@@ -11621,6 +11623,46 @@ async fn schedule_list_unknown_overflow_store_failure_audits_one_rejected_row() 
     assert!(
         target_key.as_deref().is_none_or(str::is_empty),
         "a failed list names no schedule id: {target_key:?}"
+    );
+    mock.shutdown().await;
+    db.close().await;
+}
+
+/// A failed overflow count marks only the page it actually fails: page 1
+/// still renders (no `Ref:`), the unknown deep page shows the store failure
+/// with its flow's exact reference.
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn schedule_list_count_failure_marks_only_the_failing_page() {
+    use two_bot_core::{
+        interaction_scope::{run, FlowKind, FlowMeta},
+        reference::Reference,
+    };
+    let db = TestDb::new().await;
+    seed_over_cap_schedule_rows(&db).await;
+    fail_scheduled_selects_matching(&db, "%count(*)%").await;
+    let (runtime, mock) = db_runtime(&db, Vec::new()).await;
+    let meta = |id| FlowMeta {
+        source_id: id,
+        guild_id: None,
+        kind: FlowKind::Slash,
+        command: "schedule-list".into(),
+        command_static: None,
+    };
+    run(meta(1), invoke_schedule_list(&runtime, Some(1))).await;
+    run(meta(2), invoke_schedule_list(&runtime, Some(3))).await;
+    let replies = schedule_list_reply_contents(&mock, 2);
+    assert!(
+        !replies[0].contains("Ref:"),
+        "page 1 still renders: {:?}",
+        replies[0]
+    );
+    assert_eq!(
+        replies[1],
+        format!(
+            "{SCHEDULE_STORE_FAILURE_REPLY}\n-# Ref: {}",
+            Reference::from_snowflake(2)
+        )
     );
     mock.shutdown().await;
     db.close().await;

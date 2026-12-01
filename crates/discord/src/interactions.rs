@@ -779,6 +779,11 @@ impl InteractionRuntime {
             .unwrap_or_else(|_| two_bot_core::lfg_list::UNAVAILABLE.into()),
             Err(reply) => reply.into(),
         };
+        // A read failure or timeout answers UNAVAILABLE: a member-visible
+        // failure. An invalid cursor is a refusal and stays unmarked.
+        if reply == two_bot_core::lfg_list::UNAVAILABLE {
+            two_bot_core::interaction_scope::record_failure("lfg_list_unavailable");
+        }
         self.executor
             .answer_interaction_with_blocked_retry(
                 interaction.id.get(),
@@ -990,6 +995,7 @@ impl InteractionRuntime {
                 two_bot_core::automation_quota::QuotaWriteError::Capacity(quota),
             )) => quota.to_string(),
             Err(LfgError::Uncertain) => {
+                two_bot_core::interaction_scope::record_failure("lfg_uncertain");
                 "LFG post acceptance is uncertain; saved state retained for nonce recovery.".into()
             }
             // A seat increase rolls back its own transaction on storage

@@ -1808,7 +1808,7 @@ impl CommandRuntime {
             // defer already returned with zero reads and nothing further to
             // send, so this branch only logs the sanitized cause.
             if let Err(error) = self.leveling.handle_interaction(interaction, handler).await {
-                warn!(failure = true, interaction_id = %interaction.id.get(), command = %name, reason = leveling_class(&error), "leveling interaction failed");
+                warn!(interaction_id = %interaction.id.get(), command = %name, reason = leveling_class(&error), "leveling interaction failed");
             }
             return;
         }
@@ -2095,6 +2095,15 @@ impl CommandRuntime {
         let reply = match tickets.execute(interaction, action).await {
             Ok(reply) => reply,
             Err(error) => {
+                // Operational failures show a Ref:; domain refusals
+                // (already claimed, not open, no ticket) stay unmarked.
+                use crate::ticket_runtime::Failure;
+                if matches!(
+                    error,
+                    Failure::Store(_) | Failure::Timeout | Failure::LaneBusy | Failure::Rest(_)
+                ) {
+                    two_bot_core::interaction_scope::record_failure("ticket_action");
+                }
                 let action_token = ticket_action_token(action);
                 // Best-effort enrichment: when the failure is itself a SQL
                 // storage failure, skip the decorating lookup instead of
