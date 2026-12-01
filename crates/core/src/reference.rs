@@ -51,11 +51,11 @@ impl Reference {
     #[must_use]
     pub fn parse(input: &str) -> Option<Self> {
         let trimmed = input.trim();
-        let trimmed = trimmed
-            .strip_prefix("Ref:")
-            .or_else(|| trimmed.strip_prefix("ref:"))
-            .unwrap_or(trimmed)
-            .trim();
+        // A leading `Ref:` in any case (`get` keeps a multibyte start safe).
+        let trimmed = match trimmed.get(..4) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("ref:") => trimmed[4..].trim(),
+            _ => trimmed,
+        };
         // A decimal snowflake: 15-20 digits, so it never collides with a
         // 13-symbol reference.
         if (15..=20).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -135,7 +135,17 @@ mod tests {
         assert_eq!(Reference::parse(&lower), Some(reference));
         let grouped = format!("{}-{}-{}", &text[..4], &text[4..8], &text[8..]);
         assert_eq!(Reference::parse(&grouped), Some(reference));
-        assert_eq!(Reference::parse(&format!("Ref: {text}")), Some(reference));
+        for prefix in ["Ref: ", "ref:", "REF: ", "rEf:  "] {
+            assert_eq!(
+                Reference::parse(&format!("{prefix}{text}")),
+                Some(reference)
+            );
+        }
+        assert_eq!(
+            Reference::parse("Réf: 0"),
+            None,
+            "multibyte input is rejected, not sliced"
+        );
         assert_eq!(
             Reference::parse("0000000000O1L"),
             Reference::parse("0000000000011")
