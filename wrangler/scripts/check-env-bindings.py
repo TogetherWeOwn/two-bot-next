@@ -62,7 +62,7 @@ OPTIONAL_SECRET_BINDINGS = {
 # it. The top level must disable it so bare deploys never serve it.
 WORKERS_DEV_ENVS = {"staging", "production"}
 # Absent tuning uses the code default; a named env may opt in independently.
-OPTIONAL_VARS = {"UNREADY_ALERT_FAILURES"}
+OPTIONAL_VARS = {"UNREADY_ALERT_FAILURES", "OPS_ALERT_CHANNEL_ID"}
 # The general POST /internal/actions receiver stays staging-only.
 INGRESS_VAR = "INTERNAL_ACTIONS_INGRESS"
 INGRESS_ENVS = {"staging"}

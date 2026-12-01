@@ -68,6 +68,10 @@ function probeRequest(input: string, init?: RequestInit): Request {
   return req;
 }
 
+const LEGACY_WEBHOOK_TOKEN = "synthetic-webhook-token";
+const LEGACY_WEBHOOK_URL = `https://discord.com/api/webhooks/123456789012345678/${LEGACY_WEBHOOK_TOKEN}`;
+const OPS_ALERT_CHANNEL_ID = "123456789012345678";
+const OPS_ALERT_URL = `https://discord.com/api/v10/channels/${OPS_ALERT_CHANNEL_ID}/messages`;
 const WORKER_ENV = {
   CF_VERSION_METADATA: { id: ID },
   OWNERSHIP_CONTROL_TOKEN: CONTROL_TOKEN,
@@ -79,7 +83,7 @@ const WORKER_ENV = {
   KEEPALIVE_SECONDS: "60",
   REDIRECT_FALLBACK_CODE: "not-a-container-var",
   REDIRECT_MAPPINGS_JSON: "[]",
-  OPS_ALERT_WEBHOOK_URL: "https://discord.com/api/webhooks/123456789012345678/synthetic-token-not-a-secret",
+  OPS_ALERT_CHANNEL_ID,
   UNREADY_ALERT_FAILURES: "10",
 };
 const EXPECTED_ENV = {
@@ -2261,7 +2265,7 @@ for (const failure of ["lookup", "insert"] as const) {
               ? /SELECT \* FROM container_schedules WHERE callback =/.test(query)
               : /INSERT OR REPLACE INTO container_schedules/.test(query);
             if (failing && matches) {
-              throw new Error(`synthetic scheduling failure ${WORKER_ENV.DISCORD_TOKEN} ${WORKER_ENV.OPS_ALERT_WEBHOOK_URL}`);
+              throw new Error(`synthetic scheduling failure ${WORKER_ENV.DISCORD_TOKEN} ${LEGACY_WEBHOOK_URL}`);
             }
             return exec(query, ...bindings);
           });
@@ -2278,7 +2282,7 @@ for (const failure of ["lookup", "insert"] as const) {
             worker_version: ID,
             log_url: LOG_QUERY_URL,
           })));
-          assert.ok(h.logs.every((line) => !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(WORKER_ENV.OPS_ALERT_WEBHOOK_URL)));
+          assert.ok(h.logs.every((line) => !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(LEGACY_WEBHOOK_URL)));
 
           failing = false;
           const retry = await h.bot.fetch(probeRequest(`https://worker.invalid${path}`));
@@ -3690,7 +3694,7 @@ test("Worker /ops/backfill/progress: over-budget caller is 429 without reaching 
 // Readiness monitoring uses synthetic responses only. Global fetch is stubbed
 // in every alert test: no configured webhook, Worker or database is contacted.
 async function alertHarness(t: TestContext, env: Partial<Env> = {}, values?: Map<string, unknown>) {
-  const h = await harness(t, { KEEPALIVE_SECONDS: "60", ...env }, values);
+  const h = await harness(t, { KEEPALIVE_SECONDS: "60", DISCORD_TOKEN: WORKER_ENV.DISCORD_TOKEN, ...env }, values);
   let status: number | Error = 503;
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     if (status instanceof Error) throw status;
@@ -3726,7 +3730,7 @@ async function alertHarness(t: TestContext, env: Partial<Env> = {}, values?: Map
 
 const ALERT_ENV = {
   UNREADY_ALERT_FAILURES: "3",
-  OPS_ALERT_WEBHOOK_URL: WORKER_ENV.OPS_ALERT_WEBHOOK_URL,
+  OPS_ALERT_CHANNEL_ID,
   OPS_ALERT_FORWARDING: "on",
 };
 
@@ -4086,7 +4090,7 @@ for (const warm of [false, true]) {
       const exec = h.ctx.storage.sql.exec;
       t.mock.method(h.ctx.storage.sql, "exec", (query: string, ...bindings: (string | number | null)[]) => {
         if (/SELECT \* FROM container_schedules WHERE callback =/.test(query)) {
-          throw new Error(`synthetic lookup failure ${WORKER_ENV.OPS_ALERT_WEBHOOK_URL}`);
+          throw new Error(`synthetic lookup failure ${LEGACY_WEBHOOK_URL}`);
         }
         return exec(query, ...bindings);
       });
@@ -4097,7 +4101,7 @@ for (const warm of [false, true]) {
       assert.equal(h.values.get("two-bot:readiness")?.lastStatus, status);
       assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, 1);
       assert.equal(h.pending().length, 1, "SDK must not delete the last monitoring task on lookup failure");
-      assert.ok(h.logs.every((line) => !line.includes(WORKER_ENV.OPS_ALERT_WEBHOOK_URL)));
+      assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
 
       // Resume using only the persisted task: no inbound request or onStart to
       // repair a lost chain, and no in-memory guard survives this eviction.
@@ -4232,7 +4236,8 @@ test("configured threshold sends one mention-free alert and recovery per inciden
   await h.tick();
   assert.equal(h.posts.length, 1);
   const alert = h.posts[0]!;
-  assert.equal(alert.url, ALERT_ENV.OPS_ALERT_WEBHOOK_URL);
+  assert.equal(alert.url, OPS_ALERT_URL);
+  assert.equal(new Headers(alert.init.headers).get("authorization"), `Bot ${WORKER_ENV.DISCORD_TOKEN}`);
   assert.equal(alert.init.method, "POST");
   assert.equal(alert.init.redirect, "error");
   assert.ok(alert.init.signal instanceof AbortSignal);
@@ -4252,7 +4257,7 @@ test("configured threshold sends one mention-free alert and recovery per inciden
   h.setStatus(503);
   for (let i = 0; i < 3; i++) await h.tick();
   assert.equal(h.posts.length, 3, "recovery arms a new incident");
-  assert.ok(h.logs.every((line) => !line.includes(ALERT_ENV.OPS_ALERT_WEBHOOK_URL)));
+  assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
 });
 
 test("an intermittent ready result resets the streak without a recovery message", async (t) => {
@@ -4273,14 +4278,14 @@ test("an intermittent ready result resets the streak without a recovery message"
 
 test("timeouts and thrown probes count as failures without logging error details", async (t) => {
   const h = await alertHarness(t, { ...ALERT_ENV, UNREADY_ALERT_FAILURES: "2" });
-  h.setStatus(new Error(`timeout ${WORKER_ENV.DISCORD_TOKEN} ${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}`));
+  h.setStatus(new Error(`timeout ${WORKER_ENV.DISCORD_TOKEN} ${LEGACY_WEBHOOK_URL}`));
   await h.tick();
   await h.tick();
   assert.equal(h.events()[0].status, null);
   assert.equal(h.events()[0].consecutive_failures, 2);
   assert.equal(h.posts.length, 1);
   assert.equal(h.schedules.mock.callCount(), 2);
-  assert.ok(h.logs.every((line) => !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(ALERT_ENV.OPS_ALERT_WEBHOOK_URL)));
+  assert.ok(h.logs.every((line) => !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(LEGACY_WEBHOOK_URL)));
 });
 
 test("failure streak, alert de-dup and recovery survive DO reconstruction", async (t) => {
@@ -4309,7 +4314,7 @@ for (const failure of [429, 500, "throw"] as const) {
   test(`webhook ${failure} cannot break keepalive or trigger duplicate attempts`, async (t) => {
     const h = await alertHarness(t, { ...ALERT_ENV, UNREADY_ALERT_FAILURES: "1" });
     const webhook = t.mock.method(globalThis, "fetch", async () => {
-      if (failure === "throw") throw new Error(ALERT_ENV.OPS_ALERT_WEBHOOK_URL);
+      if (failure === "throw") throw new Error(`${LEGACY_WEBHOOK_URL} ${WORKER_ENV.DISCORD_TOKEN}`);
       return new Response("synthetic error", { status: failure });
     });
     await h.tick();
@@ -4323,13 +4328,13 @@ for (const failure of [429, 500, "throw"] as const) {
     await h.tick();
     assert.equal(webhook.mock.callCount(), 2);
     assert.equal(h.schedules.mock.callCount(), 4);
-    assert.ok(h.logs.every((line) => !line.includes(ALERT_ENV.OPS_ALERT_WEBHOOK_URL)));
+    assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
   });
 }
 
 test("metrics webhook 500 stamps the serving worker version on the failure line", async (t) => {
   const h = await senderHarness(t, "metrics", {
-    OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: ALERT_ENV.OPS_ALERT_WEBHOOK_URL,
+    OPS_ALERT_FORWARDING: "on", OPS_ALERT_CHANNEL_ID,
   });
   const webhook = t.mock.method(globalThis, "fetch", async () =>
     new Response("synthetic error", { status: 500 }));
@@ -4342,38 +4347,24 @@ test("metrics webhook 500 stamps the serving worker version on the failure line"
   assert.equal(h.events()[1].worker_version, ID);
 });
 
-const WEBHOOK_PATH = new URL(ALERT_ENV.OPS_ALERT_WEBHOOK_URL).pathname;
-const INVALID_WEBHOOKS = {
-  "non-Discord host": `https://ops.invalid${WEBHOOK_PATH}`,
-  "subdomain": `https://canary.discord.com${WEBHOOK_PATH}`,
-  "lookalike host": `https://discord.com.invalid${WEBHOOK_PATH}`,
-  "non-default port": `https://discord.com:8443${WEBHOOK_PATH}`,
-  "non-webhook path": "https://discord.com/api/channels/123/messages",
-  "query": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}?wait=true`,
-  "empty query": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}?`,
-  "fragment": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}#fragment`,
-  "empty fragment": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}#`,
-  "userinfo": `https://user:synthetic@discord.com${WEBHOOK_PATH}`,
-  "empty userinfo": `https://@discord.com${WEBHOOK_PATH}`,
-  "HTTP": `http://discord.com${WEBHOOK_PATH}`,
-  "HTTPS loopback": `https://127.0.0.1${WEBHOOK_PATH}`,
-  "invalid URL": "not a URL",
-  "missing id": "https://discord.com/api/webhooks//synthetic-token",
-  "non-numeric id": "https://discord.com/api/webhooks/not-an-id/synthetic-token",
-  "missing token": "https://discord.com/api/webhooks/123/",
-  "extra path segment": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}/messages/123`,
-  "encoded token separator": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}%2Fextra`,
-  "encoded path": `https://discord.com/%61pi${WEBHOOK_PATH.slice(4)}`,
-  "dot-segment alias": `https://discord.com/ignored/..${WEBHOOK_PATH}`,
-  "backslash alias": `https://discord.com\\${WEBHOOK_PATH.slice(1)}`,
-  "leading whitespace": ` ${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}`,
-  "trailing newline": `${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}\n`,
+const INVALID_ALERT_CHANNELS = {
+  "legacy webhook URL": LEGACY_WEBHOOK_URL,
+  "query string": `${OPS_ALERT_CHANNEL_ID}?token=${LEGACY_WEBHOOK_TOKEN}`,
+  "fragment": `${OPS_ALERT_CHANNEL_ID}#extra`,
+  "extra path segment": `${OPS_ALERT_CHANNEL_ID}/messages/123`,
+  "encoded separator": `${OPS_ALERT_CHANNEL_ID}%2Fextra`,
+  "leading whitespace": ` ${OPS_ALERT_CHANNEL_ID}`,
+  "trailing newline": `${OPS_ALERT_CHANNEL_ID}\n`,
+  "leading zero": `0${OPS_ALERT_CHANNEL_ID}`,
+  "zero": "0",
+  "overflow": "18446744073709551616",
+  "bot token": WORKER_ENV.DISCORD_TOKEN,
 };
 
 for (const sender of ["readiness", "metrics"] as const) {
-  for (const [name, binding] of Object.entries(INVALID_WEBHOOKS)) {
-    test(`${sender} rejects webhook ${name} without fetching or logging the binding`, async (t) => {
-      const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: binding });
+  for (const [name, id] of Object.entries(INVALID_ALERT_CHANNELS)) {
+    test(`${sender} rejects alert channel ${name} without fetching or logging its value`, async (t) => {
+      const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: "on", OPS_ALERT_CHANNEL_ID: id });
       await h.tick();
       await h.tick();
       assert.equal(h.posts.length, 0);
@@ -4382,23 +4373,35 @@ for (const sender of ["readiness", "metrics"] as const) {
         ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed");
       assert.equal(h.events()[1].status, null);
       assert.equal(h.events()[1].worker_version, ID);
-      assert.ok(h.logs.every((line) => !line.includes(binding)));
+      // A one-digit malformed ID can occur in an unrelated version, count or timestamp.
+      if (id.length > 1) assert.ok(h.logs.every((line) => !line.includes(id)));
       assert.equal(h.schedules.mock.callCount(), 2);
     });
   }
 
-  for (const port of ["", ":443"]) {
-    test(`${sender} sends only the canonical Discord webhook on default port ${port || "implicit"}`, async (t) => {
+  for (const channelId of [OPS_ALERT_CHANNEL_ID, "18446744073709551615"]) {
+    test(`${sender} makes a token-free traced request to Discord channel ${channelId}`, async (t) => {
+      const apiKey = "synthetic-api-key-for-trace-regression";
+      const inviteKey = "synthetic-invite-key";
       const h = await senderHarness(t, sender, {
-        OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: `https://discord.com${port}${WEBHOOK_PATH}`,
-      });
+        OPS_ALERT_FORWARDING: "on",
+        OPS_ALERT_CHANNEL_ID: channelId,
+        OPS_ALERT_WEBHOOK_URL: LEGACY_WEBHOOK_URL,
+        DISCORD_TOKEN: WORKER_ENV.DISCORD_TOKEN,
+        MCP_TOKEN: apiKey,
+        REDIRECT_FALLBACK_CODE: inviteKey,
+      } as Partial<Env>);
       const timeout = t.mock.method(AbortSignal, "timeout");
       await h.tick();
       await h.tick();
       assert.equal(h.posts.length, 1, "at most one attempt per persisted transition");
       assertAlertRecorded(h, sender);
       const post = h.posts[0]!;
-      assert.equal(post.url, ALERT_ENV.OPS_ALERT_WEBHOOK_URL);
+      assert.equal(post.url, `https://discord.com/api/v10/channels/${channelId}/messages`);
+      for (const secret of [LEGACY_WEBHOOK_TOKEN, WORKER_ENV.DISCORD_TOKEN, apiKey, inviteKey]) {
+        assert.ok(!post.url.includes(secret), "a credential must never reach url.full");
+      }
+      assert.equal(new Headers(post.init.headers).get("authorization"), `Bot ${WORKER_ENV.DISCORD_TOKEN}`);
       assert.equal(post.init.method, "POST");
       assert.equal(post.init.redirect, "error");
       assert.ok(post.init.signal instanceof AbortSignal);
@@ -4410,7 +4413,7 @@ for (const sender of ["readiness", "metrics"] as const) {
 
   for (const flag of [undefined, "off", "", "ON", "true", "1", " on", "on "]) {
     test(`${sender} forwarding ${JSON.stringify(flag)} keeps monitoring durable and log-only`, async (t) => {
-      const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: flag, OPS_ALERT_WEBHOOK_URL: ALERT_ENV.OPS_ALERT_WEBHOOK_URL });
+      const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: flag, OPS_ALERT_CHANNEL_ID });
       await h.tick();
       await h.tick();
       assert.equal(h.posts.length, 0, "installing the secret alone must never page");
@@ -4428,12 +4431,12 @@ for (const sender of ["readiness", "metrics"] as const) {
         assert.match(h.events()[1].content, /last error class: database/);
       }
       assert.equal(h.schedules.mock.callCount(), 4);
-      assert.ok(h.logs.every((line) => !line.includes(ALERT_ENV.OPS_ALERT_WEBHOOK_URL)));
+      assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
     });
   }
 
   test(`${sender} can disable forwarding without deleting the secret or replaying transitions`, async (t) => {
-    const enabled = { OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: ALERT_ENV.OPS_ALERT_WEBHOOK_URL };
+    const enabled = { OPS_ALERT_FORWARDING: "on", OPS_ALERT_CHANNEL_ID };
     const first = await senderHarness(t, sender, enabled);
     await first.tick();
     assert.equal(first.posts.length, 1);
@@ -4452,14 +4455,14 @@ for (const sender of ["readiness", "metrics"] as const) {
   });
 
   test(`${sender} fetch error details never escape to logs`, async (t) => {
-    const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: ALERT_ENV.OPS_ALERT_WEBHOOK_URL });
-    const detail = `synthetic-fetch-error ${ALERT_ENV.OPS_ALERT_WEBHOOK_URL}`;
+    const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: "on", OPS_ALERT_CHANNEL_ID });
+    const detail = `synthetic-fetch-error ${LEGACY_WEBHOOK_URL} ${WORKER_ENV.DISCORD_TOKEN}`;
     const webhook = t.mock.method(globalThis, "fetch", async () => { throw new Error(detail); });
     await h.tick();
     await h.tick();
     assert.equal(webhook.mock.callCount(), 1);
     assert.equal(h.events()[1].status, null);
-    assert.ok(h.logs.every((line) => !line.includes("synthetic-fetch-error") && !line.includes(ALERT_ENV.OPS_ALERT_WEBHOOK_URL)));
+    assert.ok(h.logs.every((line) => !line.includes("synthetic-fetch-error") && !line.includes(LEGACY_WEBHOOK_URL) && !line.includes(WORKER_ENV.DISCORD_TOKEN)));
   });
 }
 

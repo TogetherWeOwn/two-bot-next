@@ -35,7 +35,9 @@ import { type RemediationState } from "../src/remediation.ts";
 import { metricsBody } from "./fixtures/metrics.ts";
 
 const ID = "deployment-A";
-const WEBHOOK = "https://discord.com/api/webhooks/123456789012345678/synthetic-token-not-a-secret";
+const LEGACY_WEBHOOK = "https://discord.com/api/webhooks/123456789012345678/synthetic-token-not-a-secret";
+const CHANNEL_ID = "123456789012345678";
+const ALERT_URL = `https://discord.com/api/v10/channels/${CHANNEL_ID}/messages`;
 const SENTINEL = "synthetic-transport-detail-must-not-escape";
 const TURN_LIMIT_MS = 30_000;
 const ENV = {
@@ -43,7 +45,8 @@ const ENV = {
   OWNERSHIP_CONTROL_TOKEN: "synthetic-control-token-not-a-secret-12345",
   KEEPALIVE_SECONDS: "60",
   UNREADY_ALERT_FAILURES: "1",
-  OPS_ALERT_WEBHOOK_URL: WEBHOOK,
+  OPS_ALERT_CHANNEL_ID: CHANNEL_ID,
+  DISCORD_TOKEN: "synthetic-discord-alert-token",
   OPS_ALERT_FORWARDING: "on",
 };
 const FIRING = [
@@ -110,7 +113,7 @@ function rejectingBody(status: number) {
   const response = new Response(new ReadableStream<Uint8Array>({
     cancel() {
       state.cancels++;
-      return Promise.reject(new Error(`${SENTINEL} ${WEBHOOK}`));
+      return Promise.reject(new Error(`${SENTINEL} ${LEGACY_WEBHOOK}`));
     },
   }, { highWaterMark: 0 }), { status });
   return { response, state };
@@ -236,7 +239,7 @@ async function alertHarness(t: TestContext, options: {
     let reject!: (error: unknown) => void;
     const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
     releases.push(() => resolve(success));
-    return { promise, resolve: () => resolve(success), reject: () => reject(new Error(`${SENTINEL} ${WEBHOOK}`)) };
+    return { promise, resolve: () => resolve(success), reject: () => reject(new Error(`${SENTINEL} ${LEGACY_WEBHOOK}`)) };
   }
   function bodyResponse(status = 200) {
     const cancel = deferred<void>(undefined);
@@ -273,7 +276,8 @@ function assertCore(h: Harness) {
 function assertAttempts(h: Harness) {
   assert.equal(new Set(h.posts.map((post) => post.content)).size, h.posts.length, "at most one POST per transition");
   for (const post of h.posts) {
-    assert.equal(post.url, WEBHOOK);
+    assert.equal(post.url, ALERT_URL);
+    assert.equal(new Headers(post.init.headers).get("authorization"), `Bot ${ENV.DISCORD_TOKEN}`);
     assert.equal(post.init.method, "POST");
     assert.equal(post.init.redirect, "error");
     assert.ok(post.init.signal instanceof AbortSignal);
@@ -294,7 +298,7 @@ function assertAttempts(h: Harness) {
     assert.ok(post.scheduleCalls >= 1, "the successor schedule is invoked before this POST");
     assert.equal(post.pendingKeepalives, 1, "the successor keepalive row exists before this POST");
   }
-  for (const forbidden of [WEBHOOK, SENTINEL, ENV.OWNERSHIP_CONTROL_TOKEN]) {
+  for (const forbidden of [LEGACY_WEBHOOK, ALERT_URL, SENTINEL, ENV.OWNERSHIP_CONTROL_TOKEN, ENV.DISCORD_TOKEN]) {
     assert.ok(h.logs.every((line) => !line.includes(forbidden)), "fixed diagnostics never expose transport details or bindings");
   }
 }
@@ -432,9 +436,9 @@ for (const target of ["readiness", "metrics", "remediation"] as const) {
       h.setTransport(async (post) => {
         if (used || sender(post) !== target) return new Response(null, { status: 204 });
         used = true;
-        if (failure === "fetch") throw new Error(`${SENTINEL} ${WEBHOOK}`);
+        if (failure === "fetch") throw new Error(`${SENTINEL} ${LEGACY_WEBHOOK}`);
         return new Response(new ReadableStream({
-          cancel() { return Promise.reject(new Error(`${SENTINEL} ${WEBHOOK}`)); },
+          cancel() { return Promise.reject(new Error(`${SENTINEL} ${LEGACY_WEBHOOK}`)); },
         }, { highWaterMark: 0 }));
       });
       await boundedTick(t, h);
@@ -533,8 +537,9 @@ for (const target of ["readiness", "metrics", "remediation"] as const) {
 
 for (const env of [
   { OPS_ALERT_FORWARDING: "off" },
-  { OPS_ALERT_WEBHOOK_URL: "https://example.invalid/api/webhooks/123/synthetic" },
-  { OPS_ALERT_WEBHOOK_URL: `${WEBHOOK}?wait=true` },
+  { OPS_ALERT_CHANNEL_ID: "https://example.invalid/api/webhooks/123/synthetic" },
+  { OPS_ALERT_CHANNEL_ID: `${CHANNEL_ID}?token=synthetic` },
+  { DISCORD_TOKEN: undefined },
 ]) {
   test(`refused forwarding stays durable and log-only: ${JSON.stringify(env)}`, async (t) => {
     const h = await alertHarness(t, { env });
@@ -542,7 +547,7 @@ for (const env of [
     assertCore(h);
     assert.deepEqual(h.posts, [], "invalid URL or disabled forwarding never leaves the Worker");
     assertAttempts(h);
-    if (env.OPS_ALERT_WEBHOOK_URL) assert.ok(h.logs.every((line) => !line.includes(env.OPS_ALERT_WEBHOOK_URL!)));
+    if (env.OPS_ALERT_CHANNEL_ID) assert.ok(h.logs.every((line) => !line.includes(env.OPS_ALERT_CHANNEL_ID!)));
   });
 }
 

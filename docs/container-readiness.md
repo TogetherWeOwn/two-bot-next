@@ -47,31 +47,24 @@ signal, not a readiness sample or proof that a successor has been scheduled.
   subsequent ready sample produces one `container_unready_recovery` log; a
   new failure streak can then trigger a new alert. A short streak that recovers
   below the threshold produces no alert or recovery notification.
-- Optional **Worker secret binding** `OPS_ALERT_WEBHOOK_URL` supplies the Discord
-  destination, but installing it alone never sends. Plain Worker var
-  `OPS_ALERT_FORWARDING` must equal exactly `"on"` for either readiness or metrics
-  forwarding. The checked-in default is `"off"` in every environment; absent or
-  any other runtime value is log-only. Neither binding is forwarded into the
-  Rust Container, and neither is required for structured monitoring.
-- Both senders accept only literal `https://discord.com/api/webhooks/<id>/<token>`
-  URLs: a numeric webhook ID and a nonempty token of letters, digits, `_` or `-`.
-  An explicit default port `:443` is allowed. Other hosts/ports/paths, userinfo,
-  query/fragment delimiters (even empty), whitespace, encoded paths and normalized
-  aliases are rejected before fetch. A valid URL is not proof of approved channel
-  ACLs or webhook ownership; the operator must verify those separately. Redirects
-  are rejected. All of a tick's readiness, metric and remediation notifications
-  share **one six-second forwarding allowance**, not six seconds per POST; fetch
-  and response-body cancellation race that same deadline even if they ignore abort.
-  `allowed_mentions.parse` is empty. Messages contain no mentions, credentials,
-  guild/user identifiers or probe response bodies.
-- Only the operator creates/configures the webhook and per-environment Worker
-  secret. Never put the URL in `wrangler.toml`, a plain var, a PR or a log.
-  `wrangler/scripts/check-env-bindings.py` rejects plaintext use of this binding
-  and validates optional threshold vars, without requiring the secret.
+- Set `OPS_ALERT_CHANNEL_ID` in the environment's `wrangler.toml` vars to
+  the canonical ID of its approved private ops channel. Give its bot permission
+  to view the channel and send messages. The Worker uses its existing
+  `DISCORD_TOKEN` in the Authorization header. It validates the ID as a nonzero
+  unsigned 64-bit Discord snowflake, then posts to
+  `https://discord.com/api/v10/channels/<id>/messages` and rejects redirects.
+- Enable delivery with the exact Worker var `OPS_ALERT_FORWARDING = "on"`.
+  Both configured environments default to `"off"`. The channel ID and switch
+  stay in the Worker.
+- Each tick's readiness, metrics and remediation notifications share one
+  six-second forwarding allowance. Fetch and response cleanup race that
+  deadline even if they ignore abort. Messages use an empty
+  `allowed_mentions.parse` and omit credentials, guild and user identifiers,
+  and probe response bodies.
 
 To disable forwarding non-destructively, the operator sets that environment's
 `OPS_ALERT_FORWARDING` var to `"off"` through its authorized deployment path,
-retaining the webhook secret. Enabling or disabling the var changes the Worker
+retaining the existing channel configuration. Enabling or disabling the var changes the Worker
 version and still requires normal version/ownership preflight and transfer; it
 is not an in-place toggle or permission to bypass the fence. Structured logs,
 readiness/metrics state and keepalive scheduling continue while forwarding is off.
@@ -81,14 +74,14 @@ This switch is not authorization to install a credential, deploy or run a live p
 The streak and notification latch survive Container restarts and Durable Object
 eviction. Each transition is persisted **before** logging/posting to suppress
 replays. Delivery is **at most one attempt**, not guaranteed exactly-once:
-a failed/timed-out webhook is not retried because it may already have accepted
-the message. A crash between persistence and notification can lose that
+a failed or timed-out send is not retried because Discord may already have
+accepted the message. A crash between persistence and notification can lose that
 notification. The structured transition log is the primary operational signal
-when emitted; a webhook error emits `container_unready_webhook_failed` with the
-notification type, HTTP status (or null), release, worker version and log URL —
-never the binding, error text or body. Recovery remains eligible for one attempt
-even if the alert webhook failed, subject to its own tick's allowance. Both
-webhook and storage failures still re-arm the keepalive; storage failures
+when emitted. A delivery error uses the established event name
+`container_unready_webhook_failed` with the notification type, HTTP status (or
+null), release, worker version and log URL. Recovery remains eligible for one
+attempt even if the alert failed, subject to its own tick's allowance. Delivery
+and storage failures still re-arm the keepalive. Storage failures
 propagate to the scheduler rather than falsely claiming an alert was recorded.
 
 Each owned tick finishes readiness/metric/remediation persistence and primary

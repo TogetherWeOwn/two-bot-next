@@ -191,8 +191,9 @@ npm --prefix wrangler run containers -- info "${CONTAINER_APPLICATION_ID}" --env
 npm --prefix wrangler run containers -- instances "${CONTAINER_APPLICATION_ID}" --env staging
 ```
 
-Workers Logs (dashboard, 7-day retention) keep every staging and production
-invocation, unsampled; production traces are off (`wrangler/wrangler.toml`).
+Workers Observability retains unsampled Logs for staging and production and
+unsampled Traces for staging. The configuration removes query strings before
+storage. See [the observability runbook](runbook-observability.md).
 
 `logs` is **Worker/DO tail**, not Rust stdout. Stop it when the bounded incident
 observation is complete. For Rust stdout/stderr, use the affected container's
@@ -249,7 +250,7 @@ no accepted numeric RSS threshold; see [staging soak](staging-soak.md).
 
 The keepalive records consecutive failed readiness probes and emits one alert
 and one recovery per incident. See [Container readiness monitoring](container-readiness.md)
-for threshold tuning, the optional Worker-only webhook secret, delivery limits
+for threshold tuning, optional Discord channel notifications, delivery limits
 and response guidance. `container_keepalive_arm_failed` indicates monitoring
 setup failed; health/readiness responses still reflect the Container, not proof
 that monitoring is armed.
@@ -258,9 +259,9 @@ that monitoring is armed.
 
 The Container DO pulls the container-internal `/metrics` on every keepalive tick,
 evaluates the rules in `wrangler/src/alert-rules.ts`, and logs/persists each
-transition (fire, resolve). It posts to `OPS_ALERT_WEBHOOK_URL` only when
-`OPS_ALERT_FORWARDING` is exactly `"on"` (default `"off"`); turning forwarding off
-retains the credential and monitoring. See
+transition (fire, resolve). Configure `OPS_ALERT_CHANNEL_ID` and set
+`OPS_ALERT_FORWARDING` to `"on"` to send via the Discord bot, using the existing
+`DISCORD_TOKEN`. Monitoring continues while forwarding is off. See
 [metrics](metrics.md#off-container-scrape-and-alert-rules). Fetch the live data
 with `curl -H "Authorization: Bearer $METRICS_SCRAPE_TOKEN" "$WORKER_URL/ops/metrics"`.
 `METRICS_SCRAPE_TOKEN` must be at least 32 characters; a shorter value leaves
