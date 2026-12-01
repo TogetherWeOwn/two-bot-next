@@ -11,9 +11,11 @@ use hyper::{body::Bytes, header, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use time::{OffsetDateTime, UtcOffset};
 use two_bot_core::{
     event_social::sign,
     funnel::{format_iso_millis, parse_iso_millis},
+    voice_time_zone::offset_minutes,
     Config,
 };
 
@@ -29,6 +31,11 @@ const ORIGIN: &str = "https://togetherweown.com";
 const CADENCE: Duration = Duration::from_secs(60);
 const MAX_PAGE: u16 = 1000;
 const ULID_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CENTRAL_ZONE: &str = "America/Chicago";
+const FACEBOOK_CREATE_URL: &str = "https://www.facebook.com/events/create/?host_id=100069899106946";
+const FACEBOOK_PAGE_EVENTS_URL: &str = "https://www.facebook.com/TogetherWeOwn/events/";
+const COVER_URL: &str = "https://togetherweown.com/og-1200x630.png";
+const COVER_CROP: &str = "1920 × 1005 px";
 
 #[derive(Deserialize)]
 struct PublicPage {
@@ -49,8 +56,10 @@ struct PublicEvent {
     title: String,
     description: Option<String>,
     starts_at: String,
+    ends_at: Option<String>,
     timezone: String,
     game: Option<String>,
+    platforms: Option<Value>,
     status: String,
 }
 
@@ -70,17 +79,17 @@ impl PublicEvent {
         {
             return None;
         }
-        let starts_at =
-            format_iso_millis(parse_iso_millis(&self.starts_at).filter(|start| *start > now_ms)?);
+        let start = parse_iso_millis(&self.starts_at).filter(|start| *start > now_ms)?;
         let title = public_copy(&self.title, 256);
         if title.is_empty() {
             return None;
         }
         let description = public_copy(self.description.as_deref().unwrap_or_default(), 280);
         let event_key = self.event_key;
+        let url = format!("{ORIGIN}/events/{event_key}?source=fb_page_event");
         let mut event = json!({
-            "key": event_key, "title": title, "description": description, "starts_at": starts_at,
-            "timezone": self.timezone, "url": format!("{ORIGIN}/events/{event_key}"),
+            "key": event_key, "title": title, "description": description,
+            "starts_at": format_iso_millis(start), "timezone": self.timezone, "url": url,
         });
         if let Some(game) = self
             .game
@@ -89,9 +98,136 @@ impl PublicEvent {
         {
             event["game"] = game.into();
         }
-        let body = json!({"type": "event.published", "id": event_key, "event": event});
+        let mut body = json!({"type": "event.published", "id": event_key, "event": event});
+        let platforms = self.platforms.as_ref().and_then(Value::as_str);
+        if let Some(fields) = facebook_post(start, &description, platforms) {
+            body["facebook_post"] = fields;
+        }
+        let end = self.ends_at.as_deref().and_then(parse_iso_millis);
+        if let Some(kit) = facebook_kit(&title, &description, start, end, &url) {
+            body["facebook_kit"] = kit;
+        }
         Some((event_key, body.to_string()))
     }
+}
+
+fn facebook_post(start: i64, description: &str, platforms: Option<&str>) -> Option<Value> {
+    let utc = OffsetDateTime::from_unix_timestamp(start.div_euclid(1_000)).ok()?;
+    let local = central_local(utc)?;
+    let month: String = local.month().to_string().chars().take(3).collect();
+    let hour = (local.hour() + 11) % 12 + 1;
+    let period = if local.hour() < 12 { "AM" } else { "PM" };
+    let platforms = platforms
+        .map(|value| public_copy(value, 100))
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty());
+    Some(json!({
+        "day_date": format!("{}, {month} {}", local.weekday(), local.day()),
+        "time_central": format!("{hour}:{:02} {period} Central", local.minute()),
+        "time_utc": format!("{:02}:{:02} UTC", utc.hour(), utc.minute()),
+        "platforms": platforms,
+        "short_description": first_sentence(description),
+    }))
+}
+
+fn first_sentence(description: &str) -> String {
+    let mut sentence = String::new();
+    let mut length = 0;
+    for word in description.split_whitespace() {
+        let separator = usize::from(!sentence.is_empty());
+        // Leave room for a period when the last complete word is unpunctuated.
+        let next_length = length + separator + word.chars().count();
+        if next_length >= 199 {
+            break;
+        }
+        if separator != 0 {
+            sentence.push(' ');
+        }
+        sentence.push_str(word);
+        length = next_length;
+        if word
+            .trim_end_matches(['"', '\'', '’', '”', ')', ']', '}'])
+            .ends_with(['.', '!', '?', '…'])
+        {
+            return sentence;
+        }
+    }
+    let unpunctuated = sentence
+        .trim_end_matches([',', ';', ':', '-', '–', '—'])
+        .trim_end();
+    if unpunctuated.is_empty() {
+        String::new()
+    } else {
+        format!("{unpunctuated}.")
+    }
+}
+
+fn facebook_kit(
+    title: &str,
+    description: &str,
+    start: i64,
+    end: Option<i64>,
+    url: &str,
+) -> Option<Value> {
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .scan(0, |length, c| {
+            *length += c.len_utf16();
+            (*length <= 64).then_some(c)
+        })
+        .collect();
+    let title = title.trim_end();
+    let description = description.trim();
+    let rsvp = format!("Details and RSVP: {url}");
+    let description = if description.is_empty() {
+        rsvp
+    } else {
+        format!("{description}\n\n{rsvp}")
+    };
+    let starts_at = central_time(start)?;
+    let ends_at = end.filter(|end| *end > start).and_then(central_time);
+    let end_line = ends_at
+        .as_ref()
+        .map_or_else(String::new, |end| format!("\nEnd: {end}"));
+    let copy_text = format!(
+        "Open Facebook as the TogetherWeOwn Page, then open Create Event.\n\
+         Create Event: {FACEBOOK_CREATE_URL}\n\
+         Page Events: {FACEBOOK_PAGE_EVENTS_URL}\n\n\
+         Title: {title}\nStart: {starts_at}{end_line}\n\
+         Cover: {COVER_URL} ({COVER_CROP} recommended)\n\n\
+         Description:\n{description}"
+    );
+    Some(json!({
+        "title": title, "description": description, "timezone": CENTRAL_ZONE,
+        "starts_at": starts_at, "ends_at": ends_at, "event_url": url,
+        "cover_url": COVER_URL, "cover_crop": COVER_CROP,
+        "create_event_url": FACEBOOK_CREATE_URL, "page_events_url": FACEBOOK_PAGE_EVENTS_URL,
+        "copy_text": copy_text,
+    }))
+}
+
+fn central_time(ms: i64) -> Option<String> {
+    let utc = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1_000)).ok()?;
+    let local = central_local(utc)?;
+    let label = if local.offset().whole_hours() == -5 {
+        "CDT"
+    } else {
+        "CST"
+    };
+    Some(format!(
+        "{} {:02}:{:02} {label}",
+        local.date(),
+        local.hour(),
+        local.minute()
+    ))
+}
+
+fn central_local(utc: OffsetDateTime) -> Option<OffsetDateTime> {
+    let offset = offset_minutes(CENTRAL_ZONE, utc.unix_timestamp())?;
+    utc.checked_to_offset(UtcOffset::from_whole_seconds(offset * 60).ok()?)
 }
 
 fn public_copy(value: &str, limit: usize) -> String {

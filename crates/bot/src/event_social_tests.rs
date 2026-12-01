@@ -10,7 +10,6 @@ fn publication_projects_only_public_metadata() {
     let fixture: Value =
         serde_json::from_str(include_str!("../tests/fixtures/event_social.json")).unwrap();
     let mut source = fixture["source"].clone();
-    source["description"] = format!("Join <@{snowflake}>!").into();
     source["discord_event_id"] = snowflake.clone().into();
     source["created_by"] = snowflake.clone().into();
     let event = || serde_json::from_value::<PublicEvent>(source.clone()).unwrap();
@@ -23,6 +22,16 @@ fn publication_projects_only_public_metadata() {
     let starts_at =
         parse_iso_millis(fixture["payload"]["event"]["starts_at"].as_str().unwrap()).unwrap();
     assert!(event().delivery(starts_at).is_none());
+    source["description"] = format!("Join <@{snowflake}>!").into();
+    let input: PublicEvent = serde_json::from_value(source.clone()).unwrap();
+    let (_, body) = input.delivery(0).unwrap();
+    assert!(!body.contains(&snowflake));
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["event"]["description"], "Join <@[redacted]>!");
+    assert!(payload["facebook_kit"]["copy_text"]
+        .as_str()
+        .unwrap()
+        .contains("Join <@[redacted]>!"));
     assert_eq!(public_copy(&"é".repeat(281), 280), "é".repeat(280));
     for (field, value) in [
         ("event_key", snowflake.as_str()),
@@ -34,6 +43,82 @@ fn publication_projects_only_public_metadata() {
         let input: PublicEvent = serde_json::from_value(invalid.clone()).unwrap();
         assert!(input.delivery(0).is_none());
     }
+}
+
+#[test]
+fn facebook_kit_labels_each_side_of_the_dst_change() {
+    let start = parse_iso_millis("2026-11-01T06:30:00Z").unwrap();
+    let end = parse_iso_millis("2026-11-01T07:30:00Z").unwrap();
+    let url = "https://togetherweown.com/events/01H00000000000000000000000";
+    let kit = facebook_kit("Co-op\n Night", "", start, Some(end), url).unwrap();
+    assert_eq!(kit["title"], "Co-op Night");
+    assert_eq!(kit["starts_at"], "2026-11-01 01:30 CDT");
+    assert_eq!(kit["ends_at"], "2026-11-01 01:30 CST");
+    assert_eq!(kit["description"], format!("Details and RSVP: {url}"));
+
+    let kit = facebook_kit(&"🎮".repeat(65), "", start, Some(start), url).unwrap();
+    assert_eq!(kit["title"], "🎮".repeat(32));
+    assert!(kit["ends_at"].is_null());
+    assert!(!kit["copy_text"].as_str().unwrap().contains("\nEnd:"));
+}
+
+#[test]
+fn facebook_post_fields_use_the_central_date_and_complete_words() {
+    let start = parse_iso_millis("2026-07-05T05:30:00Z").unwrap();
+    let post = facebook_post(start, "Welcome,\n  new players! More details.", None).unwrap();
+    assert_eq!(post["day_date"], "Sunday, Jul 5");
+    assert_eq!(post["time_central"], "12:30 AM Central");
+    assert_eq!(post["time_utc"], "05:30 UTC");
+    assert_eq!(post["short_description"], "Welcome, new players!");
+    assert!(post["platforms"].is_null());
+
+    let previous_day = parse_iso_millis("2026-12-05T05:30:00Z").unwrap();
+    let post = facebook_post(previous_day, "", Some(" \t ")).unwrap();
+    assert_eq!(post["day_date"], "Friday, Dec 4");
+    assert_eq!(post["time_central"], "11:30 PM Central");
+    assert_eq!(post["short_description"], "");
+    assert!(post["platforms"].is_null());
+
+    let complete = "é".repeat(196);
+    assert_eq!(
+        first_sentence(&format!("{complete}, unfinished")),
+        format!("{complete}.")
+    );
+    assert_eq!(first_sentence(&"é".repeat(200)), "");
+    assert_eq!(first_sentence("Games tonight —"), "Games tonight.");
+    assert_eq!(first_sentence("Say ‘hi.’ Bring friends."), "Say ‘hi.’");
+    assert_eq!(
+        first_sentence("Join us (soon!) Bring friends."),
+        "Join us (soon!)"
+    );
+    assert_eq!(
+        first_sentence("Games tonight… Bring friends."),
+        "Games tonight…"
+    );
+}
+
+#[test]
+fn maximum_public_copy_fits_the_delivery_ledger() {
+    let word = "🎮".repeat(198);
+    let input: PublicEvent = serde_json::from_value(json!({
+        "event_key": EVENT,
+        "title": "🎮".repeat(256),
+        "description": format!("{word} {}", "🎮".repeat(81)),
+        "starts_at": "2026-12-16T18:00:00Z",
+        "ends_at": "2026-12-16T19:00:00Z",
+        "timezone": "A".repeat(64),
+        "game": "🎮".repeat(100),
+        "platforms": "🎮".repeat(100),
+        "status": "published",
+    }))
+    .unwrap();
+    let (_, body) = input.delivery(0).unwrap();
+    assert!(body.len() <= 8192, "queued payload is {} bytes", body.len());
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        payload["facebook_post"]["short_description"],
+        format!("{word}.")
+    );
 }
 
 #[test]
