@@ -237,8 +237,8 @@ finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), the sharded
 `patch coverage` measurement (`coverage-plan` selects the legs, the
 `coverage-shard` matrix runs them, `patch-coverage` merges and gates) and two
 database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
-`sweep-nonignored` coverage shard is the one gating run of the unit, binary,
-integration and doc tests; a test failure fails it after its LCOV upload, so
+`sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
+integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
 test and coverage verdicts stay separate. The uninstrumented
 `rust tests` and `rust nextest` lanes run only weekly and on manual dispatch.
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
