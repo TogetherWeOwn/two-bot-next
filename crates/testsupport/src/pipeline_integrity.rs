@@ -370,30 +370,6 @@ impl ServerDelta {
         let client = i64::try_from(sqlx_statements)?
             .checked_add(client_commits)
             .context("client statement count overflow")?;
-        self.verify_statements(client)
-    }
-
-    /// Implicit checkpoints each complete one statement and one transaction.
-    /// Compare the client count against both independent server observations.
-    pub fn verify_implicit(
-        &self,
-        dispatches: u64,
-        sqlx_statements: u64,
-        checkpoints: u64,
-    ) -> Result<()> {
-        let expected = i64::try_from(dispatches)?;
-        ensure!(
-            dispatches > 0
-                && checkpoints == dispatches
-                && sqlx_statements == dispatches
-                && self.commits == expected
-                && self.rollbacks == 0,
-            "implicit checkpoint accounting disagrees with durable dispatches"
-        );
-        self.verify_statements(expected)
-    }
-
-    fn verify_statements(&self, client: i64) -> Result<()> {
         let server = self.statements.values().try_fold(0_i64, |sum, count| {
             ensure!(*count > 0, "server statement deltas must be positive");
             sum.checked_add(*count)
@@ -594,30 +570,6 @@ mod tests {
         assert!(valid.verify(2, 10, 0).is_err());
         assert!(valid.verify(0, 0, 0).is_err());
         assert!(valid.verify(2, u64::MAX, 2).is_err());
-    }
-
-    #[test]
-    fn implicit_checkpoint_counters_reject_extra_statements_and_transactions() {
-        let valid = ServerDelta {
-            commits: 2,
-            rollbacks: 0,
-            statements: BTreeMap::from([(1, 2)]),
-        };
-        valid.verify_implicit(2, 2, 2).unwrap();
-        assert!(valid.verify_implicit(2, 3, 2).is_err());
-        assert!(valid.verify_implicit(2, 2, 1).is_err());
-        assert!(ServerDelta {
-            commits: 3,
-            ..valid.clone()
-        }
-        .verify_implicit(2, 2, 2)
-        .is_err());
-        assert!(ServerDelta {
-            statements: BTreeMap::from([(1, 3)]),
-            ..valid
-        }
-        .verify_implicit(2, 2, 2)
-        .is_err());
     }
 
     #[test]

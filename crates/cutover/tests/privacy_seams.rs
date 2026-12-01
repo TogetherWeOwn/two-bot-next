@@ -558,14 +558,14 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
 }
 
 #[tokio::test]
-async fn implicit_gateway_checkpoint_rolls_back_missing_locks_and_deferred_errors() {
+async fn inline_gateway_checkpoint_rolls_back_missing_locks_and_deferred_errors() {
     let Some((test_db, db)) = database().await else {
         return;
     };
     two_bot_store::migrate(db.pool()).await.unwrap();
     let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
     let session = GatewaySession {
-        session_id: "implicit-checkpoint".into(),
+        session_id: "inline-locked-checkpoint".into(),
         sequence: 1,
         resume_url: "wss://gateway.discord.gg".into(),
         updated_at_ms: 1_760_000_000_000,

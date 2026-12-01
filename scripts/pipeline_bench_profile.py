@@ -126,17 +126,13 @@ def qualify(report):
     commits = _count(evidence, "commits", 1)
     if commits > events:
         raise ValueError("evidence.commits must not exceed measured_events")
-    implicit = _count(evidence, "implicit_commits", 0) if "implicit_commits" in evidence else 0
-    if implicit and not (implicit == commits == events == statements):
-        raise ValueError("implicit checkpoints must have exactly one statement and commit per dispatch")
-    if not implicit and statements < commits * 2:
+    if statements < commits * 2:
         raise ValueError("SQLx query diagnostics missing")
-    begins = commits - implicit
-    _equal(evidence, "begin_exchanges", begins)
+    _equal(evidence, "begin_exchanges", commits)
     _equal(evidence, "server_xact_commit", commits)
     _equal(evidence, "server_xact_rollback", 0)
     _equal(evidence, "server_observer_transactions", OBSERVER_TRANSACTIONS)
-    calls = statements + begins
+    calls = statements + commits
     _equal(evidence, "server_statement_calls", calls)
     durable = _count(evidence, "expected_durable_events", 1)
     for name in ("durable_events", "journal_rows", "journaled_events"):

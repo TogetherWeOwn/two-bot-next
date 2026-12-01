@@ -91,15 +91,17 @@ impl GatewaySessionStore {
             write.append(&mut events, &mut touches);
         }
 
-        // SQLx drains the response through ReadyForQuery, including deferred
-        // constraint errors from the server's implicit commit.
+        // Keep COMMIT as a separate client decision. A writer killed while
+        // the checkpoint is still blocked must leave the transaction open
+        // for PostgreSQL to roll back on disconnect.
+        let mut tx = self.pool.begin().await?;
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
-            "WITH gateway_funnel_input_implicit AS MATERIALIZED (
+            "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
                        set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
              )
              INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input_implicit
+             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url, updated_at = EXCLUDED.updated_at
@@ -116,11 +118,13 @@ impl GatewaySessionStore {
         .bind(self.resume_policy.normalize(&cursor.resume_url))
         .bind(cursor.updated_at_ms)
         .bind(sqlx::types::Json(json!({"events": events, "touches": touches})))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(sqlx::types::Json(reply)) = reply else {
+            tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
+        tx.commit().await?;
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",

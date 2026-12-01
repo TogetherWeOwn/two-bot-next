@@ -1,9 +1,9 @@
 {
   "version": 1,
   "migrations": {
-    "crates/cutover/migrations/0504_gateway_funnel_implicit_commit.sql": {
-      "sha256": "fcb918f785a89878c1202410a5611df0430fff3fbe72761947658fe8bd5287d2",
-      "justification": "Acquire the existing privacy table locks within the implicit gateway checkpoint transaction."
+    "crates/cutover/migrations/0504_gateway_funnel_table_locks.sql": {
+      "sha256": "2366b22deb38ab114cc5656859756925961ede51acfe480c349ee091fde9582a",
+      "justification": "Acquire the existing privacy table locks within the gateway checkpoint statement."
     },
     "crates/cutover/migrations/0503_gateway_funnel_commit.sql": {
       "sha256": "9ce8e79338be4c82739ad666920c7bb2a68cc1cab45531832d00da5dd08bc9db",

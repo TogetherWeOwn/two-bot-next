@@ -113,7 +113,6 @@ impl Config {
 struct Queries {
     statements: Arc<AtomicU64>,
     commits: Arc<AtomicU64>,
-    implicit_commits: Arc<AtomicU64>,
 }
 
 impl Queries {
@@ -123,17 +122,12 @@ impl Queries {
 }
 
 #[derive(Default)]
-struct Summary {
-    explicit_commit: bool,
-    implicit_commit: bool,
-}
+struct Summary(bool);
 
 impl Visit for Summary {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "summary" {
-            let summary = format!("{value:?}");
-            self.explicit_commit = summary.contains("COMMIT");
-            self.implicit_commit = summary.contains("WITH gateway_funnel_input_implicit ");
+        if field.name() == "summary" && format!("{value:?}").contains("COMMIT") {
+            self.0 = true;
         }
     }
 }
@@ -144,11 +138,8 @@ impl<S: Subscriber> Layer<S> for Queries {
             self.statements.fetch_add(1, Ordering::Relaxed);
             let mut summary = Summary::default();
             event.record(&mut summary);
-            if summary.explicit_commit {
+            if summary.0 {
                 self.commits.fetch_add(1, Ordering::Relaxed);
-            }
-            if summary.implicit_commit {
-                self.implicit_commits.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -395,7 +386,6 @@ async fn measure(
         .await?;
     let statements_before = queries.statements.load(Ordering::Relaxed);
     let commits_before = queries.commits.load(Ordering::Relaxed);
-    let implicit_before = queries.implicit_commits.load(Ordering::Relaxed);
     let mut rest_latency = Vec::new();
     let replay_started = Instant::now();
     let mut messages = 0;
@@ -456,8 +446,12 @@ async fn measure(
     );
     let replay_secs = replay_started.elapsed().as_secs_f64();
     let statements = queries.statements.load(Ordering::Relaxed) - statements_before;
-    let explicit_commits = queries.commits.load(Ordering::Relaxed) - commits_before;
-    let implicit_commits = queries.implicit_commits.load(Ordering::Relaxed) - implicit_before;
+    let commits = queries.commits.load(Ordering::Relaxed) - commits_before;
+    ensure!(
+        (1..=config.events()).contains(&commits),
+        "SQLx COMMIT diagnostics missing; invalid query measurement"
+    );
+    ensure!(statements >= commits * 2, "SQLx query diagnostics missing");
     let rest_calls = executor.requests();
     ensure!(
         rest_calls == config.events() / config.rest_every,
@@ -533,15 +527,7 @@ async fn measure(
         rollbacks: statistics.rollbacks,
         statements: completed_statement_profile(observer.pool(), db.name()).await?,
     };
-    if implicit_commits == 0 {
-        server.verify(config.events(), statements, explicit_commits)?;
-    } else {
-        ensure!(
-            explicit_commits == 0,
-            "mixed implicit and explicit checkpoint transactions"
-        );
-        server.verify_implicit(config.events(), statements, implicit_commits)?;
-    }
+    server.verify(config.events(), statements, commits)?;
     mock.shutdown().await;
     Ok(json!({
         "schema_version":1,
@@ -553,14 +539,13 @@ async fn measure(
         },
         "metrics":{
             "peak_rss_mib":peak,"handler_latency_us":percentiles(measured.latency),
-            "db_round_trips_per_event":(statements + explicit_commits) as f64 / config.events() as f64,
+            "db_round_trips_per_event":(statements + commits) as f64 / config.events() as f64,
             "mock_rest_latency_us":if rest_latency.is_empty() {Value::Null} else {percentiles(rest_latency)},
             "replay_secs":replay_secs
         },
         "evidence":{
             "measured_events":config.events(),"messages":messages,"voice_updates":voices,
-            "sqlx_statements":statements,"begin_exchanges":explicit_commits,
-            "commits":explicit_commits + implicit_commits,"implicit_commits":implicit_commits,
+            "sqlx_statements":statements,"begin_exchanges":commits,"commits":commits,
             "mock_rest_calls":rest_calls,"durable_events":rows,"durable_members":members,
             "journal_rows":journal_rows,"journaled_events":journaled_events,
             "expected_durable_events":expected.len(),"every_event_durable_after_drain":true,

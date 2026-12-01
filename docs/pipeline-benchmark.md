@@ -173,10 +173,8 @@ The existing negative accounting tests still reject every extra transaction.
   statements outside the measured client window, not prepared statements with
   separate Parse transactions. Both markers must occur exactly once in the
   server completion log. Require at least one workload commit and at most one
-  per dispatch, exact agreement with the client checkpoint count, and zero
-  rollbacks. The implicit checkpoint path requires one commit and one completed
-  statement per dispatch, with zero explicit BEGIN exchanges. Report the
-  observer count separately.
+  per dispatch, exact agreement with the SQLx commit count, and zero rollbacks.
+  Report the observer count separately.
 - `server_statement_calls` counts completed Execute/simple-query records between
   those markers in the server's JSON log. Parse/Bind records, seed, observer and
   verification are excluded. Errors, missing/duplicate markers, truncation,

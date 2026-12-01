@@ -1,5 +1,5 @@
 -- Older writers take the table locks before issuing the checkpoint.
--- The implicit writer requests them here, before gateway_apply_funnel
+-- The current writer requests them here, before gateway_apply_funnel
 -- takes the shard lock and reads the privacy and checkpoint state.
 CREATE FUNCTION gateway_lock_funnel_tables() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $gateway$
