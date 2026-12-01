@@ -3710,11 +3710,12 @@ impl ActionExecutor {
             roles: vec![],
             users: vec![],
         };
+        let content = crate::flow::raw_reply_content(content);
         self.retry_admission_blocked(|_| async {
             let req = Self::request_of(
                 interaction
                     .update_response(token)
-                    .content(Some(content))
+                    .content(Some(&content))
                     .allowed_mentions(Some(&mentions)),
             )?;
             self.call_once_raw(req, &[200]).await?;
@@ -4322,7 +4323,8 @@ impl ActionExecutor {
             Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
                 DiscordError::Rejected(format!("bad interaction id: {interaction_id}"))
             })?;
-        let response = crate::message_safety::interaction_response(response)?;
+        let response =
+            crate::flow::reply_response(crate::message_safety::interaction_response(response)?);
         let req = Self::request_of(
             self.inner
                 .factory
@@ -4554,7 +4556,7 @@ impl ActionExecutor {
             ReplyOperation::EditOriginal { content } => Self::request_of(
                 client
                     .update_response(interaction_token)
-                    .content(Some(&content))
+                    .content(Some(&crate::flow::raw_reply_content(&content)))
                     .allowed_mentions(Some(&mentions)),
             )?,
             ReplyOperation::EditFollowup {
@@ -4566,14 +4568,14 @@ impl ActionExecutor {
                 Self::request_of(
                     client
                         .update_followup(interaction_token, message_id)
-                        .content(Some(&content))
+                        .content(Some(&crate::flow::raw_reply_content(&content)))
                         .allowed_mentions(Some(&mentions)),
                 )?
             }
             ReplyOperation::Followup(reply) => Self::request_of(
                 client
                     .create_followup(interaction_token)
-                    .content(&reply.content)
+                    .content(&crate::flow::raw_reply_content(&reply.content))
                     .flags(if reply.ephemeral {
                         MessageFlags::EPHEMERAL
                     } else {
@@ -4652,6 +4654,7 @@ impl ActionExecutor {
         } else {
             two_bot_core::message_safety::content_without_mention_neutralization(content)
         };
+        let content = crate::flow::reply_content(&content);
         let mentions = AllowedMentions::default();
         let req = Self::request_of(
             self.inner
@@ -4702,6 +4705,8 @@ impl ActionExecutor {
     ) -> Result<(), DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
+        // Never decorated with a `Ref:`: a component edit may rewrite a live
+        // message acknowledged with DeferredUpdateMessage (flow.rs).
         let content = two_bot_core::message_safety::content(content);
         let mentions = AllowedMentions::default();
         let req = Self::request_of(
@@ -4759,6 +4764,7 @@ impl ActionExecutor {
         };
         let safe = crate::message_safety::interaction_response(&response)?;
         let embeds = safe.data.and_then(|data| data.embeds).unwrap_or_default();
+        let content = crate::flow::reply_content("");
         let mentions = AllowedMentions::default();
         self.retry_admission_blocked(|_| async {
             let req = Self::request_of(
@@ -4766,7 +4772,7 @@ impl ActionExecutor {
                     .factory
                     .interaction(application)
                     .update_response(interaction_token)
-                    .content(Some(""))
+                    .content(Some(&content))
                     .embeds(Some(&embeds))
                     .allowed_mentions(Some(&mentions)),
             )?;
