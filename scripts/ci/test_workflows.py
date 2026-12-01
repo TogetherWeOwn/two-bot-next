@@ -12204,7 +12204,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(set(workflow["on"]), {
             "pull_request", "merge_group", "push", "schedule", "workflow_dispatch",
         })
-        self.assertEqual(workflow["on"]["pull_request"], {"types": ["opened", "synchronize", "reopened"]})
+        self.assertEqual(workflow["on"]["pull_request"], {"types": ["opened", "synchronize", "reopened", "ready_for_review"]})
 
         repository = "TogetherWeOwn/two-bot-next"
         defaults = {

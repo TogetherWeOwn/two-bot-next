@@ -54,12 +54,18 @@ class WorkflowHardeningTests(unittest.TestCase):
             step = next(s for s in jobs[job_id]["steps"] if s.get("id") == "select")
             self.assertEqual(step["env"]["EVENT_NAME"], "${{ github.event_name }}")
             self.assertNotIn("${{", step["run"])
-            for event, succeeds, selected in (("pull_request", True, False),
-                                               ("pull_request", False, True),
-                                               ("pull_request", None, True),
-                                               ("workflow_dispatch", True, True),
-                                               ("$(printf not-a-command)", True, True)):
-                with self.subTest(job=job_id, event=event, succeeds=succeeds):
+            # The affected-only selector never runs for a full-suite PR run
+            # (a ready, up-to-date head: the tree-reuse source).
+            for event, succeeds, selected, full in (("pull_request", True, False, "false"),
+                                                    ("pull_request", False, True, "false"),
+                                                    ("pull_request", None, True, "false"),
+                                                    ("pull_request", True, True, "true"),
+                                                    ("pull_request", True, False, ""),
+                                                    ("workflow_dispatch", True, True, "true"),
+                                                    ("$(printf not-a-command)", True, True, "false")):
+                if job_id == "container-inputs" and full != "false":
+                    continue  # The independent container selector ignores the mode.
+                with self.subTest(job=job_id, event=event, succeeds=succeeds, full=full):
                     with tempfile.TemporaryDirectory() as tmp:
                         output = Path(tmp) / "output"
                         result = ("rust=false\\nworker=false\\nparity=false\\nsupply=false\\n"
@@ -76,7 +82,8 @@ class WorkflowHardeningTests(unittest.TestCase):
                                 + ("1" if succeeds is False else "0") + "; }\n")
                         proc = subprocess.run(
                             ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
-                            env={"PATH": os.defpath, "EVENT_NAME": event, "BASE_SHA": "a" * 40,
+                            env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": full,
+                                 "BASE_SHA": "a" * 40,
                                  "HEAD_SHA": "b" * 40, "MERGE_SHA": "c" * 40,
                                  "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp, "GITHUB_OUTPUT": str(output)},
                             capture_output=True, text=True, timeout=5,

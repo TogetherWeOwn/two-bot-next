@@ -508,6 +508,23 @@ class WideningTests(unittest.TestCase):
         self.assertEqual(set(result["legs"]), set(planner.ALWAYS_ON_LEGS))
         self.assertFalse(result["widened"])
 
+    def test_full_flag_runs_every_leg_without_reading_the_diff(self):
+        # A ready PR head is main's tree-reuse source, so it measures the
+        # same full set as a push to main, even for a docs-only change.
+        planner = load_planner(self)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(planner, "_changed_from_diff",
+                             side_effect=AssertionError("diff must not be read")):
+            out = Path(tmp) / "matrix.json"
+            code = planner.main(["--base-ref", "a", "--head-ref", "b", "--shards", "4",
+                                 "--event", "pull_request", "--ref", "refs/pull/1/merge",
+                                 "--full", "--output", str(out)])
+            self.assertEqual(code, 0)
+            result = json.loads(out.read_text())
+        self.assertEqual(set(result["legs"]), set(full_leg_ids(planner)))
+        self.assertTrue(result["widened"])
+        self.assertIn("full-suite", result["reason"])
+
 
 class FailClosedTests(unittest.TestCase):
     def test_unknown_paths_select_the_full_set(self):
