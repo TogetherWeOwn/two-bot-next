@@ -3223,6 +3223,9 @@ jobs:
       - name: Offline job-inputs regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_job_inputs.py' -v
 
+      - name: Enforce audio-receive privacy policy
+        run: python3 scripts/ci/check_audio_receive.py
+
       - name: Check migration numbering and immutability
         if: steps.select.outputs.migrations != 'false'
         env:
