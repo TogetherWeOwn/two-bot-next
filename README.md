@@ -43,15 +43,15 @@ feature availability.
 - **`wrangler/`**: Cloudflare Worker + Durable Object wrapper routes HTTP to a
   singleton `lite` Container and keeps it alive on a 60-second schedule. The Rust
   process owns the long-lived Discord gateway connection; the Worker does not.
-- **Shared Postgres (PlanetScale in production, Neon for staging)**: the bot and two-web-next use the shared database
+- **Shared Postgres (PlanetScale in production and staging)**: the bot and two-web-next use the shared database
   contract. Schema/cutover work lives in `sql/` and the cutover crate, not a second
   isolated website datastore.
 
 The `lite` design target remains one gateway session and less than 256 MiB RSS.
 This placement/deployment reference is not B2 soak acceptance: B2 requires flat
 memory and defines no numeric RSS threshold. This README makes no measurement
-claim. Staging deploys from `main`; production deploys through the manual
-[`deploy-production` gate](docs/production-deploy.md).
+claim. Staging deploys from `main` by manual dispatch. The protected
+[`deploy-production` workflow](docs/production-deploy.md) supports manual deploys and automatic staging promotion.
 
 ## Operator references
 
