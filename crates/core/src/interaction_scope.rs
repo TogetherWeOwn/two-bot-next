@@ -501,10 +501,10 @@ mod tests {
             // The generic copy already names the reference inline: unchanged.
             let generic = format!("Something went wrong (ref {reference}). Please try again.");
             assert_eq!(decorate_failure(&generic), Some(generic.clone()));
-            let line = reference_line(Reference::from_snowflake(1_445_123_456_789_012_345));
+            // A literal, not the production helper: the member must see this id.
             assert_eq!(
                 decorate_failure("Could not save."),
-                Some(format!("Could not save.\n{line}"))
+                Some("Could not save.\n-# Ref: 183GW42D7WQVS".to_owned())
             );
         })
         .await;
@@ -513,6 +513,11 @@ mod tests {
     #[test]
     fn with_reference_respects_the_content_ceiling_and_is_idempotent() {
         let reference = Reference::from_snowflake(42);
+        assert_eq!(reference_line(reference), "-# Ref: 000000000001A");
+        assert_eq!(
+            with_reference("Failed.", reference),
+            "Failed.\n-# Ref: 000000000001A"
+        );
         let long = "x".repeat(2500);
         let decorated = with_reference(&long, reference);
         assert_eq!(text_len(&decorated), CONTENT_LIMIT);
