@@ -232,6 +232,29 @@ class MigrationFindingTests(unittest.TestCase):
                         "ALTER TABLE t DROP COLUMN c;\n")
         self.assertEqual(self.findings(self.repo.commit("reviewed"))[1], [])
 
+    def test_cutover_0504_revoke_requires_exact_path_and_bytes(self):
+        name = "0504_gateway_funnel_table_locks.sql"
+        path = f"crates/cutover/migrations/{name}"
+        sql = (Path(__file__).resolve().parents[1] / path).read_text()
+        self.assertEqual(preflight.incompatible_code(sql), "revoke")
+        self.repo.write(path, sql)
+        self.assertEqual(self.findings(self.repo.commit("reviewed migration")), ([name], []))
+
+        renamed = "0505_gateway_funnel_table_locks.sql"
+        self.repo.write(f"crates/cutover/migrations/{renamed}", sql)
+        self.repo.write(path, sql + "\n")
+        checked, refusals = self.findings(self.repo.commit("different path and different bytes"))
+        self.assertEqual(checked, [name, renamed])
+        self.assertEqual(refusals, [{"migration": candidate, "code": "revoke"}
+                                    for candidate in (name, renamed)])
+
+    def test_reviewed_revoke_leaves_other_statements_checked(self):
+        revoke = "REVOKE ALL ON FUNCTION new_helper() FROM PUBLIC"
+        self.assertEqual(preflight.incompatible_code(
+            f"{revoke}; REVOKE UPDATE ON members FROM app;", reviewed_revoke=revoke), "revoke")
+        self.assertEqual(preflight.incompatible_code(
+            f"{revoke}; TRUNCATE members;", reviewed_revoke=revoke), "truncate")
+
     def test_an_empty_override_does_not_count(self):
         self.repo.write("crates/store/migrations/0002_drop.sql",
                         "-- rollback-compatible: ok\nTRUNCATE t;\n")

@@ -138,6 +138,12 @@ DROP TABLE IF EXISTS guild_legacy_flags;
 The reason must be at least ten characters. The marker covers the whole
 file, so keep a reviewed contract migration in its own file.
 
+For a migration that must keep its existing SQLx checksum, preflight can
+recognize a reviewed revocation of the default `PUBLIC` grant on a function
+created by that same migration. The record in `scripts/rollback_target_preflight.py`
+binds the exact statement to the migration path and file digest. The scanner
+still checks every other statement.
+
 ## Existing migration changes
 
 Prefer an **additive new migration**, especially after a migration has shipped.
