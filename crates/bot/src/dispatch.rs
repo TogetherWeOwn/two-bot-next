@@ -41,6 +41,7 @@ where
 /// Timeout is fatal: spawn_blocking cannot cancel running code. The essential
 /// task supervisor MUST exit the process, not await runtime shutdown or reconnect
 /// alongside an old writer. A durable checkpoint replays uncommitted dispatches.
+#[cfg(test)]
 pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
     stream: S,
     capacity: usize,
@@ -56,17 +57,72 @@ where
     Stop: FnOnce() -> Stopped,
     Stopped: std::future::Future<Output = ()>,
 {
+    dispatch_bounded_groups(
+        stream,
+        capacity,
+        |_, _| false,
+        move |event, _| handle(event),
+        on_stop,
+        io_max,
+        drain_max,
+    )
+    .await
+}
+
+pub async fn dispatch_bounded_groups<T, S, Match, F, Stop, Stopped>(
+    stream: S,
+    capacity: usize,
+    can_group: Match,
+    mut handle: F,
+    on_stop: Stop,
+    io_max: Duration,
+    drain_max: Duration,
+) -> Result<(), &'static str>
+where
+    T: Send + 'static,
+    S: Stream<Item = T>,
+    Match: Fn(&T, Option<&T>) -> bool + Send + 'static,
+    F: FnMut(T, Option<T>) + Send + 'static,
+    Stop: FnOnce() -> Stopped,
+    Stopped: std::future::Future<Output = ()>,
+{
     let (tx, mut rx) = mpsc::channel(capacity);
     let (progress, mut deadline) = watch::channel(None);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
+    let runtime = tokio::runtime::Handle::current();
     let mut worker = tokio::task::spawn_blocking(move || {
-        while let Some(event) = rx.blocking_recv() {
+        let mut barrier = None;
+        while let Some(event) = barrier.take().or_else(|| rx.blocking_recv()) {
             if worker_cancelled.load(Ordering::Acquire) {
                 break;
             }
             progress.send_replace(Some(tokio::time::Instant::now() + io_max));
-            handle(event);
+            let mut next = None;
+            if can_group(&event, None) {
+                let ready = runtime.block_on(async {
+                    tokio::time::timeout(
+                        two_bot_cutover::gateway_session::CHECKPOINT_GROUP_WINDOW,
+                        rx.recv(),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                });
+                (next, barrier) = ready
+                    .map(|queued| {
+                        if can_group(&event, Some(&queued)) {
+                            (Some(queued), None)
+                        } else {
+                            (None, Some(queued))
+                        }
+                    })
+                    .unwrap_or_default();
+            }
+            if worker_cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            handle(event, next);
             progress.send_replace(None);
         }
     });
@@ -146,6 +202,27 @@ where
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn dispatch_groups_keep_an_incompatible_frame_between_pairs() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&observed);
+        dispatch_bounded_groups(
+            futures_util::stream::iter([0, 9, 1, 2, 3, 4]),
+            8,
+            |first, next| *first != 9 && next.is_none_or(|next| *next == first + 1),
+            move |first, next| recorded.lock().unwrap().push((first, next)),
+            || async {},
+            DISPATCH_IO_MAX,
+            DISPATCH_DRAIN_MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [(0, None), (9, None), (1, Some(2)), (3, Some(4))]
+        );
+    }
     use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

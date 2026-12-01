@@ -4,6 +4,7 @@
 //! sqlx 0.9 transaction executor: <https://docs.rs/sqlx/0.9.0/sqlx/struct.Transaction.html>
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -22,7 +23,8 @@ use crate::retention::CAPTURE_AUDIT;
 
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
-pub use funnel_commit::FunnelDispatch;
+use funnel_commit::{missing_ack, FunnelWriter};
+pub use funnel_commit::{FunnelDispatch, CHECKPOINT_GROUP_WINDOW};
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -206,6 +208,7 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
+    writer: Arc<FunnelWriter>,
 }
 
 impl GatewaySessionStore {
@@ -215,6 +218,7 @@ impl GatewaySessionStore {
             guild_id,
             shard_id,
             resume_policy: Default::default(),
+            writer: Arc::default(),
         }
     }
 
@@ -337,6 +341,7 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
+        let _turn = self.writer.barrier().await;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
@@ -374,7 +379,7 @@ impl GatewaySessionStore {
         session: &GatewaySession,
         activity: Vec<crate::guild_dispatch_capture::ActivityRow>,
     ) -> Result<(), sqlx::Error> {
-        self.commit_dispatch_with_capture(
+        self.commit_dispatch_immediate(
             session,
             FunnelBatch::default(),
             None,
@@ -382,6 +387,7 @@ impl GatewaySessionStore {
                 activity,
                 ..Default::default()
             }),
+            &[],
         )
         .await
         .map(|_| ())
@@ -403,7 +409,7 @@ impl GatewaySessionStore {
         session: &GatewaySession,
         batch: FunnelBatch,
         job: Option<GatewayJob>,
-        mut capture: Option<GatewayCapture>,
+        capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
         if job.is_none()
@@ -411,8 +417,35 @@ impl GatewaySessionStore {
             && lifecycle.is_empty()
             && FunnelDispatch::compatible(&batch)
         {
+            return self
+                .submit_funnel(FunnelDispatch {
+                    session: session.clone(),
+                    batch,
+                })
+                .await
+                .map(|action| (action, None));
+        }
+        self.commit_dispatch_immediate(session, batch, job, capture, lifecycle)
+            .await
+    }
+
+    /// Commit a dispatch the ordered runner has already separated at a barrier.
+    pub async fn commit_dispatch_immediate(
+        &self,
+        session: &GatewaySession,
+        batch: FunnelBatch,
+        job: Option<GatewayJob>,
+        mut capture: Option<GatewayCapture>,
+        lifecycle: &[LifecycleCapture],
+    ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        let _turn = self.writer.barrier().await;
+        if job.is_none()
+            && capture.is_none()
+            && lifecycle.is_empty()
+            && FunnelDispatch::compatible(&batch)
+        {
             let outcomes = self
-                .commit_funnel_group(vec![FunnelDispatch {
+                .commit_funnel_in_turn(vec![FunnelDispatch {
                     session: session.clone(),
                     batch,
                 }])
@@ -421,9 +454,7 @@ impl GatewaySessionStore {
                 .into_iter()
                 .next()
                 .map(|action| (action, None))
-                .ok_or_else(|| {
-                    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
-                });
+                .ok_or_else(missing_ack);
         }
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;

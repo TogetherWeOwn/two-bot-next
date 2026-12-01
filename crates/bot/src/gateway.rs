@@ -34,7 +34,7 @@ use two_bot_core::gateway_session::{
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
+    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -883,6 +883,52 @@ enum ReceivedWork {
     Failed(sqlx::Error),
 }
 
+impl ReceivedWork {
+    fn groupable_checkpoint(&self) -> Option<(&GatewaySession, u64)> {
+        match self {
+            Self::Dispatch {
+                dispatch: Some(dispatch),
+                edit: None,
+                lifecycle_message: None,
+                extra_capture: None,
+                checkpoint,
+                generation,
+                acknowledgement: None,
+                committed: None,
+                ..
+            } if dispatch.completion.is_none()
+                && matches!(
+                    dispatch.event,
+                    Event::MessageCreate(_) | Event::VoiceStateUpdate(_)
+                ) =>
+            {
+                Some((checkpoint, *generation))
+            }
+            _ => None,
+        }
+    }
+
+    fn can_group(&self, next: Option<&Self>) -> bool {
+        let Some((first, generation)) = self.groupable_checkpoint() else {
+            return false;
+        };
+        next.is_none_or(|next| {
+            next.groupable_checkpoint()
+                .is_some_and(|(next, next_generation)| {
+                    generation == next_generation
+                        && first.session_id == next.session_id
+                        && first.sequence.checked_add(1) == Some(next.sequence)
+                })
+        })
+    }
+}
+
+struct PendingGatewayCommit {
+    write: FunnelDispatch,
+    deadline: std::time::Duration,
+    timer: crate::gateway_metrics::DispatchTimer,
+}
+
 /// Covers stream termination, receive/checkpoint failures and task
 /// cancellation, not just close frames observed at reception.
 struct VoiceConnectionGuard(Option<Arc<dyn VoiceEventSink>>);
@@ -1100,10 +1146,8 @@ fn refresh_channel_classifier_from_poller<I: InviteSource>(
 /// checkpoint — or record the first failure as a typed error and skip the
 /// commit so the cursor stays unchanged.
 ///
-/// Extracted verbatim from the `dispatch_bounded` worker closure so tests can
-/// drive a failing dispatch through the real worker path: restoring a `panic!`
-/// at any failure site below fails the worker-level test instead of slipping
-/// through constructor-only coverage.
+/// Tests drive a failing dispatch through this worker path so failures are
+/// covered at the checkpoint boundary.
 #[allow(clippy::too_many_arguments)]
 fn apply_dispatch<I: InviteSource>(
     handle: &tokio::runtime::Handle,
@@ -1127,6 +1171,7 @@ fn apply_dispatch<I: InviteSource>(
     observed_generation: u64,
     acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
     committed: Option<tokio::sync::oneshot::Sender<()>>,
+    group: Option<&mut Vec<PendingGatewayCommit>>,
 ) -> Result<(), sqlx::Error> {
     // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
     // and lobby-card enrichment. They stay in gateway
@@ -1417,23 +1462,48 @@ fn apply_dispatch<I: InviteSource>(
             "pre_commit",
         )
     } else {
+        let batch = pipeline.handlers().store().take_batch();
+        let capture = match (event_capture, extra_capture) {
+            (Some(mut legacy), Some(extra)) => {
+                legacy.activity = extra.activity;
+                Some(legacy)
+            }
+            (legacy, extra) => legacy.or_else(|| extra.map(|row| *row)),
+        };
+        if let Some(group) = group {
+            if connected.is_some()
+                || durable_job.is_some()
+                || capture.is_some()
+                || !lifecycle.is_empty()
+                || acknowledgement.is_some()
+                || committed.is_some()
+            {
+                two_bot_core::metrics::global().checkpoint_failure("pre_commit");
+                return Err(sqlx::Error::Protocol(
+                    "gateway checkpoint barrier reached the dispatch group".into(),
+                ));
+            }
+            group.push(PendingGatewayCommit {
+                write: FunnelDispatch {
+                    session: checkpoint,
+                    batch,
+                },
+                deadline,
+                timer,
+            });
+            return Ok(());
+        }
         (
             handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
                 failures,
                 deadline,
-                store.commit_dispatch_with_captures(
+                store.commit_dispatch_immediate(
                     &checkpoint,
-                    pipeline.handlers().store().take_batch(),
+                    batch,
                     durable_job,
-                    match (event_capture, extra_capture) {
-                        (Some(mut legacy), Some(extra)) => {
-                            legacy.activity = extra.activity;
-                            Some(legacy)
-                        }
-                        (legacy, extra) => legacy.or_else(|| extra.map(|row| *row)),
-                    },
+                    capture,
                     &lifecycle,
                 ),
             )),
@@ -2228,7 +2298,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // dispatch so lifecycle events keep guild_id/run_id correlation
     // (docs/logging.md). Without this, ready/gateway_resumed ship bare.
     let dispatch_span = tracing::Span::current();
-    let dispatch = crate::dispatch::dispatch_bounded(
+    let dispatch = crate::dispatch::dispatch_bounded_groups(
         // Ending reception is cooperative: dispatch_bounded keeps supervising
         // and draining its blocking writer instead of being aborted/dropped.
         events.take_until(async move {
@@ -2238,7 +2308,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             }
         }),
         crate::dispatch::DISPATCH_BACKLOG,
-        move |work| {
+        ReceivedWork::can_group,
+        move |work, next| {
             let _dispatch_guard = dispatch_span.enter();
             // Already-running work may finish; queued funnel effects are not
             // admitted after a fatal worker error. A cooperative shutdown still
@@ -2246,7 +2317,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             if worker_failed.load(Ordering::Acquire) {
                 return;
             }
-            let operation = match work {
+            let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
                 ReceivedWork::Activity(deadline, cursor, activity) => {
                     handle.block_on(checkpoint_io(
                         &worker_state,
@@ -2320,7 +2391,39 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     observed_generation,
                     acknowledgement,
                     committed,
+                    group,
                 ),
+            };
+
+            let operation = if let Some(next) = next {
+                let mut group = Vec::with_capacity(2);
+                let prepared =
+                    apply(work, Some(&mut group)).and_then(|()| apply(next, Some(&mut group)));
+                if let Some(deadline) = group.iter().map(|pending| pending.deadline).min() {
+                    let (writes, timers): (Vec<_>, Vec<_>) = group
+                        .into_iter()
+                        .map(|pending| (pending.write, pending.timer))
+                        .unzip();
+                    let committed = handle.block_on(checkpoint_io(
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        deadline,
+                        store.commit_funnel_group(writes),
+                    ));
+                    if committed.is_ok() {
+                        for timer in timers {
+                            timer.committed();
+                        }
+                    } else {
+                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    }
+                    committed.map(|_| ()).and(prepared)
+                } else {
+                    prepared
+                }
+            } else {
+                apply(work, None)
             };
 
             if let Err(error) = operation {
@@ -4273,6 +4376,7 @@ mod tests {
                 0,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -4365,6 +4469,7 @@ mod tests {
                 0,
                 None,
                 None,
+                None,
             )
         };
         let outcome =
@@ -4449,6 +4554,7 @@ mod tests {
                     // times out; nothing under test waits on it.
                     std::time::Duration::from_millis(100),
                     observed,
+                    None,
                     None,
                     None,
                 )
@@ -4566,6 +4672,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
             )
@@ -5112,6 +5219,7 @@ mod tests {
                 0,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -5247,6 +5355,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
             )
