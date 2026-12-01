@@ -201,6 +201,18 @@ pub enum ArmOutcome {
     AlreadyArmed,
 }
 
+/// Result of [`GatewaySessionStore::touch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchOutcome {
+    Refreshed,
+    /// No row matched (other session, sequence ahead, cleared, newer stamp).
+    Unchanged,
+    /// The ordered writer holds the only connection; nothing was sent.
+    Busy,
+    /// Answered after the deadline: rolled back.
+    Expired,
+}
+
 #[derive(Clone)]
 pub struct GatewaySessionStore {
     pool: PgPool,
@@ -242,21 +254,25 @@ impl GatewaySessionStore {
         self.read(&mut *self.pool.acquire().await?).await
     }
 
-    /// Moves the checkpoint's age forward to `session.updated_at_ms` after a
-    /// heartbeat ACK proved the session alive, so a restart in a quiet guild
-    /// still RESUMEs it. One single-row statement: only the same session
-    /// qualifies, its durable sequence may trail `session.sequence` (presence
-    /// updates advance reception without a commit; RESUME replays them) but
-    /// never lead it, a cleared row stays cleared, and the stamp never moves
-    /// backwards. The sequence itself is never written. Returns whether the
-    /// row moved.
-    pub async fn touch(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
+    /// Moves a live session's checkpoint stamp forward (never its sequence,
+    /// which may trail reception) so a quiet guild still RESUMEs after a
+    /// restart. Lossy: never waits for the writer's connection, and sends
+    /// COMMIT only before `deadline`; a dropped future rolls back.
+    pub async fn touch(
+        &self,
+        session: &GatewaySession,
+        deadline: std::time::Instant,
+    ) -> Result<TouchOutcome, sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        // COMMIT is sent only after the UPDATE returned: a caller that times
-        // out (or a fenced process) drops the transaction, which rolls back,
-        // instead of leaving an autocommit statement queued on a row lock.
-        let mut tx = self.pool.begin().await?;
+        let mut connection = match self.pool.try_acquire() {
+            Some(connection) => connection,
+            None if self.pool.size() < self.pool.options().get_max_connections() => {
+                self.pool.acquire().await?
+            }
+            None => return Ok(TouchOutcome::Busy),
+        };
+        let mut tx = sqlx::Connection::begin(&mut *connection).await?;
         let touched = sqlx::query(
             "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
              WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq <= $4
@@ -270,8 +286,16 @@ impl GatewaySessionStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if std::time::Instant::now() >= deadline {
+            tx.rollback().await?;
+            return Ok(TouchOutcome::Expired);
+        }
         tx.commit().await?;
-        Ok(touched == 1)
+        Ok(if touched == 1 {
+            TouchOutcome::Refreshed
+        } else {
+            TouchOutcome::Unchanged
+        })
     }
 
     async fn read(

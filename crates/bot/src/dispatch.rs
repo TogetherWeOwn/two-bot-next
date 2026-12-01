@@ -55,11 +55,6 @@ impl<T> DispatchWorker<T> {
         true
     }
 
-    /// No accepted work is waiting behind the current item.
-    pub fn is_idle(&self) -> bool {
-        self.barrier.is_none() && self.rx.is_empty()
-    }
-
     pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
         let queued = self.rx.try_recv().ok()?;
         if compatible(&queued) {

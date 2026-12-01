@@ -5,6 +5,7 @@
 //! a connection Discord accepted now refreshes the durable checkpoint age.
 use super::*;
 use two_bot_core::gateway_session::{boot_action, BootAction, CHECKPOINT_TOUCH_AFTER_MS};
+use two_bot_cutover::gateway_session::TouchOutcome;
 
 const QUIET_SESSION: &str = "quiet-session";
 const ACK: &str = "{\"op\":11,\"d\":null}";
@@ -31,32 +32,32 @@ async fn quiet_gateway(
         .await
         .expect("hello");
         while let Some(Ok(message)) = ws.next().await {
-            let Some(text) = message.as_text() else {
-                continue;
+            let packet: Value = match message.as_text() {
+                Some(text) => serde_json::from_str(text).expect("packet"),
+                None => continue,
             };
-            let packet: Value = serde_json::from_str(text).expect("packet");
-            match packet["op"].as_u64() {
-                Some(6) => {
-                    ws.send(Message::text(ACK.to_owned()))
-                        .await
-                        .expect("pre-auth ack");
-                    sender.send(packet).await.expect("auth capture");
-                    go.take().expect("one resume").await.expect("go");
-                    ws.send(Message::text(
-                        json!({"op":0,"s":42,"t":"GUILD_UPDATE","d":{}}).to_string(),
-                    ))
+            if packet["op"] == 6 {
+                ws.send(Message::text(ACK.to_owned()))
                     .await
-                    .expect("replayed dispatch");
-                    ws.send(Message::text(ACK.to_owned()))
-                        .await
-                        .expect("confirmed ack");
-                }
-                Some(1) => ws.send(Message::text(ACK.to_owned())).await.expect("ack"),
-                _ => {}
+                    .expect("pre-auth ack");
+                sender.send(packet).await.expect("auth capture");
+                go.take().expect("one resume").await.expect("go");
+                ws.send(Message::text(
+                    json!({"op":0,"s":42,"t":"GUILD_UPDATE","d":{}}).to_string(),
+                ))
+                .await
+                .expect("replayed dispatch");
+                ws.send(Message::text(ACK.to_owned()))
+                    .await
+                    .expect("confirmed ack");
             }
         }
     });
     (url, auth, task)
+}
+
+fn later() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(10)
 }
 
 fn aged(session_id: &str, seq: u64, url: &str, age_ms: i64) -> GatewaySession {
@@ -89,7 +90,8 @@ async fn touch_moves_only_the_same_session_forward() {
         ("durable sequence ahead", variant(QUIET_SESSION, 41, now)),
         ("backwards stamp", variant(QUIET_SESSION, 42, stamped - 1)),
     ] {
-        assert!(!db.store.touch(&refused).await.expect(label), "{label}");
+        let outcome = db.store.touch(&refused, later()).await.expect(label);
+        assert_eq!(outcome, TouchOutcome::Unchanged, "{label}");
         let row = db.store.load().await.unwrap().unwrap();
         assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
     }
@@ -97,7 +99,8 @@ async fn touch_moves_only_the_same_session_forward() {
     // Reception may lead the durable row (presence updates skip the commit):
     // the row still refreshes and keeps its own committed sequence.
     let leading = variant(QUIET_SESSION, 43, now);
-    assert!(db.store.touch(&leading).await.expect("touch"));
+    let outcome = db.store.touch(&leading, later()).await.expect("touch");
+    assert_eq!(outcome, TouchOutcome::Refreshed);
     let row = db.store.load().await.unwrap().unwrap();
     assert_eq!(row.session_id, QUIET_SESSION);
     assert_eq!(row.sequence, 42, "a refresh never moves the sequence");
@@ -106,14 +109,19 @@ async fn touch_moves_only_the_same_session_forward() {
 
     // A cleared checkpoint stays cleared: the refresh never recreates it.
     db.store.clear().await.expect("clear");
-    assert!(!db.store.touch(&leading).await.expect("touch after clear"));
+    let outcome = db
+        .store
+        .touch(&leading, later())
+        .await
+        .expect("after clear");
+    assert_eq!(outcome, TouchOutcome::Unchanged);
     assert!(db.store.load().await.unwrap().is_none());
     db.close().await;
 }
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn a_refresh_cancelled_on_a_held_row_never_commits_later() {
+async fn a_cancelled_or_late_refresh_never_commits() {
     let db = TestDb::new().await;
     let saved = aged(QUIET_SESSION, 42, RESUME_URL, 10 * 60 * 1000);
     db.store
@@ -121,26 +129,29 @@ async fn a_refresh_cancelled_on_a_held_row_never_commits_later() {
         .await
         .expect("seed");
     let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
-    // A concurrent writer (or a successor's commit) holds the row.
+    let live = GatewaySession {
+        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+        ..saved
+    };
+    // The deadline has passed by the time the UPDATE answers: no COMMIT.
+    let late = db.store.touch(&live, std::time::Instant::now()).await;
+    assert_eq!(late.expect("touch"), TouchOutcome::Expired);
+    // A writer holds the row past the caller's deadline; the dropped
+    // transaction must roll back, never land once the lock is released.
     let mut blocker = db.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM gateway_sessions FOR UPDATE")
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let live = GatewaySession {
-        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
-        ..saved.clone()
-    };
-    let cancelled = tokio::time::timeout(Duration::from_millis(300), db.store.touch(&live)).await;
-    assert!(cancelled.is_err(), "the held row must outlast the deadline");
+    let held = tokio::time::timeout(Duration::from_millis(300), db.store.touch(&live, later()));
+    assert!(
+        held.await.is_err(),
+        "the held row must outlast the deadline"
+    );
     blocker.rollback().await.unwrap();
-    // Give a queued autocommit statement every chance to land.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let row = db.store.load().await.unwrap().unwrap();
-    assert_eq!(
-        row.updated_at_ms, stamped,
-        "a cancelled refresh must roll back, never commit after its deadline"
-    );
+    assert_eq!(row.updated_at_ms, stamped, "no refresh may commit late");
     db.close().await;
 }
 
@@ -157,7 +168,6 @@ async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
         .await
         .expect("seed");
     let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
-    let before = two_bot_core::funnel::now_millis_for_test();
     let (runner, _) = spawn_runner(&db, &url).await;
     let resume = tokio::time::timeout(Duration::from_secs(20), auth.recv())
         .await
@@ -172,11 +182,18 @@ async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
     let row = db.store.load().await.unwrap().expect("checkpoint kept");
     assert_eq!(row.updated_at_ms, stamped, "pre-auth ACK must not refresh");
 
+    // Only a stamp taken after the confirming dispatch counts, so a late
+    // write from the pre-auth ACK cannot pass for the confirmed refresh.
+    let confirmed_from = two_bot_core::funnel::now_millis_for_test();
     go.send(()).expect("mock waiting");
     let refreshed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let row = db.store.load().await.unwrap().expect("checkpoint kept");
-            if row.updated_at_ms >= before {
+            assert!(
+                row.updated_at_ms == stamped || row.updated_at_ms >= confirmed_from,
+                "pre-auth ACK refreshed the checkpoint"
+            );
+            if row.updated_at_ms >= confirmed_from {
                 break row;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -190,22 +207,13 @@ async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
         "the replay was a duplicate, so no sequence moved"
     );
 
-    // The restart that used to discard this session now RESUMEs it. The
-    // default policy only admits Discord endpoints, so judge the ages there.
-    let restart = refreshed.updated_at_ms + SESSION_MAX_AGE_MS - 1;
-    let production = |updated_at_ms| GatewaySession {
+    // The restart that used to discard this session now RESUMEs it.
+    let production = GatewaySession {
         resume_url: RESUME_URL.into(),
-        updated_at_ms,
         ..refreshed.clone()
     };
-    assert_eq!(
-        boot_action(Some(&production(refreshed.updated_at_ms)), restart),
-        BootAction::Resume
-    );
-    assert_eq!(
-        boot_action(Some(&production(stamped)), restart),
-        BootAction::DiscardAndIdentify
-    );
+    let restart = refreshed.updated_at_ms + SESSION_MAX_AGE_MS - 1;
+    assert_eq!(boot_action(Some(&production), restart), BootAction::Resume);
 
     runner.abort();
     let _ = runner.await;

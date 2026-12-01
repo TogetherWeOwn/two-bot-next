@@ -17,8 +17,9 @@ use std::collections::BTreeSet;
 // event name; fields such as `sequence` or `guild_id` are context, not names.
 
 /// Cataloged lifecycle messages in `crates/bot/src/gateway.rs`.
-const GATEWAY_RS_EVENTS: [&str; 26] = [
+const GATEWAY_RS_EVENTS: [&str; 27] = [
     "cold resume committed; requesting voice snapshot via identify",
+    "gateway checkpoint refresh failed; a later heartbeat retries",
     "saved gateway resume endpoint refused by admission policy",
     "gateway reconnect failed; Twilight will retry",
     "gateway shard loop started",

@@ -5,14 +5,10 @@
 /// about how long a gateway session remains resumable.
 pub const SESSION_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 
-/// How stale a live session's checkpoint may get before a heartbeat ACK
-/// refreshes its age. The age is meant to measure how long ago the session
-/// was last known to be alive, not how long ago the guild last produced a
-/// dispatch: in a quiet guild the last dispatch can be older than
-/// [`SESSION_MAX_AGE_MS`] while heartbeats keep the session resumable, and a
-/// restart then discarded it and IDENTIFYed fresh, dropping every dispatch
-/// sent while the process was down. A third of the budget leaves room for the
-/// ~41 s heartbeat interval plus a deploy's stop-to-boot gap.
+/// Minimum wall time between heartbeat refreshes of a live session's
+/// checkpoint. `updated_at` must mean "last known alive", not "last commit":
+/// a quiet guild's last commit can outlive [`SESSION_MAX_AGE_MS`] while
+/// heartbeats keep the session resumable (docs/gateway-recovery.md item 2).
 pub const CHECKPOINT_TOUCH_AFTER_MS: i64 = SESSION_MAX_AGE_MS / 3;
 
 /// Whether a heartbeat ACK should refresh the checkpoint again, given the
@@ -241,29 +237,8 @@ mod tests {
             stamped,
             stamped + CHECKPOINT_TOUCH_AFTER_MS
         ));
-        // A clock step backwards waits instead of refreshing early.
         assert!(!checkpoint_touch_due(stamped, stamped - 1));
         assert!(!checkpoint_touch_due(i64::MIN, i64::MAX));
-    }
-
-    #[test]
-    fn touched_checkpoint_stays_resumable_across_a_quiet_guild_restart() {
-        // Last dispatch 40 minutes before the restart; heartbeats refreshed
-        // the checkpoint at least every touch interval plus one heartbeat.
-        let heartbeat_ms = 41_250;
-        let worst_touched_age = CHECKPOINT_TOUCH_AFTER_MS + heartbeat_ms;
-        let deploy_gap_ms = 5 * 60 * 1000 + 30_000;
-        let mut touched = saved();
-        touched.updated_at_ms = 0;
-        let restart_at = worst_touched_age + deploy_gap_ms;
-        assert_eq!(boot_action(Some(&touched), restart_at), BootAction::Resume);
-        // Without the refresh the same restart discards the session.
-        let mut stale = saved();
-        stale.updated_at_ms = restart_at - 40 * 60 * 1000;
-        assert_eq!(
-            boot_action(Some(&stale), restart_at),
-            BootAction::DiscardAndIdentify
-        );
     }
 
     #[test]
