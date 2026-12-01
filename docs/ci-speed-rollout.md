@@ -6,7 +6,7 @@ than one repo lives ONCE at org level; per-repo files only call it.
 ## Promotion (2026-10-15): nextest is required
 
 The advisory pilot graduated. `check.yml` calls the shared lane as the
-`nextest` job (rust-selector gated, aggregated by `ci-ok`, 45-minute
+`nextest` job (weekly and manual dispatch only since 2026-12-01, `ci-ok`, 45-minute
 ceiling pinned in `scripts/ci/test_workflows.py`); `ci-speed.yml` keeps
 the affected-paths selection and the minutes-per-merged-PR report.
 No new required-check context was created: `ci-ok` stays the single
@@ -81,8 +81,8 @@ and the re-run receipts on the promotion PR close out.
   file I/O with offline fixtures (`test_flake_ledger.py`,
   `test_ci_minutes.py`) that run in the `check` lane's `scripts/ci`
   discover step. Identical input bytes give identical output bytes.
-- The lane graduated from advisory to required (see Promotion above):
-  it gates merge through `ci-ok` and follows the explicit public-hosted runner,
+- The lane graduated to required and, since 2026-12-01, runs weekly (see
+  above); `ci-ok` requires it on those runs. It follows the explicit public-hosted runner,
   minimal-grant and inventory pins in `scripts/ci/test_workflows.py`.
 - The phase0/blocker ledger was not present in this repo, so there was no
   local ledger to backtest against; the parser fixtures above are the

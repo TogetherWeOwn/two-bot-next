@@ -655,8 +655,9 @@ Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
 reusable nextest and SBOM jobs. The runner policy fixtures pin the permitted
 Boat and Blacksmith routes.
 
-The `rust-tests` job (`rust tests`) can use Boat on the first attempt of a
-same-repository PR targeting `main`, with the repository explicitly public.
+The `rust-tests` job (`rust tests`) now runs only weekly and on manual dispatch,
+so its Boat route (first attempt of a same-repository PR targeting `main`,
+public repository) is dormant.
 Both the original and triggering actors must
 match Boat's allowlist of `Rick7C2` and `togetherweown[bot]`. The prepaid
 reserve switch selects `boat` while starts fit the allowance. The job accepts

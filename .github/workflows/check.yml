@@ -639,9 +639,9 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
-    # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: needs.job-inputs.outputs.rust != 'false'
+    # Weekly uninstrumented superset audit. Per head, the coverage shard's
+    # fail-closed sweep-nonignored leg is the one gating test run.
+    if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # Boat's public-repo allowlist checks both actors. Keep the shared main
     # cache writer on GitHub-hosted runners by using Boat only on eligible PRs.
     runs-on: >-
@@ -869,18 +869,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Dependency build cache, saved on pushes to main only. `shared-key: check` keeps
-      # the pre-split entry key so the test-profile dependency cache stays warm; this
-      # lane writes it and the two ignored-db lanes restore it (same non-instrumented
-      # graph). The coverage shards own per-shard `coverage-shard-N` entries: their
-      # llvm-cov graph never builds here, so sharing would cold-build every run
-      # after a rotation.
+      # Restore-only: `ignored-db-stores` writes `check` on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: false
 
       - name: Prepare isolated test databases
         id: prepare_test_databases
@@ -1177,6 +1172,7 @@ jobs:
           legs = plan["legs"]
           shards = plan["shards"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
+          assert sum(shard.count("sweep-nonignored") for _, shard in nonempty) == 1, shards
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1215,11 +1211,9 @@ jobs:
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     # One shard's legs plus the instrumented build stay far below the 60-minute
     # ceiling the old single job needed (its llvm-cov replay alone measured
-    # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 45 minutes
-    # keeps headroom for a cache-cold or slow runner; the merge in
-    # `patch-coverage` reports the coverage verdict, and the unit-test signal
-    # rides separately in `rust-tests`, so the three fail independently.
-    timeout-minutes: 45
+    # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
+    # covers the ~32-min sweep shard plus its gating test steps.
+    timeout-minutes: 55
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
@@ -1536,6 +1530,15 @@ jobs:
       - name: Generate command reference before coverage compilation
         run: python3 scripts/generate_command_reference.py
 
+      - name: Generate command reference and verify isolated lifecycle
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        run: python3 scripts/generate_command_reference.py --verify-lifecycle
+
+      # Generated from live source (never committed).
+      - name: prepare gateway lifecycle acceptance
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        run: python3 tests/gateway_lifecycle/prepare.py --prepare
+
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
       # `patch-coverage` merge. The `always()` gate still collects coverage
@@ -1545,6 +1548,7 @@ jobs:
       # where legs run, never what they run, so the merged verdict equals the
       # old single-job verdict.
       - name: Patch coverage legs (shard instrumented run, no report)
+        id: legs
         if: always() && !cancelled() && steps.prepare_test_databases.outcome == 'success' && steps.verify_disposable_postgres.outcome == 'success'
         shell: bash
         env:
@@ -1579,6 +1583,14 @@ jobs:
             if ! "$@"; then
               echo "::error::patch coverage measurement failed to build or report" >&2
               exit 1
+            fi
+          }
+          # Gating runs: a failure keeps measuring; the step fails at the end.
+          tests_failed=0
+          test_run() {
+            if ! "$@"; then
+              echo "::error::tests failed in a gating coverage run: $*" >&2
+              tests_failed=1
             fi
           }
           # Shard selection: SHARD_LEGS holds this shard's space-separated leg
@@ -1628,9 +1640,12 @@ jobs:
           # The invite saturation tests build throwaway schema names from a
           # wall-clock nanos nonce plus pid and collide under parallelism;
           # they run serially in the dedicated re-run below, never here.
+          # sweep-nonignored is the one per-head gating test run, so it is
+          # --no-fail-fast. Ticket skip/budget log assertions read the
+          # process-wide tracing capture, so they run alone below.
           if selected sweep-nonignored; then
-          cov_run "$COV" llvm-cov --workspace --lib --bins --tests \
-            --features two-bot-core/db --locked --ignore-run-fail --no-report -- \
+          test_run "$COV" llvm-cov --workspace --lib --bins --tests \
+            --features two-bot-core/db --locked --no-fail-fast --no-report -- \
             --skip cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump \
             --skip seeded_aggregates_render_exactly_guild_scoped_and_read_only \
             --skip uses_one_above_i32_max_saturates_and_write_proceeds \
@@ -1638,10 +1653,24 @@ jobs:
             --skip saturated_write_warns_with_identifiers_and_no_raw_counter \
             --skip normal_uses_round_trip_byte_identical \
             --skip exact_i32_max_writes_without_saturation_warn \
-            --skip settings_jobs::tests::ops_overrides_acceptance_tests::
+            --skip settings_jobs::tests::ops_overrides_acceptance_tests:: \
+            --skip ticket_runtime::cursor_budget
           # Run the env-mutating ops acceptance alone, before switching away
           # from its disposable bootstrap URL. Failure remains fail-closed.
-          cov_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
+          # Global metric deltas: a fresh process with serial tests.
+          test_run "$COV" llvm-cov --no-report -p two-bot --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
+          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
+          property_start=$SECONDS
+          test_run "$COV" llvm-cov --no-report --workspace --lib --bins --tests --features two-bot-core/db --locked -- property_
+          property_elapsed=$((SECONDS - property_start))
+          printf 'Property suite: %s seconds (budget <30)\n' "$property_elapsed"
+          [ "$property_elapsed" -lt 30 ] || {
+            echo "::error::property suite took ${property_elapsed}s (budget <30)" >&2
+            tests_failed=1
+          }
+          # Invite saturation runs on every Rust run, here or in its own leg.
+          selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # MEMBER_TESTDB is exported up front (see above): the ignored sweep's
           # member-moderation suite runs green here instead of printing 32
@@ -1773,7 +1802,7 @@ jobs:
           # nonce; skipped in the main sweep above), so its binary runs
           # alone and serially here. Sequential tests drop their schema at
           # finish, so back-to-back nonces cannot collide.
-          cov_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # Suites pinned to the agent_test database under the empty-password
           # URL form. (MEMBER_TESTDB is exported before the ignored sweep
@@ -1825,8 +1854,12 @@ jobs:
             du -sh target/llvm-cov-target 2>/dev/null || true
             exit 1
           fi
+          # Fail on exit status (not a PR-writable output); bind/upload still run.
+          [ "$tests_failed" -eq 0 ] || { echo "::error::gating coverage tests failed" >&2; exit 1; }
 
       - name: Bind shard coverage report
+        id: bind
+        if: always() && !cancelled() && steps.legs.outcome != 'skipped'
         env:
           COVERAGE_SELECTOR: ${{ toJSON(needs.job-inputs.outputs) }}
           COVERAGE_MATRIX: ${{ needs.coverage-plan.outputs.matrix }}
@@ -1838,6 +1871,7 @@ jobs:
             --expected-shards "$EXPECTED_SHARDS"
 
       - name: Upload shard coverage report
+        if: always() && !cancelled() && steps.bind.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-shard-${{ matrix.shard_index }}
@@ -1847,6 +1881,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+
+      # llvm-cov cannot run doc tests on stable: uninstrumented dev build.
+      - name: cargo test (docs)
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        run: cargo test --workspace --doc --features two-bot-core/db --locked
+
+      - name: Measure metrics RSS (local fixtures only)
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        run: cargo run -p two-bot-core --example metrics_rss --locked
 
       - name: sccache stats (advisory speed evidence)
         if: steps.sccache_ready.outputs.enabled == 'true'
@@ -1932,9 +1975,9 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
-    # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: needs.job-inputs.outputs.rust != 'false'
+    # Weekly flake-ledger sample; its lib/bins scope is a subset of the
+    # fail-closed coverage sweep-nonignored leg.
+    if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/reusable-rust-nextest.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -2161,13 +2204,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: the entry is written by the `rust-tests` lane.
+      # Sole `check` cache writer, on main pushes (GitHub-hosted, as before).
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: false
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Prepare isolated test databases
         run: |
@@ -2641,7 +2684,7 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: the entry is written by the `rust-tests` lane.
+      # Restore-only: the entry is written by the `ignored-db-stores` lane on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -4108,6 +4151,7 @@ jobs:
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
+          PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
           DB_COMPAT_RESULT: ${{ needs.db-compatibility.result }}
           DB_COMPAT_SELECTED: ${{ needs.job-inputs.outputs.db-compat }}
           MIGRATIONS_SELECTED: ${{ needs.job-inputs.outputs.migrations }}
@@ -4133,14 +4177,14 @@ jobs:
                   ("feeds-db", "FEEDS_DB_RESULT", "RUST_SELECTED"),
                   ("tickets-postgres", "TICKETS_RESULT", "RUST_SELECTED"),
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
-                  ("rust-tests", "RUST_TESTS_RESULT", "RUST_SELECTED"),
+                  ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
                   ("coverage-shard", "COVERAGE_SHARD_RESULT", "RUST_SELECTED"),
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
                   ("fuzz-compile", "FUZZ_COMPILE_RESULT", "RUST_SELECTED"),
-                  ("nextest", "NEXTEST_RESULT", "RUST_SELECTED"),
+                  ("nextest", "NEXTEST_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
               selector_vars = {sel_var for _, _, sel_var in gated}

@@ -35,7 +35,7 @@ FULL_LEGS = [
         "id": "sweep-nonignored",
         "command": (
             "cargo llvm-cov --workspace --lib --bins --tests "
-            "--features two-bot-core/db --locked --ignore-run-fail --no-report -- "
+            "--features two-bot-core/db --locked --no-fail-fast --no-report -- "
             "--skip cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump "
             "--skip seeded_aggregates_render_exactly_guild_scoped_and_read_only "
             "--skip uses_one_above_i32_max_saturates_and_write_proceeds "
@@ -43,13 +43,22 @@ FULL_LEGS = [
             "--skip saturated_write_warns_with_identifiers_and_no_raw_counter "
             "--skip normal_uses_round_trip_byte_identical "
             "--skip exact_i32_max_writes_without_saturation_warn "
-            "--skip settings_jobs::tests::ops_overrides_acceptance_tests::"
+            "--skip settings_jobs::tests::ops_overrides_acceptance_tests:: "
+            "--skip ticket_runtime::cursor_budget"
         ),
         "supplemental_commands": [
             "cargo llvm-cov --no-report -p two-bot --bin two-bot "
             "--features two-bot-core/db --locked -- "
             "settings_jobs::tests::ops_overrides_acceptance_tests:: "
-            "--test-threads=1 --skip regenerate_reference_docs"
+            "--test-threads=1 --skip regenerate_reference_docs",
+            "cargo llvm-cov --no-report -p two-bot --lib "
+            "--features two-bot-core/db --locked -- "
+            "voice_rooms::tests::name_filter_acceptance --test-threads=1",
+            "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+            "--features two-bot-core/db --locked -- "
+            "ticket_runtime::cursor_budget --test-threads=1",
+            "cargo llvm-cov --no-report --workspace --lib --bins --tests "
+            "--features two-bot-core/db --locked -- property_",
         ],
         "crates": list(ALL_CRATES),
     },

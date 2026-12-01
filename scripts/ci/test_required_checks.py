@@ -28,6 +28,7 @@ TRIGGER_FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore"}
 # The smoke's source-level exemption carries the reason; both selectors gate.
 NOT_AGGREGATED = {"container", "ci-evidence", "ci-ok"}
 AGGREGATORS = ("ci-ok",)
+WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
 
 
 def load_workflows():
@@ -216,11 +217,30 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
+        self.assertIn(WEEKLY_EVENTS, job.get("if", ""))
         self.assertEqual(job.get("uses"), "./.github/workflows/reusable-rust-nextest.yml")
         self.assertNotIn("schedule", self.workflows["check.yml"].get("on", {}).get("pull_request", {}))
         agg = self.workflows["check.yml"]["jobs"]["ci-ok"]
         self.assertIn("nextest", agg["needs"])
         self.assertIn("NEXTEST_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
+
+    def test_plain_test_lanes_run_weekly_and_coverage_gates_every_head(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        for name in ("rust-tests", "nextest"):
+            with self.subTest(job=name):
+                self.assertEqual(
+                    jobs[name]["if"],
+                    f"needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS}")
+        _, env, _ = self.aggregator("ci-ok")
+        self.assertEqual(
+            env["PLAIN_TESTS_SELECTED"],
+            f"${{{{ needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS} }}}}")
+        plain = {"rust-tests": "skipped", "nextest": "skipped"}
+        for weekly, expected in (("false", 0), ("true", 1)):
+            with self.subTest(weekly=weekly):
+                self.assertEqual(self.run_aggregator("ci-ok", plain, plain_tests=weekly), expected)
+        for result in ("failure", "cancelled"):
+            self.assertEqual(self.run_aggregator("ci-ok", {"rust-tests": result}, plain_tests="false"), 1)
 
     def test_db_compatibility_is_a_read_only_pr_gate(self):
         jobs = self.workflows["check.yml"]["jobs"]
@@ -256,7 +276,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                     self.assertEqual(len(consumed), 1, f"{name}: {needed} result is not mapped into the gate")
                     self.assertIn(consumed[0], script, f"{name}: {needed} result is mapped but never read")
 
-    def run_aggregator(self, name, results, selected="true"):
+    def run_aggregator(self, name, results, selected="true", plain_tests=None):
         _, env, script = self.aggregator(name)
         environ = {key: "" for key in env}
         for key, value in env.items():
@@ -265,6 +285,8 @@ class RequiredChecksReportTests(unittest.TestCase):
                 environ[key] = results.get(needed[1], "success")
             elif value.startswith("${{ needs.job-inputs.outputs."):
                 environ[key] = selected
+        if plain_tests is not None:
+            environ["PLAIN_TESTS_SELECTED"] = plain_tests
         environ["JOB_INPUTS_RESULT"] = results.get("job-inputs", "success")
         run = subprocess.run([sys.executable, "-c", script], env={**os.environ, **environ},
                              capture_output=True, text=True)
