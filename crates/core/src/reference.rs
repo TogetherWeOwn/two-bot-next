@@ -7,6 +7,11 @@
 //! recover the exact snowflake and query logs by either `ref` or
 //! `interaction_id`. No randomness or secret is involved: a reference only
 //! restates an id Discord already shows the member's client.
+//!
+//! A reference is a correlation key, not a credential or proof of identity:
+//! anyone who knows an id can encode it, and a typo can name another real
+//! event. Support workflows confirm the event's member and guild from trusted
+//! context before disclosing data or acting on it.
 
 use std::fmt;
 
@@ -15,6 +20,10 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Characters in every reference: ceil(64 / 5).
 pub const REFERENCE_LEN: usize = 13;
+
+/// Longest input `parse` scans, in bytes: room for a `Ref:` prefix, grouping
+/// separators and surrounding spaces, so hostile input is refused in O(1).
+pub const PARSE_INPUT_MAX: usize = 64;
 
 /// A snowflake rendered for humans. `Display` is the canonical form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,9 +56,13 @@ impl Reference {
     /// Parse what a member typed: case-insensitive, Crockford's `I`/`L` → 1
     /// and `O` → 0 confusions accepted, hyphens and spaces ignored. A
     /// decimal snowflake (what Discord's "Copy ID" yields) is accepted too.
-    /// Anything else, including an overflowing value, is `None`.
+    /// Anything else, including an overflowing value or input longer than
+    /// [`PARSE_INPUT_MAX`] bytes, is `None`.
     #[must_use]
     pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > PARSE_INPUT_MAX {
+            return None;
+        }
         let trimmed = input.trim();
         // A leading `Ref:` in any case (`get` keeps a multibyte start safe).
         let trimmed = match trimmed.get(..4) {
@@ -174,6 +187,35 @@ mod tests {
             Some(Reference::from_snowflake(u64::MAX))
         );
         assert_eq!(Reference::parse("18446744073709551616"), None);
+        // Decimal length guard, independent of overflow (leading zeros).
+        for (digits, accepted) in [(14, false), (15, true), (20, true), (21, false)] {
+            let input = format!("{:0>digits$}", 7);
+            assert_eq!(
+                Reference::parse(&input).is_some(),
+                accepted,
+                "{digits} digits"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_input_is_refused_without_scanning() {
+        let reference = Reference::from_snowflake(42).to_string();
+        let padded = format!("{reference}{}", " ".repeat(PARSE_INPUT_MAX));
+        assert_eq!(Reference::parse(&padded), None);
+        let hyphens = format!("{}{reference}", "-".repeat(PARSE_INPUT_MAX));
+        assert_eq!(Reference::parse(&hyphens), None);
+        let grouped = format!(
+            "  Ref: {}-{}-{}  ",
+            &reference[..4],
+            &reference[4..8],
+            &reference[8..]
+        );
+        assert!(grouped.len() <= PARSE_INPUT_MAX);
+        assert_eq!(
+            Reference::parse(&grouped),
+            Some(Reference::from_snowflake(42))
+        );
     }
 
     #[test]
