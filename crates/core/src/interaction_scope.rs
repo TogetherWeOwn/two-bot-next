@@ -4,11 +4,9 @@
 //! [`run`] wraps the flow's whole future once, at the point where the bot
 //! spawns it. Inside, it provides:
 //!
-//! * an `interaction` tracing span carrying `interaction_id` (or `ref` and
-//!   `message_id` for a message flow),
-//!   `guild_id` and `command`, so every log line of the flow — handler,
-//!   store, follow-ups and work queued through `Instrument` — joins on one
-//!   id. The JSON formatter derives `ref` from it (docs/logging.md);
+//! * an `interaction` span (`interaction_id`, or `ref` + `message_id` for a
+//!   message flow, plus `guild_id`, `command`, `version`) joining every log
+//!   line of the flow; the JSON formatter derives `ref` (docs/logging.md);
 //! * a task-local failure slot that error paths (or the WARN/ERROR logging
 //!   hook) fill via [`record_failure`]; once set, the executor shows the
 //!   member the [`Reference`] on every reply it sends for the flow;
@@ -362,10 +360,8 @@ mod tests {
                 panic!("observer bug");
             }
         }
-        // The hook is process-global and set once; other tests' flows
-        // reach it too and pass through untouched.
-        // No other core test installs a hook; if one ever does, this test
-        // cannot install its own and has nothing to prove.
+        // Process-global and set once: if another test ever installs a
+        // hook first, this one has nothing to prove.
         if !set_completion_hook(hook) {
             return;
         }
