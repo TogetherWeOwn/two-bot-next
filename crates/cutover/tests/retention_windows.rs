@@ -1113,6 +1113,12 @@ async fn v12_cutover_preserves_each_legacy_window_until_publication() {
         .execute(pool)
         .await
         .unwrap();
+    let after_event = (now - Duration::days(1)).format(&Rfc3339).unwrap();
+    let cutover = V12Cutover::from_setting(Some(&after_event));
+    run_retention_with_cutover(pool, RetentionMode::Execute, cutover)
+        .await
+        .unwrap();
+    assert_eq!(count(pool, "SELECT count(*) FROM operational_audit_log WHERE guild_id IN ('audit-reconcile', 'audit-non-discord')").await, 0);
     // Moving the cutover independently of the sweep lets each case assert
     // both sides of the old deadline and an aged post-cutover cohort.
     for (cohort, effective_days, delta_days, expected) in [

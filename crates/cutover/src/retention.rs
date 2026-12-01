@@ -1623,7 +1623,8 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
             format!("event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND {age}")
         }
         "operational_audit_log" => {
-            let age = AUDIT.predicate("occurred_at", "created_at", &daily, effective);
+            let cohort = "LEAST(occurred_at, created_at)";
+            let age = AUDIT.predicate("occurred_at", cohort, &daily, effective);
             format!(
                 "CASE WHEN event_kind = 'moderation_action' THEN {age}
                 ELSE occurred_at < {daily} END"

@@ -32,3 +32,7 @@ FROM (VALUES
     ('SNAPSHOT_POLL_VOTER', 90)
 ) AS captures(kind, days);
 $$;
+
+INSERT INTO operational_audit_log (guild_id, occurred_at, created_at, entry_id, event_kind, metadata_json)
+VALUES ('audit-reconcile', now() - interval '46 days', now(), 'audit-reconcile', 'moderation_action', '{}'),
+       ('audit-non-discord', now() - interval '46 days', now(), 'audit-non-discord', 'message_edit', '{}');

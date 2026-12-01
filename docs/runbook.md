@@ -2406,6 +2406,8 @@ steps live in the [event-store wiring note](event-store.md).
 
 After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected production Worker configuration (`[env.production.vars]`) to the exact reported RFC3339 UTC instant and deploy through the production release gate.
 
+Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort.
+
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control

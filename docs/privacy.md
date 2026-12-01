@@ -289,8 +289,8 @@ step summary.
 ## Retention and explicit exceptions
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)
-applies rolling nominal windows when invoked: raw presence/voice rows use a
-30-day window and the audit-log cache uses 45 days. The 72-hour receipt target
+applies rolling retention windows. The legacy settings use 30 days for raw
+presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
 guards. Migration `0489` gives the runtime a settled-only deletion operation
 while preserving the reservation ACL used by the prior release. A missing
@@ -425,8 +425,10 @@ the sweep time.
 The scheduler uses the old rules when `V12_EFFECTIVE_AT` is missing,
 invalid, or in the future. After activation it deletes records beyond the
 new window and records from before the cutover beyond their original
-window. The new windows are calendar periods in UTC. Replay and backfill
-use the original event or observation clocks for age and cohort. The
+window. The new windows are calendar periods in UTC. Capture replay and
+backfill use the original event or observation time. For operational Discord
+audit entries, the earlier of occurrence and insertion determines the cohort.
+Other operational log kinds keep their 45-day window. The
 separate moderation sweep expires eligible anti-raid, anti-nuke, moderation,
 AutoMod, and room vote-kick records older than three calendar years even
 while the v12 cutover is inactive. It keeps records needed by unresolved
