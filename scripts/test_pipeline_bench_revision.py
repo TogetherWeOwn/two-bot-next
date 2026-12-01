@@ -163,7 +163,8 @@ class RevisionTests(unittest.TestCase):
             self.assertLess(measure.index(operation), peak)
         # JSON buffering/decoding can be as large as the 64 MiB log budget.
         self.assertGreater(measure.index("completed_statement_profile("), peak)
-        self.assertGreater(measure.index("server.verify(config.events(), statements, commits)?;"), peak)
+        self.assertGreater(measure.index("server.verify(config.events(), statements, explicit_commits)?;"), peak)
+        self.assertGreater(measure.index("server.verify_implicit(config.events(), statements, implicit_commits)?;"), peak)
         self.assertLess(peak, measure.index('"peak_rss_mib":peak'))
 
     def test_only_new_key_oracle_is_excluded_from_handler_latency(self):
