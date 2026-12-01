@@ -761,11 +761,11 @@ async fn run(cli_args: &[String]) {
                         guild_id.to_string(),
                         0,
                     )
-                    .with_resume_policy(
-                        two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
-                            gateway_url.as_deref(),
-                        ),
-                    );
+                    .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
+                        gateway_url.as_deref(),
+                    ))
+                    // Heartbeat refreshes never touch the writer's connection.
+                    .with_refresh_pool(pool.clone());
                     let saved = gateway::load_boot_session(&store).await.map_err(|error| {
                         step_failure(FailureClass::CheckpointLoadFailed, "checkpoint_load", error)
                     })?;

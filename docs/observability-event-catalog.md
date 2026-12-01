@@ -35,6 +35,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `gateway shard loop started` | `crates/bot/src/gateway.rs` (`run_shard`) | Reception task entered the Twilight stream loop |
 | `gateway reconnect failed; Twilight will retry` | `crates/bot/src/gateway.rs` (`run_shard`) | Transport reconnect attempt failed; Twilight owns the retry |
 | `cold resume committed; requesting voice snapshot via identify` | `crates/bot/src/gateway.rs` (`run_shard`) | Cold voice RESUME committed; reception IDENTIFies for a fresh voice snapshot |
+| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database` or `deadline`; a COMMIT already sent has an unknown outcome); the next heartbeat ACK retries and a restart meanwhile may IDENTIFY fresh ([gateway-recovery](gateway-recovery.md) item 2) |
 | `gateway ready; checkpoint committed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch committed and shard marked Connected |
 | `gateway leveling dispatch failed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Leveling funnel drain failed inside the checkpoint deadline |
 | `gateway leveling dispatch skipped; schema gap` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Auxiliary XP drain hit `42P01`/`42501`; warns with `drain=leveling`, bounded cause and SQLSTATE, counts `two_bot_gateway_drain_skips_total`, and permits checkpoint advance without promising award replay |

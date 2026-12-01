@@ -208,6 +208,8 @@ pub struct GatewaySessionStore {
     shard_id: i32,
     resume_policy: ResumePolicy,
     writer: Arc<tokio::sync::Mutex<()>>,
+    /// Pool for [`Self::touch`]; never the writer's single connection.
+    refresh_pool: Option<PgPool>,
 }
 
 impl GatewaySessionStore {
@@ -218,7 +220,13 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
+            refresh_pool: None,
         }
+    }
+
+    pub fn with_refresh_pool(mut self, pool: PgPool) -> Self {
+        self.refresh_pool = Some(pool);
+        self
     }
 
     pub fn with_resume_policy(mut self, policy: ResumePolicy) -> Self {
@@ -240,6 +248,48 @@ impl GatewaySessionStore {
 
     pub async fn load(&self) -> Result<Option<GatewaySession>, sqlx::Error> {
         self.read(&mut *self.pool.acquire().await?).await
+    }
+
+    /// Moves a live session's checkpoint stamp forward (never its sequence,
+    /// which may trail reception) so a quiet guild still RESUMEs after a
+    /// restart. Runs on the refresh pool, so it never holds the writer's
+    /// connection; server-side timeouts bound how long it can hold the row;
+    /// COMMIT is sent only before `deadline` and a dropped future rolls back.
+    pub async fn touch(
+        &self,
+        session: &GatewaySession,
+        deadline: std::time::Instant,
+    ) -> Result<bool, sqlx::Error> {
+        let sequence =
+            i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let pool = self.refresh_pool.as_ref().unwrap_or(&self.pool);
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "SELECT set_config('lock_timeout', '500ms', true),
+                    set_config('statement_timeout', '1s', true),
+                    set_config('idle_in_transaction_session_timeout', '2s', true)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let touched = sqlx::query(
+            "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
+             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq <= $4
+               AND updated_at < to_timestamp($5::double precision / 1000)",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(&session.session_id)
+        .bind(sequence)
+        .bind(session.updated_at_ms)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if std::time::Instant::now() >= deadline {
+            tx.rollback().await?;
+            return Err(sqlx::Error::Protocol("refresh past its deadline".into()));
+        }
+        tx.commit().await?;
+        Ok(touched == 1)
     }
 
     async fn read(

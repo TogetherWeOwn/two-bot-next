@@ -5,6 +5,21 @@
 /// about how long a gateway session remains resumable.
 pub const SESSION_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 
+/// Minimum wall time between heartbeat refreshes of a live session's
+/// checkpoint. `updated_at` must mean "last known alive", not "last commit":
+/// a quiet guild's last commit can outlive [`SESSION_MAX_AGE_MS`] while
+/// heartbeats keep the session resumable (docs/gateway-recovery.md item 2).
+pub const CHECKPOINT_TOUCH_AFTER_MS: i64 = SESSION_MAX_AGE_MS / 3;
+
+/// Whether a heartbeat ACK should refresh the checkpoint again, given the
+/// wall-clock stamp of the last refresh. A clock step backwards waits.
+#[must_use]
+pub fn checkpoint_touch_due(last_touch_ms: i64, now_ms: i64) -> bool {
+    now_ms
+        .checked_sub(last_touch_ms)
+        .is_some_and(|age| age >= CHECKPOINT_TOUCH_AFTER_MS)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct GatewaySession {
     pub session_id: String,
@@ -208,6 +223,22 @@ mod tests {
             resume_url: "wss://gateway.discord.gg".into(),
             updated_at_ms: 1000,
         }
+    }
+
+    #[test]
+    fn checkpoint_touch_is_due_only_after_the_touch_interval() {
+        let stamped = 1_000_000;
+        assert!(!checkpoint_touch_due(stamped, stamped));
+        assert!(!checkpoint_touch_due(
+            stamped,
+            stamped + CHECKPOINT_TOUCH_AFTER_MS - 1
+        ));
+        assert!(checkpoint_touch_due(
+            stamped,
+            stamped + CHECKPOINT_TOUCH_AFTER_MS
+        ));
+        assert!(!checkpoint_touch_due(stamped, stamped - 1));
+        assert!(!checkpoint_touch_due(i64::MIN, i64::MAX));
     }
 
     #[test]

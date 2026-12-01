@@ -857,6 +857,69 @@ impl ReceivedDispatch {
 
 type LifecycleMessage = (Id<GuildMarker>, LifecycleCapture);
 const ACTIVITY_BATCH: usize = 128;
+/// Bound for the optional checkpoint refresh, well inside one heartbeat.
+const CHECKPOINT_TOUCH_IO_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Heartbeat checkpoint refresh state. Refreshes never enter the dispatch
+/// queue, so they cannot take a backlog slot or hold the writer.
+struct CheckpointLiveness {
+    /// Discord accepted the current connection's IDENTIFY or RESUME.
+    confirmed: std::sync::atomic::AtomicBool,
+    in_flight: std::sync::atomic::AtomicBool,
+    /// Last completed refresh (the saved stamp at boot); failures leave it.
+    last_touch_ms: std::sync::atomic::AtomicI64,
+}
+
+impl CheckpointLiveness {
+    fn new(saved: Option<&GatewaySession>) -> Arc<Self> {
+        let stamped = saved.map_or_else(two_bot_core::funnel::now_millis_for_test, |saved| {
+            saved.updated_at_ms
+        });
+        Arc::new(Self {
+            confirmed: std::sync::atomic::AtomicBool::new(false),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+            last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+        })
+    }
+
+    /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
+    fn spawn_refresh(self: &Arc<Self>, store: GatewaySessionStore, touched: GatewaySession) {
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Clears `in_flight` even if the task panics or is never polled.
+        let guard = RefreshInFlight(Arc::clone(self));
+        tokio::spawn(async move {
+            let liveness = &guard.0;
+            let deadline = tokio::time::Instant::now() + CHECKPOINT_TOUCH_IO_MAX;
+            let attempt =
+                tokio::time::timeout_at(deadline, store.touch(&touched, deadline.into_std())).await;
+            let reason = match attempt {
+                Ok(Ok(_)) => None,
+                Ok(Err(_)) => Some("database"),
+                Err(_) => Some("deadline"),
+            };
+            if reason.is_none() {
+                let stamp = touched.updated_at_ms;
+                liveness.last_touch_ms.store(stamp, Ordering::Release);
+            }
+            if let Some(reason) = reason {
+                warn!(
+                    msg = "gateway_checkpoint_touch_failed",
+                    reason, "gateway checkpoint refresh failed; a later heartbeat retries"
+                );
+            }
+        });
+    }
+}
+
+struct RefreshInFlight(Arc<CheckpointLiveness>);
+
+impl Drop for RefreshInFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.store(false, Ordering::Release);
+    }
+}
 
 enum ReceivedWork {
     Clear(
@@ -1821,6 +1884,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
+    let receive_liveness = CheckpointLiveness::new(saved.as_ref());
+    let receive_refresh_store = store.clone();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -1867,6 +1932,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let voice = receive_voice.clone();
             let capture = capture.clone();
             let opening_tx = opening_tx.clone();
+            let liveness = Arc::clone(&receive_liveness);
+            let refresh_store = receive_refresh_store.clone();
             async move {
                 // Failure is emitted to the ordered worker, never skipped past.
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
@@ -1949,6 +2016,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
                         if matches!(header.op, 7 | 9) { disconnect_live(live.as_deref()).await; }
                         if header.op == 10 {
+                            // New connection: unconfirmed until its first dispatch.
+                            liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
                             deadline = CHECKPOINT_IO_MAX.min(std::time::Duration::from_millis(hello.d.heartbeat_interval) / 4);
@@ -1974,6 +2043,20 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                         }
+                        // An ACK on an accepted connection proves the session
+                        // alive; keep the checkpoint inside the RESUME budget even
+                        // when nothing commits. Wall-time throttle: `received`
+                        // also moves with uncommitted presence updates.
+                        if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
+                            let now_ms = two_bot_core::funnel::now_millis_for_test();
+                            let live = session_snapshot(&shard);
+                            if let Some(saved) = received.as_ref().filter(|saved| {
+                                live.as_ref().is_some_and(|live| live.id() == saved.session_id)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
+                            }) {
+                                liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() });
+                            }
+                        }
                         if header.op != 0 { continue; }
                         let sequence = header.s.ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing sequence".into()))?;
                         let session = session_snapshot(&shard).ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing session".into()))?;
@@ -1983,6 +2066,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // A dispatch with a valid session proves Discord accepted
                         // the opening frame, even when it is a duplicate replay.
                         let _ = opening_tx.send(true);
+                        liveness.confirmed.store(true, Ordering::Release);
                         if dispatch_action(received.as_ref(), &checkpoint.session_id, sequence) == DispatchAction::Duplicate { continue; }
                         // Sequence jumps inside one session are dispatches
                         // Discord assigned but this process never received
