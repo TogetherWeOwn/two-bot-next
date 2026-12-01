@@ -772,6 +772,36 @@ async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> T
         let rows = two_bot_core::database_roles::verify(&pool).await?;
         Ok::<_, sqlx::Error>(json!(rows))
     };
+    let approved = findings().await?;
+    let mut altered: Vec<_> = cutover.iter().cloned().collect();
+    altered
+        .iter_mut()
+        .find(|migration| migration.version == 483)
+        .unwrap()
+        .no_tx = true;
+    let nontransactional = Migrator::with_migrations(altered);
+    for (source, audit, expected) in [
+        (
+            &cutover,
+            &json!([]),
+            "refused: release role baseline changed",
+        ),
+        (
+            &nontransactional,
+            &approved,
+            "refused: release requires transactional up migrations",
+        ),
+    ] {
+        let error = apply_expansion(
+            &pool,
+            (source, &store),
+            (&baseline.cutover, &baseline.store),
+            audit,
+        )
+        .await
+        .expect_err("unapproved expansion must be refused");
+        assert_eq!(error.to_string(), expected);
+    }
 
     admin
         .execute("GRANT SELECT ON public.event_store TO two_web_reader")
@@ -811,6 +841,18 @@ async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> T
     assert_eq!(cutover_after.last().map(|row| row.version), Some(502));
     assert_eq!(store_after.last().map(|row| row.version), Some(490));
     assert_eq!(findings().await?, json!([]));
+    let replay = apply_expansion(
+        &pool,
+        (&cutover, &store),
+        (&baseline.cutover, &baseline.store),
+        &approved,
+    )
+    .await
+    .expect_err("committed expansion must reject its original baseline");
+    assert_eq!(
+        replay.to_string(),
+        "refused: release schema baseline changed"
+    );
     pool.close().await;
     admin.close().await?;
     fx.finish().await

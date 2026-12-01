@@ -741,6 +741,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expansion_accepts_only_the_complete_pending_bundle() {
+        assert!(expansion_pending(&EXPANSION_CUTOVER, &EXPANSION_STORE));
+        assert!(!expansion_pending(
+            &EXPANSION_CUTOVER[1..],
+            &EXPANSION_STORE
+        ));
+        assert!(!expansion_pending(&EXPANSION_CUTOVER, &[]));
+        assert!(!expansion_pending(&EXPANSION_CUTOVER, &[490, 491]));
+    }
+
+    #[test]
+    fn either_chain_can_require_protected_expansion() {
+        assert!(touches_expansion(&[483], &[]));
+        assert!(touches_expansion(&[], &[490]));
+        assert!(!touches_expansion(&[482], &[478]));
+        assert!(!touches_expansion(&[], &[]));
+    }
+
+    #[test]
     fn release_source_rejects_later_migration_tails() {
         let cutover = release_migrator(Chain::Cutover).unwrap();
         let store = release_migrator(Chain::Store).unwrap();
