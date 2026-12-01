@@ -18,17 +18,17 @@ pub const DISPATCH_DRAIN_MAX: Duration = Duration::from_secs(30);
 pub async fn dispatch_ordered<T, S, F>(
     stream: S,
     capacity: usize,
-    handle: F,
+    mut handle: F,
 ) -> Result<(), &'static str>
 where
     T: Send + 'static,
     S: Stream<Item = T>,
-    F: FnMut(T, &mut DispatchWorker<T>) + Send + 'static,
+    F: FnMut(T) + Send + 'static,
 {
     dispatch_bounded(
         stream,
         capacity,
-        handle,
+        move |event, _| handle(event),
         || async {},
         DISPATCH_IO_MAX,
         DISPATCH_DRAIN_MAX,
@@ -223,17 +223,24 @@ mod tests {
                 Some((n, (n + 1, start)))
             }
         });
-        let task = tokio::spawn(dispatch_ordered(stream, 8, move |n, worker| {
-            if n == 0 {
-                started.take().unwrap().send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(2))
-                    .expect("receiver stopped polling");
-            }
-            let next = worker.next_if(|next| n == 1 && *next == 2);
-            assert_eq!(next, (n == 1).then_some(2));
-            assert!(worker.renew_deadline());
-            rows.lock().unwrap().extend(std::iter::once(n).chain(next));
-        }));
+        let task = tokio::spawn(dispatch_bounded(
+            stream,
+            8,
+            move |n, worker| {
+                if n == 0 {
+                    started.take().unwrap().send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2))
+                        .expect("receiver stopped polling");
+                }
+                let next = worker.next_if(|next| n == 1 && *next == 2);
+                assert_eq!(next, (n == 1).then_some(2));
+                assert!(worker.renew_deadline());
+                rows.lock().unwrap().extend(std::iter::once(n).chain(next));
+            },
+            || async {},
+            DISPATCH_IO_MAX,
+            DISPATCH_DRAIN_MAX,
+        ));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
@@ -265,7 +272,7 @@ mod tests {
             },
         );
         let mut started = Some(started);
-        let task = tokio::spawn(dispatch_ordered(stream, 1, move |n, _| {
+        let task = tokio::spawn(dispatch_ordered(stream, 1, move |n| {
             if n == 0 {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -438,7 +445,7 @@ mod tests {
         let stream = futures_util::stream::once(async { 1 }).chain(futures_util::stream::pending());
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            dispatch_ordered(stream, 1, |_, _| panic!("fixture failure")),
+            dispatch_ordered(stream, 1, |_| panic!("fixture failure")),
         )
         .await
         .unwrap();

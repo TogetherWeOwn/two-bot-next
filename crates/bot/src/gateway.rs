@@ -3821,7 +3821,7 @@ mod tests {
             },
         );
         let mut started = Some(started);
-        let result = crate::dispatch::dispatch_ordered(stream, 8, move |dispatch, _| {
+        let result = crate::dispatch::dispatch_ordered(stream, 8, move |dispatch| {
             if matches!(dispatch.event, Event::Resumed) {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
