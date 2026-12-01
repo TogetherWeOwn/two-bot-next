@@ -24,7 +24,7 @@ def jobs(attempt=1, marker="success", pr=7, base="{before}", **conclusions):
     rows = [{"name": name, "status": "completed", "conclusion": conclusions.get(name, "success"),
              "run_attempt": attempt} for name in NAMES]
     rows += [{"name": name, "status": "completed", "conclusion": "skipped", "run_attempt": attempt}
-             for name in tree_reuse.PR_NEVER_RUNS]
+             for name in tree_reuse.PR_SKIP_ALLOWED]
     return rows + [{"name": "ci-ok", "status": "completed", "conclusion": "success", "run_attempt": attempt,
                     "steps": [{"name": f"{tree_reuse.MARKER_STEP} (PR {pr} base {base})", "conclusion": marker}]}]
 
@@ -190,7 +190,7 @@ class TreeReuseReplayTests(unittest.TestCase):
         load = lambda name: yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"]
         jobs, sbom = load("check.yml"), load("sbom.yml")
         names = {jobs[job].get("name", job) for job in jobs["ci-ok"]["needs"]} | {"ci-ok"}
-        names -= tree_reuse.PR_NEVER_RUNS | {"coverage shard", "PR SBOM dry-run"}
+        names -= tree_reuse.PR_SKIP_ALLOWED | {"coverage shard", "PR SBOM dry-run"}
         names |= {f"PR SBOM dry-run / {job.get('name')}" for job in sbom.values()}
         self.assertEqual(names, tree_reuse.REQUIRED)
         self.assertIn("--shards 4", jobs["coverage-plan"]["steps"][-1]["run"])

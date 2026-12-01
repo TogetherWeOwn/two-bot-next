@@ -12966,6 +12966,9 @@ for (const optIn of ["false", "true"]) {
                         # holds read grants only.
                         expected = {"contents": "read", "deployments": "read",
                                     "actions": "read"}
+                    elif (name, job_id) == ("check.yml", "job-inputs"):
+                        # Main-push tree-reuse lookup reads the merged PR and its run.
+                        expected = {"contents": "read", "actions": "read", "pull-requests": "read"}
                     elif (name, job_id) == ("dora-metrics.yml", "publish"):
                         # Weekly DORA publish: commits the computed JSON and
                         # summary to the automation branch. This main-only

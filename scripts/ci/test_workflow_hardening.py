@@ -83,7 +83,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                         proc = subprocess.run(
                             ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
                             env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": full,
-                                 "BASE_SHA": "a" * 40,
+                                 "REUSE": "false", "BASE_SHA": "a" * 40,
                                  "HEAD_SHA": "b" * 40, "MERGE_SHA": "c" * 40,
                                  "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp, "GITHUB_OUTPUT": str(output)},
                             capture_output=True, text=True, timeout=5,
@@ -98,6 +98,32 @@ class WorkflowHardeningTests(unittest.TestCase):
                             self.assertEqual(values["db-compat"],
                                              str(selected and event == "pull_request").lower())
                         self.assertIn("(event=" + event + ")", proc.stdout)
+
+    def test_job_inputs_reuse_selects_no_lane_only_on_a_main_push(self):
+        step = next(s for s in workflow("check.yml")["jobs"]["job-inputs"]["steps"] if s.get("id") == "select")
+        lanes = ("rust", "worker", "parity", "supply", "docs", "voice", "db-compat", "migrations",
+                 "workflow-fixtures", "nextest")
+        # The selector must never be consulted on a reuse; a shim proves it.
+        shim = "git() { exit 97; }\npython3() { exit 98; }\n"
+        for event, reuse, attested in (("push", "true", True), ("push", "false", False),
+                                       ("pull_request", "true", False), ("schedule", "true", False)):
+            with self.subTest(event=event, reuse=reuse), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                proc = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
+                    env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": "true",
+                         "REUSE": reuse, "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40,
+                         "MERGE_SHA": "c" * 40, "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp,
+                         "GITHUB_OUTPUT": str(output)},
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(tuple(values), lanes)
+                if attested:
+                    self.assertEqual(set(values.values()), {"false"})
+                else:
+                    self.assertEqual(values["rust"], "true")
+                    self.assertEqual(values["supply"], "true")
 
     def test_supported_shell_transports_the_original_python_guards_unchanged(self):
         # Fingerprints cover the original reviewed programs, excluding trailing
@@ -156,6 +182,7 @@ class WorkflowHardeningTests(unittest.TestCase):
 
     def test_reported_permission_scopes_keep_their_grants_and_explanations(self):
         scopes = {
+            "check.yml": {"job-inputs": {"actions": "read", "pull-requests": "read"}},
             "deploy-staging.yml": {"certify-promotion": {"actions": "read"}},
             "pr-size.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"},
                             "pr-size-weekly": {"issues": "read", "pull-requests": "read"}},

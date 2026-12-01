@@ -68,8 +68,11 @@ to the full commit via the commits API) that is on `main`. That commit needs
 successful, completed `ci-ok` and `worker check` runs from GitHub Actions and
 a successful `deploy-staging` run. `ci-ok` is the
 full verdict over lint, worker checks and every selected Rust/DB test lane;
-a green lint-only `check` job is not enough. The guard enumerates `check.yml`
-runs for the exact SHA without a success filter, selects the newest run number,
+a green lint-only `check` job is not enough. On a `main` push, `ci-ok` may
+attest by [tree identity](../CONTRIBUTING.md#tree-identical-reuse-on-main).
+The guard enumerates the `check.yml` push runs for the exact SHA without a
+success filter (the daily scheduled run is never release evidence), selects
+the newest run number,
 and requires its **current attempt** to be completed/success. Both `ci-ok` and
 `worker check` must be completed/success jobs in that attempt, with check-run
 URLs, SHA, suite and GitHub Actions App identity bound to those jobs. An older

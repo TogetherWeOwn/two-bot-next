@@ -7,6 +7,7 @@ pull_request workflow. The single `ci-ok` aggregate must run, and fail, when
 job selection or a required dependency fails.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -33,7 +34,18 @@ WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workf
 NEXTEST_IF = ("needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' "
               "|| github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')")
 # job-inputs mode outputs: the harness sets these explicitly, never to `selected`.
-MODE_DEFAULTS = {"FULL_SUITE": "false"}
+MODE_DEFAULTS = {"REUSE": "false", "FULL_SUITE": "false"}
+TREE_A = "a" * 40
+RECORD = {"reuse": "true", "reason": "fixture", "source-sha": "b" * 40, "source-pr": "12",
+          "source-run-id": "345", "source-run-attempt": "1", "main-tree": TREE_A, "source-tree": TREE_A}
+
+
+def reuse_mode(**change):
+    return {"EVENT_NAME": "push", "MAIN_SHA": "c" * 40, "REUSE": "true",
+            "REUSE_RECORD": json.dumps(RECORD | change)}
+
+
+VALID_REUSE = reuse_mode()
 
 
 def load_workflows():
@@ -71,7 +83,9 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     def test_lint_runs_and_fails_when_job_selection_fails(self):
         check = self.workflows["check.yml"]["jobs"]["check"]
-        self.assertIn("always()", check["if"])
+        # Lint skips only on a verified tree-identical main push; a failed
+        # selector leaves `reuse` empty, so lint still runs and fails.
+        self.assertEqual(check["if"], "${{ always() && needs.job-inputs.outputs.reuse != 'true' }}")
         self.assertIn("job-inputs", check["needs"])
         guard = next(step for step in check["steps"]
                      if step.get("name") == "require job inputs selection to pass")
@@ -364,7 +378,7 @@ class RequiredChecksReportTests(unittest.TestCase):
             needed = re.search(r"needs\.([a-z-]+)\.result", value)
             if needed:
                 environ[key] = results.get(needed[1], "success")
-            elif key in MODE_DEFAULTS:
+            elif key.startswith("REUSE") or key in MODE_DEFAULTS:
                 environ[key] = MODE_DEFAULTS.get(key, "")
             elif value.startswith("${{ needs.job-inputs.outputs."):
                 environ[key] = selected
@@ -385,6 +399,45 @@ class RequiredChecksReportTests(unittest.TestCase):
                                  capture_output=True, text=True)
             outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
         return run.returncode, outputs, run.stdout
+
+    REUSE_SKIPPED = {job: "skipped" for job in (
+        "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
+        "ignored-db-runtime", "self-role-store", "community-db", "feeds-db", "tickets-postgres",
+        "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
+        "db-compatibility", "check")}
+
+    def test_reuse_attests_only_a_main_push_with_a_complete_tree_record(self):
+        # The happy path: every lane and lint skipped, the record names the
+        # source commit, run and both (equal) trees, and ci-ok prints them.
+        code, _, stdout = self.aggregate("ci-ok", self.REUSE_SKIPPED, selected="false", mode=VALID_REUSE)
+        self.assertEqual(code, 0, stdout)
+        for value in ("b" * 40, TREE_A, "source-run-id: 345", "source-pr: 12"):
+            self.assertIn(value, stdout)
+        broken = {
+            "pull request event": VALID_REUSE | {"EVENT_NAME": "pull_request"},
+            "trees differ": reuse_mode(**{"source-tree": "d" * 40}),
+            "missing source": reuse_mode(**{"source-sha": ""}),
+            "short tree": reuse_mode(**{"main-tree": "a" * 7, "source-tree": "a" * 7}),
+            "run id": reuse_mode(**{"source-run-id": "latest"}),
+            "attempt": reuse_mode(**{"source-run-attempt": ""}),
+            "lookup said no": reuse_mode(reuse="false"),
+            "no record": VALID_REUSE | {"REUSE_RECORD": "{}"},
+            "bad json": VALID_REUSE | {"REUSE_RECORD": "{"},
+            "invalid reuse flag": VALID_REUSE | {"REUSE": "yes"},
+        }
+        for label, mode in broken.items():
+            with self.subTest(case=label):
+                self.assertEqual(self.run_aggregator(
+                    "ci-ok", self.REUSE_SKIPPED, selected="false", mode=mode), 1)
+        # Reuse never excuses a lane or gate that actually failed or vanished.
+        for job, result in (("check", "failure"), ("check", "cancelled"), ("worker", "skipped"),
+                            ("container-inputs", "skipped"), ("supply-chain", "failure"),
+                            ("job-inputs", "failure")):
+            with self.subTest(job=job, result=result):
+                self.assertEqual(self.run_aggregator(
+                    "ci-ok", {**self.REUSE_SKIPPED, job: result}, selected="false", mode=VALID_REUSE), 1)
+        # Without a reuse record a skipped lint is still a failure.
+        self.assertEqual(self.run_aggregator("ci-ok", self.REUSE_SKIPPED, selected="false"), 1)
 
     def test_full_attest_marks_only_a_ready_pr_head_that_ran_every_lane(self):
         ready = {"EVENT_NAME": "pull_request", "FULL_SUITE": "true", "COVERAGE_WIDENED": "true"}
@@ -415,14 +468,25 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(marker["name"], f"{tree_reuse.MARKER_STEP} (PR ${{{{ github.event.pull_request.number }}}}"
                          " base ${{ needs.job-inputs.outputs.tested-base }})")
 
-    def test_full_selection_wiring(self):
+    def test_reuse_lookup_and_full_selection_wiring(self):
         jobs = self.workflows["check.yml"]["jobs"]
         steps = {step.get("id"): step for step in jobs["job-inputs"]["steps"]}
+        lookup = steps["reuse"]
+        self.assertEqual(lookup["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        # A crashed lookup is a full suite, never a red required check.
+        self.assertEqual(lookup["continue-on-error"], "true")
+        self.assertIn("scripts/ci/tree_reuse.py", lookup["run"])
+        self.assertEqual(steps["mode"]["env"]["REUSE_OK"],
+                         "${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.reuse == 'true' }}")
         self.assertEqual(steps["mode"]["env"]["PR_DRAFT"], "${{ github.event.pull_request.draft }}")
+        self.assertEqual(steps["select"]["env"]["REUSE"], "${{ steps.mode.outputs.reuse }}")
         self.assertEqual(steps["select"]["env"]["FULL_SUITE"], "${{ steps.mode.outputs.full-suite }}")
         order = [step.get("id") for step in jobs["job-inputs"]["steps"]]
+        self.assertLess(order.index("reuse"), order.index("mode"))
         self.assertLess(order.index("mode"), order.index("select"))
-        self.assertEqual(jobs["job-inputs"]["outputs"]["full-suite"], "${{ steps.mode.outputs.full-suite }}")
+        outputs = jobs["job-inputs"]["outputs"]
+        self.assertEqual(outputs["reuse"], "${{ steps.mode.outputs.reuse }}")
+        self.assertEqual(outputs["full-suite"], "${{ steps.mode.outputs.full-suite }}")
         plan = next(step for step in jobs["coverage-plan"]["steps"] if step.get("id") == "plan")
         self.assertEqual(plan["env"]["PLAN_FULL"], "${{ needs.job-inputs.outputs.full-suite }}")
         self.assertIn('"${full[@]}"', plan["run"])
@@ -434,14 +498,16 @@ class RequiredChecksReportTests(unittest.TestCase):
         head, merge = "b" * 40, "c" * 40
         # Shim git: the head and merge trees are equal unless the merge ref
         # brings in base commits the head lacks ("behind"), or git fails.
-        for event, draft, trees, expected in (
-            ("pull_request", "false", "same", "true"),
-            ("pull_request", "false", "behind", "false"),
-            ("pull_request", "false", "error", "false"),
-            ("pull_request", "true", "same", "false"),
-            ("pull_request", "", "same", "false"),
-            ("push", "", "same", "true"),
-            ("schedule", "", "same", "true"),
+        for event, draft, reuse_ok, trees, expected in (
+            ("pull_request", "false", "false", "same", ("false", "true")),
+            ("pull_request", "false", "false", "behind", ("false", "false")),
+            ("pull_request", "false", "false", "error", ("false", "false")),
+            ("pull_request", "true", "false", "same", ("false", "false")),
+            ("pull_request", "", "false", "same", ("false", "false")),
+            ("pull_request", "false", "true", "same", ("false", "true")),
+            ("push", "", "true", "same", ("true", "false")),
+            ("push", "", "false", "same", ("false", "true")),
+            ("schedule", "", "true", "same", ("false", "true")),
         ):
             shim = ("git() {\n"
                     f"  [ \"$1 $2 $3\" = 'rev-parse --verify --quiet' ] || return 2\n"
@@ -450,19 +516,20 @@ class RequiredChecksReportTests(unittest.TestCase):
                     f"  [ \"$4\" = '{head}^{{tree}}' ] && {{ echo tree-head; return; }}\n"
                     f"  [ {trees} = same ] && echo tree-head || echo tree-merge\n"
                     "}\n")
-            with self.subTest(event=event, draft=draft, trees=trees), \
+            with self.subTest(event=event, draft=draft, reuse_ok=reuse_ok, trees=trees), \
                     tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "output"
                 proc = subprocess.run(
                     ["bash", "-e", "-c", shim + step["run"]],
                     env={"PATH": os.defpath, "EVENT_NAME": event, "PR_DRAFT": draft,
-                         "HEAD_SHA": head, "MERGE_SHA": merge,
+                         "REUSE_OK": reuse_ok, "HEAD_SHA": head, "MERGE_SHA": merge,
                          "GITHUB_OUTPUT": str(output)},
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(values["full-suite"], expected)
-                self.assertEqual(values["tested-base"], "a" * 40 if expected == "true" and event == "pull_request" else "")
+                self.assertEqual((values["reuse"], values["full-suite"]), expected)
+                self.assertEqual(values["tested-base"],
+                                 "a" * 40 if expected[1] == "true" and event == "pull_request" else "")
 
     def test_aggregators_reject_a_failed_cancelled_or_unexpectedly_skipped_job(self):
         needed = set(self.workflows["check.yml"]["jobs"]["ci-ok"]["needs"]) - {"job-inputs"}

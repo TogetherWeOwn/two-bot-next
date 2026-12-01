@@ -54,7 +54,7 @@ green.
 The `supply` output of `scripts/job-inputs.py` (the `job-inputs` job in
 `check.yml`) decides whether the `supply-chain` job runs on a draft or behind
 pull request. A ready, up-to-date PR head (the full suite), push to `main`,
-the weekly schedule, manual dispatch, any undecidable diff
+the daily schedule, manual dispatch, any undecidable diff
 (missing SHAs, classifier error) and any non-PR event fail closed to full
 jobs, so release-candidate and staging validation always get the scan.
 On PRs the scan is selected by Rust sources (`crates/`, `src/`), `sql/`,

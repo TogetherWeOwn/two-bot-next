@@ -23,7 +23,10 @@ sys.path.pop(0)
 LIMIT = 8 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
 MARKER_STEP = "Attest full required suite for tree reuse"
-PR_NEVER_RUNS = {"rust tests", "rust nextest"}  # schedule/dispatch-only lanes
+# Lanes a PR may skip: `rust tests` runs only on schedule/dispatch, and `rust
+# nextest` only when job-inputs selects `nextest` (ci-ok fails it if selected
+# and not green). Main pushes run neither, so their skip never hides a lane.
+PR_SKIP_ALLOWED = {"rust tests", "rust nextest"}
 EXEMPT = {"ci-evidence", "container smoke"}  # outside ci-ok; smoke reruns on main
 # ci-ok lanes of a full PR run (pinned to check.yml by test_tree_reuse.py).
 REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", "coverage plan",
@@ -97,7 +100,7 @@ def check_source(api, repo, number, head, before):
         name = str(job.get("name"))
         require(job.get("run_attempt") == attempt, f"`{name}` is carried over from an earlier attempt (partial re-run)")
         conclusion = job.get("conclusion")
-        if name in EXEMPT or (name in PR_NEVER_RUNS and conclusion == "skipped"):
+        if name in EXEMPT or (name in PR_SKIP_ALLOWED and conclusion == "skipped"):
             continue
         require(job.get("status") == "completed" and conclusion == "success",
                 f"`{name}` concluded {conclusion!r} in the source run")
