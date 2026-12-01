@@ -120,7 +120,7 @@ async fn recovery_finishes_after_ready(resume: bool) {
                 "UPDATE gateway_onboarding_jobs SET\n             state = CASE",
             )
             .await;
-            wait_blocked(&case, checkpoint_pid, "SELECT pg_advisory_xact_lock").await;
+            wait_blocked(&case, checkpoint_pid, "WITH gateway_funnel_input").await;
             assert_eq!(*runner.state.read().await, GatewayState::Armed);
             assert!(mock.requests().is_empty());
             checkpoint_lock.commit().await.unwrap();
