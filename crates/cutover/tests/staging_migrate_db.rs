@@ -768,11 +768,8 @@ async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> T
     let cutover = Chain::Cutover.migrator()?;
     let store = Chain::Store.migrator()?;
     let findings = || async {
-        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
-            two_bot_core::database_roles::verification_sql(),
-        ))
-        .fetch_all(&pool)
-        .await?;
+        // The verifier's search path controls how PostgreSQL renders object names.
+        let rows = two_bot_core::database_roles::verify(&pool).await?;
         Ok::<_, sqlx::Error>(json!(rows))
     };
 
