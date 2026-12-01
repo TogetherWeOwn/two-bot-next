@@ -244,16 +244,22 @@ impl GatewaySessionStore {
 
     /// Moves the checkpoint's age forward to `session.updated_at_ms` after a
     /// heartbeat ACK proved the session alive, so a restart in a quiet guild
-    /// still RESUMEs it. Only the exact saved session and sequence qualify:
-    /// one single-row statement, so a commit that already advanced the
-    /// sequence, a cleared row or a different session is left untouched, and
-    /// the stamp never moves backwards. Returns whether the row moved.
+    /// still RESUMEs it. One single-row statement: only the same session
+    /// qualifies, its durable sequence may trail `session.sequence` (presence
+    /// updates advance reception without a commit; RESUME replays them) but
+    /// never lead it, a cleared row stays cleared, and the stamp never moves
+    /// backwards. The sequence itself is never written. Returns whether the
+    /// row moved.
     pub async fn touch(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        // COMMIT is sent only after the UPDATE returned: a caller that times
+        // out (or a fenced process) drops the transaction, which rolls back,
+        // instead of leaving an autocommit statement queued on a row lock.
+        let mut tx = self.pool.begin().await?;
         let touched = sqlx::query(
             "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
-             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq = $4
+             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq <= $4
                AND updated_at < to_timestamp($5::double precision / 1000)",
         )
         .bind(&self.guild_id)
@@ -261,9 +267,11 @@ impl GatewaySessionStore {
         .bind(&session.session_id)
         .bind(sequence)
         .bind(session.updated_at_ms)
-        .execute(&self.pool)
-        .await?;
-        Ok(touched.rows_affected() == 1)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(touched == 1)
     }
 
     async fn read(

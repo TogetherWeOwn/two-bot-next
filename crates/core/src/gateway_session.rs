@@ -15,12 +15,12 @@ pub const SESSION_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 /// ~41 s heartbeat interval plus a deploy's stop-to-boot gap.
 pub const CHECKPOINT_TOUCH_AFTER_MS: i64 = SESSION_MAX_AGE_MS / 3;
 
-/// Whether a heartbeat ACK should refresh a checkpoint last stamped at
-/// `updated_at_ms`. A future-dated stamp is never refreshed backwards.
+/// Whether a heartbeat ACK should refresh the checkpoint again, given the
+/// wall-clock stamp of the last refresh. A clock step backwards waits.
 #[must_use]
-pub fn checkpoint_touch_due(updated_at_ms: i64, now_ms: i64) -> bool {
+pub fn checkpoint_touch_due(last_touch_ms: i64, now_ms: i64) -> bool {
     now_ms
-        .checked_sub(updated_at_ms)
+        .checked_sub(last_touch_ms)
         .is_some_and(|age| age >= CHECKPOINT_TOUCH_AFTER_MS)
 }
 
@@ -241,7 +241,7 @@ mod tests {
             stamped,
             stamped + CHECKPOINT_TOUCH_AFTER_MS
         ));
-        // A future-dated stamp (clock step) is never rewritten backwards.
+        // A clock step backwards waits instead of refreshing early.
         assert!(!checkpoint_touch_due(stamped, stamped - 1));
         assert!(!checkpoint_touch_due(i64::MIN, i64::MAX));
     }

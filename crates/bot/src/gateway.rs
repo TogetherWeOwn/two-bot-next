@@ -857,6 +857,29 @@ impl ReceivedDispatch {
 
 type LifecycleMessage = (Id<GuildMarker>, LifecycleCapture);
 const ACTIVITY_BATCH: usize = 128;
+/// Bound for the optional checkpoint refresh, well inside one heartbeat.
+const CHECKPOINT_TOUCH_IO_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Reception-side state for the heartbeat checkpoint refresh.
+struct CheckpointLiveness {
+    /// Discord accepted the current connection's IDENTIFY or RESUME.
+    confirmed: std::sync::atomic::AtomicBool,
+    /// Wall-clock stamp of the last durable refresh: the saved checkpoint's
+    /// own stamp at boot, else boot time (READY's commit stamps a new one).
+    last_touch_ms: std::sync::atomic::AtomicI64,
+}
+
+impl CheckpointLiveness {
+    fn new(saved: Option<&GatewaySession>) -> Arc<Self> {
+        let stamped = saved.map_or_else(two_bot_core::funnel::now_millis_for_test, |saved| {
+            saved.updated_at_ms
+        });
+        Arc::new(Self {
+            confirmed: std::sync::atomic::AtomicBool::new(false),
+            last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+        })
+    }
+}
 
 enum ReceivedWork {
     Clear(
@@ -1824,6 +1847,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
+    let receive_liveness = CheckpointLiveness::new(saved.as_ref());
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -1870,6 +1894,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let voice = receive_voice.clone();
             let capture = capture.clone();
             let opening_tx = opening_tx.clone();
+            let liveness = Arc::clone(&receive_liveness);
             async move {
                 // Failure is emitted to the ordered worker, never skipped past.
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
@@ -1952,6 +1977,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
                         if matches!(header.op, 7 | 9) { disconnect_live(live.as_deref()).await; }
                         if header.op == 10 {
+                            // A new connection: nothing is confirmed until Discord
+                            // accepts its IDENTIFY or RESUME with a dispatch.
+                            liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
                             deadline = CHECKPOINT_IO_MAX.min(std::time::Duration::from_millis(hello.d.heartbeat_interval) / 4);
@@ -1977,20 +2005,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                         }
-                        // A heartbeat ACK proves the live session; keep its
-                        // checkpoint inside the boot RESUME budget even when
-                        // the guild sends no dispatches. Pending activity
-                        // keeps its own cursor stamp and flushes on its tick.
-                        if header.op == 11 && activity.is_empty() {
+                        // A heartbeat ACK on a connection Discord already accepted
+                        // proves the session alive. Keep the durable checkpoint
+                        // inside the boot RESUME budget even when nothing commits
+                        // (quiet guild, or presence updates that skip the commit).
+                        // Throttled by wall time, not by `received`, whose stamp
+                        // moves with uncommitted dispatches too.
+                        if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
                             let live = session_snapshot(&shard);
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
-                                    && two_bot_core::gateway_session::checkpoint_touch_due(saved.updated_at_ms, now_ms)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
                             }) {
+                                liveness.last_touch_ms.store(now_ms, Ordering::Release);
                                 let touched = GatewaySession { updated_at_ms: now_ms, ..saved.clone() };
-                                received = Some(touched.clone());
-                                return Ok(Some(ReceivedWork::Touch(deadline, touched)));
+                                return Ok(Some(ReceivedWork::Touch(deadline.min(CHECKPOINT_TOUCH_IO_MAX), touched)));
                             }
                         }
                         if header.op != 0 { continue; }
@@ -2002,6 +2032,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // A dispatch with a valid session proves Discord accepted
                         // the opening frame, even when it is a duplicate replay.
                         let _ = opening_tx.send(true);
+                        liveness.confirmed.store(true, Ordering::Release);
                         if dispatch_action(received.as_ref(), &checkpoint.session_id, sequence) == DispatchAction::Duplicate { continue; }
                         // Sequence jumps inside one session are dispatches
                         // Discord assigned but this process never received
@@ -2414,6 +2445,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
             };
 
             let operation = (|| {
+                // Never hold accepted dispatches behind an optional refresh:
+                // with work queued, skip it; the next due heartbeat retries.
+                if matches!(work, ReceivedWork::Touch(..)) && !worker.is_idle() {
+                    return Ok(());
+                }
                 let Some((first_cursor, work_generation)) = work.groupable_checkpoint() else {
                     return apply(work, None);
                 };
