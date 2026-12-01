@@ -144,8 +144,7 @@ impl GatewaySessionStore {
                 writes.push(write);
                 reply
             });
-        // The leader owns the transaction and the follower's receipt.
-        // Cancellation drops both, so a failed group cannot acknowledge a member.
+        // Dropping the writer also drops its transaction and pending receipt.
         let mut receipts = self.commit_funnel_in_turn(writes).await?.into_iter();
         let first = receipts.next().ok_or_else(missing_ack)?;
         if let Some(reply) = reply {
