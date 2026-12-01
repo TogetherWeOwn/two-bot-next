@@ -139,9 +139,9 @@ an authenticated human or that they may moderate a target. Private addressing is
 not authentication, and a Cloudflare public route is not private merely because
 its upstream Container socket is private. Production/staging signing secrets,
 Discord guilds and database bindings must be disjoint. Staging and production
-observability (`wrangler/wrangler.toml:84-86`, `:118-126`: log head sampling 1,
-production traces off because fetch spans record the webhook URL) widens log
-exposure in both environments without proving anything about isolation. No
+[observability](../wrangler/wrangler.toml) retains invocation URLs with query
+strings removed. Staging fetch traces can capture the Discord channel ID.
+Discord authorization stays in the header that fetch spans omit. No
 deployed isolation, TLS setting, key custody or Cloudflare WAF configuration
 was verified here.
 

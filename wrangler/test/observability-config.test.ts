@@ -17,7 +17,7 @@ const REQUIRED_ENVS = ["staging", "production"];
 const MISSING = "missing (an inherited top-level block does not count)";
 
 type Toggle = { enabled?: unknown; head_sampling_rate?: unknown; invocation_logs?: unknown };
-type Observability = Toggle & { logs?: Toggle; traces?: Toggle };
+type Observability = Toggle & { redact_query_string?: unknown; logs?: Toggle; traces?: Toggle };
 type RawConfig = {
   vars?: Record<string, unknown>;
   env?: Record<string, { observability?: Observability; vars?: Record<string, unknown> }>;
@@ -46,8 +46,14 @@ function observabilityErrors(raw: RawConfig): string[] {
     if (o.logs?.enabled === false || o.logs?.invocation_logs === false) {
       errors.push(`${prefix}: logs and invocation logs must stay on`);
     }
-    // Fetch spans record url.full: the OPS_ALERT_WEBHOOK_URL token.
-    if (o.traces?.enabled === true) errors.push(`${prefix}: traces must stay off`);
+    if (o.redact_query_string !== true) errors.push(`${prefix}: query redaction must be enabled`);
+    const expectedTraces = name === "staging";
+    if (o.traces?.enabled !== expectedTraces) {
+      errors.push(`${prefix}: traces must stay ${expectedTraces ? "on" : "off"}`);
+    }
+    if (expectedTraces && (o.traces?.head_sampling_rate ?? rate) !== 1) {
+      errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
+    }
   }
   return errors;
 }
@@ -71,12 +77,15 @@ test("every environment explicitly defaults ops alert forwarding to off", () => 
   }
 });
 
-test("every named env declares unsampled Workers Logs", () => {
+test("named envs deploy full Logs, full staging Traces and query redaction", () => {
   const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
   // What wrangler deploys per env is exactly the declared block.
   for (const env of REQUIRED_ENVS) {
-    assert.deepEqual(unstable_readConfig({ config: CONFIG, env }).observability, raw.env?.[env]?.observability, env);
+    const resolved = unstable_readConfig({ config: CONFIG, env }).observability;
+    assert.deepEqual(resolved, raw.env?.[env]?.observability, env);
+    assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
+    assert.deepEqual({ ...resolved?.traces }, { enabled: env === "staging", head_sampling_rate: 1 });
   }
 });
 
@@ -88,7 +97,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     removed: real.replace(/^\[env\.production\.observability(?:\.\w+)?\]\n(?:[^[\n].*\n|\n)*/gm, ""),
     removedMainBlock: real.replace(block, ""),
     disabled: real.replace(block, (b) => b.replace(/^enabled = true$/m, "enabled = false")),
-    sampled: real.replace(block, (b) => b.replace(/^head_sampling_rate = 1$/m, "head_sampling_rate = 0.5")),
+    sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
@@ -99,9 +108,10 @@ test("removing or disabling production observability in wrangler.toml fails", ()
 });
 
 test("fixture TOML strings reject each unsafe per-env shape", () => {
-  const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\n";
+  const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 1 }\n";
+  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = false }\n";
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
-  assert.deepEqual(observabilityErrors(parseFixture(production("[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\n"))), []);
+  assert.deepEqual(observabilityErrors(parseFixture(production(valid))), []);
   for (const [body, error] of [
     ["", MISSING],
     ["[observability]\nenabled = true\nhead_sampling_rate = 1\n", MISSING],
@@ -115,14 +125,23 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 0.1\n", "logs must not be head-sampled (rate 1)"],
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { head_sampling_rate = 0.1 }\n", "logs must not be head-sampled (rate 1)"],
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { invocation_logs = false }\n", "logs and invocation logs must stay on"],
-    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\ntraces = { enabled = true }\n", "traces must stay off"],
+    [valid.replace("redact_query_string = true", "redact_query_string = false"), "query redaction must be enabled"],
+    [valid.replace("traces = { enabled = false }", "traces = { enabled = true }"), "traces must stay off"],
+    [valid.replace("traces = { enabled = false }", ""), "traces must stay off"],
   ]) {
     assert.ok(
       observabilityErrors(parseFixture(production(body!))).includes(`[env.production.observability]: ${error}`),
       JSON.stringify(body),
     );
   }
+  for (const [body, error] of [
+    [staging.replace("traces = { enabled = true", "traces = { enabled = false"), "traces must stay on"],
+    [staging.replace("traces = { enabled = true, head_sampling_rate = 1", "traces = { enabled = true, head_sampling_rate = 0.1"), "traces must not be head-sampled (rate 1)"],
+  ]) {
+    const config = parseFixture(`name = "fixture"\n${body}${valid}`);
+    assert.deepEqual(observabilityErrors(config), [`[env.staging.observability]: ${error}`]);
+  }
   // A future named env is held to the same rule without editing REQUIRED_ENVS.
-  const canary = parseFixture(production("[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\n[env.canary.vars]\nBOT_PORT = \"8080\"\n"));
+  const canary = parseFixture(production(`${valid}[env.canary.vars]\nBOT_PORT = "8080"\n`));
   assert.deepEqual(observabilityErrors(canary), [`[env.canary.observability]: ${MISSING}`]);
 });

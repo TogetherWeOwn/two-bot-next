@@ -704,10 +704,9 @@ controller's bounded cache pool was missing at implementation time.
 Chosen path: the Container Durable Object (the only caller that can reach the
 container-internal listener) pulls `/metrics` via `containerFetch` on every
 keepalive tick, evaluates the checked-in rules and records structured transitions
-in logs and DO storage. Forwarding to the optional `OPS_ALERT_WEBHOOK_URL` Discord
-webhook requires exactly `OPS_ALERT_FORWARDING = "on"`; the default is `"off"`.
-Both readiness and metrics share the [Discord-only destination validator and
-non-destructive disable switch](container-readiness.md#threshold-and-notifications).
+in logs and DO storage. Optional Discord delivery uses `OPS_ALERT_CHANNEL_ID`
+and the Worker bot token, with `OPS_ALERT_FORWARDING` set to `"on"`. Both
+readiness and metrics share the [Discord destination rules and forwarding switch](container-readiness.md#threshold-and-notifications).
 No Prometheus server, no new infrastructure.
 
 Every DO ops read — the background alert scrape, the summary proxy, the

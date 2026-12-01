@@ -57,7 +57,7 @@ const WORKER_ENV = {
   GUILD_ID: "111222333444555666",
   KEEPALIVE_SECONDS: "60",
   UNREADY_ALERT_FAILURES: "10",
-  OPS_ALERT_WEBHOOK_URL: "https://discord.com/api/webhooks/123456789012345678/synthetic-token-not-a-secret",
+  OPS_ALERT_CHANNEL_ID: "123456789012345678",
   OPS_ALERT_FORWARDING: "on",
 };
 /** Shrunk deadline is 30 ms; a correct caller settles far inside this. */
