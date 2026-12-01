@@ -2494,6 +2494,41 @@ async fn unconfirmed_help_does_not_invent_a_live_registry() {
     mock.shutdown().await;
 }
 
+/// Inside a flow (as every admitted interaction runs) the same unconfirmed
+/// help answer is a member-visible failure: exact `Ref:` on the wire and a
+/// `failed` completion line carrying the same reference.
+#[tokio::test]
+async fn unconfirmed_help_in_a_flow_shows_its_reference_and_fails_the_flow() {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let interaction = slash("help", Some(CHANNEL), Vec::new());
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    two_bot_discord::flow::in_interaction_flow(&interaction, runtime.on_interaction(&interaction))
+        .await;
+    let callbacks = mock.posts_to("/callback").await;
+    assert_eq!(callbacks.len(), 1);
+    let reply: serde_json::Value = serde_json::from_slice(&callbacks[0].body).unwrap();
+    assert_eq!(
+        reply["data"]["content"],
+        format!(
+            "The command list is still refreshing. Try /help again shortly.\n-# Ref: {reference}"
+        )
+    );
+    let completed: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["msg"] == "interaction_completed")
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["outcome"], "failed");
+    assert_eq!(completed[0]["error_class"], "help_unavailable");
+    assert_eq!(completed[0]["ref"], reference.to_string());
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn help_answers_immediately_from_the_live_publish_set() {
     let (mock, origin) = MockRest::start(Vec::new()).await;

@@ -165,7 +165,11 @@ pub(crate) async fn schedule_create(
     let existing = match get_scheduled(pool, guild_id, &id).await {
         Ok(existing) => existing,
         Err(err) => {
-            tracing::warn!(reason = db_class(&err), "schedule read failed");
+            tracing::warn!(
+                failure = true,
+                reason = db_class(&err),
+                "schedule read failed"
+            );
             audit(
                 pool,
                 guild_id,
@@ -270,7 +274,11 @@ pub(crate) async fn schedule_create(
             finish(executor, interaction, quota.to_string()).await;
         }
         Err(err) => {
-            tracing::warn!(reason = quota_write_class(&err), "schedule put failed");
+            tracing::warn!(
+                failure = true,
+                reason = quota_write_class(&err),
+                "schedule put failed"
+            );
             audit(
                 pool,
                 guild_id,
@@ -334,7 +342,11 @@ pub(crate) async fn schedule_remove(
     let resolved = match resolve_scheduled_id_store(pool, guild_id, &prefix).await {
         Ok(resolved) => resolved,
         Err(err) => {
-            tracing::warn!(reason = db_class(&err), "schedule resolve failed");
+            tracing::warn!(
+                failure = true,
+                reason = db_class(&err),
+                "schedule resolve failed"
+            );
             audit(
                 pool,
                 guild_id,
@@ -364,7 +376,11 @@ pub(crate) async fn schedule_remove(
     let channel_id = match get_scheduled(pool, guild_id, &id).await {
         Ok(row) => row.map(|row| row.channel_id),
         Err(err) => {
-            tracing::warn!(reason = db_class(&err), "schedule remove read failed");
+            tracing::warn!(
+                failure = true,
+                reason = db_class(&err),
+                "schedule remove read failed"
+            );
             None
         }
     };
@@ -404,7 +420,11 @@ pub(crate) async fn schedule_remove(
             finish(executor, interaction, no_such_schedule_text(&id)).await;
         }
         Err(err) => {
-            tracing::warn!(reason = db_class(&err), "schedule delete failed");
+            tracing::warn!(
+                failure = true,
+                reason = db_class(&err),
+                "schedule delete failed"
+            );
             audit(
                 pool,
                 guild_id,
@@ -486,7 +506,11 @@ pub(crate) async fn schedule_list(
                     Ok(total) => Some(total),
                     Err(err) => {
                         let class = db_class(&err);
-                        tracing::warn!(reason = class, "schedule list count failed");
+                        tracing::warn!(
+                            failure = true,
+                            reason = class,
+                            "schedule list count failed"
+                        );
                         count_failure_class = Some(class);
                         None
                     }
@@ -575,6 +599,7 @@ pub(crate) async fn schedule_list(
                                 // out of range. Mirrors the list-read failure
                                 // path below, including its audit row.
                                 tracing::warn!(
+                                    failure = true,
                                     reason = db_class(&err),
                                     "schedule list hidden window failed"
                                 );
@@ -639,7 +664,11 @@ pub(crate) async fn schedule_list(
             finish(executor, interaction, schedule_list_page(&lines, page)).await;
         }
         Err(err) => {
-            tracing::warn!(reason = db_class(&err), "schedule list failed");
+            tracing::warn!(
+                failure = true,
+                reason = db_class(&err),
+                "schedule list failed"
+            );
             // A failed list names no schedule id, so the audit carries an
             // empty target; the success path still audits nothing.
             let actor = actor_id(interaction);

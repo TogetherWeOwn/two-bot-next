@@ -1808,7 +1808,7 @@ impl CommandRuntime {
             // defer already returned with zero reads and nothing further to
             // send, so this branch only logs the sanitized cause.
             if let Err(error) = self.leveling.handle_interaction(interaction, handler).await {
-                warn!(interaction_id = %interaction.id.get(), command = %name, reason = leveling_class(&error), "leveling interaction failed");
+                warn!(failure = true, interaction_id = %interaction.id.get(), command = %name, reason = leveling_class(&error), "leveling interaction failed");
             }
             return;
         }
@@ -1846,7 +1846,10 @@ impl CommandRuntime {
                         }
                     }
                 },
-                None => ephemeral("The command list is still refreshing. Try /help again shortly."),
+                None => {
+                    two_bot_core::interaction_scope::record_failure("help_unavailable");
+                    ephemeral("The command list is still refreshing. Try /help again shortly.")
+                }
             };
             self.answer(interaction, response).await;
             return;
@@ -1959,6 +1962,7 @@ impl CommandRuntime {
                     }
                     Err(two_bot_core::game_activity_store::GameActivityStoreError::Db(err)) => {
                         warn!(
+                            failure = true,
                             msg = "game_mix_aggregate_read_failed",
                             reason = db_class(&err),
                             "game-mix aggregate read failed",
@@ -2420,7 +2424,7 @@ impl CommandRuntime {
                 self.finish(interaction, reply).await;
             }
             Err(err) => {
-                warn!(reason = db_class(&err), "sticky put failed");
+                warn!(failure = true, reason = db_class(&err), "sticky put failed");
                 let existed = store::get_sticky(&self.pool, &guild_id, &channel_id)
                     .await
                     .ok()
@@ -2487,7 +2491,11 @@ impl CommandRuntime {
                 self.finish(interaction, sticky_removed_reply(false)).await;
             }
             Err(err) => {
-                warn!(reason = db_class(&err), "sticky delete failed");
+                warn!(
+                    failure = true,
+                    reason = db_class(&err),
+                    "sticky delete failed"
+                );
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -2554,7 +2562,7 @@ impl CommandRuntime {
                 }
                 Err(err) => {
                     let class = feed_store_class(&err);
-                    warn!(reason = class, "feed insert failed");
+                    warn!(failure = true, reason = class, "feed insert failed");
                     self.feed_audit(&inputs, "feed.create", &relay.id, "rejected", Some(class))
                         .await;
                     self.finish(interaction, FEED_STORE_FAILURE_REPLY).await;
@@ -2617,7 +2625,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
-                        warn!(reason = class, "feed remove failed");
+                        warn!(failure = true, reason = class, "feed remove failed");
                         self.feed_audit(&inputs, "feed.remove", &id, "rejected", Some(class))
                             .await;
                         self.finish(interaction, FEED_STORE_FAILURE_REPLY).await;
@@ -2687,7 +2695,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
-                        warn!(reason = class, "feed pause failed");
+                        warn!(failure = true, reason = class, "feed pause failed");
                         self.feed_audit(&inputs, "feed.pause", &id, "rejected", Some(class))
                             .await;
                         self.finish(interaction, FEED_STORE_FAILURE_REPLY).await;
@@ -2746,7 +2754,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
-                        warn!(reason = class, "feed resume failed");
+                        warn!(failure = true, reason = class, "feed resume failed");
                         self.feed_audit(&inputs, "feed.resume", &id, "rejected", Some(class))
                             .await;
                         self.finish(interaction, FEED_STORE_FAILURE_REPLY).await;
@@ -2820,7 +2828,11 @@ impl CommandRuntime {
                         .map(|feed| feed.inspect_text())
                         .unwrap_or_else(|| feed_removed_text(false).to_owned()),
                     Err(err) => {
-                        warn!(reason = feed_store_class(&err), "feed inspect failed");
+                        warn!(
+                            failure = true,
+                            reason = feed_store_class(&err),
+                            "feed inspect failed"
+                        );
                         FEED_STORE_FAILURE_REPLY.to_owned()
                     }
                 };
@@ -2839,7 +2851,11 @@ impl CommandRuntime {
         match list_feeds(&self.pool, guild_id, false).await {
             Ok(feeds) => feed_list_page(&feeds, page),
             Err(err) => {
-                warn!(reason = feed_store_class(&err), "feed list failed");
+                warn!(
+                    failure = true,
+                    reason = feed_store_class(&err),
+                    "feed list failed"
+                );
                 FEED_STORE_FAILURE_REPLY.to_owned()
             }
         }

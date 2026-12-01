@@ -245,7 +245,7 @@ pub(crate) async fn privacy_command(
                 Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
                 Ok(_) => "Your leaderboard opt-out is cleared for this server. Analytics privacy settings still apply.",
                 Err(err) => {
-                    tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
+                    tracing::warn!(failure = true, reason = db_class(&err), "leaderboard privacy update failed");
                     STORE_FAILURE_REPLY
                 }
             };
@@ -265,7 +265,11 @@ pub(crate) async fn privacy_command(
             {
                 Ok(outcome) => finish(executor, interaction, opt_out_reply(&outcome)).await,
                 Err(err) => {
-                    tracing::warn!(reason = db_class(&err), "privacy opt-out failed");
+                    tracing::warn!(
+                        failure = true,
+                        reason = db_class(&err),
+                        "privacy opt-out failed"
+                    );
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
@@ -295,7 +299,11 @@ pub(crate) async fn privacy_command(
                 .await;
             }
             Err(err) => {
-                tracing::warn!(reason = db_class(&err), "privacy opt-in failed");
+                tracing::warn!(
+                    failure = true,
+                    reason = db_class(&err),
+                    "privacy opt-in failed"
+                );
                 finish(executor, interaction, STORE_FAILURE_REPLY).await;
             }
         },
@@ -323,7 +331,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 (Err(err), _) | (_, Err(err)) => {
-                    tracing::warn!(reason = db_class(&err), "privacy status failed");
+                    tracing::warn!(
+                        failure = true,
+                        reason = db_class(&err),
+                        "privacy status failed"
+                    );
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
@@ -356,7 +368,11 @@ pub(crate) async fn privacy_command(
                     finish(executor, interaction, reply).await;
                 }
                 Err(err) => {
-                    tracing::warn!(reason = db_class(&err), "privacy deletion request failed");
+                    tracing::warn!(
+                        failure = true,
+                        reason = db_class(&err),
+                        "privacy deletion request failed"
+                    );
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
@@ -390,7 +406,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
-                    tracing::warn!(reason = db_class(&err), "privacy deletion status failed");
+                    tracing::warn!(
+                        failure = true,
+                        reason = db_class(&err),
+                        "privacy deletion status failed"
+                    );
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
@@ -420,7 +440,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
-                    tracing::warn!(reason = db_class(&err), "privacy deletion receipt failed");
+                    tracing::warn!(
+                        failure = true,
+                        reason = db_class(&err),
+                        "privacy deletion receipt failed"
+                    );
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
