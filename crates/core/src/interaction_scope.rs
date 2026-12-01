@@ -4,9 +4,9 @@
 //! [`run`] wraps the flow's whole future once, at the point where the bot
 //! spawns it. Inside, it provides:
 //!
-//! * an `interaction` span (`interaction_id`, or `ref` + `message_id` for a
-//!   message flow, plus `guild_id`, `command`, `version`) joining every log
-//!   line of the flow; the JSON formatter derives `ref` (docs/logging.md);
+//! * an `interaction` span (`interaction_id`, or `ref` + `message_id`, plus
+//!   `guild_id`, `command`, `version`) on the flow's lines, including tasks it
+//!   spawns with `Instrument`; the JSON formatter derives `ref` (docs/logging.md);
 //! * a task-local failure slot that error paths (or the WARN/ERROR logging
 //!   hook) fill via [`record_failure`]; once set, the executor shows the
 //!   member the [`Reference`] on every reply it sends for the flow;
