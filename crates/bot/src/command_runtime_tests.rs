@@ -1718,10 +1718,7 @@ async fn automod_preview_dispatch_uses_ingress_clocks_even_when_busy() {
     wait_for(|| mock.requests().len() == 4, "live busy callback").await;
     let busy = callback_json(&mock.requests()[3]);
     assert_eq!(busy["data"]["flags"], 64);
-    assert_eq!(
-        busy["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&busy["data"]["content"]);
     mock.shutdown().await;
 }
 
@@ -3974,10 +3971,7 @@ async fn refused_open_command_gets_one_ephemeral_busy_reply() {
     let reply = callback_json(&busy[0]);
     assert_eq!(reply["type"], 4);
     assert_eq!(reply["data"]["flags"], 64, "ephemeral");
-    assert_eq!(
-        reply["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&reply["data"]["content"]);
     mock.shutdown().await;
 }
 
@@ -4046,10 +4040,7 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
             .find(|r| r.path.contains("/token-901/"))
             .expect("callback"),
     );
-    assert_eq!(
-        reply["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&reply["data"]["content"]);
     mock.shutdown().await;
 }
 

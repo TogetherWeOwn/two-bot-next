@@ -503,10 +503,7 @@ async fn onboarding_preview_click_yields_shared_busy_admission() {
     let reply: Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert_eq!(reply["type"], 4);
     assert_eq!(reply["data"]["flags"], 64);
-    assert_eq!(
-        reply["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&reply["data"]["content"]);
 }
 
 // Onboarding resolves the registered command identity before capture, so a
