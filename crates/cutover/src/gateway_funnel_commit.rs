@@ -121,7 +121,8 @@ struct CheckpointReply {
 }
 
 impl GatewaySessionStore {
-    pub(super) async fn submit_funnel(
+    /// Submit one prepared dispatch to the shared bounded writer and await its durable receipt.
+    pub async fn submit_funnel(
         &self,
         write: FunnelDispatch,
     ) -> Result<DispatchAction, sqlx::Error> {

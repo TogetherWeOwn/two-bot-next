@@ -23,7 +23,7 @@ pub async fn dispatch_ordered<T, S, F>(
 where
     T: Send + 'static,
     S: Stream<Item = T>,
-    F: FnMut(T) + Send + 'static,
+    F: FnMut(T, &mut DispatchWorker<T>) + Send + 'static,
 {
     dispatch_bounded(
         stream,
@@ -36,12 +36,48 @@ where
     .await
 }
 
+pub struct DispatchWorker<T> {
+    rx: mpsc::Receiver<T>,
+    barrier: Option<T>,
+    progress: watch::Sender<Option<tokio::time::Instant>>,
+    cancelled: Arc<AtomicBool>,
+    io_max: Duration,
+}
+
+impl<T> DispatchWorker<T> {
+    // Renew each phase within the supervisor's total drain deadline.
+    pub fn renew_deadline(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        self.progress
+            .send_replace(Some(tokio::time::Instant::now() + self.io_max));
+        true
+    }
+
+    pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
+        let queued = tokio::runtime::Handle::current()
+            .block_on(async {
+                tokio::time::timeout(
+                    two_bot_cutover::gateway_session::CHECKPOINT_GROUP_WINDOW,
+                    self.rx.recv(),
+                )
+                .await
+            })
+            .ok()??;
+        if compatible(&queued) {
+            return Some(queued);
+        }
+        self.barrier = Some(queued);
+        None
+    }
+}
+
 /// Stop reception/readiness before draining a retained overflow tail. Both an
 /// individual handler and the entire drain (including tail enqueue) are bounded.
 /// Timeout is fatal: spawn_blocking cannot cancel running code. The essential
 /// task supervisor MUST exit the process, not await runtime shutdown or reconnect
 /// alongside an old writer. A durable checkpoint replays uncommitted dispatches.
-#[cfg(test)]
 pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
     stream: S,
     capacity: usize,
@@ -53,75 +89,31 @@ pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
 where
     T: Send + 'static,
     S: Stream<Item = T>,
-    F: FnMut(T) + Send + 'static,
+    F: FnMut(T, &mut DispatchWorker<T>) + Send + 'static,
     Stop: FnOnce() -> Stopped,
     Stopped: std::future::Future<Output = ()>,
 {
-    dispatch_bounded_groups(
-        stream,
-        capacity,
-        |_, _| false,
-        move |event, _| handle(event),
-        on_stop,
-        io_max,
-        drain_max,
-    )
-    .await
-}
-
-pub async fn dispatch_bounded_groups<T, S, Match, F, Stop, Stopped>(
-    stream: S,
-    capacity: usize,
-    can_group: Match,
-    mut handle: F,
-    on_stop: Stop,
-    io_max: Duration,
-    drain_max: Duration,
-) -> Result<(), &'static str>
-where
-    T: Send + 'static,
-    S: Stream<Item = T>,
-    Match: Fn(&T, Option<&T>) -> bool + Send + 'static,
-    F: FnMut(T, Option<T>) + Send + 'static,
-    Stop: FnOnce() -> Stopped,
-    Stopped: std::future::Future<Output = ()>,
-{
-    let (tx, mut rx) = mpsc::channel(capacity);
+    let (tx, rx) = mpsc::channel(capacity);
     let (progress, mut deadline) = watch::channel(None);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
-    let runtime = tokio::runtime::Handle::current();
+    let mut dispatcher = DispatchWorker {
+        rx,
+        barrier: None,
+        progress,
+        cancelled: Arc::clone(&cancelled),
+        io_max,
+    };
     let mut worker = tokio::task::spawn_blocking(move || {
-        let mut barrier = None;
-        while let Some(event) = barrier.take().or_else(|| rx.blocking_recv()) {
-            if worker_cancelled.load(Ordering::Acquire) {
+        while let Some(event) = dispatcher
+            .barrier
+            .take()
+            .or_else(|| dispatcher.rx.blocking_recv())
+        {
+            if !dispatcher.renew_deadline() {
                 break;
             }
-            progress.send_replace(Some(tokio::time::Instant::now() + io_max));
-            let mut next = None;
-            if can_group(&event, None) {
-                let ready = runtime.block_on(async {
-                    tokio::time::timeout(
-                        two_bot_cutover::gateway_session::CHECKPOINT_GROUP_WINDOW,
-                        rx.recv(),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                });
-                if let Some(queued) = ready {
-                    if can_group(&event, Some(&queued)) {
-                        next = Some(queued);
-                    } else {
-                        barrier = Some(queued);
-                    }
-                }
-            }
-            if worker_cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            handle(event, next);
-            progress.send_replace(None);
+            handle(event, &mut dispatcher);
+            dispatcher.progress.send_replace(None);
         }
     });
     futures_util::pin_mut!(stream);
@@ -226,13 +218,16 @@ mod tests {
                 Some((n, (n + 1, start)))
             }
         });
-        let task = tokio::spawn(dispatch_ordered(stream, 8, move |n| {
+        let task = tokio::spawn(dispatch_ordered(stream, 8, move |n, worker| {
             if n == 0 {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(2))
                     .expect("receiver stopped polling");
             }
-            rows.lock().unwrap().push(n);
+            let next = worker.next_if(|next| n == 1 && *next == 2);
+            assert_eq!(next, (n == 1).then_some(2));
+            assert!(worker.renew_deadline());
+            rows.lock().unwrap().extend(std::iter::once(n).chain(next));
         }));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), task)
@@ -265,7 +260,7 @@ mod tests {
             },
         );
         let mut started = Some(started);
-        let task = tokio::spawn(dispatch_ordered(stream, 1, move |n| {
+        let task = tokio::spawn(dispatch_ordered(stream, 1, move |n, _| {
             if n == 0 {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -298,7 +293,7 @@ mod tests {
             dispatch_bounded(
                 stream,
                 8,
-                move |_| {
+                move |_, _| {
                     started.take().unwrap().send(()).unwrap();
                     wait.recv().unwrap();
                 },
@@ -366,7 +361,7 @@ mod tests {
         let mut task = tokio::spawn(dispatch_bounded(
             stream,
             1,
-            move |n| {
+            move |n, _| {
                 if n == 0 {
                     started.take().unwrap().send(()).unwrap();
                     wait.recv().unwrap();
@@ -417,7 +412,7 @@ mod tests {
         let task = tokio::spawn(dispatch_bounded(
             stream,
             8,
-            move |_| {
+            move |_, _| {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv().unwrap();
             },
@@ -438,7 +433,7 @@ mod tests {
         let stream = futures_util::stream::once(async { 1 }).chain(futures_util::stream::pending());
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            dispatch_ordered(stream, 1, |_| panic!("fixture failure")),
+            dispatch_ordered(stream, 1, |_, _| panic!("fixture failure")),
         )
         .await
         .unwrap();

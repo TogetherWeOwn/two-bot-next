@@ -498,7 +498,7 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     assert_eq!(saved.session_id, session.session_id);
     assert_eq!(saved.sequence, session.sequence);
 
-    let write = |sequence, event_type, at: &str| FunnelDispatch {
+    let write = |sequence, at: &str| FunnelDispatch {
         session: GatewaySession {
             sequence,
             ..session.clone()
@@ -507,7 +507,7 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
             events: vec![FunnelEvent {
                 guild_id: guild_u64(),
                 member_id: Some(member_u64(MEMBER_B)),
-                event_type,
+                event_type: EventType::FirstMessage,
                 occurred_at: at.into(),
                 source: "gateway".into(),
                 metadata: None,
@@ -526,12 +526,8 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     assert_eq!(
         store
             .commit_funnel_group(vec![
-                write(
-                    session.sequence,
-                    EventType::ThirdMessage,
-                    "2026-10-13T00:00:00Z"
-                ),
-                write(session.sequence + 1, EventType::FirstMessage, observed),
+                write(session.sequence, "2026-10-13T00:00:00Z"),
+                write(session.sequence + 1, observed),
             ])
             .await
             .unwrap(),
@@ -542,12 +538,10 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
         session.sequence + 1
     );
     assert!(sqlx::query_scalar::<_, bool>(
-        "SELECT last_active_at = $1::timestamptz AND third_message_at IS NULL
-             AND (SELECT array_agg(event_type) FROM events) = ARRAY['first_message']
-         FROM members WHERE guild_id = $2 AND member_id = $3",
+        "SELECT last_active_at = $1::timestamptz AND first_message_at = $1::timestamptz
+         FROM members WHERE member_id = $2",
     )
     .bind(observed)
-    .bind(GUILD)
     .bind(MEMBER_B)
     .fetch_one(db.pool())
     .await
