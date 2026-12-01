@@ -27,17 +27,18 @@ on:
 permissions: {}
 
 concurrency:
-  # Main runs and events that skip the scan (a draft PR, a metadata-only
-  # edit) get their own group, so no main SHA is dropped and a skipped event
-  # cannot cancel a scan whatever order it arrives in. A newer PR event
-  # cancels an older scan. A rerun waits instead, so an older head cannot
-  # cancel the current one.
+  # Main runs, reruns and events that skip the scan (a draft PR, a
+  # metadata-only edit) get their own group. No main SHA is dropped, and
+  # neither a skipped event nor a rerun of an older head can cancel or
+  # displace a scan of the current head. A newer PR event cancels an older
+  # scan.
   group: >-
     codeql-${{ github.event.pull_request.number || github.ref }}-${{
-    (github.event_name != 'pull_request' || github.event.pull_request.draft
+    (github.event_name != 'pull_request' || github.run_attempt != '1'
+    || github.event.pull_request.draft
     || (github.event.action == 'edited' && !github.event.changes.base.ref.from))
     && github.run_id || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

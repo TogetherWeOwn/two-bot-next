@@ -12783,14 +12783,15 @@ for (const optIn of ["false", "true"]) {
             "branches": ["main"],
             "types": ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
         })
-        # A rerun of an older head must not cancel the current scan.
         self.assertEqual(workflow["concurrency"]["cancel-in-progress"],
-                         "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}")
-        # Main runs, drafts and metadata-only edits leave the shared group:
-        # no main SHA is dropped and a skipped event cannot cancel a scan.
+                         "${{ github.event_name == 'pull_request' }}")
+        # Main runs, reruns, drafts and metadata-only edits leave the shared
+        # group: no main SHA is dropped, and neither a skipped event nor a
+        # rerun of an older head can cancel or displace the current scan.
         self.assertEqual(workflow["concurrency"]["group"],
                          "codeql-${{ github.event.pull_request.number || github.ref }}-${{ "
-                         "(github.event_name != 'pull_request' || github.event.pull_request.draft "
+                         "(github.event_name != 'pull_request' || github.run_attempt != '1' "
+                         "|| github.event.pull_request.draft "
                          "|| (github.event.action == 'edited' "
                          "&& !github.event.changes.base.ref.from)) && github.run_id || 'scan' }}")
         self.assertEqual(on["schedule"], [{"cron": "41 5 * * 1"}])

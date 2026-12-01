@@ -237,32 +237,43 @@ records the run links and SHAs on the migration PR.
    (`gh api repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup`)
    and the open CodeQL alert count. Keep the migration PR a draft until its
    reviews approve its exact head. Ask the task lead to hold other merges
-   until step 6 passes.
+   until step 6 passes or the rollback is verified.
 2. Disable default setup:
    `gh api -X PATCH repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup -f state=not-configured`.
-   From now on, PRs pushed before step 5 get no CodeQL result and stay
-   blocked until they are pushed again or closed and reopened.
+   Read the setting back and confirm `state` is `not-configured` before you
+   go on. Until the migration PR merges, other PRs get no CodeQL result.
+   After it merges, their next PR event runs this workflow.
 3. Mark the migration PR ready. Confirm that all four `Analyze` jobs
    uploaded results for its head. If code scanning says it is still
    expecting the legacy `dynamic/github-code-scanning/codeql:analyze`
-   configurations, check the open alert count from step 1. Delete those
-   configurations on the tool status page only when it is zero. Otherwise
-   triage those alerts first.
+   configurations, recount the open CodeQL alerts immediately before you
+   delete anything. Delete those configurations on the tool status page
+   only when that fresh count is zero. Otherwise triage those alerts first.
 4. Merge only when code scanning no longer blocks the PR.
-5. Dispatch the workflow on main (`gh workflow run codeql.yml --ref main`).
-   Confirm that all four jobs uploaded results for the merged main SHA.
+5. The merge push runs this workflow on main. Confirm that all four jobs
+   uploaded results for the merged main SHA. If any did not, rerun it or
+   dispatch it (`gh workflow run codeql.yml --ref main`). A push run whose
+   actor is Dependabot can get a read-only token and fail to upload. Verify
+   one Dependabot-merged main SHA after cutover, and rerun any failed main
+   upload before main advances again.
 6. Push to, or close and reopen, one open ready PR. Confirm that it gets
    all four results and is not blocked by code scanning. Then list every
-   open ready PR that has no result from this workflow, including PRs last
-   updated before the cutover. Each one needs a push, or a close and reopen,
-   before it can merge. Tell the task lead the list and lift the hold.
+   open ready PR targeting main whose current head lacks any one of the
+   four successful uploads from this workflow. That includes PRs last
+   updated before the cutover and PRs with a failed language. Each one
+   needs a push, a rerun, or a close and reopen before it can merge. Give
+   the task lead the list, then lift the hold.
 
 **Roll back** if step 3, 5 or 6 fails and the fix is not quick, including
-when code scanning still blocks the migration PR after step 3. Re-enable
-default setup with the state recorded in step 1 (`-f state=configured`,
-plus `-f query_suite=default`), then disable this workflow
-(`gh workflow disable codeql.yml`). While default setup is on, code
-scanning rejects this workflow's uploads.
+when code scanning still blocks the migration PR after step 3. Keep the
+merge hold throughout. Disable this workflow first
+(`gh workflow disable codeql.yml`), then re-enable default setup with the
+state recorded in step 1 (`-f state=configured -f query_suite=default`).
+While default setup is on, code scanning rejects this workflow's uploads.
+The API can accept the change before its validation run finishes. Read the
+setting back until `state` is `configured`. Confirm that all four default
+setup analyses uploaded for the current main SHA and for one ready PR, and
+that code scanning does not block that PR. Only then lift the hold.
 
 ## Recover a failed CodeQL upload
 
