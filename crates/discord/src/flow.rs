@@ -1,0 +1,230 @@
+//! Twilight adapter for [`two_bot_core::interaction_scope`]: names one
+//! interaction or gateway message as a flow and runs its work inside it.
+//!
+//! Labels carry names only. A slash flow is labelled with the command name
+//! plus any subcommand group/subcommand names (Discord validates these as
+//! short lowercase identifiers); option values never appear. A component or
+//! modal flow is labelled from a fixed table of the bot's own `custom_id`
+//! prefixes, so no part of a `custom_id` reaches a log or metric.
+
+use std::{borrow::Cow, future::Future};
+
+use twilight_model::{
+    application::interaction::{
+        application_command::{CommandData, CommandOptionValue},
+        Interaction, InteractionData, InteractionType,
+    },
+    channel::Message,
+    http::interaction::{InteractionResponse, InteractionResponseType},
+};
+use two_bot_core::interaction_scope::{self, builtin_command, FlowKind, FlowMeta};
+
+/// Bot-owned `custom_id` prefixes, most specific first. Each label is a
+/// static string; anything unmatched is `other`.
+const COMPONENT_LABELS: &[(&str, &str)] = &[
+    ("two:lfg:", "two:lfg"),
+    ("two:self-role:", "two:self-role"),
+    ("two:voice:", "two:voice"),
+    ("two:beacon:", "two:beacon"),
+    ("two:onboarding:", "two:onboarding"),
+    ("two:tickets:", "two:tickets"),
+    ("two-ticket:", "two-ticket"),
+    ("lockdown-preview:", "lockdown-preview"),
+    ("automod-preview:", "automod-preview"),
+    ("audit-event:", "audit-event"),
+    ("votekick:", "votekick"),
+    ("h1:", "help"),
+    ("gw:", "gw"),
+    ("wh1:", "wh1"),
+];
+
+fn component_label(custom_id: &str) -> &'static str {
+    COMPONENT_LABELS
+        .iter()
+        .find(|(prefix, label)| custom_id.starts_with(prefix) || custom_id == *label)
+        .map_or("other", |(_, label)| label)
+}
+
+fn slash_label(data: &CommandData) -> String {
+    let mut label = data.name.clone();
+    let mut options = &data.options;
+    // At most a group and a subcommand: Discord's nesting limit.
+    for _ in 0..2 {
+        let Some(nested) = options.iter().find_map(|option| match &option.value {
+            CommandOptionValue::SubCommand(inner) | CommandOptionValue::SubCommandGroup(inner) => {
+                Some((option.name.as_str(), inner))
+            }
+            _ => None,
+        }) else {
+            break;
+        };
+        label.push(' ');
+        label.push_str(nested.0);
+        options = nested.1;
+    }
+    label
+}
+
+/// The flow identity of one interaction; `None` for pings, autocomplete and
+/// payloads without routable data (no member-visible reply to reference).
+#[must_use]
+pub fn interaction_meta(interaction: &Interaction) -> Option<FlowMeta> {
+    let (kind, command, command_static) = match (&interaction.kind, interaction.data.as_ref()) {
+        (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data))) => (
+            FlowKind::Slash,
+            slash_label(data),
+            builtin_command(&data.name),
+        ),
+        (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
+            let label = component_label(&data.custom_id);
+            (
+                FlowKind::Component,
+                format!("component:{label}"),
+                Some(label),
+            )
+        }
+        (InteractionType::ModalSubmit, Some(InteractionData::ModalSubmit(data))) => {
+            let label = component_label(&data.custom_id);
+            (FlowKind::Modal, format!("modal:{label}"), Some(label))
+        }
+        _ => return None,
+    };
+    Some(FlowMeta {
+        source_id: interaction.id.get(),
+        guild_id: interaction.guild_id.map(|id| id.get()),
+        kind,
+        command,
+        command_static,
+    })
+}
+
+/// Run one interaction's work as a flow (see the module docs). Interactions
+/// with no flow identity run unchanged.
+pub async fn in_interaction_flow<F: Future>(interaction: &Interaction, work: F) -> F::Output {
+    in_flow(interaction_meta(interaction), work).await
+}
+
+/// [`in_interaction_flow`] for callers that computed the identity before
+/// moving the interaction into the work.
+pub async fn in_flow<F: Future>(meta: Option<FlowMeta>, work: F) -> F::Output {
+    match meta {
+        Some(meta) => interaction_scope::run(meta, work).await,
+        None => work.await,
+    }
+}
+
+/// Run one gateway message's work as a flow keyed by the message id. The
+/// label is fixed: message text is never inspected or logged here.
+pub async fn in_message_flow<F: Future>(message: &Message, work: F) -> F::Output {
+    let meta = FlowMeta {
+        source_id: message.id.get(),
+        guild_id: message.guild_id.map(|id| id.get()),
+        kind: FlowKind::Message,
+        command: "message".to_owned(),
+        command_static: Some("message"),
+    };
+    interaction_scope::run(meta, work).await
+}
+
+/// Member-visible content for the current flow: unchanged on the success
+/// path (no allocation), or with the flow's `Ref:` line once it has
+/// recorded a failure. Every interaction reply the bot sends passes through
+/// here, so any error reply after a recorded failure shows the reference.
+#[must_use]
+pub fn reply_content(content: &str) -> Cow<'_, str> {
+    match interaction_scope::decorate_failure(content) {
+        Some(decorated) => Cow::Owned(decorated),
+        None => Cow::Borrowed(content),
+    }
+}
+
+/// [`reply_content`] for router text that has not been through
+/// `message_safety`: a failed flow's text is sanitized before the reference
+/// is added. The success path stays borrowed and unchanged.
+#[must_use]
+pub fn raw_reply_content(content: &str) -> Cow<'_, str> {
+    match interaction_scope::failed_reference() {
+        Some(reference) => Cow::Owned(interaction_scope::with_reference(
+            &two_bot_core::message_safety::content(content),
+            reference,
+        )),
+        None => Cow::Borrowed(content),
+    }
+}
+
+/// [`reply_content`] for an initial callback. Only a new message
+/// (`ChannelMessageWithSource`) is decorated; deferrals, modals and
+/// component updates of an existing (often public) message are not, and
+/// neither are component-bearing edits after a `DeferredUpdateMessage`.
+#[must_use]
+pub fn reply_response(mut response: InteractionResponse) -> InteractionResponse {
+    if response.kind == InteractionResponseType::ChannelMessageWithSource {
+        if let Some(data) = response.data.as_mut() {
+            let current = data.content.as_deref().unwrap_or_default();
+            if let Cow::Owned(decorated) = reply_content(current) {
+                data.content = Some(decorated);
+            }
+        }
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interaction(kind: u8, data: serde_json::Value) -> Interaction {
+        serde_json::from_value(serde_json::json!({
+            "id": "1445123456789012345", "application_id": "1111", "type": kind,
+            "token": "SENTINEL_TOKEN", "version": 1, "attachment_size_limit": 10485760,
+            "guild_id": "2222", "channel": {"id": "4444", "type": 0, "name": "commands"},
+            "authorizing_integration_owners": {"0": "2222"}, "entitlements": [],
+            "data": data,
+        }))
+        .expect("interaction fixture")
+    }
+
+    #[test]
+    fn flow_metadata_carries_names_only() {
+        let slash = interaction(
+            2,
+            serde_json::json!({"id": "5555", "name": "lfg", "type": 1, "options": [{
+                "name": "create", "type": 1,
+                "options": [{"name": "title", "type": 3, "value": "SENTINEL_VALUE"}],
+            }]}),
+        );
+        let component = interaction(
+            3,
+            serde_json::json!({"custom_id": "two:lfg:SENTINEL_ID", "component_type": 2, "values": []}),
+        );
+        let slash = interaction_meta(&slash).expect("slash flow");
+        let component = interaction_meta(&component).expect("component flow");
+        assert_eq!(
+            (slash.kind, slash.command.as_str()),
+            (FlowKind::Slash, "lfg create")
+        );
+        assert_eq!(component.command, "component:two:lfg");
+        assert_eq!(component.command_static, Some("two:lfg"));
+        for meta in [slash, component] {
+            assert_eq!(meta.source_id, 1_445_123_456_789_012_345);
+            let shown = format!("{meta:?}");
+            for sentinel in ["SENTINEL_TOKEN", "SENTINEL_VALUE", "SENTINEL_ID"] {
+                assert!(!shown.contains(sentinel), "{sentinel} leaked: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn component_labels_come_only_from_the_fixed_table() {
+        assert_eq!(component_label("two:lfg:join:1234"), "two:lfg");
+        assert_eq!(
+            component_label("lockdown-preview:confirm:99"),
+            "lockdown-preview"
+        );
+        assert_eq!(component_label("gw:12345"), "gw");
+        assert_eq!(component_label("h1:0123abcd:1:2:1"), "help");
+        assert_eq!(component_label("two:onboarding:games"), "two:onboarding");
+        assert_eq!(component_label("anything a client sent"), "other");
+        assert_eq!(component_label(""), "other");
+    }
+}
