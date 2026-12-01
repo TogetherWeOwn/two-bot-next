@@ -1,4 +1,4 @@
-//! Atomic expansion for the 0475/0479–0482 and Store 0478 bundle.
+//! Protected atomic schema expansions and attendance recovery.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,11 @@ const STORE: [i64; 1] = [478];
 const MATRIX: &str = include_str!("../../../sql/release_schema_0482_matrix.sql");
 const INVERSE: &str = include_str!("../../../sql/release_schema_inverse.sql");
 const WEB_CONTRACT: &str = include_str!("../../../sql/web_v1.sql");
+const EXPANSION_GRANTS: &str = include_str!("../../../sql/release_schema_0502_grants.sql");
+const EXPANSION_CUTOVER: [i64; 13] = [
+    483, 484, 485, 486, 488, 489, 491, 492, 495, 496, 497, 499, 502,
+];
+const EXPANSION_STORE: [i64; 1] = [490];
 const GRANTS: &str = "
     GRANT SELECT, INSERT, DELETE ON public.voice_heat_hours TO two_bot_runtime;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.event_attendance_windows, public.event_voice_sessions TO two_bot_runtime;
@@ -38,6 +43,19 @@ pub(super) fn cutover_pending(retained: bool) -> &'static [i64] {
 
 pub(super) fn release_pending(cutover: &[i64], store: &[i64]) -> bool {
     store == STORE && (cutover == cutover_pending(false) || cutover == cutover_pending(true))
+}
+
+pub(super) fn expansion_pending(cutover: &[i64], store: &[i64]) -> bool {
+    cutover == EXPANSION_CUTOVER && store == EXPANSION_STORE
+}
+
+pub(super) fn touches_expansion(cutover: &[i64], store: &[i64]) -> bool {
+    cutover
+        .iter()
+        .any(|version| EXPANSION_CUTOVER.contains(version))
+        || store
+            .iter()
+            .any(|version| EXPANSION_STORE.contains(version))
 }
 
 const fn release_limit(chain: Chain) -> i64 {
@@ -262,6 +280,130 @@ async fn begin_release_readback(
     .await
     .map_err(|_| failure("release readback schema busy or unavailable"))?;
     Ok(tx)
+}
+
+async fn apply_versions(
+    conn: &mut PgConnection,
+    migrator: &Migrator,
+    table: &'static str,
+    versions: &[i64],
+) -> Result<(), RunError> {
+    for migration in migrator
+        .iter()
+        .filter(|migration| versions.contains(&migration.version))
+    {
+        if migration.no_tx || migration.migration_type.is_down_migration() {
+            return Err(RunError::Refused(
+                "release requires transactional up migrations".to_owned(),
+            ));
+        }
+        // SQLx uses savepoints. Only the outer transaction can commit the bundle.
+        conn.apply(table, migration)
+            .await
+            .map_err(|_| failure("release migration failed"))?;
+    }
+    Ok(())
+}
+
+async fn contract_is(conn: &mut PgConnection, version: &str) -> Result<bool, RunError> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT contract_version FROM public.web_contract_meta WHERE singleton) = $1, false)",
+    )
+    .bind(version)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| failure("release contract read failed"))
+}
+
+/// Atomically apply the additive expansion on a plan-verified target.
+#[doc(hidden)]
+pub async fn apply_expansion(
+    pool: &PgPool,
+    sources: (&Migrator, &Migrator),
+    expected: (&[LedgerRow], &[LedgerRow]),
+    expected_findings: &Value,
+) -> Result<(Vec<LedgerRow>, Vec<LedgerRow>), RunError> {
+    let (cutover, store) = sources;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| failure("release connection unavailable"))?;
+    conn.close_on_drop();
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|_| failure("release transaction unavailable"))?;
+    lock_recovery_ledgers(&mut tx).await?;
+
+    let before = ledgers(&mut tx).await?;
+    if before.0 != expected.0
+        || before.1 != expected.1
+        || reconcile(&before.0, cutover).ok().as_deref() != Some(EXPANSION_CUTOVER.as_slice())
+        || reconcile(&before.1, store).ok().as_deref() != Some(EXPANSION_STORE.as_slice())
+        || !release_ledger_owner(&mut tx).await?
+        || !contract_is(&mut tx, "1.1").await?
+    {
+        return Err(RunError::Refused(
+            "release schema baseline changed".to_owned(),
+        ));
+    }
+    let verification = super::AUDIT_VERIFY.replace("-- @matrix", super::AUDIT_MATRIX);
+    let findings: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(verification.clone()))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| failure("release role baseline read failed"))?;
+    if &serde_json::json!(findings) != expected_findings {
+        return Err(RunError::Refused(
+            "release role baseline changed".to_owned(),
+        ));
+    }
+
+    sqlx::raw_sql("SET LOCAL search_path = public, pg_temp")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| failure("release search path setup failed"))?;
+    apply_versions(
+        &mut tx,
+        cutover,
+        "public._sqlx_migrations",
+        &EXPANSION_CUTOVER,
+    )
+    .await?;
+    apply_versions(
+        &mut tx,
+        store,
+        "public._two_bot_migrations",
+        &EXPANSION_STORE,
+    )
+    .await?;
+    let (_, contract) = WEB_CONTRACT
+        .split_once("-- Voice Seeding contract 1.2 (requires cutover migration 0483).\n")
+        .ok_or_else(|| failure("release contract delta unavailable"))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(contract))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| failure("release contract delta failed"))?;
+    sqlx::raw_sql(EXPANSION_GRANTS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| failure("release grants failed"))?;
+
+    sqlx::raw_sql("SET LOCAL search_path = pg_catalog, pg_temp")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| failure("release verification search path failed"))?;
+    let after = ledgers(&mut tx).await?;
+    if !reconcile(&after.0, cutover).is_ok_and(|pending| pending.is_empty())
+        || !reconcile(&after.1, store).is_ok_and(|pending| pending.is_empty())
+        || !contract_is(&mut tx, "1.3").await?
+        || !release_roles_clean(&mut tx, verification).await?
+    {
+        return Err(failure("release schema or role readback refused"));
+    }
+    tx.commit()
+        .await
+        .map_err(|_| failure("release commit outcome unknown; reconcile both ledgers and roles"))?;
+    Ok(after)
 }
 
 /// Confirm the original database state after an interrupted forward attempt.
@@ -546,21 +688,7 @@ pub async fn apply_release_schema(
         (&cutover, "public._sqlx_migrations", pending_cutover),
         (&store, "public._two_bot_migrations", STORE.as_slice()),
     ] {
-        for migration in migrator
-            .iter()
-            .filter(|migration| versions.contains(&migration.version))
-        {
-            if migration.no_tx || migration.migration_type.is_down_migration() {
-                return Err(RunError::Refused(
-                    "release requires transactional up migrations".to_owned(),
-                ));
-            }
-            // SQLx uses a savepoint on this connection. The outer transaction
-            // owns the commit across both chains and the grants.
-            tx.apply(table, migration)
-                .await
-                .map_err(|_| failure("release migration failed"))?;
-        }
+        apply_versions(&mut tx, migrator, table, versions).await?;
     }
     let (voice_heat_contract, _) = WEB_CONTRACT
         .split_once("-- Voice heat contract 1.1: trailing 28 complete UTC days; all 168 cells.\n")
@@ -611,6 +739,25 @@ pub struct AppliedRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_accepts_only_the_complete_pending_bundle() {
+        assert!(expansion_pending(&EXPANSION_CUTOVER, &EXPANSION_STORE));
+        assert!(!expansion_pending(
+            &EXPANSION_CUTOVER[1..],
+            &EXPANSION_STORE
+        ));
+        assert!(!expansion_pending(&EXPANSION_CUTOVER, &[]));
+        assert!(!expansion_pending(&EXPANSION_CUTOVER, &[490, 491]));
+    }
+
+    #[test]
+    fn either_chain_can_require_protected_expansion() {
+        assert!(touches_expansion(&[483], &[]));
+        assert!(touches_expansion(&[], &[490]));
+        assert!(!touches_expansion(&[482], &[478]));
+        assert!(!touches_expansion(&[], &[]));
+    }
 
     #[test]
     fn release_source_rejects_later_migration_tails() {

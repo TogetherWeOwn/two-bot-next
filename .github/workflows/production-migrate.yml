@@ -234,8 +234,8 @@ jobs:
     # plan (`two-bot db roles plan`) and `two-bot db roles verify` must read
     # 0; deploy-production refuses any new build while findings remain (the
     # 2026-10-16 crash-loop: migrations 0424-0441 without the role reapply).
-    # The exact 0475/0479–0482 and Store 0478 bundle instead commits its new
-    # grant and contract delta together with the migrations after role readback.
+    # The protected 0483–0502 and Store 0490 bundle commits both ledgers,
+    # the Web contract, and its new-object grants after role readback.
     if: github.ref == 'refs/heads/main' && inputs.mode == 'apply'
     needs: [plan, claim]
     concurrency:
