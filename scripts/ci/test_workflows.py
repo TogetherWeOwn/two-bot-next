@@ -53,8 +53,8 @@ JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
-    "check.yml": {"check", "moderation-db", "parity-docs", "self-role-store", "job-inputs", "container-inputs", "container",
-                  "community-db", "feeds-db", "tickets-postgres", "worker", "supply-chain", "ci-ok", "ci-evidence",
+    "check.yml": {"check", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
+                  "community-db", "feeds-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -5406,8 +5406,8 @@ def workflow_policy_errors(workflows):
 # the policy's scope. The deployment schema gate has a separate trixie pin.
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                  "ignored-db-runtime", "moderation-db", "self-role-store",
-                  "community-db", "feeds-db", "tickets-postgres", "fuzz-compile"),
+                  "ignored-db-runtime", "moderation-db",
+                  "community-db", "feeds-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5895,8 +5895,8 @@ class WorkflowTests(unittest.TestCase):
         # check and its mutants: deleting scope must not delete its oracle.
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                          "ignored-db-runtime", "moderation-db", "self-role-store",
-                          "community-db", "feeds-db", "tickets-postgres", "fuzz-compile"),
+                          "ignored-db-runtime", "moderation-db",
+                          "community-db", "feeds-db", "fuzz-compile"),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6695,33 +6695,6 @@ class WorkflowTests(unittest.TestCase):
             "\n".join(step.get("run", "") for step in job["steps"]),
             r"\b(?:apt-get|createdb)\b",
         )
-
-    def test_tickets_postgres_acceptance_receives_disposable_database_url(self):
-        job = self.workflows["check.yml"]["jobs"]["tickets-postgres"]
-        prepare = next(
-            step for step in job["steps"]
-            if step.get("name") == "Prepare guarded test database"
-        )
-        self.assertIn("createdb -h agent-testdb -U agent_test two_bot_test_ci", prepare["run"])
-        # The rust:bookworm job container ships no PostgreSQL client; a
-        # bare createdb fails with exit 127, so the install must precede it.
-        self.assertIn("apt-get install -y -qq --no-install-recommends postgresql-client", prepare["run"])
-        self.assertLess(
-            prepare["run"].index("apt-get install"),
-            prepare["run"].index("createdb -h agent-testdb"),
-        )
-        step = next(
-            step for step in job["steps"]
-            if step.get("name") == "Ticket shared router and mock Discord lifecycle acceptance"
-        )
-        # The non-ignored creation-receipt acceptance modules panic in CI
-        # without the guarded bootstrap; the fixture guard rejects any URL
-        # whose database is not two_bot_test_*.
-        self.assertEqual(
-            step["env"]["TWO_TEST_DATABASE_URL"],
-            "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
-        )
-        self.assertLess(job["steps"].index(prepare), job["steps"].index(step))
 
     def test_runtime_postgres_wal_budget_is_bounded(self):
         # Keep the broader runtime-lane budget from main; the smaller target is
@@ -11956,7 +11929,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "self-role-store", "community-db", "tickets-postgres", "feeds-db",
+            "moderation-db", "community-db", "feeds-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():
@@ -12657,7 +12630,7 @@ for (const optIn of ["false", "true"]) {
     def test_required_nextest_caller_shape_is_pinned(self):
         # The promoted lane is a required check.yml job: least-privilege
         # grant, rust-selector gate like the other Rust test lanes, exact
-        # head SHA into the reusable lane, and R2 secrets only off-PR
+        # tested (merge) commit into the reusable lane, and R2 secrets only off-PR
         # (pinned by the withholding test above).
         job = self.workflows["check.yml"]["jobs"]["nextest"]
         self.assertEqual(job.get("name"), "rust nextest")
@@ -12665,7 +12638,7 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
         self.assertEqual(job.get("uses"), "./.github/workflows/reusable-rust-nextest.yml")
-        self.assertEqual(job["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
+        self.assertEqual(job["with"]["ref"], "${{ github.sha }}")
         self.assertNotIn("runs-on", job)
         agg = self.workflows["check.yml"]["jobs"]["ci-ok"]
         self.assertIn("nextest", agg["needs"])

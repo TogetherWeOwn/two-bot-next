@@ -584,8 +584,8 @@ by a timer or member snapshot. Added Rust regressions remain unverified locally
 while the mandated bounded Cargo pool is unavailable.
 The REST regression
 target is `two-bot-discord --test self_roles_rest`; admission coverage is
-`two-bot self_role_runtime:: -- --include-ignored --test-threads=1`, opted in by
-CI's isolated `self-role-store` service job. Neither needs a real token or guild.
+`two-bot self_role_runtime:: -- --include-ignored --test-threads=1`, which CI
+runs in the gating coverage sweeps. Neither needs a real token or guild.
 
 A Common Changelog entry and Conventional Commit feature checkpoints provide
 release notes. The release standard owned by

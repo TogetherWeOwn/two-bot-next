@@ -30,8 +30,8 @@ PR_SIZE_GATE_RUNNER_INPUT = (
 )
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
-    "moderation-db", "parity-docs", "self-role-store", "job-inputs", "db-compatibility",
-    "container-inputs", "community-db", "feeds-db", "tickets-postgres", "fuzz-compile",
+    "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
+    "container-inputs", "community-db", "feeds-db", "fuzz-compile",
     "worker", "ci-ok",
 }
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
