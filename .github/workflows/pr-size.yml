@@ -44,10 +44,7 @@ concurrency:
 jobs:
   pr-size-gate:
     name: pr-size-gate
-    # A review can change the verdict only through the size-exception path
-    # (the label plus a non-author approval), so review events without the
-    # label skip the gate; the pull_request run's verdict stands.
-    if: github.event_name == 'pull_request' || (github.event_name == 'pull_request_review' && contains(github.event.pull_request.labels.*.name, 'size-exception')) || inputs.pr_number != ''
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''
     permissions:
       contents: read
       issues: write # Update size labels and ensure the size-exception label.

@@ -220,29 +220,28 @@ class FixtureTests(unittest.TestCase):
         finally:
             tmp.cleanup()
 
-    def test_only_a_gating_ignored_sweep_that_runs_a_test_routes_the_target(self):
-        sweep = "cargo test --workspace --lib --bins --tests --locked -- --ignored"
+    def test_only_the_exact_gating_ignored_sweep_routes_a_target(self):
+        [skips] = gate.sweep_skip_lists(Path(ROOT, ".github/workflows/check.yml").read_text())
+        sweep = 'test_run "$COV" llvm-cov --workspace --lib --bins --tests --features two-bot-core/db ' \
+                "--locked --no-fail-fast --no-report -- --ignored --test-threads=1 " \
+                + " ".join(f"--skip {skip}" for skip in skips)
         for routed, line in (
-            (True, sweep),
-            (True, 'test_run "$COV" llvm-cov --workspace --tests --no-fail-fast -- --include-ignored'),
-            (True, sweep + " --skip other_test"),
-            (False, 'cov_run "$COV" llvm-cov --workspace --tests --ignore-run-fail -- --ignored'),
-            (False, "cargo test --workspace --tests --locked"),
-            (False, "cargo test --workspace --lib --bins -- --ignored"),
-            (False, "cargo test -p my-crate --tests -- --ignored"),
-            (False, "echo " + sweep),
-            (False, sweep + " --skip db_round"),
-            (False, sweep + " --skip store::db_round_trip"),
+            (True, sweep), (False, sweep + " || true"), (False, "false && " + sweep),
+            (False, sweep.replace("--workspace", "--workspace --exclude my-crate")),
+            (False, sweep.replace("--test-threads=1", "--list --test-threads=1")),
+            (False, sweep.replace("test_run", "cov_run").replace("--no-fail-fast", "--ignore-run-fail")),
+            (False, sweep + " --skip ''"), (False, sweep + " --skip db_round"), (False, "echo " + sweep),
         ):
-            with self.subTest(line=line):
+            with self.subTest(line=line[-40:]):
                 self.assertEqual(self.sweep_errors(line) == [], routed, self.sweep_errors(line))
-        nested = "mod db {\n    #[ignore]\n    #[test]\n    fn round_trip() {}\n}\n"
-        self.assertTrue(self.sweep_errors(sweep + " --skip db::", nested))
-        two = ('#[ignore = "needs [db]"]\n#[tokio::test]\n// note\nasync fn kept() {}\n'
-               "#[ignore]\n#[test]\nfn skipped_case() {}\n")
-        self.assertEqual(self.sweep_errors(sweep + " --skip skipped_case", two), [])
-        self.assertTrue(self.sweep_errors(sweep + " --skip skipped_case --skip kept", two))
-        self.assertTrue(self.sweep_errors(sweep, "#[ignore]\nconst NOT_A_TEST: u8 = 0;\n"))
+        for routed, source in (
+            (True, '#![cfg(feature = "db")]\n#[ignore = "needs [db]"]\n#[tokio::test]\n// x\nasync fn kept() {}\n'),
+            (False, '#![cfg(feature = "extra")]\n#[ignore]\n#[test]\nfn kept() {}\n'),
+            (False, f"#[ignore]\n#[test]\nfn {skips[1]}() {{}}\n"),
+            (False, "#[ignore]\nconst NOT_A_TEST: u8 = 0;\n"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.sweep_errors(sweep, source) == [], routed)
 
 
 class RealTreeTests(unittest.TestCase):

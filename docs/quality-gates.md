@@ -70,8 +70,8 @@ explicitly deselects it.
   those inputs still match. The `sweep-nonignored` and `sweep-ignored` legs are
   the gating test runs, and the planner selects both on every Rust run
   (`--no-fail-fast`; a failure fails the shard after the LCOV upload). The
-  ignored-db lanes keep only the suites the ignored sweep cannot run, such as
-  exact-URL fixtures. A build or report-generation failure fails this gate. Each shard probes the
+  ignored-db lanes keep exact-URL fixtures and the plain 60 s lifecycle
+  budget run. A build or report-generation failure fails this gate. Each shard probes the
   compiler cache before measurement with a 30-second limit. If its backend cannot
   start, the shard warns and clears `RUSTC_WRAPPER` so the same coverage commands
   compile directly; no test or report is skipped. Cache installation and checksum

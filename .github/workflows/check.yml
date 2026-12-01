@@ -640,7 +640,7 @@ jobs:
       contents: read
     needs: [job-inputs]
     # Weekly uninstrumented superset audit. Per head, the coverage shard's
-    # fail-closed sweep-nonignored leg is the one gating test run.
+    # fail-closed sweep legs are the gating test runs.
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # Boat's public-repo allowlist checks both actors. Keep the shared main
     # cache writer on GitHub-hosted runners by using Boat only on eligible PRs.

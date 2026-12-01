@@ -189,7 +189,7 @@ REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pi
                    ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"}
 # The combined job runs on PR events and numbered manual dispatches. The
 # weekly tally runs on schedule and blank dispatches.
-PR_SIZE_JOB_IF = "github.event_name == 'pull_request' || (github.event_name == 'pull_request_review' && contains(github.event.pull_request.labels.*.name, 'size-exception')) || inputs.pr_number != ''"
+PR_SIZE_JOB_IF = "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''"
 PR_SIZE_WEEKLY_IF = "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"
 PR_SIZE_IF_CONDITIONS = {("pr-size.yml", "pr-size-gate"): PR_SIZE_JOB_IF,
                          ("pr-size.yml", "pr-size-weekly"): PR_SIZE_WEEKLY_IF}
@@ -6819,6 +6819,7 @@ class WorkflowTests(unittest.TestCase):
             ("sweep-nonignored", True, False, 6),
             ("sweep-nonignored sweep-ignored", True, False, 7),
             ("sweep-ignored", True, False, 1),
+            ("sweep-ignored", False, True, 1),
             ("sweep-nonignored", False, True, 6),
             ("sweep-nonignored sweep-ignored", False, True, 7),
         )
@@ -6844,7 +6845,8 @@ class WorkflowTests(unittest.TestCase):
                         capture_output=True, text=True, check=False, timeout=15,
                     )
                     selected = "sweep-nonignored" in legs.split()
-                    tests_failed = selected and (fail_sweep or fail_ops)
+                    tests_failed = (selected and (fail_sweep or fail_ops)
+                                    or fail_sweep and "sweep-ignored" in legs.split())
                     self.assertEqual(result.returncode, 0, result.stderr)
                     if tests_failed:
                         self.assertIn("tests failed in a gating coverage run", result.stderr)
@@ -9874,7 +9876,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_pr_size_activation_conditions_are_pinned(self):
         jobs = self.workflows["pr-size.yml"]["jobs"]
-        expected = {"pr-size-gate": PR_SIZE_JOB_IF,
+        expected = {"pr-size-gate": "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''",
                     "pr-size-weekly": "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"}
         for job_id, condition in expected.items():
             with self.subTest(job=job_id):
@@ -9886,13 +9888,6 @@ for (const optIn of ["false", "true"]) {
                 self.assertTrue(workflow_policy_errors(workflows))
         workflows = deepcopy(self.workflows)
         workflows["pr-size.yml"]["jobs"]["pr-size-gate"]["if"] = expected["pr-size-weekly"]
-        self.assertTrue(workflow_policy_errors(workflows))
-        # Every review rerunning the gate costs a runner and cannot change a
-        # verdict without the size-exception label.
-        workflows = deepcopy(self.workflows)
-        workflows["pr-size.yml"]["jobs"]["pr-size-gate"]["if"] = (
-            "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' "
-            "|| inputs.pr_number != ''")
         self.assertTrue(workflow_policy_errors(workflows))
 
     def test_pr_size_one_runner_keeps_labeling_and_required_verdict(self):

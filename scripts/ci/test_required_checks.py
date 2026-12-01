@@ -187,6 +187,8 @@ class RequiredChecksReportTests(unittest.TestCase):
                   if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"]
         self.assertEqual(step["env"]["TWO_TEST_DATABASE_URL"],
                          "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
+        self.assertEqual(step["if"], "always() && !cancelled() && steps.prepare_test_databases.outcome"
+                         " == 'success' && steps.verify_disposable_postgres.outcome == 'success'")
         block = step["run"].split("if selected sweep-ignored; then\n", 1)[1].split("\n          fi\n", 1)[0]
         sweep = re.sub(r"\\\n\s*", "", block).strip()
         self.assertTrue(sweep.startswith('test_run "$COV" llvm-cov --workspace --lib --bins --tests'), sweep)
@@ -196,8 +198,10 @@ class RequiredChecksReportTests(unittest.TestCase):
         planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
         self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
         skips = re.findall(r"--skip (\S+)", sweep)
-        for name in ("containment_runtime_evidence_", "configured_database_reports_seeded_family_frontier"):
-            self.assertFalse([skip for skip in skips if skip in name or name in skip], name)
+        # libtest matches a skip anywhere in the full test path.
+        for path in ("containment_runtime_evidence_tests::containment_runtime_evidence_",
+                     "ops_backfill::tests::configured_database_reports_seeded_family_frontier"):
+            self.assertFalse([skip for skip in skips if skip in path or path in skip], path)
 
         # Each filter substring must still match its ignored test fns in the
         # source tree: a renamed test would otherwise keep every gate green

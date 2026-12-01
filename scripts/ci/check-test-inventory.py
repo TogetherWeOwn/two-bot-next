@@ -39,6 +39,7 @@ routed only through such a shape should be switched to an explicit
 """
 
 import argparse
+import importlib.util
 import re
 import sys
 import tomllib
@@ -72,7 +73,6 @@ _LOOP_RE = re.compile(
 # cargo (directly, or via the cov_run llvm-cov wrapper); a `node --test`
 # script or a grep for the literal text must not count.
 _INVOCATION_RE = re.compile(r"\b(?:cargo|llvm-cov)\b")
-_SKIP_NAME_RE = re.compile(r"--skip(?:\s+|=)[\"']?([A-Za-z0-9_:-]+)")
 _FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
 
 
@@ -265,22 +265,18 @@ def executable_block_text(body):
 
 
 def sweep_skip_lists(text):
-    """Return the ``--skip`` lists of gating ignored workspace sweeps: cargo or
-    llvm-cov lines with ``--workspace --tests``, ``--ignored`` or
-    ``--include-ignored`` after ``--`` and no ``--ignore-run-fail``."""
-    sweeps = []
-    for body in extract_run_blocks(text):
-        for line in _logical_lines(body):
-            for segment in _split_segments(_strip_inline_comment(line)):
-                cargo_args, separator, test_args = segment.partition(" -- ")
-                if (separator and not _is_print_segment(segment)
-                        and "--ignore-run-fail" not in segment
-                        and _INVOCATION_RE.search(cargo_args)
-                        and re.search(r"(?:^|\s)--workspace(?:\s|$)", cargo_args)
-                        and re.search(r"(?:^|\s)--tests(?:\s|$)", cargo_args)
-                        and re.search(r"(?:^|\s)--(?:include-)?ignored(?:\s|$)", test_args)):
-                    sweeps.append(_SKIP_NAME_RE.findall(test_args))
-    return sweeps
+    """Return the ``--skip`` list of the coverage ``sweep-ignored`` leg when
+    ``text`` runs it as the exact gating line the planner describes
+    (``test_run "$COV" llvm-cov ...``); any other wording earns no route."""
+    spec = importlib.util.spec_from_file_location(
+        "plan_coverage_shards", Path(__file__).with_name("plan-coverage-shards.py"))
+    planner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(planner)
+    [leg] = [leg for leg in planner.FULL_LEGS if leg["id"] == "sweep-ignored"]
+    command = 'test_run "$COV" ' + leg["command"].removeprefix("cargo ")
+    lines = {" ".join(line.split()) for body in extract_run_blocks(text)
+             for line in _logical_lines(body)}
+    return [re.findall(r"--skip (\S+)", command)] if command in lines else []
 
 
 def sweep_runs_ignored_test(source, skips):
@@ -288,6 +284,9 @@ def sweep_runs_ignored_test(source, skips):
     ``source``. libtest skips a test whose path contains a filter, so a filter
     skips any function whose name contains its last segment, and one that
     matches a module name skips the whole file. Unparsed tests never route."""
+    # The sweep enables only the `db` features; other gated files may not build.
+    if set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}:
+        return False
     needles = [skip.rstrip(":").rsplit("::", 1)[-1] for skip in skips]
     if any(needle in module for needle in needles
            for module in re.findall(r"\bmod\s+(\w+)", source)):
@@ -338,7 +337,7 @@ def check(root=ROOT):
     check_exec = executable_texts[0]
     nightly_exec = executable_texts[1] if len(executable_texts) > 1 else ""
     blanket_routed = bool(_BLANKET_RE.search(check_exec))
-    sweeps = sweep_skip_lists(check_yml) + sweep_skip_lists(nightly_yml)
+    sweeps = sweep_skip_lists(check_yml)
 
     for path in sorted(root.glob("crates/*/tests/*.rs")):
         name = path.stem
