@@ -317,7 +317,7 @@ class AttestationFloor(unittest.TestCase):
         # already-merged copy of the gate.
         for changed in (".github/scripts/pr_standards.py",
                         ".github/workflows/pr-evidence.yml", ".github/scripts/pr_evidence.py",
-                        ".github/workflows/supply-chain.yml"):
+                        ".github/workflows/supply-chain.yml", ".github/workflows/codeql.yml"):
             with self.subTest(changed=changed):
                 f = ps.evaluate(env(BODY=GOOD_BODY, CHANGED_FILES=changed))
                 self.assertIn(("error", "Attestation"), levels(f))
@@ -599,7 +599,7 @@ class Template(unittest.TestCase):
         # The template's T0 list and T0_PATH_PATTERNS must stay in sync: the
         # gate files need an attestation to change.
         for path in (".github/scripts/pr_standards.py",
-                     ".github/workflows/supply-chain.yml"):
+                     ".github/workflows/supply-chain.yml", ".github/workflows/codeql.yml"):
             self.assertIn(path, self.text)
             self.assertTrue(ps.is_t0_path(path), path)
 

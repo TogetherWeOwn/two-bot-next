@@ -207,10 +207,14 @@ uploads from this workflow.
 
 - **Pull requests.** Every ready PR runs a full `Analyze (<language>)` job
   for each language. Draft PRs are not scanned; marking one ready starts the
-  scan. A newer push cancels an older run. Retargeting a PR to main rescans
+  scan. A newer push cancels an older run, but a rerun of an older run waits
+  rather than cancelling the current one. Retargeting a PR to main rescans
   it, and other PR edits do not.
-- **Main.** Every language gets a full analysis daily at 05:41 UTC and on
-  manual dispatch.
+- **Main.** Every push to main gets a full analysis of every language, and
+  no main run is cancelled. A squash can differ from the merge commit its
+  PR scan saw, and main's results are the baseline PR scans compare
+  against. A weekly run (Monday 05:41 UTC) and manual dispatch from main
+  also analyse it.
 - **Merge protection.** The `baseline-codeql` ruleset waits for a result from
   every configuration main has. A path filter on the trigger would leave the
   PRs it skips blocked, so the workflow has none.
@@ -219,6 +223,46 @@ uploads from this workflow.
   creates new configurations, and every PR then waits for the old ones until
   a maintainer deletes them on the code scanning tool status page.
   `scripts/ci/test_workflows.py` pins these values.
+- **Change control.** A PR runs its own copy of the workflow, so a change to
+  it could narrow the scan that judges that same PR. `codeql.yml` is a T0
+  path in `.github/scripts/pr_standards.py`, which `pr-lint` imports from the
+  base branch, so changing it needs a T0 attestation and two reviews.
+
+### Cut over from default setup
+
+A maintainer with admin access follows these steps once, in order, and
+records the run links and SHAs on the migration PR.
+
+1. Before you start, record the default setup state
+   (`gh api repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup`)
+   and the open CodeQL alert count. Keep the migration PR a draft until its
+   reviews approve its exact head. Ask the task lead to hold other merges
+   until step 6 passes.
+2. Disable default setup:
+   `gh api -X PATCH repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup -f state=not-configured`.
+   From now on, PRs pushed before step 5 get no CodeQL result and stay
+   blocked until they are pushed again or closed and reopened.
+3. Mark the migration PR ready. Confirm that all four `Analyze` jobs
+   uploaded results for its head. If code scanning says it is still
+   expecting the legacy `dynamic/github-code-scanning/codeql:analyze`
+   configurations, check the open alert count from step 1. Delete those
+   configurations on the tool status page only when it is zero. Otherwise
+   triage those alerts first.
+4. Merge only when code scanning no longer blocks the PR.
+5. Dispatch the workflow on main (`gh workflow run codeql.yml --ref main`).
+   Confirm that all four jobs uploaded results for the merged main SHA.
+6. Push to, or close and reopen, one open ready PR. Confirm that it gets
+   all four results and is not blocked by code scanning. Then list every
+   open ready PR that has no result from this workflow, including PRs last
+   updated before the cutover. Each one needs a push, or a close and reopen,
+   before it can merge. Tell the task lead the list and lift the hold.
+
+**Roll back** if step 3, 5 or 6 fails and the fix is not quick, including
+when code scanning still blocks the migration PR after step 3. Re-enable
+default setup with the state recorded in step 1 (`-f state=configured`,
+plus `-f query_suite=default`), then disable this workflow
+(`gh workflow disable codeql.yml`). While default setup is on, code
+scanning rejects this workflow's uploads.
 
 ## Recover a failed CodeQL upload
 

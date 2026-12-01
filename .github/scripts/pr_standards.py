@@ -103,6 +103,9 @@ T0_PATH_PATTERNS = (
     # must carry an attestation, judged by the already-merged copy (the
     # supply-chain pr-lint job imports pr_standards.py from the base branch).
     re.compile(r"^\.github/workflows/supply-chain\.yml$"),
+    # The CodeQL workflow decides what the code_scanning merge rule sees, and
+    # a PR runs its own copy, so changing it needs a T0 attestation.
+    re.compile(r"^\.github/workflows/codeql\.yml$"),
     re.compile(r"^\.github/scripts/pr_standards\.py$"),
     re.compile(r"^\.github/(?:workflows/pr-evidence\.yml|scripts/(?:pr_evidence\.py|pr-evidence-(?:baseline|requirements)\.txt))$"),
     re.compile(r"(?:^|/)wrangler(?:[.-][^/]*)?\.(?:toml|jsonc?)$"),

@@ -6,7 +6,8 @@ name: CodeQL
 # The `baseline-codeql` ruleset waits for a result from every configuration
 # main has, here one per language. A PR without one stays blocked, so the
 # trigger has no path filter and every ready PR gets all four analyses.
-# Main gets a full analysis daily and on manual dispatch.
+# Every push to main is analysed too: a squash can differ from the merge
+# commit its PR scan saw, and main's results are the comparison baseline.
 #
 # The configuration key is this file path, the `analyze` job id, the matrix
 # values and the category. Changing any of them creates new configurations
@@ -17,27 +18,36 @@ on:
     branches: [main]
     # `edited` covers a PR retargeted to main without a new push.
     types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
   schedule:
-    - cron: "41 5 * * *"
+    - cron: "41 5 * * 1"
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  # A metadata-only edit gets its own group, so it cannot cancel a scan.
+  # Main runs and events that skip the scan (a draft PR, a metadata-only
+  # edit) get their own group, so no main SHA is dropped and a skipped event
+  # cannot cancel a scan whatever order it arrives in. A newer PR event
+  # cancels an older scan. A rerun waits instead, so an older head cannot
+  # cancel the current one.
   group: >-
     codeql-${{ github.event.pull_request.number || github.ref }}-${{
-    github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    (github.event_name != 'pull_request' || github.event.pull_request.draft
+    || (github.event.action == 'edited' && !github.event.changes.base.ref.from))
+    && github.run_id || 'scan' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     # Draft PRs cannot merge; marking one ready starts the scan. Of the
-    # `edited` events, only a base change needs a new scan.
+    # `edited` events, only a base change needs a new scan. Push, scheduled
+    # and dispatched runs analyse main only.
     if: >-
-      github.event_name != 'pull_request'
-      || (!github.event.pull_request.draft
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request' && !github.event.pull_request.draft
       && (github.event.action != 'edited' || github.event.changes.base.ref.from))
     runs-on: ubuntu-latest
     timeout-minutes: 45

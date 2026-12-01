@@ -12776,27 +12776,38 @@ for (const optIn of ["false", "true"]) {
         # has. A trigger-level path filter blocks the PRs it skips forever.
         workflow = self.workflows["codeql.yml"]
         on = workflow["on"]
-        self.assertEqual(set(on), {"pull_request", "schedule", "workflow_dispatch"})
+        self.assertEqual(set(on), {"pull_request", "push", "schedule", "workflow_dispatch"})
+        # Every main push is analysed: it is the PR comparison baseline.
+        self.assertEqual(on["push"], {"branches": ["main"]})
         self.assertEqual(on["pull_request"], {
             "branches": ["main"],
             "types": ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
         })
+        # A rerun of an older head must not cancel the current scan.
         self.assertEqual(workflow["concurrency"]["cancel-in-progress"],
-                         "${{ github.event_name == 'pull_request' }}")
-        # Only a metadata-only edit leaves the shared group, so it cannot cancel a scan.
-        self.assertIn("github.event.action == 'edited' && !github.event.changes.base.ref.from "
-                      "&& github.run_id || 'scan'", workflow["concurrency"]["group"])
+                         "${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}")
+        # Main runs, drafts and metadata-only edits leave the shared group:
+        # no main SHA is dropped and a skipped event cannot cancel a scan.
+        self.assertEqual(workflow["concurrency"]["group"],
+                         "codeql-${{ github.event.pull_request.number || github.ref }}-${{ "
+                         "(github.event_name != 'pull_request' || github.event.pull_request.draft "
+                         "|| (github.event.action == 'edited' "
+                         "&& !github.event.changes.base.ref.from)) && github.run_id || 'scan' }}")
+        self.assertEqual(on["schedule"], [{"cron": "41 5 * * 1"}])
         job = workflow["jobs"]["analyze"]
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         # The matrix is part of each configuration's key: keep it to language.
         self.assertEqual(job["strategy"]["matrix"],
                          {"language": ["actions", "javascript-typescript", "python", "rust"]})
-        self.assertEqual(job["if"], "github.event_name != 'pull_request' || (!github.event.pull_request.draft "
+        self.assertEqual(job["if"], "(github.event_name != 'pull_request' && github.ref == 'refs/heads/main') "
+                                    "|| (github.event_name == 'pull_request' && !github.event.pull_request.draft "
                                     "&& (github.event.action != 'edited' || github.event.changes.base.ref.from))")
         uses = [step.get("uses", "").split("@")[0] for step in job["steps"]]
         self.assertEqual(uses, ["actions/checkout", "github/codeql-action/init", "github/codeql-action/analyze"])
         for step in job["steps"]:
             self.assertNotIn("if", step)
+        # Scan the event's default ref (the PR merge commit), never a chosen ref.
+        self.assertEqual(job["steps"][0]["with"], {"persist-credentials": "false"})
         self.assertEqual(job["steps"][1]["with"], {"languages": "${{ matrix.language }}", "build-mode": "none"})
         self.assertEqual(job["steps"][2]["with"], {"category": "/language:${{ matrix.language }}"})
 
