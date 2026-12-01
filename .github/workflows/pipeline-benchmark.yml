@@ -7,7 +7,7 @@ on:
       trace_timing:
         description: "Collect per-stage checkpoint timing"
         type: boolean
-        default: true
+        default: false
 
 permissions: {}
 
@@ -39,8 +39,8 @@ jobs:
           --health-cmd "pg_isready -U agent_test -d two_bot_test_pipeline_bench"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
-      CONTROL_SHA: 43258539400d4eb4309954bba797cf214f8e4450
-      CANDIDATE_SHA: 59da91bea5766901f48f45a523c3228ec51b9a6b
+      CONTROL_SHA: 302f29f2931a460aad8c632c276c64e6ef46ce81
+      CANDIDATE_SHA: 0695524017821e3d6866a5162e731d8e8f2a3235
       TRACE_TIMING: ${{ inputs.trace_timing }}
       TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_pipeline_bench
     steps:

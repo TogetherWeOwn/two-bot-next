@@ -63,6 +63,8 @@ def main():
         "main": show("main", base),
         "pr": show("pr", candidate),
         "exchanges_unchanged": base["metrics"]["db_round_trips_per_event"] == candidate["metrics"]["db_round_trips_per_event"],
+        "exchange_target_met": candidate["metrics"]["db_round_trips_per_event"] <= 2.3,
+        "p99_nondegrading": candidate_p99 <= base_p99,
         "p99_delta_us": candidate_p99 - base_p99,
         "p99_within_ten_percent": candidate_p99 <= base_p99 * 1.10,
     }
