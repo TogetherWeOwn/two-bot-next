@@ -246,6 +246,7 @@ class FixtureTests(unittest.TestCase):
             {"line": SWEEP.replace("test_run", "cov_run").replace("--no-fail-fast", "--ignore-run-fail")},
             {"run": "if false; then\n" + block + "\nfi"}, {"run": "cat <<'SH'\n" + block + "\nSH"},
             {"run": "exit 0\n" + block}, {"run": "unused() {\n" + block + "\n}"},
+            {"run": 'echo "setup done"\nif false; then\n' + block + "\nfi"},
             {"head": "        if: false\n"}, {"head": gate.LEGS_IF + "        continue-on-error: true\n"},
             {"manifest": '[[test]]\nname = "db_store"\nrequired-features = ["x"]\n'},
             {"source": '#![cfg(feature = "extra")]\n#[ignore]\n#[test]\nfn kept() {}\n'},

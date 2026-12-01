@@ -292,8 +292,9 @@ def sweep_skip_lists(text):
             return [re.findall(r"--skip (\S+)", command)]
         if depth == 0 and re.match(r"(?:exit|return)\b", line):
             return []
-        depth += (len(re.findall(r"\b(?:then|do|case)\b|\{$|<<", line))
-                  - len(re.findall(r"\b(?:fi|done|esac)\b|^\}$", line)))
+        code = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', line)  # quoted words never nest
+        depth += (len(re.findall(r"\b(?:then|do|case)\b|\{$|<<", code))
+                  - len(re.findall(r"\b(?:fi|done|esac)\b|^\}$", code)))
     return []
 
 

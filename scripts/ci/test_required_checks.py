@@ -193,9 +193,23 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("--no-fail-fast", sweep)
         self.assertNotIn("--ignore-run-fail", sweep)
         self.assertIn("-- --ignored --test-threads=1", sweep)
-        # Nothing may clear a sweep failure before the step's final verdict.
-        self.assertEqual(step["run"].count("tests_failed=0"), 1)
-        self.assertTrue(step["run"].rstrip().endswith('[ "$tests_failed" -eq 0 ] || { echo "::error::gating coverage tests failed" >&2; exit 1; }'))
+        # Run the whole legs step on an ignored-only shard with stubbed tools: a
+        # failing sweep must still write LCOV and then fail the step.
+        with tempfile.TemporaryDirectory() as temp:
+            for name, body in (("rustup", ""), ("curl", ""), ("sha256sum", "cat >/dev/null"),
+                               ("tar", 'cp "$COV_STUB" "$RUNNER_TEMP/cargo-llvm-cov"'),
+                               ("cov", '[[ "$*" != *--output-path* ]] || echo SF:x > "${@: -1}"\n'
+                                       '[[ -z "$FAIL" || "$*" != *"--workspace --lib"*"-- --ignored"* ]]')):
+                Path(temp, name).write_text(f"#!/bin/bash\n{body}\n")
+                Path(temp, name).chmod(0o755)
+            for fail, code in (("", 0), ("1", 1)):
+                run = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True, timeout=60,
+                                     env=dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", FAIL=fail,
+                                              COV_STUB=f"{temp}/cov", RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp,
+                                              SHARD_LEGS="sweep-ignored", SHARD_INDEX="1",
+                                              PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch"))
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertTrue(Path(temp, "lcov-shard-1.info").read_text())
         planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
         self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
         skips = re.findall(r"--skip (\S+)", sweep)

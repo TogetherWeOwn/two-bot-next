@@ -6819,7 +6819,6 @@ class WorkflowTests(unittest.TestCase):
             ("sweep-nonignored", True, False, 6),
             ("sweep-nonignored sweep-ignored", True, False, 7),
             ("sweep-ignored", True, False, 1),
-            ("sweep-ignored", False, True, 1),
             ("sweep-nonignored", False, True, 6),
             ("sweep-nonignored sweep-ignored", False, True, 7),
         )
@@ -6845,8 +6844,7 @@ class WorkflowTests(unittest.TestCase):
                         capture_output=True, text=True, check=False, timeout=15,
                     )
                     selected = "sweep-nonignored" in legs.split()
-                    tests_failed = (selected and (fail_sweep or fail_ops)
-                                    or fail_sweep and "sweep-ignored" in legs.split())
+                    tests_failed = selected and (fail_sweep or fail_ops)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     if tests_failed:
                         self.assertIn("tests failed in a gating coverage run", result.stderr)
