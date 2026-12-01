@@ -11,8 +11,8 @@
 //! * one `interaction_completed` line with `duration_ms`, `outcome` and
 //!   `error_class`, emitted when the flow finishes, panics or is cancelled.
 //!
-//! The success path adds no `.await`, I/O or locking: one span and two small
-//! allocations (state and the boxed work) per flow.
+//! No `.await`, I/O or locking on the success path; per flow it allocates the
+//! state, the boxed work future and (for guild flows) the guild id string.
 
 use std::{
     future::Future,
@@ -131,17 +131,18 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         started: Instant::now(),
         finished: false,
     };
-    // The guard lives in the scoped future, so completion sees this flow's
-    // task-local and span even on drop. The catch sits at this flow's own poll
-    // boundary (a sibling's panic reports it cancelled) around an owning
-    // block, so the work's drop after Ready is caught too. Boxing keeps large
-    // handler futures off the stack across these layers in debug builds.
+    // Guard inside the scoped future: completion sees this flow's task-local
+    // and span even on drop. The catch is at this flow's own poll boundary (a
+    // sibling's panic reads as cancelled). Boxing keeps debug stacks small.
     let work = Box::pin(work);
     let flow = async move {
-        match AssertUnwindSafe(async move { work.await })
-            .catch_unwind()
-            .await
-        {
+        let owned = async move {
+            let mut work = work;
+            let output = (&mut work).await;
+            drop(work); // inside the catch: a destructor panic counts as ours
+            output
+        };
+        match AssertUnwindSafe(owned).catch_unwind().await {
             Ok(output) => {
                 guard.finish();
                 output
@@ -245,8 +246,7 @@ impl Drop for Completion {
     }
 }
 
-/// A panicking observer must never double-panic (abort) or fail the flow; its
-/// payload is leaked, since that payload's destructor could panic too.
+/// Contain a panicking observer (no double panic); leak its payload, whose Drop may panic.
 fn notify(hook: fn(&InteractionSummary<'_>), summary: &InteractionSummary<'_>) {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| hook(summary))) {
         std::mem::forget(payload);
