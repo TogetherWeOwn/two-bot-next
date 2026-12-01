@@ -223,7 +223,8 @@ const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
 /// later replies show the flow's `Ref:`. Only workspace (`two_bot*`) ERROR
 /// events, or WARN events that opt in with a `failure` field, count. A
 /// diagnostic WARN on a successful path (a rate-limit clock note) never does.
-/// The static per-callsite filter keeps every other callsite disabled.
+/// Its static per-callsite filter excludes every other callsite from this
+/// layer only; the formatter still follows its own `EnvFilter`.
 struct FlowFailures;
 
 impl FlowFailures {

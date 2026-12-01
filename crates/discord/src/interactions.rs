@@ -1000,7 +1000,6 @@ impl InteractionRuntime {
             Err(LfgError::Database(_)) if seat_edit_request => {
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
-                    failure = true,
                     "LFG seat increase failed; details withheld"
                 );
                 "LFG seat increase failed; check the current capacity before retrying.".into()
@@ -1008,7 +1007,6 @@ impl InteractionRuntime {
             Err(_) => {
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
-                    failure = true,
                     "LFG operation failed; details withheld"
                 );
                 "LFG operation failed; check the saved state before retrying.".into()

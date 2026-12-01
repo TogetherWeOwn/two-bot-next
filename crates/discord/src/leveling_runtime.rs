@@ -1075,7 +1075,6 @@ impl LevelingRuntime {
                 } else {
                     LEADERBOARD_UNAVAILABLE_REPLY
                 };
-                two_bot_core::interaction_scope::record_failure("store_unavailable");
                 // Best-effort completion: attempt the edit, then report the
                 // store failure regardless. The store error is the root cause
                 // the caller must log; a simultaneous edit failure must not
