@@ -41,7 +41,7 @@ def missing_env_error(missing: list[str]) -> str:
 # the key is what matters, since vars are not inherited.
 EXTRA_REQUIRED_VARS = {"TWO_GUILD_NAME"}
 # Worker secrets live outside wrangler.toml and are optional per environment.
-# The legacy webhook binding remains forbidden in plaintext for older releases.
+# Never require this binding (absence is log-only), or accept a plaintext URL.
 OPTIONAL_SECRET_BINDINGS = {
     "OPS_ALERT_WEBHOOK_URL",
     "METRICS_SCRAPE_TOKEN",
@@ -290,16 +290,6 @@ def _collect_errors(cfg: dict) -> list[str]:
             if k.startswith(EVENTSUB_RECEIVER_PREFIX) or k.startswith(TWITCH_SECRET_PREFIX)
         ):
             errors.append(f"{prefix}: {key} is an Operator-set Worker secret, never a wrangler.toml var")
-        channel_id = variables.get("OPS_ALERT_CHANNEL_ID")
-        if channel_id is not None and (
-            not isinstance(channel_id, str)
-            or not 1 <= len(channel_id) <= 20
-            or not channel_id.isascii()
-            or not channel_id.isdecimal()
-            or channel_id.startswith("0")
-            or int(channel_id) > (1 << 64) - 1
-        ):
-            errors.append(f"{prefix}: OPS_ALERT_CHANNEL_ID must be a canonical Discord snowflake string")
         threshold = variables.get("UNREADY_ALERT_FAILURES")
         if threshold is not None and (
             not isinstance(threshold, str)

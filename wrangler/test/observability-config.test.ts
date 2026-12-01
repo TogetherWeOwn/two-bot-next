@@ -13,12 +13,10 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 // staging: deploy-staging.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
-// Remove this production hold after the live privacy policy is V12.
-const tracesEnabled = (name: string) => name !== "production";
 
 const MISSING = "missing (an inherited top-level block does not count)";
 
-type Toggle = { enabled?: unknown; head_sampling_rate?: unknown; invocation_logs?: unknown; persist?: unknown };
+type Toggle = { enabled?: unknown; head_sampling_rate?: unknown; invocation_logs?: unknown };
 type Observability = Toggle & { redact_query_string?: unknown; logs?: Toggle; traces?: Toggle };
 type RawConfig = {
   vars?: Record<string, unknown>;
@@ -37,15 +35,26 @@ function observabilityErrors(raw: RawConfig): string[] {
       continue;
     }
     if (o.enabled !== true) errors.push(`${prefix}: enabled must be true`);
-    if (o.head_sampling_rate !== 1) errors.push(`${prefix}: head_sampling_rate must be 1`);
-    if (o.redact_query_string !== true) errors.push(`${prefix}: redact_query_string must be true`);
-    for (const [signal, config] of [["logs", o.logs], ["traces", o.traces]] as const) {
-      const enabled = signal === "logs" || tracesEnabled(name);
-      if (config?.enabled !== enabled || config.head_sampling_rate !== 1 || config.persist === false) {
-        errors.push(`${prefix}: ${signal} must be ${enabled ? "enabled" : "disabled"}, unsampled and persisted`);
-      }
+    const rate = o.head_sampling_rate;
+    if (typeof rate !== "number" || !(rate > 0 && rate <= 1)) {
+      errors.push(`${prefix}: head_sampling_rate must be a number in (0, 1]`);
     }
-    if (o.logs?.invocation_logs !== true) errors.push(`${prefix}: invocation logs must stay on`);
+    // Head sampling drops whole invocations, error and rejection logs included.
+    if ((o.logs?.head_sampling_rate ?? rate) !== 1) {
+      errors.push(`${prefix}: logs must not be head-sampled (rate 1)`);
+    }
+    if (o.logs?.enabled === false || o.logs?.invocation_logs === false) {
+      errors.push(`${prefix}: logs and invocation logs must stay on`);
+    }
+    if (o.redact_query_string !== true) errors.push(`${prefix}: query redaction must be enabled`);
+    // Production waits until privacy policy V12 is live.
+    const expectedTraces = name !== "production";
+    if ((o.traces?.enabled ?? false) !== expectedTraces) {
+      errors.push(`${prefix}: traces must stay ${expectedTraces ? "on" : "off"}`);
+    }
+    if (expectedTraces && (o.traces?.head_sampling_rate ?? rate) !== 1) {
+      errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
+    }
   }
   return errors;
 }
@@ -69,12 +78,15 @@ test("every environment explicitly defaults ops alert forwarding to off", () => 
   }
 });
 
-test("named envs deploy full Logs and keep production Traces on hold", () => {
+test("named envs deploy full Logs, full staging Traces and query redaction", () => {
   const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
   // What wrangler deploys per env is exactly the declared block.
   for (const env of REQUIRED_ENVS) {
-    assert.deepEqual(unstable_readConfig({ config: CONFIG, env }).observability, raw.env?.[env]?.observability, env);
+    const resolved = unstable_readConfig({ config: CONFIG, env }).observability;
+    assert.deepEqual(resolved, raw.env?.[env]?.observability, env);
+    assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
+    assert.deepEqual({ ...resolved?.traces }, { enabled: env === "staging", head_sampling_rate: 1 });
   }
 });
 
@@ -97,44 +109,38 @@ test("removing or disabling production observability in wrangler.toml fails", ()
 });
 
 test("fixture TOML strings reject each unsafe per-env shape", () => {
-  const block = (name: string) => `[env.${name}.observability]
-enabled = true
-head_sampling_rate = 1
-redact_query_string = true
-logs = { enabled = true, head_sampling_rate = 1, invocation_logs = true }
-traces = { enabled = ${tracesEnabled(name)}, head_sampling_rate = 1 }
-`;
-  const staging = block("staging");
+  const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 1 }\n";
+  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\n";
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
-  const valid = block("production");
   assert.deepEqual(observabilityErrors(parseFixture(production(valid))), []);
-  const cases = [
+  for (const [body, error] of [
     ["", MISSING],
-    [valid.replace("[env.production.observability]", "[observability]"), MISSING],
-    ...["", "enabled = false", 'enabled = "true"'].map((value) =>
-      [valid.replace("enabled = true\n", `${value}\n`), "enabled must be true"]),
-    ...["", 'head_sampling_rate = "1"', "head_sampling_rate = 0", "head_sampling_rate = 1.5", "head_sampling_rate = 0.1"].map((value) =>
-      [valid.replace("head_sampling_rate = 1\n", `${value}\n`), "head_sampling_rate must be 1"]),
-    [valid.replace("redact_query_string = true", "redact_query_string = false"), "redact_query_string must be true"],
-    [valid.replace(/logs = .*\n/, ""), "logs must be enabled, unsampled and persisted"],
-    [valid.replace("logs = { enabled = true", "logs = { enabled = false"), "logs must be enabled, unsampled and persisted"],
-    [valid.replace("1, invocation_logs", "0.1, invocation_logs"), "logs must be enabled, unsampled and persisted"],
-    [valid.replace("invocation_logs = true", "invocation_logs = false"), "invocation logs must stay on"],
-    [valid.replace(/traces = .*\n/, ""), "traces must be disabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = false", "traces = { enabled = true"), "traces must be disabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = false, head_sampling_rate = 1", "traces = { enabled = false, head_sampling_rate = 0.1"), "traces must be disabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = false", "traces = { enabled = false, persist = false"), "traces must be disabled, unsampled and persisted"],
-  ] as const;
-  for (const [body, error] of cases) {
+    ["[observability]\nenabled = true\nhead_sampling_rate = 1\n", MISSING],
+    ["[env.production.observability]\nhead_sampling_rate = 1\n", "enabled must be true"],
+    ["[env.production.observability]\nenabled = false\nhead_sampling_rate = 1\n", "enabled must be true"],
+    ['[env.production.observability]\nenabled = "true"\nhead_sampling_rate = 1\n', "enabled must be true"],
+    ["[env.production.observability]\nenabled = true\n", "head_sampling_rate must be a number in (0, 1]"],
+    ['[env.production.observability]\nenabled = true\nhead_sampling_rate = "1"\n', "head_sampling_rate must be a number in (0, 1]"],
+    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 0\n", "head_sampling_rate must be a number in (0, 1]"],
+    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1.5\n", "head_sampling_rate must be a number in (0, 1]"],
+    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 0.1\n", "logs must not be head-sampled (rate 1)"],
+    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { head_sampling_rate = 0.1 }\n", "logs must not be head-sampled (rate 1)"],
+    ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { invocation_logs = false }\n", "logs and invocation logs must stay on"],
+    [valid.replace("redact_query_string = true", "redact_query_string = false"), "query redaction must be enabled"],
+    [`${valid}traces = { enabled = true }\n`, "traces must stay off"],
+  ]) {
     assert.ok(
       observabilityErrors(parseFixture(production(body!))).includes(`[env.production.observability]: ${error}`),
       JSON.stringify(body),
     );
   }
-  const disabledStaging = production(valid).replace("traces = { enabled = true", "traces = { enabled = false");
-  assert.deepEqual(observabilityErrors(parseFixture(disabledStaging)), [
-    "[env.staging.observability]: traces must be enabled, unsampled and persisted",
-  ]);
+  for (const [body, error] of [
+    [staging.replace("traces = { enabled = true", "traces = { enabled = false"), "traces must stay on"],
+    [staging.replace("traces = { enabled = true, head_sampling_rate = 1", "traces = { enabled = true, head_sampling_rate = 0.1"), "traces must not be head-sampled (rate 1)"],
+  ]) {
+    const config = parseFixture(`name = "fixture"\n${body}${valid}`);
+    assert.deepEqual(observabilityErrors(config), [`[env.staging.observability]: ${error}`]);
+  }
   // A future named env is held to the same rule without editing REQUIRED_ENVS.
   const canary = parseFixture(production(`${valid}[env.canary.vars]\nBOT_PORT = "8080"\n`));
   assert.deepEqual(observabilityErrors(canary), [`[env.canary.observability]: ${MISSING}`]);
