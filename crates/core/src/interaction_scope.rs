@@ -357,7 +357,7 @@ mod tests {
     async fn a_panicking_completion_hook_is_contained() {
         fn hook(summary: &InteractionSummary<'_>) {
             if summary.command == "hook-panics" {
-                panic!("observer bug");
+                std::panic::panic_any("observer bug");
             }
         }
         // Process-global and set once: if another test ever installs a
