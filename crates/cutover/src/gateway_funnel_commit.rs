@@ -204,6 +204,7 @@ impl GatewaySessionStore {
         )
         .execute(&mut *tx)
         .await?;
+        // Exactly one checkpoint row consumes the transaction-local request.
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true)
@@ -228,6 +229,7 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
+        tx.commit().await?;
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",
@@ -237,7 +239,6 @@ impl GatewaySessionStore {
                 "rollback_journal record failed; primary gateway batch write kept",
             );
         }
-        tx.commit().await?;
         Ok(sequences
             .into_iter()
             .map(|sequence| {

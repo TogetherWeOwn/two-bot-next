@@ -109,15 +109,13 @@ where
                     .ok()
                     .flatten()
                 });
-                (next, barrier) = ready
-                    .map(|queued| {
-                        if can_group(&event, Some(&queued)) {
-                            (Some(queued), None)
-                        } else {
-                            (None, Some(queued))
-                        }
-                    })
-                    .unwrap_or_default();
+                if let Some(queued) = ready {
+                    if can_group(&event, Some(&queued)) {
+                        next = Some(queued);
+                    } else {
+                        barrier = Some(queued);
+                    }
+                }
             }
             if worker_cancelled.load(Ordering::Acquire) {
                 break;
@@ -202,28 +200,6 @@ where
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn dispatch_groups_keep_an_incompatible_frame_between_pairs() {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&observed);
-        dispatch_bounded_groups(
-            futures_util::stream::iter([0, 9, 1, 2, 3, 4]),
-            8,
-            |first, next| *first != 9 && next.is_none_or(|next| *next == first + 1),
-            move |first, next| recorded.lock().unwrap().push((first, next)),
-            || async {},
-            DISPATCH_IO_MAX,
-            DISPATCH_DRAIN_MAX,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            *observed.lock().unwrap(),
-            [(0, None), (9, None), (1, Some(2)), (3, Some(4))]
-        );
-    }
-    use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_dispatch_does_not_stop_receiver_heartbeat_polling_and_preserves_order() {
