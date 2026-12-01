@@ -200,6 +200,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_AUTOMATIONS?: string;
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
+  /** Privacy policy v12 publication instant, set by the deployment operator. */
+  V12_EFFECTIVE_AT?: string;
   // containerEnvVars validates the application ID as a snowflake before forwarding it.
   DISCORD_APPLICATION_ID?: string;
   /**
@@ -793,6 +795,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  // The cutover is deployment configuration and cannot be an ops override.
+  if (env.V12_EFFECTIVE_AT !== undefined) {
+    vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;
+  }
   if (env.TWO_BOT_STEAM_IMPORT_ENABLED === "true" && env.TWO_BOT_STEAM_SOURCE_DATABASE_URL) {
     vars["TWO_BOT_STEAM_SOURCE_DATABASE_URL"] = env.TWO_BOT_STEAM_SOURCE_DATABASE_URL;
   }

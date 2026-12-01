@@ -642,3 +642,64 @@ async fn migration_upgrades_legacy_schema_without_losing_transcripts() {
     assert_eq!(reserved.status, TicketStatus::Creating);
     db.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires agent-testdb or a CI service container"]
+async fn v12_transcript_purge_keeps_the_legacy_cohort_and_guild_fence() {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+    use two_bot_cutover::retention::V12Cutover;
+
+    fn millis(timestamp: &str) -> i64 {
+        OffsetDateTime::parse(timestamp, &Rfc3339)
+            .unwrap()
+            .unix_timestamp()
+            * 1_000
+    }
+
+    let db = TestDb::new(false).await;
+    let now = millis("2027-05-01T00:00:00Z");
+    let prior = Some("2027-04-01T00:00:00Z");
+    let active = Some("2025-03-01T00:00:00Z");
+    let old = "2026-12-01T00:00:00Z";
+    let fresh = "2027-03-01T00:00:00Z";
+    for (guild, cutover, captured, expect_delete) in [
+        ("inactive", None, old, true),
+        ("future", Some("2027-05-02T00:00:00Z"), old, true),
+        ("prior-old", prior, old, true),
+        ("prior-fresh", prior, fresh, false),
+        ("later-old", active, old, false),
+        ("later-beyond", active, "2025-04-01T00:00:00Z", true),
+        ("later-boundary", active, "2025-05-01T00:00:00Z", false),
+    ] {
+        let store = db.store(guild);
+        let captured = millis(captured);
+        store
+            .reserve(guild, "member", captured - 2, COOLDOWN_SECONDS)
+            .await
+            .unwrap();
+        store.activate(guild, guild).await.unwrap();
+        store.begin_close(guild, captured - 1).await.unwrap();
+        store
+            .save_transcript(guild, captured - 1, captured, format_transcript(vec![]))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .purge_expired_with_cutover(now, V12Cutover::from_setting(cutover))
+                .await
+                .unwrap(),
+            u64::from(expect_delete),
+            "{guild}"
+        );
+        assert_eq!(
+            store.transcript_exists(guild).await.unwrap(),
+            !expect_delete,
+            "{guild}"
+        );
+    }
+    let prior = db.store("prior-fresh");
+    assert!(prior.transcript_exists("prior-fresh").await.unwrap());
+    assert_eq!(prior.erase_member("member").await.unwrap(), 1);
+    assert!(!prior.transcript_exists("prior-fresh").await.unwrap());
+    db.close().await;
+}

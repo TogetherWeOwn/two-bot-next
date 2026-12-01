@@ -1,10 +1,7 @@
 //! Rolling-window retention: raw roll-off, guild purge queue, deletion SLA.
 //!
-//! Thresholds come from the parent acceptance text (raw presence/voice rows
-//! roll off at 30 days, raw attendance sessions at 90 days, audit-log cache
-//! at 45 days, and user deletions complete in under 72 hours). These windows
-//! are not derived from a growth-analysis report.
-//!
+//! Privacy Policy v12 lengthens selected windows after its configured
+//! publication instant. Pre-publication records retain their old expiry.
 //! ## Reuse boundary (adjacent consent-driven work, not re-implemented here)
 //!
 //! Per-member suppression/purge semantics belong to the [`crate::member_erasure`]
@@ -21,10 +18,9 @@
 //! `schema_gap_deferrals` with the exact gaps in the warn log.
 //! The user-deletion deletes run in the same transaction that settles the
 //! receipt, excluding only the in-flight `retention_deletion_requests` row
-//! itself. The time-driven deletes never touch the member-scoped audit tables
-//! (`moderation_audit` and friends) beyond that user-deletion path, which
-//! stays under the erasure predicates. Guild analytics toggles and opt-out
-//! suppression live elsewhere and are not duplicated here.
+//! itself. Scheduled expiry also removes historical moderation evidence
+//! beyond three years in a separate transaction. Guild analytics toggles
+//! and opt-out suppression live on their original paths.
 //!
 //! ## Coverage limits (do not silently claim more)
 //!
@@ -32,9 +28,8 @@
 //!   `event_type` — the producer's real `voice_session_start` /
 //!   `voice_session_end` values plus the historical `voice_session_started` /
 //!   `voice_session_ended` spellings already stored — and `event_store`
-//!   capture rows. By `event_time`, raw captures expire at 30 days,
-//!   cached Discord audit entries at 45 days, and per-member poll votes
-//!   at 90 days. Replays and backfills keep the original expiry.
+//!   capture rows. The raw, audit and individual-detail windows use the
+//!   original `event_time` for retries and backfills.
 //!   The supervised job defaults to dry run.
 //! * Guild purges cover every guild-keyed erasure-plan table (plus
 //!   `presence_probe`) and leave `retention_deletion_requests` to the receipt
@@ -58,6 +53,13 @@
 //!   `guild_settings_audit`, `audit_kill_switch`, `member_erasure_audit`,
 //!   and operator-released `moderation_idempotency` replay-fence rows are
 //!   never selected by any delete below.
+
+mod moderation;
+mod windows;
+
+pub use windows::V12Cutover;
+pub(crate) use windows::{pg_cutoff, TICKET_MONTHS};
+use windows::{AUDIT, DETAIL, RAW};
 
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,17 +141,17 @@ pub enum RetentionMode {
 /// Per-class metrics for one retention run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionReport {
-    /// Raw presence rows deleted (older than 30 days): `presence_probe`
+    /// Expired raw presence rows: `presence_probe`
     /// rows plus `event_store` `PRESENCE_UPDATE` captures by `event_time`.
     pub presence_raw_deleted: u64,
-    /// Raw voice rows deleted (older than 30 days): voice-session `events`
+    /// Expired raw voice rows: voice-session `events`
     /// rows plus `event_store` voice captures by `event_time`.
     pub voice_raw_deleted: u64,
-    /// Raw attendance sessions older than 90 days by `joined_at`.
+    /// Raw attendance sessions expired by `joined_at`.
     pub attendance_raw_deleted: u64,
-    /// Spark events and closed lobby beacons older than 90 elapsed days.
+    /// Expired Spark events and closed lobby beacons.
     pub voice_seeding_detail_expired: u64,
-    /// Audit-cache rows deleted (older than 45 days):
+    /// Expired audit-cache rows:
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
     pub audit_cache_deleted: u64,
@@ -348,11 +350,20 @@ pub async fn run_retention(
     pool: &PgPool,
     mode: RetentionMode,
 ) -> Result<RetentionReport, RetentionFailure> {
+    run_retention_with_cutover(pool, mode, V12Cutover::from_env()).await
+}
+
+/// Run with an explicit policy timestamp.
+pub async fn run_retention_with_cutover(
+    pool: &PgPool,
+    mode: RetentionMode,
+    cutover: V12Cutover,
+) -> Result<RetentionReport, RetentionFailure> {
     let mut step = match mode {
         RetentionMode::DryRun => RetentionStep::DryRun,
         RetentionMode::Execute => RetentionStep::Expiry,
     };
-    run_retention_inner(pool, mode, &mut step)
+    run_retention_inner(pool, mode, &mut step, cutover)
         .await
         .map_err(|error| RetentionFailure::from_sqlx(step, &error))
 }
@@ -361,16 +372,19 @@ async fn run_retention_inner(
     pool: &PgPool,
     mode: RetentionMode,
     active_step: &mut RetentionStep,
+    cutover: V12Cutover,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let at = OffsetDateTime::now_utc();
+    let effective = cutover.active_at(at);
     let next_sweep_deadline = at + Duration::seconds(RETENTION_CADENCE_SECONDS as i64);
-    let core = run_retention_core(pool, mode, active_step);
+    let core = run_retention_core(pool, mode, active_step, effective);
     let raw_expiry = async {
         if mode == RetentionMode::DryRun {
-            count_raw_expiry_candidates(pool, next_sweep_deadline).await
+            count_raw_expiry_candidates(pool, RawCutoffs::new(effective, at, next_sweep_deadline))
+                .await
         } else {
-            drain_raw_expiry(pool, at, next_sweep_deadline).await
+            drain_raw_expiry(pool, RawCutoffs::new(effective, at, next_sweep_deadline)).await
         }
     };
 
@@ -412,22 +426,32 @@ async fn run_retention_inner(
             return Err(error);
         }
     }
+    if mode == RetentionMode::Execute {
+        *active_step = RetentionStep::Expiry;
+    }
+    let moderation_rows = moderation::sweep(pool, mode).await?;
+    if moderation_rows > 0 {
+        tracing::info!(
+            message = "moderation_retention",
+            mode = ?mode,
+            rows = moderation_rows,
+            "moderation retention batch"
+        );
+    }
     report.duration_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
 
 async fn drain_raw_expiry(
     pool: &PgPool,
-    at: OffsetDateTime,
-    deadline: OffsetDateTime,
+    cutoffs: RawCutoffs,
 ) -> Result<RetentionReport, sqlx::Error> {
     let mut report = RetentionReport::default();
     for _ in 0..MAX_RAW_EXPIRY_BATCHES_PER_RUN {
-        let batch = run_raw_expiry_batch(
+        let batch = raw_expiry_batch(
             pool,
             RetentionMode::Execute,
-            at,
-            deadline,
+            cutoffs,
             MAX_RAW_EXPIRY_ROWS_PER_BATCH,
         )
         .await?;
@@ -535,8 +559,10 @@ async fn run_retention_core(
     pool: &PgPool,
     mode: RetentionMode,
     active_step: &mut RetentionStep,
+    effective: Option<OffsetDateTime>,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
+    let effective = effective.map(windows::pg_cutoff);
     let mut tx = pool.begin().await?;
     let report = match mode {
         RetentionMode::DryRun => {
@@ -547,17 +573,19 @@ async fn run_retention_core(
             sqlx::query("SET LOCAL statement_timeout = '15s'")
                 .execute(&mut *tx)
                 .await?;
-            let presence = count_presence_raw(&mut tx).await?;
-            let voice = count_voice_raw(&mut tx).await?;
-            let attendance: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM event_voice_sessions
-                 WHERE joined_at < now() - make_interval(hours => $1 * 24)",
-            )
+            let presence = count_presence_raw(&mut tx, effective).await?;
+            let voice = count_voice_raw(&mut tx, effective).await?;
+            let attendance: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM event_voice_sessions WHERE {}",
+                window_predicate("event_voice_sessions", "$1", "$2")
+            )))
             .bind(ATTENDANCE_SESSION_RETENTION_DAYS)
+            .bind(effective)
             .fetch_one(&mut *tx)
             .await?;
-            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
-            let audit = count_audit_cache(&mut tx).await?;
+            let voice_seeding_detail_expired =
+                voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
+            let audit = count_audit_cache(&mut tx, effective).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
@@ -597,7 +625,7 @@ async fn run_retention_core(
                 (0, queued as u64, 0, 0)
             } else {
                 let (rows, deferred_guilds, deferred_oldest) =
-                    count_queued_guild_rows(&mut tx, &eligible).await?;
+                    count_queued_guild_rows(&mut tx, &eligible, effective).await?;
                 (rows, 0, deferred_guilds, deferred_oldest)
             };
             tx.commit().await?;
@@ -656,36 +684,46 @@ async fn run_retention_core(
             sqlx::query(sqlx::AssertSqlSafe(lock_sql))
                 .execute(&mut *tx)
                 .await?;
-            let presence = sqlx::query("DELETE FROM presence_probe WHERE observed_at < to_char(now() - make_interval(days => $1), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')")
-                .bind(PRESENCE_RAW_RETENTION_DAYS)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            let presence = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM presence_probe WHERE {}",
+                window_predicate("presence_probe", "$1", "$2")
+            )))
+            .bind(PRESENCE_RAW_RETENTION_DAYS)
+            .bind(effective)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
             let voice = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM events WHERE event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND occurred_at < now() - make_interval(days => $1)"
+                "DELETE FROM events WHERE {}",
+                window_predicate("events", "$1", "$2")
             )))
             .bind(VOICE_RAW_RETENTION_DAYS)
+            .bind(effective)
             .execute(&mut *tx)
             .await?
             .rows_affected();
             // The member-erasure plan already includes the session table in
             // the sorted lock list. Mapped windows have no age-based expiry.
-            let attendance = sqlx::query(
-                "DELETE FROM event_voice_sessions
-                 WHERE joined_at < now() - make_interval(hours => $1 * 24)",
-            )
+            let attendance = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM event_voice_sessions WHERE {}",
+                window_predicate("event_voice_sessions", "$1", "$2")
+            )))
             .bind(ATTENDANCE_SESSION_RETENTION_DAYS)
+            .bind(effective)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
-            let audit = sqlx::query(
-            "DELETE FROM operational_audit_log WHERE occurred_at < now() - make_interval(days => $1)",
-        )
-        .bind(AUDIT_CACHE_RETENTION_DAYS)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+            let voice_seeding_detail_expired =
+                voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
+            let audit = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM operational_audit_log WHERE {}",
+                window_predicate("operational_audit_log", "$1", "$2")
+            )))
+            .bind(AUDIT_CACHE_RETENTION_DAYS)
+            .bind(effective)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
             // Delivered go-live fences past the dedup horizon go in the same
             // time-window stage: the store predicate keeps every row a live
             // claim or send could reference, and this never runs on the send
@@ -893,15 +931,42 @@ async fn retention_coverage_gaps(
 /// schema-gapped guilds stay queued, and guard-deferred deletions stay
 /// pending, so the independent raw age policy still removes those captures
 /// and they remain counted here.
+#[derive(Clone, Copy)]
+struct RawCutoffs {
+    comparison: &'static str,
+    raw: OffsetDateTime,
+    audit: OffsetDateTime,
+    detail: OffsetDateTime,
+}
+
+impl RawCutoffs {
+    fn new(
+        effective: Option<OffsetDateTime>,
+        at: OffsetDateTime,
+        deadline: OffsetDateTime,
+    ) -> Self {
+        let cutoff = |window: windows::Window| {
+            let timestamp = window.raw_cutoff(effective, at, deadline);
+            if effective.is_some() {
+                windows::pg_cutoff(timestamp)
+            } else {
+                timestamp
+            }
+        };
+        Self {
+            comparison: if effective.is_some() { "<" } else { "<=" },
+            raw: cutoff(RAW),
+            audit: cutoff(AUDIT),
+            detail: cutoff(DETAIL),
+        }
+    }
+}
+
 async fn count_raw_expiry_candidates(
     pool: &PgPool,
-    next_sweep_deadline: OffsetDateTime,
+    cutoffs: RawCutoffs,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
-    let presence_cutoff =
-        next_sweep_deadline - Duration::days(i64::from(PRESENCE_RAW_RETENTION_DAYS));
-    let voice_cutoff = next_sweep_deadline - Duration::days(i64::from(VOICE_RAW_RETENTION_DAYS));
-    let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -949,7 +1014,7 @@ async fn count_raw_expiry_candidates(
         &mut tx,
         &[CAPTURE_PRESENCE],
         false,
-        presence_cutoff,
+        (cutoffs.comparison, cutoffs.raw),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -959,7 +1024,7 @@ async fn count_raw_expiry_candidates(
         &mut tx,
         &CAPTURE_VOICE,
         false,
-        voice_cutoff,
+        (cutoffs.comparison, cutoffs.raw),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -969,7 +1034,7 @@ async fn count_raw_expiry_candidates(
         &mut tx,
         &CAPTURE_AUDIT_TYPES,
         false,
-        audit_cutoff,
+        (cutoffs.comparison, cutoffs.audit),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -979,7 +1044,7 @@ async fn count_raw_expiry_candidates(
         &mut tx,
         &CAPTURE_DETAIL,
         false,
-        next_sweep_deadline - Duration::days(i64::from(DETAIL_RETENTION_DAYS)),
+        (cutoffs.comparison, cutoffs.detail),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -992,7 +1057,7 @@ async fn count_raw_expiry_candidates(
         &mut tx,
         &other_classes,
         true,
-        next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS)),
+        (cutoffs.comparison, cutoffs.raw),
         &queued_unguarded,
         &eligible_guilds,
         &eligible_users,
@@ -1024,7 +1089,7 @@ async fn count_raw_expiry_class(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     event_types: &[&str],
     exclude_types: bool,
-    cutoff: OffsetDateTime,
+    (comparison, cutoff): (&str, OffsetDateTime),
     queued_guilds: &[String],
     eligible_guilds: &[String],
     eligible_users: &[String],
@@ -1037,7 +1102,7 @@ async fn count_raw_expiry_class(
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM event_store
          WHERE {type_filter}
-           AND event_time <= $2
+           AND event_time {comparison} $2
            AND guild_id <> ALL($3::text[])
            AND NOT EXISTS (
                SELECT 1 FROM unnest($4::text[], $5::text[]) AS eligible(guild_id, user_id)
@@ -1064,9 +1129,9 @@ async fn count_raw_expiry_class(
 ///
 /// Cutoff semantics give the maximum-age bound its cadence headroom: a row
 /// is eligible when `event_time <= next_sweep_deadline - retention_window`
-/// (30 days for raw captures, 45 for the audit cache, 90 for individual reaction and poll details),
-/// compared as UTC instants with equality inclusive, so a row that would cross its maximum
-/// age before the next scheduled sweep is removed by this one. Selection
+/// under the inactive policy (inclusive UTC), removing rows that would
+/// cross their maximum age before the next sweep. With v12 active, compare
+/// strictly against the cutoffs at the sweep instant. Selection
 /// is by `event_time` only; `received_at` never extends a row's lifetime.
 /// `at` is the caller's sweep instant and `next_sweep_deadline` must lie
 /// after it; a zero `max_rows` or a nonpositive horizon is refused before
@@ -1090,17 +1155,26 @@ pub async fn run_raw_expiry_batch(
                 .into(),
         ));
     }
+    let cutoffs = RawCutoffs::new(
+        V12Cutover::from_env().active_at(at),
+        at,
+        next_sweep_deadline,
+    );
+    raw_expiry_batch(pool, mode, cutoffs, max_rows).await
+}
+
+async fn raw_expiry_batch(
+    pool: &PgPool,
+    mode: RetentionMode,
+    cutoffs: RawCutoffs,
+    max_rows: u32,
+) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
-    let presence_cutoff =
-        next_sweep_deadline - Duration::days(i64::from(PRESENCE_RAW_RETENTION_DAYS));
-    let voice_cutoff = next_sweep_deadline - Duration::days(i64::from(VOICE_RAW_RETENTION_DAYS));
-    let audit_cutoff = next_sweep_deadline - Duration::days(i64::from(AUDIT_CACHE_RETENTION_DAYS));
-    let analytics_cutoff =
-        next_sweep_deadline - Duration::days(i64::from(ANALYTICS_RAW_RETENTION_DAYS));
-    let detail_cutoff = next_sweep_deadline - Duration::days(i64::from(DETAIL_RETENTION_DAYS));
+    let comparison = cutoffs.comparison;
     // Jump between distinct families in the existing (event_type, event_time,
     // id) index. Each family then contributes at most one indexed range page.
-    let candidates = "WITH RECURSIVE families AS (\
+    let candidates = format!(
+        "WITH RECURSIVE families AS (\
         (SELECT event_type FROM event_store ORDER BY event_type LIMIT 1) \
         UNION ALL \
         SELECT next.event_type FROM families \
@@ -1109,13 +1183,14 @@ pub async fn run_raw_expiry_batch(
     ), candidates AS (\
         SELECT page.* FROM families CROSS JOIN LATERAL (\
             SELECT id, event_time, event_type FROM event_store \
-            WHERE event_type = families.event_type AND event_time <= CASE \
+            WHERE event_type = families.event_type AND event_time {comparison} CASE \
                 WHEN families.event_type = $5 THEN $1::timestamptz \
                 WHEN families.event_type = ANY($6::text[]) THEN $2 \
                 WHEN families.event_type = ANY($7::text[]) THEN $3 \
                 WHEN families.event_type = ANY($9::text[]) THEN $10 ELSE $8 END \
             ORDER BY event_time, id LIMIT $4) AS page\
-    )";
+    )"
+    );
     let mut tx = pool.begin().await?;
     let selected: Vec<String> = match mode {
         RetentionMode::DryRun => {
@@ -1125,16 +1200,16 @@ pub async fn run_raw_expiry_batch(
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "{candidates} SELECT event_type FROM candidates ORDER BY event_time, id LIMIT $4"
             )))
-            .bind(presence_cutoff)
-            .bind(voice_cutoff)
-            .bind(audit_cutoff)
+            .bind(cutoffs.raw)
+            .bind(cutoffs.raw)
+            .bind(cutoffs.audit)
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
             .bind(&CAPTURE_AUDIT_TYPES[..])
-            .bind(analytics_cutoff)
+            .bind(cutoffs.raw)
             .bind(&CAPTURE_DETAIL[..])
-            .bind(detail_cutoff)
+            .bind(cutoffs.detail)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1148,16 +1223,16 @@ pub async fn run_raw_expiry_batch(
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "{candidates} DELETE FROM event_store USING (SELECT id FROM candidates ORDER BY event_time, id LIMIT $4) AS batch WHERE event_store.id = batch.id RETURNING event_store.event_type"
             )))
-            .bind(presence_cutoff)
-            .bind(voice_cutoff)
-            .bind(audit_cutoff)
+            .bind(cutoffs.raw)
+            .bind(cutoffs.raw)
+            .bind(cutoffs.audit)
             .bind(i64::from(max_rows))
             .bind(CAPTURE_PRESENCE)
             .bind(&CAPTURE_VOICE[..])
             .bind(&CAPTURE_AUDIT_TYPES[..])
-            .bind(analytics_cutoff)
+            .bind(cutoffs.raw)
             .bind(&CAPTURE_DETAIL[..])
-            .bind(detail_cutoff)
+            .bind(cutoffs.detail)
             .fetch_all(&mut *tx)
             .await?
         }
@@ -1526,6 +1601,44 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
     }
 }
 
+fn window_predicate(table: &str, days: &str, effective: &str) -> String {
+    let daily = format!("now() - make_interval(days => {days})");
+    let elapsed = format!("now() - make_interval(hours => {days} * 24)");
+    match table {
+        "presence_probe" => {
+            let age = RAW.predicate(
+                "observed_at::timestamptz",
+                "observed_at::timestamptz",
+                &daily,
+                effective,
+            );
+            format!(
+                r#"CASE WHEN {effective}::timestamptz IS NULL
+                THEN observed_at < to_char({daily}, 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                ELSE {age} END"#
+            )
+        }
+        "events" => {
+            let age = RAW.predicate("occurred_at", "occurred_at", &daily, effective);
+            format!("event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND {age}")
+        }
+        "operational_audit_log" => {
+            let age = AUDIT.predicate("occurred_at", "created_at", &daily, effective);
+            format!(
+                "CASE WHEN event_kind = 'moderation_action' THEN {age}
+                ELSE occurred_at < {daily} END"
+            )
+        }
+        "event_voice_sessions" => DETAIL.predicate("joined_at", "joined_at", &elapsed, effective),
+        "voice_spark_events" => DETAIL.predicate("occurred_at", "occurred_at", &elapsed, effective),
+        "lobby_beacons" => {
+            let age = DETAIL.predicate("closed_at", "created_at", &elapsed, effective);
+            format!("status = 'closed' AND {age}")
+        }
+        _ => unreachable!("retention tables come from fixed call sites"),
+    }
+}
+
 /// `ON DELETE CASCADE` parents of one erasure-plan table, as
 /// `(parent table, join condition)` pairs with fully qualified columns.
 /// Mirrors the CASCADE foreign keys in migrations 0170, 0180, 0210, 0413,
@@ -1669,21 +1782,29 @@ async fn purge_guild(
 
 async fn count_presence_raw(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effective: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
-    let probe: i64 = sqlx::query_scalar("SELECT count(*) FROM presence_probe WHERE observed_at < to_char(now() - make_interval(days => $1), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')")
-        .bind(PRESENCE_RAW_RETENTION_DAYS)
-        .fetch_one(&mut **tx)
-        .await?;
+    let probe: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM presence_probe WHERE {}",
+        window_predicate("presence_probe", "$1", "$2")
+    )))
+    .bind(PRESENCE_RAW_RETENTION_DAYS)
+    .bind(effective)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(probe as u64)
 }
 
 async fn count_voice_raw(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effective: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
     let funnel: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM events WHERE event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND occurred_at < now() - make_interval(days => $1)"
+        "SELECT count(*) FROM events WHERE {}",
+        window_predicate("events", "$1", "$2")
     )))
     .bind(VOICE_RAW_RETENTION_DAYS)
+    .bind(effective)
     .fetch_one(&mut **tx)
     .await?;
     Ok(funnel as u64)
@@ -1691,11 +1812,14 @@ async fn count_voice_raw(
 
 async fn count_audit_cache(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effective: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
-    let operational: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM operational_audit_log WHERE occurred_at < now() - make_interval(days => $1)",
-    )
+    let operational: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM operational_audit_log WHERE {}",
+        window_predicate("operational_audit_log", "$1", "$2")
+    )))
     .bind(AUDIT_CACHE_RETENTION_DAYS)
+    .bind(effective)
     .fetch_one(&mut **tx)
     .await?;
     Ok(operational as u64)
@@ -1718,15 +1842,18 @@ const VOICE_SEEDING_EXPIRY: [(&str, &str); 2] = [
 async fn voice_seeding_detail_expiry(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mode: RetentionMode,
+    effective: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
     let mut total = 0;
-    for (table, predicate) in VOICE_SEEDING_EXPIRY {
+    for (table, _) in VOICE_SEEDING_EXPIRY {
+        let predicate = window_predicate(table, "$1", "$2");
         let statement = match mode {
             RetentionMode::DryRun => {
                 let query =
                     sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE {predicate}"));
                 sqlx::query_scalar::<_, i64>(query)
                     .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .bind(effective)
                     .fetch_one(&mut **tx)
                     .await? as u64
             }
@@ -1734,6 +1861,7 @@ async fn voice_seeding_detail_expiry(
                 let query = sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {predicate}"));
                 sqlx::query(query)
                     .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .bind(effective)
                     .execute(&mut **tx)
                     .await?
                     .rows_affected()
@@ -1748,6 +1876,7 @@ async fn voice_seeding_detail_expiry(
 enum ProjectionBind<'a> {
     Text(&'a str),
     Days(i32),
+    Effective(Option<OffsetDateTime>),
 }
 
 /// Rows the guild-purge stage of an Execute run would delete, without
@@ -1770,6 +1899,7 @@ enum ProjectionBind<'a> {
 async fn count_queued_guild_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     eligible_deletions: &[(String, String)],
+    effective: Option<OffsetDateTime>,
 ) -> Result<(u64, u64, u64), sqlx::Error> {
     let queued: Vec<(String, i64)> = sqlx::query_as(
         "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT FROM retention_guild_purge_queue",
@@ -1797,11 +1927,13 @@ async fn count_queued_guild_rows(
         // never caller input. The probe is not a plan table, so the
         // user-deletion stage never touches it; only its own time window
         // runs ahead of the purge.
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM presence_probe WHERE guild_id = $1 AND (observed_at < to_char(now() - make_interval(days => $2), 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) IS NOT TRUE",
-        )
+        let probe_expiry = window_predicate("presence_probe", "$2", "$3");
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM presence_probe WHERE guild_id = $1 AND ({probe_expiry}) IS NOT TRUE"
+        )))
         .bind(guild)
         .bind(PRESENCE_RAW_RETENTION_DAYS)
+        .bind(effective)
         .fetch_one(&mut **tx)
         .await?;
         total += count as u64;
@@ -1827,11 +1959,19 @@ async fn count_queued_guild_rows(
             );
             let mut binds: Vec<ProjectionBind<'_>> = vec![ProjectionBind::Text(guild)];
             let mut next_placeholder = 2usize;
-            for (condition, days) in
-                guild_projection_time_exclusions(&entry.table, next_placeholder)
-            {
+            for (legacy, days) in guild_projection_time_exclusions(&entry.table, next_placeholder) {
+                let condition = if let Some(cutover) = effective {
+                    let days_param = format!("${next_placeholder}");
+                    let cutover_param = format!("${}", next_placeholder + 1);
+                    next_placeholder += 1;
+                    binds.push(ProjectionBind::Days(days));
+                    binds.push(ProjectionBind::Effective(Some(cutover)));
+                    window_predicate(&entry.table, &days_param, &cutover_param)
+                } else {
+                    binds.push(ProjectionBind::Days(days));
+                    legacy
+                };
                 sql.push_str(&format!(" AND ({condition}) IS NOT TRUE"));
-                binds.push(ProjectionBind::Days(days));
                 next_placeholder += 1;
             }
             for user_id in &eligible_users {
@@ -1873,6 +2013,7 @@ async fn count_queued_guild_rows(
                 query = match bind {
                     ProjectionBind::Text(value) => query.bind(value),
                     ProjectionBind::Days(days) => query.bind(days),
+                    ProjectionBind::Effective(effective) => query.bind(effective),
                 };
             }
             let count: i64 = query.fetch_one(&mut **tx).await?;

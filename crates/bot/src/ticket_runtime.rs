@@ -1080,13 +1080,14 @@ impl TicketRuntime {
                     },
                     TicketAction::Close => {
                         let prior = ticket.status.as_str();
-                        let truncated = self.close(&ticket).await?;
+                        let (truncated, captured_at) = self.close(&ticket).await?;
                         emit_lifecycle("close", "closed", &ticket.id, prior, "staff_close");
+                        let period =
+                            two_bot_cutover::tickets::transcript_retention_label(captured_at);
                         Ok(if truncated {
-                            "Ticket closed; transcript was truncated, saved for up to 90 days."
-                                .into()
+                            format!("Ticket closed; transcript was truncated, saved for up to {period}.")
                         } else {
-                            "Ticket closed; transcript saved for up to 90 days.".into()
+                            format!("Ticket closed; transcript saved for up to {period}.")
                         })
                     }
                     TicketAction::Open => unreachable!(),
@@ -1232,9 +1233,9 @@ impl TicketRuntime {
         }
     }
 
-    /// Runs the full close workflow. Returns whether the saved transcript was
-    /// truncated, so the member-visible reply can say so.
-    async fn close(&self, ticket: &Ticket) -> Result<bool> {
+    /// Runs the full close workflow and returns the transcript truncation
+    /// flag and capture timestamp for the member-visible reply.
+    async fn close(&self, ticket: &Ticket) -> Result<(bool, i64)> {
         // State first: a repeat Close on a non-Open ticket (or a ticket with
         // no channel) must fail with the state error before any Discord I/O,
         // preserving the pre-gate behavior (no GET, InvalidTransition copy).
@@ -1279,12 +1280,13 @@ impl TicketRuntime {
         self.set_writes(&doc, channel, &ticket.opener_id, false)
             .await?;
         let (snapshot, truncated) = self.capture_history(channel).await?;
-        self.store
+        let transcript = self
+            .store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
         // The store call above returns only after INSERT + cleanup state COMMIT.
         self.cleanup(&ticket.id, channel).await?;
-        Ok(truncated)
+        Ok((truncated, transcript.created_at))
     }
 
     async fn channel_document(&self, channel: &str) -> Result<Value> {

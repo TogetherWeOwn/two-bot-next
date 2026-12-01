@@ -498,3 +498,11 @@ test("drift: a newly read flag fails until it is classified", () => {
   assert.deepEqual(unclassified(twoNames([source])), ["TWO_BRAND_NEW_GATE"]);
   assert.deepEqual(unclassified(twoNames(['env("TWO_MODERATION")'])), []);
 });
+
+test("the v12 publication instant comes only from deployment configuration", () => {
+  const instant = "2026-12-01T20:30:00Z";
+  assert.equal(containerEnv({})["V12_EFFECTIVE_AT"], undefined);
+  const configured: Partial<Env> = { V12_EFFECTIVE_AT: instant };
+  assert.equal(containerEnv(configured)["V12_EFFECTIVE_AT"], instant);
+  assert.equal(Object.hasOwn(forwardedFlagVars(configured), "V12_EFFECTIVE_AT"), false);
+});

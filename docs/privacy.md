@@ -314,18 +314,14 @@ or per-message row. Future capture and catch-up implementations require
 separate default-off environment gates. Enable them only after Privacy
 Policy v10 is live.
 
-Raw event attendance sessions expire strictly more than 90 elapsed days
-(2,160 hours) after `joined_at`, whether open or closed. Member erasure removes
-only that member's sessions in the requested guild. Attendance window records
-have no age-based expiry; a guild purge removes both its sessions and windows.
-This lifecycle support does not enable attendance capture or reads.
-
-The Voice Seeding retention sweep prunes Spark detail strictly more than 90
-elapsed days after the Spark occurred. Closed beacon records expire strictly
-more than 90 elapsed days after closure. Open beacons and daily and lifetime aggregates
-remain available, as do earned badges, subject to member erasure and guild
-purge. The `voice_seeding_detail_expired` counter reports the combined detail
-rows in dry-run and execute modes.
+Raw event attendance sessions age from `joined_at`, whether open or
+closed. Spark details age from occurrence, and closed lobby beacons age
+from closure. Their previous window is 90 elapsed days. After the v12
+cutover, the window is 25 calendar months for new records. A beacon created
+before the cutover keeps its old window even if it closes later. Attendance
+windows, open beacons, and aggregate and badge lifecycles have their own
+rules. Member erasure and guild purge can remove detail early. The
+`voice_seeding_detail_expired` counter totals Spark and beacon detail.
 
 Long-term aggregates (counts, streaks) are not purged by age except for game
 activity and hourly voice heat. Game-activity guild aggregates
@@ -417,12 +413,28 @@ for the next `execute` run). Run the default dry run first and confirm the
 guild is still gone before executing.
 
 The retention job expires `event_store` captures by their stored
-`event_time`. Raw captures expire at 30 days. Cached Discord audit entries
-expire at 45 days. Live per-member poll votes and REST reaction-user and
-poll-voter snapshots expire at 90 days. REST snapshots use observation time
-except for audit entries, which use Discord's entry time. The 15-minute
-lifecycle selects rows at or before `next_sweep_deadline - retention_window` (inclusive UTC),
-so a row can expire up to one cadence early.
+`event_time`. Raw captures move from 30 days to 13 calendar months. Cached
+Discord audit entries move from 45 days to two calendar years. Individual
+reactions and poll votes move from 90 days to 25 calendar months. REST
+snapshots use observation time, except for cached audit entries, which use
+Discord's entry time. With v12 inactive, the lifecycle selects rows at or
+before `next_sweep_deadline - retention_window` (inclusive UTC), up to one
+cadence early. Active v12 sweeps use strictly older cutoffs evaluated at
+the sweep time.
+
+The scheduler uses the old rules when `V12_EFFECTIVE_AT` is missing,
+invalid, or in the future. After activation it deletes records beyond the
+new window and records from before the cutover beyond their original
+window. The new windows are calendar periods in UTC. Replay and backfill
+use the original event or observation clocks for age and cohort. The
+separate moderation sweep expires eligible anti-raid, anti-nuke, moderation,
+AutoMod, and room vote-kick records older than three calendar years even
+while the v12 cutover is inactive. It keeps records needed by unresolved
+enforcement or recovery guards, processes containment incidents before
+their event, and caps each batch at 500 rows per table. The
+`moderation_retention` log counts candidates in dry-run mode and committed
+deletions in execute mode. The bot database has no dedicated report,
+join-attempt, or member-data access log tables.
 
 Execute drains up to six independently committed batches of 10,000 rows
 per tick across all classes, oldest `event_time` first, after member
