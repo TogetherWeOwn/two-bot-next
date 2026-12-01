@@ -1,10 +1,5 @@
-use std::sync::Mutex;
-use std::time::Duration;
-
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex as AsyncMutex, MutexGuard};
-use tokio::time::Instant;
 use two_bot_core::analytics_family::{category_of_event, toggle_column};
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
@@ -12,67 +7,6 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
 use super::GatewaySessionStore;
-
-pub const CHECKPOINT_GROUP_WINDOW: Duration = Duration::from_millis(42);
-
-type Handoff = (FunnelDispatch, oneshot::Sender<DispatchAction>);
-
-struct Waiting {
-    session_id: String,
-    sequence: u64,
-    expires: Instant,
-    sender: oneshot::Sender<Handoff>,
-}
-
-#[derive(Default)]
-pub(super) struct FunnelWriter {
-    waiting: Mutex<Option<Waiting>>,
-    turn: AsyncMutex<()>,
-}
-
-enum Submission {
-    Lead(Box<FunnelDispatch>, Instant, oneshot::Receiver<Handoff>),
-    Follow(oneshot::Receiver<DispatchAction>),
-}
-
-impl FunnelWriter {
-    fn admit(&self, mut write: FunnelDispatch) -> Submission {
-        let mut slot = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if let Some(waiting) = slot.take().filter(|first| {
-            now < first.expires
-                && first.session_id == write.session.session_id
-                && first.sequence.checked_add(1) == Some(write.session.sequence)
-        }) {
-            let (reply, receipt) = oneshot::channel();
-            match waiting.sender.send((write, reply)) {
-                Ok(()) => return Submission::Follow(receipt),
-                Err((unclaimed, _)) => write = unclaimed,
-            }
-        }
-        let (sender, receiver) = oneshot::channel();
-        let expires = now + CHECKPOINT_GROUP_WINDOW;
-        *slot = Some(Waiting {
-            session_id: write.session.session_id.clone(),
-            sequence: write.session.sequence,
-            expires,
-            sender,
-        });
-        Submission::Lead(Box::new(write), expires, receiver)
-    }
-
-    pub(super) async fn barrier(&self) -> MutexGuard<'_, ()> {
-        self.waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        self.turn.lock().await
-    }
-}
-
-pub(super) fn missing_ack() -> sqlx::Error {
-    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
-}
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -121,53 +55,13 @@ struct CheckpointReply {
 }
 
 impl GatewaySessionStore {
-    /// Submit one prepared dispatch to the shared bounded writer and await its durable receipt.
-    pub async fn submit_funnel(
-        &self,
-        write: FunnelDispatch,
-    ) -> Result<DispatchAction, sqlx::Error> {
-        let (first, expires, mut pending) = match self.writer.admit(write) {
-            Submission::Lead(first, expires, pending) => (first, expires, pending),
-            Submission::Follow(receipt) => return receipt.await.map_err(|_| missing_ack()),
-        };
-        let _turn = self.writer.turn.lock().await;
-        let next = match tokio::time::timeout_at(expires, &mut pending).await {
-            Ok(result) => result.ok(),
-            Err(_) => {
-                pending.close();
-                pending.try_recv().ok()
-            }
-        };
-        let mut writes = vec![*first];
-        let reply = next
-            .filter(|(_, reply)| !reply.is_closed())
-            .map(|(write, reply)| {
-                writes.push(write);
-                reply
-            });
-        // Dropping the writer also drops its transaction and pending receipt.
-        let mut receipts = self.commit_funnel_in_turn(writes).await?.into_iter();
-        let first = receipts.next().ok_or_else(missing_ack)?;
-        if let Some(reply) = reply {
-            let _ = reply.send(receipts.next().ok_or_else(missing_ack)?);
-        }
-        Ok(first)
-    }
-
     /// Atomically apply one or two consecutive funnel dispatches with a
     /// shared checkpoint. Receipts are available only after commit.
     pub async fn commit_funnel_group(
         &self,
         writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
-        let _turn = self.writer.barrier().await;
-        self.commit_funnel_in_turn(writes).await
-    }
-
-    pub(super) async fn commit_funnel_in_turn(
-        &self,
-        writes: Vec<FunnelDispatch>,
-    ) -> Result<Vec<DispatchAction>, sqlx::Error> {
+        let _turn = self.writer.lock().await;
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
@@ -204,7 +98,6 @@ impl GatewaySessionStore {
         )
         .execute(&mut *tx)
         .await?;
-        // Exactly one checkpoint row consumes the transaction-local request.
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true)

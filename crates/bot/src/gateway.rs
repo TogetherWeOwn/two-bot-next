@@ -1711,7 +1711,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
     voice: Option<Arc<dyn VoiceEventSink>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), sqlx::Error> {
-    let store = store.for_ordered_gateway();
     let ShardState {
         readiness: state,
         snapshot_owner: live,
@@ -2377,55 +2376,59 @@ pub async fn run_shard<I: InviteSource + 'static>(
             };
 
             let operation = (|| {
-                let Some((_, work_generation)) = work.groupable_checkpoint() else {
+                let Some((first_cursor, work_generation)) = work.groupable_checkpoint() else {
                     return apply(work, None);
                 };
+                let Some(next) = worker.next_if(|next| {
+                    next.groupable_checkpoint()
+                        .is_some_and(|(cursor, generation)| {
+                            generation == work_generation
+                                && cursor.session_id == first_cursor.session_id
+                                && first_cursor.sequence.checked_add(1) == Some(cursor.sequence)
+                        })
+                }) else {
+                    return apply(work, None);
+                };
+
                 let mut pending = None;
                 apply(work, Some(&mut pending))?;
                 let Some(first) = pending.take() else {
                     return Ok(());
                 };
-                let next = worker.next_if(|next| {
-                    next.groupable_checkpoint()
-                        .is_some_and(|(cursor, generation)| {
-                            generation == work_generation
-                                && cursor.session_id == first.write.session.session_id
-                                && first.write.session.sequence.checked_add(1)
-                                    == Some(cursor.sequence)
-                        })
-                });
-                let prepared = next
-                    .filter(|_| worker.renew_deadline())
-                    .map_or(Ok(()), |next| apply(next, Some(&mut pending)));
+                if !worker.renew_deadline() {
+                    return Ok(());
+                }
+                let prepared = apply(next, Some(&mut pending));
                 if !worker.renew_deadline() {
                     return prepared;
                 }
-                let deadline = pending
-                    .as_ref()
-                    .map_or(first.deadline, |second| first.deadline.min(second.deadline));
+                let mut writes = vec![first.write];
+                let mut deadline = first.deadline;
+                let second_timer = pending.map(|second| {
+                    writes.push(second.write);
+                    deadline = deadline.min(second.deadline);
+                    second.timer
+                });
                 let committed = handle.block_on(checkpoint_io(
                     &worker_state,
                     &generation,
                     &checkpoint_failures,
                     deadline,
-                    async {
-                        if let Some(second) = pending {
-                            tokio::try_join!(
-                                store.submit_funnel(first.write),
-                                store.submit_funnel(second.write)
-                            )?;
-                            second.timer.committed();
-                        } else {
-                            store.commit_funnel_group(vec![first.write]).await?;
-                        }
-                        first.timer.committed();
-                        Ok(())
-                    },
+                    store.commit_funnel_group(writes),
                 ));
-                if committed.is_err() && prepared.is_ok() {
-                    two_bot_core::metrics::global().checkpoint_failure("commit");
+                match &committed {
+                    Ok(_) => {
+                        first.timer.committed();
+                        if let Some(timer) = second_timer {
+                            timer.committed();
+                        }
+                    }
+                    Err(_) if prepared.is_ok() => {
+                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    }
+                    Err(_) => {}
                 }
-                committed.and(prepared)
+                committed.map(|_| ()).and(prepared)
             })();
 
             if let Err(error) = operation {

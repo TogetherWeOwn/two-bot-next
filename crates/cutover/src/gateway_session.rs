@@ -23,8 +23,7 @@ use crate::retention::CAPTURE_AUDIT;
 
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
-use funnel_commit::FunnelWriter;
-pub use funnel_commit::{FunnelDispatch, CHECKPOINT_GROUP_WINDOW};
+pub use funnel_commit::FunnelDispatch;
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -208,8 +207,7 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
-    writer: Arc<FunnelWriter>,
-    wait_for_pair: bool,
+    writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewaySessionStore {
@@ -220,14 +218,7 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
-            wait_for_pair: true,
         }
-    }
-
-    /// The ordered worker supplies complete pairs explicitly.
-    pub fn for_ordered_gateway(mut self) -> Self {
-        self.wait_for_pair = false;
-        self
     }
 
     pub fn with_resume_policy(mut self, policy: ResumePolicy) -> Self {
@@ -349,7 +340,7 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
-        let _turn = self.writer.barrier().await;
+        let _turn = self.writer.lock().await;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
@@ -424,14 +415,12 @@ impl GatewaySessionStore {
             && lifecycle.is_empty()
             && FunnelDispatch::compatible(&batch)
         {
-            let write = FunnelDispatch {
-                session: session.clone(),
-                batch,
-            };
-            if self.wait_for_pair {
-                return self.submit_funnel(write).await.map(|action| (action, None));
-            }
-            let outcomes = self.commit_funnel_group(vec![write]).await?;
+            let outcomes = self
+                .commit_funnel_group(vec![FunnelDispatch {
+                    session: session.clone(),
+                    batch,
+                }])
+                .await?;
             return outcomes
                 .into_iter()
                 .next()
@@ -440,7 +429,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
-        let _turn = self.writer.barrier().await;
+        let _turn = self.writer.lock().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;

@@ -454,7 +454,6 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
         return;
     };
     let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
-    let store = store.for_ordered_gateway();
     let mut session = GatewaySession {
         session_id: "previous-session".into(),
         sequence: 10,

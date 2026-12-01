@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
 use tokio::sync::{mpsc, watch};
-use two_bot_cutover::gateway_session::CHECKPOINT_GROUP_WINDOW;
 
 pub const DISPATCH_BACKLOG: usize = 64;
 // One REST read (10s) + checkpoint (<=5s), with scheduling headroom.
@@ -57,9 +56,7 @@ impl<T> DispatchWorker<T> {
     }
 
     pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
-        let queued = tokio::runtime::Handle::current()
-            .block_on(async { tokio::time::timeout(CHECKPOINT_GROUP_WINDOW, self.rx.recv()).await })
-            .ok()??;
+        let queued = self.rx.try_recv().ok()?;
         if compatible(&queued) {
             return Some(queued);
         }
@@ -187,6 +184,19 @@ where
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn empty_queue_lookahead_needs_no_runtime() {
+        let (_sender, rx) = mpsc::channel::<u8>(1);
+        let mut worker = DispatchWorker {
+            rx,
+            barrier: None,
+            progress: watch::channel(None).0,
+            cancelled: Arc::default(),
+            io_max: DISPATCH_IO_MAX,
+        };
+        assert_eq!(worker.next_if(|_| true), None);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_dispatch_does_not_stop_receiver_heartbeat_polling_and_preserves_order() {
