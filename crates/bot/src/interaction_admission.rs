@@ -35,14 +35,13 @@ pub(crate) const BUSY_REPLY: &str = "The bot is busy right now. Try again in a f
 /// the interaction's `Ref:` line (`two_bot_core::interaction_scope`).
 #[cfg(test)]
 pub(crate) fn assert_busy_reply(content: &serde_json::Value) {
-    let content = content.as_str().expect("busy reply content");
+    let content = content.as_str().unwrap_or_default();
     let reference = content
         .strip_prefix(BUSY_REPLY)
-        .and_then(|rest| rest.strip_prefix("\n-# Ref: "))
-        .unwrap_or_else(|| panic!("busy reply with a reference line: {content:?}"));
+        .and_then(|rest| rest.strip_prefix("\n-# Ref: "));
     assert!(
-        two_bot_core::reference::Reference::parse(reference).is_some(),
-        "{content:?}"
+        reference.is_some_and(|r| two_bot_core::reference::Reference::parse(r).is_some()),
+        "busy reply with a reference line: {content:?}"
     );
 }
 
