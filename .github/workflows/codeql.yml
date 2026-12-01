@@ -1,26 +1,22 @@
 name: CodeQL
 
 # Advanced CodeQL setup. It replaces GitHub's default setup, which analysed
-# every language on every pull request push and every main push.
+# every language on every pull request push and on every main push.
 #
-# The `baseline-codeql` ruleset requires CodeQL results on each pull request.
-# It waits for every configuration that main has, here one per language. A PR
-# with no result for a configuration stays blocked, so this workflow never
-# filters at the trigger. Each language job instead decides from the PR's diff
-# (merge commit against its base parent):
-#   - the PR changes files of that language: full CodeQL analysis;
-#   - it does not: upload an empty CodeQL result for the same category, so
-#     the rule is satisfied for code the PR cannot have changed.
-# Main gets a full analysis of every language daily and by manual dispatch.
+# The `baseline-codeql` ruleset waits for a result from every configuration
+# main has, here one per language. A PR without one stays blocked, so the
+# trigger has no path filter and every ready PR gets all four analyses.
+# Main gets a full analysis daily and on manual dispatch.
 #
 # The configuration key is this file path, the `analyze` job id, the matrix
 # values and the category. Changing any of them creates new configurations
 # and leaves the old ones expected on every PR until they are deleted, so
-# keep the matrix to `language` and keep the path filters in the scope step.
+# keep the matrix to `language`.
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `edited` covers a PR retargeted to main without a new push.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   schedule:
     - cron: "41 5 * * *"
   workflow_dispatch:
@@ -28,14 +24,21 @@ on:
 permissions: {}
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  # A metadata-only edit gets its own group, so it cannot cancel a scan.
+  group: >-
+    codeql-${{ github.event.pull_request.number || github.ref }}-${{
+    github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || 'scan' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    # Draft PRs cannot merge. Marking one ready triggers the scan.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Draft PRs cannot merge; marking one ready starts the scan. Of the
+    # `edited` events, only a base change needs a new scan.
+    if: >-
+      github.event_name != 'pull_request'
+      || (!github.event.pull_request.draft
+      && (github.event.action != 'edited' || github.event.changes.base.ref.from))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -49,92 +52,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The PR merge commit and both parents, for the scope diff.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
 
-      - name: Scope
-        id: scope
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          LANGUAGE: ${{ matrix.language }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" != pull_request ]; then
-            echo "analyze=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Paths that can change this language's CodeQL results. Keep them
-          # wide: a false match costs minutes, a miss skips analysis.
-          case "$LANGUAGE" in
-            actions)
-              pattern='^\.github/workflows/|(^|/)action\.ya?ml$' ;;
-            javascript-typescript)
-              pattern='\.(js|jsx|mjs|cjs|ts|tsx|mts|cts|html?|xhtml|vue|hbs|ejs|njk)$|(^|/)(package(-lock)?\.json|tsconfig[^/]*\.json)$|^wrangler/' ;;
-            python)
-              pattern='\.pyi?$|(^|/)(pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|Pipfile(\.lock)?)$' ;;
-            rust)
-              pattern='\.rs$|(^|/)Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.cargo/|^(crates|src|tests|fuzz)/' ;;
-            *)
-              echo "::error::no path filter for $LANGUAGE"
-              exit 1 ;;
-          esac
-          # HEAD is the PR merge commit: HEAD^1 is the base tip, HEAD^2 the
-          # PR head. Analyse whenever the diff cannot be read.
-          if git rev-parse --verify --quiet HEAD^2 >/dev/null \
-            && changed=$(git diff --no-renames --name-only HEAD^1 HEAD); then
-            if grep -qE "$pattern" <<<"$changed"; then
-              analyze=true
-            else
-              analyze=false
-            fi
-          else
-            echo "::warning::cannot read the PR diff; analysing $LANGUAGE"
-            analyze=true
-          fi
-          echo "analyze=$analyze" >> "$GITHUB_OUTPUT"
-          echo "$LANGUAGE: analyze=$analyze" >> "$GITHUB_STEP_SUMMARY"
-
       - name: Initialize CodeQL
-        if: steps.scope.outputs.analyze == 'true'
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
-        if: steps.scope.outputs.analyze == 'true'
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          category: /language:${{ matrix.language }}
-
-      - name: Write empty result for unchanged language
-        if: steps.scope.outputs.analyze == 'false'
-        env:
-          LANGUAGE: ${{ matrix.language }}
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/codeql-unchanged.sarif" <<EOF
-          {
-            "version": "2.1.0",
-            "\$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-            "runs": [{
-              "tool": {"driver": {"name": "CodeQL", "rules": []}},
-              "invocations": [{
-                "executionSuccessful": true,
-                "toolExecutionNotifications": [{
-                  "level": "note",
-                  "message": {"text": "Not analysed: this pull request changes no $LANGUAGE files. Main is analysed daily."}
-                }]
-              }],
-              "results": []
-            }]
-          }
-          EOF
-
-      - name: Upload empty result for unchanged language
-        if: steps.scope.outputs.analyze == 'false'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: ${{ runner.temp }}/codeql-unchanged.sarif
           category: /language:${{ matrix.language }}

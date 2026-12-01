@@ -12771,36 +12771,34 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("local disk", flat)
         self.assertNotIn("adds no cache footprint", flat)
 
-    def test_codeql_reports_every_configuration_on_every_ready_pr(self):
+    def test_codeql_analyses_every_configuration_on_every_ready_pr(self):
         # The `baseline-codeql` ruleset waits for every configuration main
-        # has. A trigger-level path filter, or a language job that neither
-        # analyses nor uploads, blocks the PR forever.
+        # has. A trigger-level path filter blocks the PRs it skips forever.
         workflow = self.workflows["codeql.yml"]
         on = workflow["on"]
         self.assertEqual(set(on), {"pull_request", "schedule", "workflow_dispatch"})
         self.assertEqual(on["pull_request"], {
-            "branches": ["main"], "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            "branches": ["main"],
+            "types": ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
         })
+        self.assertEqual(workflow["concurrency"]["cancel-in-progress"],
+                         "${{ github.event_name == 'pull_request' }}")
+        # Only a metadata-only edit leaves the shared group, so it cannot cancel a scan.
+        self.assertIn("github.event.action == 'edited' && !github.event.changes.base.ref.from "
+                      "&& github.run_id || 'scan'", workflow["concurrency"]["group"])
         job = workflow["jobs"]["analyze"]
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         # The matrix is part of each configuration's key: keep it to language.
         self.assertEqual(job["strategy"]["matrix"],
                          {"language": ["actions", "javascript-typescript", "python", "rust"]})
-        self.assertEqual(job["if"], "github.event_name != 'pull_request' || !github.event.pull_request.draft")
-        steps = {step.get("name"): step for step in job["steps"]}
-        scope = steps["Scope"]["run"]
-        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then\n  echo "analyze=true"', scope)
-        for language in job["strategy"]["matrix"]["language"]:
-            self.assertIn(f"\n  {language})\n", scope)
-        category = "/language:${{ matrix.language }}"
-        analyze = steps["Perform CodeQL Analysis"]
-        upload = steps["Upload empty result for unchanged language"]
-        self.assertEqual(steps["Initialize CodeQL"]["if"], "steps.scope.outputs.analyze == 'true'")
-        self.assertEqual(analyze["if"], "steps.scope.outputs.analyze == 'true'")
-        self.assertEqual(analyze["with"], {"category": category})
-        self.assertEqual(upload["if"], "steps.scope.outputs.analyze == 'false'")
-        self.assertEqual(upload["with"]["category"], category)
-        self.assertIn('"name": "CodeQL"', steps["Write empty result for unchanged language"]["run"])
+        self.assertEqual(job["if"], "github.event_name != 'pull_request' || (!github.event.pull_request.draft "
+                                    "&& (github.event.action != 'edited' || github.event.changes.base.ref.from))")
+        uses = [step.get("uses", "").split("@")[0] for step in job["steps"]]
+        self.assertEqual(uses, ["actions/checkout", "github/codeql-action/init", "github/codeql-action/analyze"])
+        for step in job["steps"]:
+            self.assertNotIn("if", step)
+        self.assertEqual(job["steps"][1]["with"], {"languages": "${{ matrix.language }}", "build-mode": "none"})
+        self.assertEqual(job["steps"][2]["with"], {"category": "/language:${{ matrix.language }}"})
 
     def test_minimal_grants_and_no_persisted_checkout_credentials(self):
         for name, workflow in self.workflows.items():

@@ -205,18 +205,15 @@ languages: GitHub Actions, JavaScript/TypeScript, Python and Rust. GitHub's
 default setup must stay disabled; while it is on, code scanning rejects
 uploads from this workflow.
 
-- **Pull requests.** Each ready PR runs one `Analyze (<language>)` job per
-  language. A job runs a full analysis when the PR's merge commit changes a
-  path its scope step lists for that language. Otherwise it uploads an empty
-  CodeQL result under the same category. Draft PRs are not scanned; marking
-  one ready starts the scan.
+- **Pull requests.** Every ready PR runs a full `Analyze (<language>)` job
+  for each language. Draft PRs are not scanned; marking one ready starts the
+  scan. A newer push cancels an older run. Retargeting a PR to main rescans
+  it, and other PR edits do not.
 - **Main.** Every language gets a full analysis daily at 05:41 UTC and on
   manual dispatch.
 - **Merge protection.** The `baseline-codeql` ruleset waits for a result from
-  every configuration main has, and a path filter on the trigger would leave
-  those PRs blocked. The empty upload satisfies the rule only for languages
-  the PR cannot have changed. Paths that do not match any language, such as
-  documentation, cannot change CodeQL results.
+  every configuration main has. A path filter on the trigger would leave the
+  PRs it skips blocked, so the workflow has none.
 - **Configuration key.** Each configuration is keyed by the workflow path,
   the `analyze` job id, the matrix and the category. Renaming any of them
   creates new configurations, and every PR then waits for the old ones until
