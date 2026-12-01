@@ -1619,7 +1619,7 @@ def staging_claim_errors(claim, name="staging-migrate.yml",
         approval = ("python3 scripts/production_migrate_approval.py authorize "
                     f"current-plan/{manifest}.json {claim_artifact}.json")
         outputs = {key: "${{ steps.request.outputs." + key + " }}"
-                   for key in ("external_id", "check_id", "plan_sha256", "atomic_release")}
+                   for key in ("external_id", "check_id", "plan_sha256", "atomic_release", "atomic_expansion")}
         if (str(publish.get("run", "")).strip().splitlines()[-1:] != [approval]
                 or publish.get("id") != "request" or claim.get("outputs") != outputs):
             errors.append(f"{prefix} must verify independent approval of the exact producing plan")
@@ -1855,10 +1855,20 @@ def migrate_errors(workflow, *, name, plan_env, apply_env, plan_secret,
         if (len(source_build) != 1 or source_build[0].get("if") != "needs.claim.outputs.atomic_release == 'false'"
                 or len(release_build) != 1 or release_build[0].get("if") != "needs.claim.outputs.atomic_release == 'true'"
                 or release_build[0].get("working-directory") != "approval-tools"
-                or 'for path in database_role_matrix.sql verify_database_roles.sql web_v1.sql; do'
-                not in release_build[0].get("run", "")
-                or 'cmp "sql/$path" "../sql/$path"' not in release_build[0].get("run", "")
-                or release_build[0].get("run", "").splitlines()[-1:] != [source_build[0].get("run")]):
+                or release_build[0].get("env") != {"ATOMIC_EXPANSION": "${{ needs.claim.outputs.atomic_expansion }}"}
+                or release_build[0].get("run", "").splitlines() != [
+                    "set -eu",
+                    'case "$ATOMIC_EXPANSION" in',
+                    "  true) matrix=release_schema_0502_matrix.sql ;;",
+                    "  false) matrix=database_role_matrix.sql ;;",
+                    "  *) exit 2 ;;",
+                    "esac",
+                    'cmp "sql/$matrix" ../sql/database_role_matrix.sql',
+                    "for path in verify_database_roles.sql web_v1.sql; do",
+                    '  cmp "sql/$path" "../sql/$path"',
+                    "done",
+                    source_build[0].get("run"),
+                ]):
             errors.append(f"{name}:apply: must build the selected runner with matched role and contract files")
         checkouts = [step for step in steps if (step.get("with") or {}).get("path") == "approval-tools"]
         if (len(checkouts) != 1 or not str(checkouts[0].get("uses", "")).startswith("actions/checkout@")

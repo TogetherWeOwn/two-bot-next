@@ -154,6 +154,7 @@ jobs:
       check_id: ${{ steps.request.outputs.check_id }}
       plan_sha256: ${{ steps.request.outputs.plan_sha256 }}
       atomic_release: ${{ steps.request.outputs.atomic_release }}
+      atomic_expansion: ${{ steps.request.outputs.atomic_expansion }}
     # No Environment or DB secrets. Verify the independent approval of the
     # producing artifact and unchanged fresh plan before apply can start.
     runs-on: ubuntu-latest
@@ -293,9 +294,17 @@ jobs:
       - name: Build the protected release transaction runner
         if: needs.claim.outputs.atomic_release == 'true'
         working-directory: approval-tools
+        env:
+          ATOMIC_EXPANSION: ${{ needs.claim.outputs.atomic_expansion }}
         run: |
           set -eu
-          for path in database_role_matrix.sql verify_database_roles.sql web_v1.sql; do
+          case "$ATOMIC_EXPANSION" in
+            true) matrix=release_schema_0502_matrix.sql ;;
+            false) matrix=database_role_matrix.sql ;;
+            *) exit 2 ;;
+          esac
+          cmp "sql/$matrix" ../sql/database_role_matrix.sql
+          for path in verify_database_roles.sql web_v1.sql; do
             cmp "sql/$path" "../sql/$path"
           done
           cargo build -p two-bot-cutover --bin staging-migrate --locked

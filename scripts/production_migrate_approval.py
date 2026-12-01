@@ -128,7 +128,8 @@ def authorize(fresh, claim, env, now, api=github):
     require(not touches_expansion or expansion, "production_expansion_requires_exact_bundle")
     atomic_release = expansion or (cutover == ["475", "479", "480", "481", "482"] and store == ["478"])
     return {"external_id": external_id, "check_id": check_id, "plan_sha256": digest_json(producing),
-            "atomic_release": "true" if atomic_release else "false"}
+            "atomic_release": "true" if atomic_release else "false",
+            "atomic_expansion": "true" if expansion else "false"}
 
 
 def recheck(producing, env, now, api=api_get):

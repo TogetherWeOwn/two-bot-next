@@ -201,6 +201,7 @@ class ProductionApprovalTests(unittest.TestCase):
         evidence = self.authorize(fresh)
         self.assertEqual(evidence["check_id"], self.check["id"])
         self.assertEqual(evidence["atomic_release"], "false")
+        self.assertEqual(evidence["atomic_expansion"], "false")
 
     def test_atomic_release_requires_both_exact_pending_lists(self):
         release = [475, 479, 480, 481, 482]
@@ -231,6 +232,7 @@ class ProductionApprovalTests(unittest.TestCase):
                         continue
                     result = approval.authorize(plan, claim, env, self.now, self.responses.__getitem__)
                 self.assertEqual(result["atomic_release"], selected)
+                self.assertEqual(result["atomic_expansion"], "true" if cutover_versions == expansion else "false")
 
     def test_attendance_apply_refuses_without_protected_recovery(self):
         with TemporaryDirectory() as directory:

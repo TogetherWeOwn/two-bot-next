@@ -758,18 +758,27 @@ async fn seed_release_pre(
 #[tokio::test]
 #[ignore = "requires agent-testdb or the CI service"]
 async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> TestResult {
-    use two_bot_cutover::staging_migrate::{apply_expansion, apply_release_schema};
+    use two_bot_cutover::staging_migrate::{
+        apply_expansion, apply_release_schema, expansion_migrator, expansion_verification_sql,
+    };
 
     let fx = Fixture::new().await?;
     let mut admin = fx.scratch().await?;
     let pool = fx.migrator_pool().await?;
     let ReleaseLedgers { pre, .. } = seed_release_pre(&mut admin, &pool).await?;
     let baseline = apply_release_schema(&pool, &pre[0], &pre[1], None).await?;
-    let cutover = Chain::Cutover.migrator()?;
-    let store = Chain::Store.migrator()?;
+    let cutover = expansion_migrator(Chain::Cutover)?;
+    let store = expansion_migrator(Chain::Store)?;
     let findings = || async {
-        // The verifier's search path controls how PostgreSQL renders object names.
-        let rows = two_bot_core::database_roles::verify(&pool).await?;
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;")
+            .execute(&mut *tx)
+            .await?;
+        let rows: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(expansion_verification_sql()))
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.rollback().await?;
         Ok::<_, sqlx::Error>(json!(rows))
     };
     let approved = findings().await?;
@@ -841,6 +850,11 @@ async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> T
     assert_eq!(cutover_after.last().map(|row| row.version), Some(502));
     assert_eq!(store_after.last().map(|row| row.version), Some(490));
     assert_eq!(findings().await?, json!([]));
+    let newer_function_absent: bool =
+        sqlx::query_scalar("SELECT to_regprocedure('public.gateway_apply_funnel()') IS NULL")
+            .fetch_one(&mut admin)
+            .await?;
+    assert!(newer_function_absent);
     let replay = apply_expansion(
         &pool,
         (&cutover, &store),
