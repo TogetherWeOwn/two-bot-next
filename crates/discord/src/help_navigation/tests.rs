@@ -107,6 +107,14 @@ fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
     for (index, page) in plan.pages.iter().enumerate() {
         let wire = wire(&response);
         let data = &wire["data"];
+        if index == 0 {
+            assert_eq!(
+                data["content"],
+                "[Terms of Use](<https://togetherweown.com/terms>) · [Privacy Policy](<https://togetherweown.com/privacy>)"
+            );
+        } else {
+            assert!(data["content"].is_null());
+        }
         let embed = &data["embeds"][0];
         assert_eq!(embed["description"], "**Server commands** (100 live)\nThis is the last confirmed command list. Your picker hides gated commands you cannot use.");
         let fields = embed["fields"].as_array().expect("fields");
