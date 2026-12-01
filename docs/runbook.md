@@ -3222,9 +3222,25 @@ The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild
 
 Set `TWO_EVENT_SOCIAL_WEBHOOK_URL` (private HTTPS destination) and `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` (32–256 byte signing key) at bot startup. Missing or invalid settings disable the job. The job reads the public website calendar API one page per minute. It queues upcoming events while the API lists them as published. A publication withdrawn between reads may be missed.
 
-Use the Game Night headers and signing rules above with `/event-published/v1` as the signing scope. The JSON contains `type: "event.published"`, `id` and `event`. The event contains `key`, `title`, `description` (up to 280 characters), `starts_at` (UTC ISO 8601), `timezone`, optional `game` and `url` (`https://togetherweown.com/events/<key>`). The source API supplies no `image_url`. Verify that anonymous visitors can open that URL before enabling promotion. The website key is both `id` and `Idempotency-Key`. Edits cannot replace queued copy or create a second delivery.
+Use the Game Night headers and signing rules above with `/event-published/v1` as the signing scope. The JSON contains `type: "event.published"`, `id` and `event`. The event contains `key`, `title`, `description` (up to 280 characters), `starts_at` (UTC ISO 8601), `timezone`, optional `game` and `url` (`https://togetherweown.com/events/<key>?share=1`). The share query directs visitors to the public HTML event at `/e/<key>`. The source API supplies no `image_url`. Verify that anonymous visitors can open that URL before enabling promotion. The website key is both `id` and `Idempotency-Key`. Edits cannot replace queued copy or create a second delivery.
+
+New deliveries include a sibling `facebook_kit` object for the Page operator. Send its `copy_text` verbatim as plain text in a private operator notification. The kit also carries these fields for clients that render their own message.
+
+| Field | Value |
+| --- | --- |
+| `title` | Single-line public title, up to 64 UTF-16 code units |
+| `description` | Up to 280 Unicode characters of public copy followed by the details and RSVP link |
+| `timezone`, `starts_at`, `ends_at` | `America/Chicago` and local `YYYY-MM-DD HH:MM CST` or `CDT`. `ends_at` is null when no valid later end is available. |
+| `cover_url`, `cover_crop` | The public TWO share image and the recommended `1920 × 1005 px` crop. Use the existing PNG at its original size when no larger asset is available. |
+| `event_url` | The same RSVP link as `event.url` |
+| `create_event_url`, `page_events_url` | Facebook's composer with the TWO host ID and the TWO Page's Events tab |
+| `copy_text` | Form values, links and cover instructions in a ready-to-paste block |
+
+Switch to the TogetherWeOwn Page in Facebook before opening the composer. If Facebook sends you to the general Events view, open the Page's Events tab and choose **Create Event**. Enter the Central times, paste the title and description, upload the cover, and confirm the host before publishing. The operator creates the native event manually. Queued and retried payloads keep their original signed bytes and may predate `facebook_kit`.
 
 n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Retries stop when the start time in the queued copy arrives. The ledger keeps the key and clears the expired copy without posting it. Disabling the job pauses pending delivery. Read `/readyz` for the `event_social` job status. Its completed runs use the existing `other` metrics label.
+
+Keep the sender off until the TogetherWeOwn Facebook Page is connected in Postiz and the receiver is ready. In n8n, use the configured Page integration ID for one text/link `now` post with `event.url` and use the website key for recovery. Persist the Postiz post ID and verify `PUBLISHED` with a Facebook release URL. Track the operator notification independently by the same event key so a notification retry cannot submit another Page post. Leave native event automation paused.
 
 ## Backup, restore and drill commands
 

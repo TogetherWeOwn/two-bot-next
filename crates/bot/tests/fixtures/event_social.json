@@ -2,7 +2,9 @@
   "source": {
     "event_key": "01H00000000000000000000000",
     "title": "Co-op Night",
+    "description": "Drop in for a round of Deep Rock Galactic. New players welcome!",
     "starts_at": "2026-12-01T18:30:00-05:00",
+    "ends_at": "2026-12-01T20:30:00-05:00",
     "timezone": "America/New_York",
     "game": "Deep Rock Galactic",
     "status": "published",
@@ -15,11 +17,24 @@
     "event": {
       "key": "01H00000000000000000000000",
       "title": "Co-op Night",
-      "description": "Join <@[redacted]>!",
+      "description": "Drop in for a round of Deep Rock Galactic. New players welcome!",
       "starts_at": "2026-12-01T23:30:00.000Z",
       "timezone": "America/New_York",
       "game": "Deep Rock Galactic",
-      "url": "https://togetherweown.com/events/01H00000000000000000000000"
+      "url": "https://togetherweown.com/events/01H00000000000000000000000?share=1"
+    },
+    "facebook_kit": {
+      "title": "Co-op Night",
+      "description": "Drop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?share=1",
+      "timezone": "America/Chicago",
+      "starts_at": "2026-12-01 17:30 CST",
+      "ends_at": "2026-12-01 19:30 CST",
+      "event_url": "https://togetherweown.com/events/01H00000000000000000000000?share=1",
+      "cover_url": "https://togetherweown.com/og-1200x630.png",
+      "cover_crop": "1920 × 1005 px",
+      "create_event_url": "https://www.facebook.com/events/create/?host_id=100069899106946",
+      "page_events_url": "https://www.facebook.com/TogetherWeOwn/events/",
+      "copy_text": "Open Facebook as the TogetherWeOwn Page, then open Create Event.\nCreate Event: https://www.facebook.com/events/create/?host_id=100069899106946\nPage Events: https://www.facebook.com/TogetherWeOwn/events/\n\nTitle: Co-op Night\nStart: 2026-12-01 17:30 CST\nEnd: 2026-12-01 19:30 CST\nCover: https://togetherweown.com/og-1200x630.png (1920 × 1005 px recommended)\n\nDescription:\nDrop in for a round of Deep Rock Galactic. New players welcome!\n\nDetails and RSVP: https://togetherweown.com/events/01H00000000000000000000000?share=1"
     }
   }
 }
