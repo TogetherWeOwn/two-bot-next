@@ -205,6 +205,17 @@ mod tests {
         assert_eq!(Reference::parse(&padded), None);
         let hyphens = format!("{}{reference}", "-".repeat(PARSE_INPUT_MAX));
         assert_eq!(Reference::parse(&hyphens), None);
+        // Exactly at the bound still parses; one byte more is refused.
+        let at_bound = format!(
+            "{reference}{}",
+            " ".repeat(PARSE_INPUT_MAX - reference.len())
+        );
+        assert_eq!(at_bound.len(), PARSE_INPUT_MAX);
+        assert_eq!(
+            Reference::parse(&at_bound),
+            Some(Reference::from_snowflake(42))
+        );
+        assert_eq!(Reference::parse(&format!("{at_bound} ")), None);
         let grouped = format!(
             "  Ref: {}-{}-{}  ",
             &reference[..4],
