@@ -85,6 +85,16 @@ fn facebook_post_fields_use_the_central_date_and_complete_words() {
         format!("{complete}.")
     );
     assert_eq!(first_sentence(&"é".repeat(200)), "");
+    assert_eq!(first_sentence("Games tonight —"), "Games tonight.");
+    assert_eq!(first_sentence("Say ‘hi.’ Bring friends."), "Say ‘hi.’");
+    assert_eq!(
+        first_sentence("Join us (soon!) Bring friends."),
+        "Join us (soon!)"
+    );
+    assert_eq!(
+        first_sentence("Games tonight… Bring friends."),
+        "Games tonight…"
+    );
 }
 
 #[test]

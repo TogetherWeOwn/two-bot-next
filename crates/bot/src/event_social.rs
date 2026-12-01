@@ -145,11 +145,16 @@ fn first_sentence(description: &str) -> String {
         }
         sentence.push_str(word);
         length = next_length;
-        if word.ends_with(['.', '!', '?']) {
+        if word
+            .trim_end_matches(['"', '\'', '’', '”', ')', ']', '}'])
+            .ends_with(['.', '!', '?', '…'])
+        {
             return sentence;
         }
     }
-    let unpunctuated = sentence.trim_end_matches([',', ';', ':', '-', '–', '—']);
+    let unpunctuated = sentence
+        .trim_end_matches([',', ';', ':', '-', '–', '—'])
+        .trim_end();
     if unpunctuated.is_empty() {
         String::new()
     } else {
