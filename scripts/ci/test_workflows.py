@@ -189,7 +189,7 @@ REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pi
                    ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"}
 # The combined job runs on PR events and numbered manual dispatches. The
 # weekly tally runs on schedule and blank dispatches.
-PR_SIZE_JOB_IF = "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''"
+PR_SIZE_JOB_IF = "github.event_name == 'pull_request' || (github.event_name == 'pull_request_review' && contains(github.event.pull_request.labels.*.name, 'size-exception')) || inputs.pr_number != ''"
 PR_SIZE_WEEKLY_IF = "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"
 PR_SIZE_IF_CONDITIONS = {("pr-size.yml", "pr-size-gate"): PR_SIZE_JOB_IF,
                          ("pr-size.yml", "pr-size-weekly"): PR_SIZE_WEEKLY_IF}
@@ -6900,7 +6900,7 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         for shards, code in (([["sweep-nonignored"], ["sweep-ignored"]], 0), ([["sweep-ignored"]], 1),
-                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1)):
+                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1), ([["sweep-nonignored"]], 1)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": sum(shards, []), "shards": shards, "widened": True, "reason": "t"}))
@@ -6995,7 +6995,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(step["env"]["SHARD_LEGS"], "${{ matrix.legs }}")
         self.assertEqual(step["env"]["SHARD_INDEX"], "${{ matrix.shard_index }}")
-        self.assertIn("--ignore-run-fail", step["run"])
+        self.assertNotIn("--ignore-run-fail", step["run"])
         self.assertIn("--features two-bot-core/db", step["run"])
         self.assertIn("--lib --bins --tests", step["run"])
         self.assertIn(
@@ -7042,10 +7042,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
         # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the ignored sweep: otherwise the suite prints
-        # 32 FAILED lines in a tolerated sweep that the flake ledger
-        # misattributes as real flakes. The dedicated re-run below stays the
-        # fail-closed gate.
+        # export must precede the gating ignored sweep.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7089,15 +7086,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("--no-report", sweep)
                 self.assertIn("--features two-bot-core/db", sweep)
                 self.assertIn("--locked", sweep)
-        # The non-ignored sweep is the gating test run (test_run); the ignored
-        # sweep only measures suites the ignored-db lanes run fail-closed.
-        [gating] = [run for run in sweeps if "-- --ignored" not in run]
-        self.assertTrue(gating.startswith("test_run "), gating)
-        self.assertIn("--no-fail-fast", gating)
-        self.assertNotIn("--ignore-run-fail", gating)
+        # Both sweeps gate (test_run): the ignored sweep is the per-head run
+        # of the `--ignored` database suites the plain lanes no longer repeat.
+        for gating in sweeps:
+            with self.subTest(gating=gating):
+                self.assertTrue(gating.startswith("test_run "), gating)
+                self.assertIn("--no-fail-fast", gating)
+                self.assertNotIn("--ignore-run-fail", gating)
         ignored_sweeps = [run for run in sweeps if "-- --ignored" in run]
-        self.assertTrue(ignored_sweeps[0].startswith("cov_run "), ignored_sweeps[0])
-        self.assertIn("--ignore-run-fail", ignored_sweeps[0])
         self.assertEqual(len(ignored_sweeps), 1)
         self.assertIn("--test-threads=1", ignored_sweeps[0])
         self.assertIn("--skip regenerate_reference_docs", ignored_sweeps[0])
@@ -7174,7 +7170,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(member_exports), 1)
         ignored_sweep_index = next(
             index for index, line in enumerate(logical_lines)
-            if line.startswith("cov_run ")
+            if line.startswith("test_run ")
             and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         )
@@ -7428,11 +7424,11 @@ class WorkflowTests(unittest.TestCase):
         )
         [sweep] = [
             line for line in shell_logical_lines(step["run"])
-            if line.startswith("cov_run ") and "--workspace --lib --bins --tests" in line
+            if line.startswith("test_run ") and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         ]
         sweep_skips = re.findall(r"--skip (\S+)", sweep)
-        # Fail-closed command lines only: both tolerated sweeps drop out.
+        # Fail-closed command lines only; a tolerated run would drop out.
         runs = [
             line
             for job in jobs.values() for candidate in job.get("steps", [])
@@ -7574,7 +7570,7 @@ class WorkflowTests(unittest.TestCase):
         )
         [coverage_sweep] = [
             line for line in shell_logical_lines(coverage_step["run"])
-            if line.startswith("cov_run ") and "--workspace --lib --bins --tests" in line
+            if line.startswith("test_run ") and "--workspace --lib --bins --tests" in line
             and "-- --ignored" in line
         ]
         coverage_skips = set(re.findall(r"--skip (\S+)", coverage_sweep))
@@ -7928,9 +7924,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual([shlex.split(command) for command in described], executed,
                                  f"{leg['id']} must describe every actual command, including all skips")
                 supplemental = leg.get("supplemental_commands", [])
+                # Both sweeps gate every head; neither may tolerate failures.
+                self.assertIn("--no-fail-fast", leg["command"])
+                self.assertNotIn("--ignore-run-fail", leg["command"])
+                self.assertTrue(all(command.startswith("test_run ") for command in commands), commands)
                 if leg["id"] == "sweep-nonignored":
-                    self.assertIn("--no-fail-fast", leg["command"])
-                    self.assertNotIn("--ignore-run-fail", leg["command"])
                     self.assertEqual(supplemental, [
                         "cargo llvm-cov --no-report -p two-bot --bin two-bot "
                         "--features two-bot-core/db --locked -- "
@@ -9876,7 +9874,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_pr_size_activation_conditions_are_pinned(self):
         jobs = self.workflows["pr-size.yml"]["jobs"]
-        expected = {"pr-size-gate": "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''",
+        expected = {"pr-size-gate": PR_SIZE_JOB_IF,
                     "pr-size-weekly": "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"}
         for job_id, condition in expected.items():
             with self.subTest(job=job_id):
@@ -9888,6 +9886,13 @@ for (const optIn of ["false", "true"]) {
                 self.assertTrue(workflow_policy_errors(workflows))
         workflows = deepcopy(self.workflows)
         workflows["pr-size.yml"]["jobs"]["pr-size-gate"]["if"] = expected["pr-size-weekly"]
+        self.assertTrue(workflow_policy_errors(workflows))
+        # Every review rerunning the gate costs a runner and cannot change a
+        # verdict without the size-exception label.
+        workflows = deepcopy(self.workflows)
+        workflows["pr-size.yml"]["jobs"]["pr-size-gate"]["if"] = (
+            "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' "
+            "|| inputs.pr_number != ''")
         self.assertTrue(workflow_policy_errors(workflows))
 
     def test_pr_size_one_runner_keeps_labeling_and_required_verdict(self):

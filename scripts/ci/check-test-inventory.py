@@ -12,7 +12,9 @@ Coverage rules, in order:
    in ``check.yml`` or ``nightly.yml``: a ``--test <name>`` (or
    ``--test=<name>``) argument in a non-echo, non-comment shell command, or
    membership in an explicit ``for <var> in <list>`` loop whose body runs
-   ``--test "$<var>"``. A name that appears only in display text (a step or
+   ``--test "$<var>"``, or a gating ignored workspace sweep (see
+   :func:`sweep_skip_lists`) that leaves at least one of the target's
+   ``#[ignore]``d tests unskipped. A name that appears only in display text (a step or
    job ``name:``), an ``env:`` value, an ``if:`` expression, a comment, an
    ``echo``/``printf`` line, or a ``--skip`` argument is a mention, not a
    route, and the target is orphaned.
@@ -48,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # is required: an orphan without one is a regression, not an exemption.
 EXEMPT = {
     # Manual regen: rewrites docs/commands.md and docs/configuration.md in the
-    # checkout, so CI must never run it (ignored-db-runtime documents this).
+    # checkout, so CI must never run it (every sweep skips it by name).
     "reference_docs": "manual doc regen; rewrites committed files",
 }
 
@@ -70,6 +72,12 @@ _LOOP_RE = re.compile(
 # cargo (directly, or via the cov_run llvm-cov wrapper); a `node --test`
 # script or a grep for the literal text must not count.
 _INVOCATION_RE = re.compile(r"\b(?:cargo|llvm-cov)\b")
+_SKIP_NAME_RE = re.compile(r"--skip(?:\s+|=)[\"']?([A-Za-z0-9_:-]+)")
+# `#[ignore]` (bare or with a reason), other attributes or comments, the fn.
+_IGNORED_FN_RE = re.compile(
+    r'#\[ignore(?:\s*=\s*"(?:[^"\\]|\\.)*")?\s*\]'
+    r"(?:\s*(?:#\[[^\n]*\]|//[^\n]*))*"
+    r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
 
 
 def extract_run_blocks(text):
@@ -243,6 +251,38 @@ def executable_block_text(body):
     return "\n".join(kept)
 
 
+def sweep_skip_lists(text):
+    """Return the ``--skip`` lists of gating ignored workspace sweeps: cargo or
+    llvm-cov lines with ``--workspace --tests``, ``--ignored`` or
+    ``--include-ignored`` after ``--`` and no ``--ignore-run-fail``."""
+    sweeps = []
+    for body in extract_run_blocks(text):
+        for line in _logical_lines(body):
+            for segment in _split_segments(_strip_inline_comment(line)):
+                cargo_args, separator, test_args = segment.partition(" -- ")
+                if (separator and not _is_print_segment(segment)
+                        and "--ignore-run-fail" not in segment
+                        and _INVOCATION_RE.search(cargo_args)
+                        and re.search(r"(?:^|\s)--workspace(?:\s|$)", cargo_args)
+                        and re.search(r"(?:^|\s)--tests(?:\s|$)", cargo_args)
+                        and re.search(r"(?:^|\s)--(?:include-)?ignored(?:\s|$)", test_args)):
+                    sweeps.append(_SKIP_NAME_RE.findall(test_args))
+    return sweeps
+
+
+def sweep_runs_ignored_test(source, skips):
+    """True when a sweep with ``skips`` still runs an ``#[ignore]``d test in
+    ``source``. libtest skips a test whose path contains a filter, so a filter
+    skips any function whose name contains its last segment, and one that
+    matches a module name skips the whole file. Unparsed tests never route."""
+    needles = [skip.rstrip(":").rsplit("::", 1)[-1] for skip in skips]
+    if any(needle in module for needle in needles
+           for module in re.findall(r"\bmod\s+(\w+)", source)):
+        return False
+    return any(not any(needle in name for needle in needles)
+               for name in _IGNORED_FN_RE.findall(source))
+
+
 def routed_targets(*workflow_texts):
     """Return (executably routed target names, executable texts per workflow)."""
     routed = set()
@@ -285,15 +325,19 @@ def check(root=ROOT):
     check_exec = executable_texts[0]
     nightly_exec = executable_texts[1] if len(executable_texts) > 1 else ""
     blanket_routed = bool(_BLANKET_RE.search(check_exec))
+    sweeps = sweep_skip_lists(check_yml) + sweep_skip_lists(nightly_yml)
 
     for path in sorted(root.glob("crates/*/tests/*.rs")):
         name = path.stem
-        has_ignored = bool(re.search(r"#\[ignore", path.read_text(errors="replace")))
+        source = path.read_text(errors="replace")
+        has_ignored = bool(re.search(r"#\[ignore", source))
         if name in EXEMPT:
             if not EXEMPT[name].strip():
                 errors.append(f"{name}: exemption reason is empty")
             continue
         if name in routed:
+            continue
+        if has_ignored and any(sweep_runs_ignored_test(source, skips) for skips in sweeps):
             continue
         if not has_ignored and blanket_routed:
             continue

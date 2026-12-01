@@ -209,6 +209,41 @@ class FixtureTests(unittest.TestCase):
             gate.EXEMPT = real_exempt
         self.assertTrue(any("plain" in error for error in errors), errors)
 
+    def sweep_errors(self, sweep, source="#[ignore]\n#[test]\nfn db_round_trip() {}\n"):
+        files = base_files()
+        files["crates/my-crate/tests/db_store.rs"] = source
+        files[".github/workflows/check.yml"] = CHECK_YML.replace(
+            "cargo test -p my-crate --test db_store --locked -- --ignored", sweep)
+        tmp, root = make_root(files)
+        try:
+            return gate.check(root)
+        finally:
+            tmp.cleanup()
+
+    def test_only_a_gating_ignored_sweep_that_runs_a_test_routes_the_target(self):
+        sweep = "cargo test --workspace --lib --bins --tests --locked -- --ignored"
+        for routed, line in (
+            (True, sweep),
+            (True, 'test_run "$COV" llvm-cov --workspace --tests --no-fail-fast -- --include-ignored'),
+            (True, sweep + " --skip other_test"),
+            (False, 'cov_run "$COV" llvm-cov --workspace --tests --ignore-run-fail -- --ignored'),
+            (False, "cargo test --workspace --tests --locked"),
+            (False, "cargo test --workspace --lib --bins -- --ignored"),
+            (False, "cargo test -p my-crate --tests -- --ignored"),
+            (False, "echo " + sweep),
+            (False, sweep + " --skip db_round"),
+            (False, sweep + " --skip store::db_round_trip"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.sweep_errors(line) == [], routed, self.sweep_errors(line))
+        nested = "mod db {\n    #[ignore]\n    #[test]\n    fn round_trip() {}\n}\n"
+        self.assertTrue(self.sweep_errors(sweep + " --skip db::", nested))
+        two = ('#[ignore = "needs [db]"]\n#[tokio::test]\n// note\nasync fn kept() {}\n'
+               "#[ignore]\n#[test]\nfn skipped_case() {}\n")
+        self.assertEqual(self.sweep_errors(sweep + " --skip skipped_case", two), [])
+        self.assertTrue(self.sweep_errors(sweep + " --skip skipped_case --skip kept", two))
+        self.assertTrue(self.sweep_errors(sweep, "#[ignore]\nconst NOT_A_TEST: u8 = 0;\n"))
+
 
 class RealTreeTests(unittest.TestCase):
     def test_real_tree_passes_with_the_documented_exemption(self):

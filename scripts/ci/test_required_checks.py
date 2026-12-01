@@ -170,34 +170,30 @@ class RequiredChecksReportTests(unittest.TestCase):
             self.assertEqual(len(versions), 1, name)
         self.assertEqual(parser_versions("fuzz/Cargo.lock"), runtime)
 
-    def test_ignored_db_runtime_has_bounded_time_for_serial_suites(self):
+    def test_ignored_db_runtime_has_bounded_time(self):
         job = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]
-        self.assertEqual(str(job.get("timeout-minutes")), "60")
+        self.assertEqual(str(job.get("timeout-minutes")), "30")
 
-    def test_ignored_db_runtime_routes_claimed_ignored_tests(self):
-        # These two filters are the only required-lane coverage for eleven
-        # ignored tests. Cargo exits 0 when a filter matches nothing, so pin
-        # step presence, the exact run lines (a one-character typo would
-        # silently unroute the tests) and the frontier's guarded URL.
-        job = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]
-        evidence = [step for step in job.get("steps", [])
-                    if step.get("name") == "containment evidence acceptance (mock Discord and CI service only)"]
-        self.assertEqual(len(evidence), 1)
-        self.assertEqual(
-            evidence[0].get("run"),
-            "cargo test -p two-bot --locked --lib --bins containment_runtime_evidence_ -- --include-ignored",
-        )
-        frontier = [step for step in job.get("steps", [])
-                    if step.get("name") == "ops backfill frontier acceptance (CI service only)"]
-        self.assertEqual(len(frontier), 1)
-        self.assertEqual(
-            frontier[0].get("env", {}).get("TWO_TEST_DATABASE_URL"),
-            "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
-        )
-        self.assertEqual(
-            frontier[0].get("run"),
-            "cargo test -p two-bot --locked --lib --bins configured_database_reports_seeded_family_frontier -- --include-ignored",
-        )
+    def test_gating_ignored_sweep_routes_claimed_ignored_tests(self):
+        # The coverage `sweep-ignored` leg is the only required run of these
+        # eleven ignored tests: it must gate, run on every Rust run, use the
+        # frontier's guarded URL and skip none of them.
+        job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        [step] = [step for step in job["steps"]
+                  if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"]
+        self.assertEqual(step["env"]["TWO_TEST_DATABASE_URL"],
+                         "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
+        block = step["run"].split("if selected sweep-ignored; then\n", 1)[1].split("\n          fi\n", 1)[0]
+        sweep = re.sub(r"\\\n\s*", "", block).strip()
+        self.assertTrue(sweep.startswith('test_run "$COV" llvm-cov --workspace --lib --bins --tests'), sweep)
+        self.assertIn("--no-fail-fast", sweep)
+        self.assertNotIn("--ignore-run-fail", sweep)
+        self.assertIn("-- --ignored --test-threads=1", sweep)
+        planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
+        self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
+        skips = re.findall(r"--skip (\S+)", sweep)
+        for name in ("containment_runtime_evidence_", "configured_database_reports_seeded_family_frontier"):
+            self.assertFalse([skip for skip in skips if skip in name or name in skip], name)
 
         # Each filter substring must still match its ignored test fns in the
         # source tree: a renamed test would otherwise keep every gate green
