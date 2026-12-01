@@ -48,8 +48,8 @@ function observabilityErrors(raw: RawConfig): string[] {
     }
     if (o.redact_query_string !== true) errors.push(`${prefix}: query redaction must be enabled`);
     // Production waits until privacy policy V12 is live.
-    const expectedTraces = name !== "production";
-    if ((o.traces?.enabled ?? false) !== expectedTraces) {
+    const expectedTraces = name === "staging";
+    if (o.traces?.enabled !== expectedTraces) {
       errors.push(`${prefix}: traces must stay ${expectedTraces ? "on" : "off"}`);
     }
     if (expectedTraces && (o.traces?.head_sampling_rate ?? rate) !== 1) {
@@ -110,7 +110,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
 
 test("fixture TOML strings reject each unsafe per-env shape", () => {
   const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 1 }\n";
-  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\n";
+  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = false }\n";
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
   assert.deepEqual(observabilityErrors(parseFixture(production(valid))), []);
   for (const [body, error] of [
@@ -127,7 +127,8 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { head_sampling_rate = 0.1 }\n", "logs must not be head-sampled (rate 1)"],
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { invocation_logs = false }\n", "logs and invocation logs must stay on"],
     [valid.replace("redact_query_string = true", "redact_query_string = false"), "query redaction must be enabled"],
-    [`${valid}traces = { enabled = true }\n`, "traces must stay off"],
+    [valid.replace("traces = { enabled = false }", "traces = { enabled = true }"), "traces must stay off"],
+    [valid.replace("traces = { enabled = false }", ""), "traces must stay off"],
   ]) {
     assert.ok(
       observabilityErrors(parseFixture(production(body!))).includes(`[env.production.observability]: ${error}`),

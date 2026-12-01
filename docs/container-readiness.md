@@ -47,8 +47,8 @@ signal, not a readiness sample or proof that a successor has been scheduled.
   subsequent ready sample produces one `container_unready_recovery` log; a
   new failure streak can then trigger a new alert. A short streak that recovers
   below the threshold produces no alert or recovery notification.
-- Set the optional Worker var `OPS_ALERT_CHANNEL_ID` to the canonical numeric
-  ID of that environment's approved private ops channel. Give its bot permission
+- Set `OPS_ALERT_CHANNEL_ID` in the environment's `wrangler.toml` vars to
+  the canonical ID of its approved private ops channel. Give its bot permission
   to view the channel and send messages. The Worker uses its existing
   `DISCORD_TOKEN` in the Authorization header. It validates the ID as a nonzero
   unsigned 64-bit Discord snowflake, then posts to
