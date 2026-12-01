@@ -73,11 +73,24 @@ _LOOP_RE = re.compile(
 # script or a grep for the literal text must not count.
 _INVOCATION_RE = re.compile(r"\b(?:cargo|llvm-cov)\b")
 _SKIP_NAME_RE = re.compile(r"--skip(?:\s+|=)[\"']?([A-Za-z0-9_:-]+)")
-# `#[ignore]` (bare or with a reason), other attributes or comments, the fn.
-_IGNORED_FN_RE = re.compile(
-    r'#\[ignore(?:\s*=\s*"(?:[^"\\]|\\.)*")?\s*\]'
-    r"(?:\s*(?:#\[[^\n]*\]|//[^\n]*))*"
-    r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
+_FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
+
+
+def ignored_fns(source):
+    """Names of functions marked ``#[ignore]``, scanning line by line: after
+    the attribute, only blank, attribute and comment lines may precede the
+    ``fn``; anything else drops the marker, so an unparsed test never routes."""
+    names, pending = [], False
+    for line in source.splitlines():
+        text = line.strip()
+        if text.startswith("#[ignore"):
+            pending = True
+        elif pending and not (not text or text.startswith(("#[", "//"))):
+            match = _FN_RE.match(text)
+            if match:
+                names.append(match.group(1))
+            pending = False
+    return names
 
 
 def extract_run_blocks(text):
@@ -280,7 +293,7 @@ def sweep_runs_ignored_test(source, skips):
            for module in re.findall(r"\bmod\s+(\w+)", source)):
         return False
     return any(not any(needle in name for needle in needles)
-               for name in _IGNORED_FN_RE.findall(source))
+               for name in ignored_fns(source))
 
 
 def routed_targets(*workflow_texts):

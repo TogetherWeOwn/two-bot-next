@@ -173,6 +173,10 @@ class RequiredChecksReportTests(unittest.TestCase):
     def test_ignored_db_runtime_has_bounded_time(self):
         job = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]
         self.assertEqual(str(job.get("timeout-minutes")), "30")
+        # The 60 s lifecycle budget must not include compiling the binary.
+        runs = [step.get("run", "") for step in job["steps"]]
+        timed = runs.index("timeout 60s cargo test -p two-bot --locked --test alive -- --ignored --nocapture")
+        self.assertEqual(runs[timed - 1], "cargo test -p two-bot --locked --test alive --no-run")
 
     def test_gating_ignored_sweep_routes_claimed_ignored_tests(self):
         # The coverage `sweep-ignored` leg is the only required run of these
