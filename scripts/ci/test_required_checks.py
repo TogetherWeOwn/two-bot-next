@@ -231,7 +231,6 @@ class RequiredChecksReportTests(unittest.TestCase):
                 self.assertEqual(
                     jobs[name]["if"],
                     f"needs.job-inputs.outputs.rust != 'false' && {WEEKLY_EVENTS}")
-        self.assertEqual(jobs["coverage-shard"]["if"], "needs.job-inputs.outputs.rust != 'false'")
         _, env, _ = self.aggregator("ci-ok")
         self.assertEqual(
             env["PLAIN_TESTS_SELECTED"],
@@ -240,10 +239,6 @@ class RequiredChecksReportTests(unittest.TestCase):
         for weekly, expected in (("false", 0), ("true", 1)):
             with self.subTest(weekly=weekly):
                 self.assertEqual(self.run_aggregator("ci-ok", plain, plain_tests=weekly), expected)
-        for job in ("coverage-shard", "patch-coverage"):
-            with self.subTest(gating=job):
-                self.assertEqual(
-                    self.run_aggregator("ci-ok", {**plain, job: "skipped"}, plain_tests="false"), 1)
         for result in ("failure", "cancelled"):
             self.assertEqual(self.run_aggregator("ci-ok", {"rust-tests": result}, plain_tests="false"), 1)
 

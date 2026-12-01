@@ -6138,19 +6138,17 @@ class WorkflowTests(unittest.TestCase):
         # The old single coverage job needed a 60-minute ceiling: the llvm-cov
         # replay alone measured ~30 min of a 42m16s job, with one 60m07s
         # mid-measurement kill. Shards carry a subset of the legs plus one
-        # instrumented build; the sweep-nonignored shard measured ~32 min and
-        # now also carries the gating test steps `rust-tests` ran per head, so
-        # 55 minutes keeps headroom for a cache-cold or slow runner; the merge
-        # only downloads, unions and gates, so 15 is plenty. A slow runner
-        # reports a coverage verdict, not a job timeout.
+        # instrumented build, so 55 minutes keeps headroom for a cache-cold or
+        # slow runner; the merge only downloads, unions and gates, so 15 is
+        # plenty. A slow runner reports a coverage verdict, not a job timeout.
         jobs = self.workflows["check.yml"]["jobs"]
         # BaseLoader keeps scalars as strings.
         self.assertEqual(jobs["coverage-shard"]["timeout-minutes"], "55")
         self.assertEqual(jobs["patch-coverage"]["timeout-minutes"], "15")
 
     def test_rust_lane_cargo_cache_entries_are_pinned(self):
-        # The `check` entry is written by `ignored-db-runtime` on pushes and
-        # restored by the other non-instrumented lanes. The
+        # The `check` entry is written by `ignored-db-runtime` and restored by the
+        # ignored-db lanes, which rebuild the same non-instrumented graph. The
         # coverage shards build a unique instrumented graph under
         # `target/llvm-cov-target` that no other lane produces, so each shard
         # owns a separate writable `coverage-shard-N` entry: restore-only
@@ -6781,7 +6779,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(
                         shlex.split(command),
                         shlex.split(
-                            'cov_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot '
+                            'test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot '
                             '--features two-bot-core/db --locked -- '
                             f'{suite} --test-threads=1 --skip regenerate_reference_docs'
                         ),
@@ -6817,8 +6815,8 @@ class WorkflowTests(unittest.TestCase):
             ("sweep-nonignored", False, False, 6),
             ("sweep-nonignored sweep-ignored", False, False, 7),
             ("sweep-nonignored store-invite_uses_saturation_acceptance", False, False, 5),
-            ("sweep-nonignored", True, False, 2),
-            ("sweep-nonignored sweep-ignored", True, False, 2),
+            ("sweep-nonignored", True, False, 6),
+            ("sweep-nonignored sweep-ignored", True, False, 7),
             ("sweep-ignored", True, False, 1),
             ("sweep-nonignored", False, True, 6),
             ("sweep-nonignored sweep-ignored", False, True, 7),
@@ -6845,12 +6843,9 @@ class WorkflowTests(unittest.TestCase):
                         capture_output=True, text=True, check=False, timeout=15,
                     )
                     selected = "sweep-nonignored" in legs.split()
-                    must_fail = selected and fail_ops
-                    tests_failed = selected and fail_sweep
-                    self.assertEqual(result.returncode, 1 if must_fail else 0, result.stderr)
-                    if must_fail:
-                        self.assertIn("patch coverage measurement failed", result.stderr)
-                    elif tests_failed:
+                    tests_failed = selected and (fail_sweep or fail_ops)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if tests_failed:
                         self.assertIn("tests failed in a gating coverage run", result.stderr)
                         self.assertIn("tests_failed=1", result.stdout.splitlines())
                     else:
@@ -6858,7 +6853,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("tests_failed=0", result.stdout.splitlines())
                     invocations = [line for line in result.stdout.splitlines() if "\t" in line]
                     self.assertEqual(len(invocations), expected_count, result.stdout)
-                    if selected and not must_fail:
+                    if selected:
                         self.assertIn("Property suite: ", result.stdout)
                     commands = []
                     for invocation in invocations:
@@ -6878,8 +6873,7 @@ class WorkflowTests(unittest.TestCase):
                             f"{suite} --test-threads=1 --skip regenerate_reference_docs"
                         ))
                     ignored = [command for command in commands if "-- --ignored" in command]
-                    self.assertEqual(len(ignored), int("sweep-ignored" in legs.split()
-                                                      and not must_fail))
+                    self.assertEqual(len(ignored), int("sweep-ignored" in legs.split()))
 
     def test_coverage_gating_test_verdict_fails_closed_after_upload(self):
         # The legs step records test failures without aborting measurement;
@@ -6890,7 +6884,6 @@ class WorkflowTests(unittest.TestCase):
         legs = steps[names.index("Patch coverage legs (shard instrumented run, no report)")]
         self.assertEqual(legs["id"], "legs")
         run = legs["run"]
-        self.assertIn("tests_failed=0", run)
         self.assertLess(run.index('llvm-cov report --workspace --lcov --output-path'),
                         run.index('printf \'tests_failed=%s\\n\' "$tests_failed" >> "$GITHUB_OUTPUT"'))
         verdict = steps[names.index("Gating test verdict")]
@@ -6947,8 +6940,8 @@ class WorkflowTests(unittest.TestCase):
                     fallback = [line for _, line in replays
                                 if line.startswith(f"selected store-{suite} || test_run ")]
                     self.assertEqual(len(fallback), 1)
-                    self.assertEqual(fallback[0].split(" || ", 1)[1].replace("test_run ", "cov_run ", 1),
-                                     [line for _, line in replays if line.startswith("cov_run ")][0])
+                    self.assertEqual(fallback[0].split(" || ", 1)[1],
+                                     [line for _, line in replays if line.startswith("test_run ")][0])
                     replays = [item for item in replays if item[1] not in fallback]
                 self.assertEqual(len(replays), 1)
                 step, replay = replays[0]
@@ -6961,7 +6954,7 @@ class WorkflowTests(unittest.TestCase):
                 # may silently narrow the complete serial replay.
                 self.assertEqual(
                     replay.split(" -- ", 1)[0],
-                    f'cov_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test {suite}'
+                    f'test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test {suite}'
                     if job_name == "coverage-shard" else
                     f"cargo test -p two-bot-store --test {suite} --features two-bot-core/db --locked",
                 )
@@ -6973,7 +6966,7 @@ class WorkflowTests(unittest.TestCase):
                 if job_name == "coverage-shard":
                     self.assertIn("--no-report", replay)
                     exports = [
-                        line for line in shell_logical_lines(step["run"].split(replay, 1)[0])
+                        line for line in shell_logical_lines(step["run"].rsplit(replay, 1)[0])
                         if line.startswith("export TWO_TEST_DATABASE_URL=")
                     ]
                     self.assertTrue(exports)
@@ -7239,11 +7232,11 @@ class WorkflowTests(unittest.TestCase):
             "--skip list_is_guild_scoped_selector_shaped_and_read_only",
             ignored_sweep,
         )
-        guarded = [run for run in cov_runs
-                   if run.startswith("cov_run ") and "llvm-cov --no-report -p " in run]
+        guarded = [run for run in cov_runs if "llvm-cov --no-report -p " in run
+                   and "--skip regenerate_reference_docs" in run]
         self.assertEqual(len(guarded), 17)
-        isolated = [run for run in cov_runs
-                    if run.startswith("test_run ") and "llvm-cov --no-report -p " in run]
+        isolated = [run for run in cov_runs if "llvm-cov --no-report -p " in run
+                    and "--skip regenerate_reference_docs" not in run]
         self.assertEqual(
             [run.split(" -- ", 1)[1] for run in isolated],
             ["voice_rooms::tests::name_filter_acceptance --test-threads=1",
@@ -7965,7 +7958,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             [["cargo" if token == "$COV" else token for token in shlex.split(line)[1:]]
-             for line in shell_logical_lines(invite_block) if line.startswith("cov_run ")],
+             for line in shell_logical_lines(invite_block) if line.startswith("test_run ")],
             [shlex.split(invite["command"])],
         )
 

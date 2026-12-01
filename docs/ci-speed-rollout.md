@@ -3,16 +3,10 @@
 One definition, inherited everywhere. Anything on this page used by more
 than one repo lives ONCE at org level; per-repo files only call it.
 
-## Weekly only (2026-12-01): coverage is the per-head test run
-
-The `nextest` lib/bins scope is a subset of the fail-closed coverage
-`sweep-nonignored` leg, so `nextest` runs only on the weekly schedule and
-manual dispatch; `ci-ok` accepts its skip on every other event.
-
 ## Promotion (2026-10-15): nextest is required
 
 The advisory pilot graduated. `check.yml` calls the shared lane as the
-`nextest` job (rust-selector gated, aggregated by `ci-ok`, 45-minute
+`nextest` job (weekly and manual dispatch only since 2026-12-01, `ci-ok`, 45-minute
 ceiling pinned in `scripts/ci/test_workflows.py`); `ci-speed.yml` keeps
 the affected-paths selection and the minutes-per-merged-PR report.
 No new required-check context was created: `ci-ok` stays the single
