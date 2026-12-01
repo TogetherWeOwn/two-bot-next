@@ -10,6 +10,7 @@
 use std::{borrow::Cow, future::Future};
 
 use twilight_model::{
+    application::command::CommandType,
     application::interaction::{
         application_command::{CommandData, CommandOptionValue},
         Interaction, InteractionData, InteractionType,
@@ -70,11 +71,16 @@ fn slash_label(data: &CommandData) -> String {
 #[must_use]
 pub fn interaction_meta(interaction: &Interaction) -> Option<FlowMeta> {
     let (kind, command, command_static) = match (&interaction.kind, interaction.data.as_ref()) {
-        (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data))) => (
-            FlowKind::Slash,
-            slash_label(data),
-            builtin_command(&data.name),
-        ),
+        // Chat-input slash commands only; context-menu commands are not flows.
+        (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data)))
+            if data.kind == CommandType::ChatInput =>
+        {
+            (
+                FlowKind::Slash,
+                slash_label(data),
+                builtin_command(&data.name),
+            )
+        }
         (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
             let label = component_label(&data.custom_id);
             (
@@ -216,6 +222,15 @@ mod tests {
         assert_eq!(
             (modal.kind, modal.command.as_str()),
             (FlowKind::Modal, "modal:two:voice")
+        );
+        let context_menu = interaction(
+            2,
+            serde_json::json!({"id": "5557", "name": "ping", "type": 2, "target_id": "3333"}),
+        );
+        assert_eq!(
+            interaction_meta(&context_menu),
+            None,
+            "context menus are not slash flows"
         );
         let slash = interaction_meta(&slash).expect("slash flow");
         let component = interaction_meta(&component).expect("component flow");
