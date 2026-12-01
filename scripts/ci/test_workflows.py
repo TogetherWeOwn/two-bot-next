@@ -51,6 +51,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "moderation-db", "parity-docs", "self-role-store", "job-inputs", "container-inputs", "container",
@@ -12770,6 +12771,37 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("local disk", flat)
         self.assertNotIn("adds no cache footprint", flat)
 
+    def test_codeql_reports_every_configuration_on_every_ready_pr(self):
+        # The `baseline-codeql` ruleset waits for every configuration main
+        # has. A trigger-level path filter, or a language job that neither
+        # analyses nor uploads, blocks the PR forever.
+        workflow = self.workflows["codeql.yml"]
+        on = workflow["on"]
+        self.assertEqual(set(on), {"pull_request", "schedule", "workflow_dispatch"})
+        self.assertEqual(on["pull_request"], {
+            "branches": ["main"], "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+        })
+        job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
+        # The matrix is part of each configuration's key: keep it to language.
+        self.assertEqual(job["strategy"]["matrix"],
+                         {"language": ["actions", "javascript-typescript", "python", "rust"]})
+        self.assertEqual(job["if"], "github.event_name != 'pull_request' || !github.event.pull_request.draft")
+        steps = {step.get("name"): step for step in job["steps"]}
+        scope = steps["Scope"]["run"]
+        self.assertIn('if [ "$EVENT_NAME" != pull_request ]; then\n  echo "analyze=true"', scope)
+        for language in job["strategy"]["matrix"]["language"]:
+            self.assertIn(f"\n  {language})\n", scope)
+        category = "/language:${{ matrix.language }}"
+        analyze = steps["Perform CodeQL Analysis"]
+        upload = steps["Upload empty result for unchanged language"]
+        self.assertEqual(steps["Initialize CodeQL"]["if"], "steps.scope.outputs.analyze == 'true'")
+        self.assertEqual(analyze["if"], "steps.scope.outputs.analyze == 'true'")
+        self.assertEqual(analyze["with"], {"category": category})
+        self.assertEqual(upload["if"], "steps.scope.outputs.analyze == 'false'")
+        self.assertEqual(upload["with"]["category"], category)
+        self.assertIn('"name": "CodeQL"', steps["Write empty result for unchanged language"]["run"])
+
     def test_minimal_grants_and_no_persisted_checkout_credentials(self):
         for name, workflow in self.workflows.items():
             if name == "pr-size.yml":
@@ -12797,6 +12829,9 @@ for (const optIn of ["false", "true"]) {
                         expected.update({"actions": "read", "checks": "read"})
                     elif (name, job_id) == ("check.yml", "ci-evidence"):
                         expected["actions"] = "read"
+                    elif (name, job_id) == ("codeql.yml", "analyze"):
+                        # Upload CodeQL results to code scanning.
+                        expected["security-events"] = "write"
                     elif (name, job_id) == ("test-guard.yml", "test-guard"):
                         # Marker-label actor audit via the issue-events API.
                         expected["pull-requests"] = "read"

@@ -198,9 +198,34 @@ scan and SBOM** to regenerate the handoff and run the verifier, `ci-ok` and
    it and `ci-ok` passed on the pinned head. Record the run, attempt and job
    links and follow the usual protected merge process.
 
-## Recover a failed default CodeQL upload
+## CodeQL scanning
 
-Use this maintainer checklist when GitHub's default CodeQL run on a PR has
+`.github/workflows/codeql.yml` runs CodeQL in advanced setup for four
+languages: GitHub Actions, JavaScript/TypeScript, Python and Rust. GitHub's
+default setup must stay disabled; while it is on, code scanning rejects
+uploads from this workflow.
+
+- **Pull requests.** Each ready PR runs one `Analyze (<language>)` job per
+  language. A job runs a full analysis when the PR's merge commit changes a
+  path its scope step lists for that language. Otherwise it uploads an empty
+  CodeQL result under the same category. Draft PRs are not scanned; marking
+  one ready starts the scan.
+- **Main.** Every language gets a full analysis daily at 05:41 UTC and on
+  manual dispatch.
+- **Merge protection.** The `baseline-codeql` ruleset waits for a result from
+  every configuration main has, and a path filter on the trigger would leave
+  those PRs blocked. The empty upload satisfies the rule only for languages
+  the PR cannot have changed. Paths that do not match any language, such as
+  documentation, cannot change CodeQL results.
+- **Configuration key.** Each configuration is keyed by the workflow path,
+  the `analyze` job id, the matrix and the category. Renaming any of them
+  creates new configurations, and every PR then waits for the old ones until
+  a maintainer deletes them on the code scanning tool status page.
+  `scripts/ci/test_workflows.py` pins these values.
+
+## Recover a failed CodeQL upload
+
+Use this maintainer checklist when the CodeQL workflow run on a PR has
 completed with a runner or results-upload failure.
 
 1. Open the failed run and its job logs. Record the run URL, attempt, full
@@ -229,7 +254,7 @@ completed with a runner or results-upload failure.
 4. After a same-head rerun, verify the branch, PR metadata and
    `refs/pull/<number>/head` still show the original SHA. After a fast-forward,
    verify all three show the child SHA. Stop if they disagree or the PR ref
-   stays stale. Require a completed, passing default CodeQL scan for this PR
+   stays stale. Require a completed, passing CodeQL workflow run for this PR
    ref and exact SHA. Check the current attempt of the rerun or replacement
    scan and its jobs for every required language. Confirm GitHub shows the
    required code scanning results on that head. Record the run and job links
