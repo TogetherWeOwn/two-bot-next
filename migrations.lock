@@ -2,7 +2,7 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0503_gateway_funnel_commit.sql": {
-      "sha256": "206d5eb9fa88cc89c5e73438b1aba242ebd75afe4c8c6d4e234721be61d992e2",
+      "sha256": "9ce8e79338be4c82739ad666920c7bb2a68cc1cab45531832d00da5dd08bc9db",
       "justification": "Apply the ordered gateway funnel and rollback evidence in the checkpoint transaction."
     },
     "crates/cutover/migrations/0502_event_store_snapshot_permissions.sql": {

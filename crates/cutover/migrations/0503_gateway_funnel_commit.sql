@@ -1,6 +1,5 @@
 -- rollback-compatible: Existing checkpoint writes have no request and pass through.
--- Runtime invokes this only through existing checkpoint DML. All nested writes
--- run with the invoker's privileges and the same transaction and table locks.
+-- Checkpoint DML runs these effects with the invoker's privileges.
 CREATE FUNCTION gateway_apply_funnel() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $gateway$
 DECLARE
@@ -25,9 +24,8 @@ BEGIN
         RAISE EXCEPTION 'gateway funnel writes require read committed' USING ERRCODE = '0A000';
     END IF;
 
-    -- The caller already holds the opt-out table locks. Acquire the shard
-    -- lock before starting the reads below, each with a fresh snapshot in
-    -- this VOLATILE function under the runtime's READ COMMITTED isolation.
+    -- Take the shard lock after the caller's table locks. The volatile trigger
+    -- reads fresh snapshots under READ COMMITTED.
     PERFORM pg_advisory_xact_lock(hashtextextended('gateway:' || NEW.guild_id || ':' || NEW.shard_id, 0));
     SELECT saved.session_id, saved.seq INTO previous_session, previous_sequence
     FROM gateway_sessions AS saved WHERE saved.guild_id = NEW.guild_id AND saved.shard_id = NEW.shard_id;
@@ -147,8 +145,7 @@ BEGIN
     )
     SELECT coalesce(array_agg(id ORDER BY id), '{}'::bigint[]) INTO event_ids FROM inserted;
 
-    -- Keep journal failure isolated just as in the original savepoint path.
-    -- If a bulk append fails, retry each ID so healthy evidence still commits.
+    -- Retry failed bulk journaling per row so healthy evidence still commits.
     IF cardinality(event_ids) > 0 THEN
         BEGIN
             WITH appended AS (
