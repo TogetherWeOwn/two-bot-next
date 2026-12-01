@@ -204,8 +204,11 @@ class ProductionApprovalTests(unittest.TestCase):
 
     def test_atomic_release_requires_both_exact_pending_lists(self):
         release = [475, 479, 480, 481, 482]
+        expansion = list(map(int, approval.EXPANSION_CUTOVER))
         for cutover_versions, store_versions, selected in (
-                (release, [478], "true"), (release, [477, 478], "false"), (release[1:], [478], "false")):
+                (release, [478], "true"), (release, [477, 478], "false"), (release[1:], [478], "false"),
+                (expansion, [490], "true"), (expansion, [490, 491], None),
+                (expansion[1:], [490], None), (expansion, [], None), ([], [490], None)):
             with self.subTest(cutover=cutover_versions, store=store_versions):
                 plan = deepcopy(self.plan)
                 plan.update(pending_before=cutover_versions, pending_store_before=store_versions)
@@ -221,8 +224,12 @@ class ProductionApprovalTests(unittest.TestCase):
                        "EXPECTED_STORE_PENDING": ",".join(map(str, store_versions))}
                 artifact = {"run_id": int(env["PLAN_RUN_ID"]), "archive_digest": "sha256:" + "a" * 64}
                 with patch.object(approval, "authenticated_plan", return_value=(plan, artifact)):
-                    result = approval.authorize(plan, build_claim(plan, env), env, self.now,
-                                                self.responses.__getitem__)
+                    claim = build_claim(plan, env)
+                    if selected is None:
+                        with self.assertRaisesRegex(approval.GateError, "production_expansion_requires_exact_bundle"):
+                            approval.authorize(plan, claim, env, self.now, self.responses.__getitem__)
+                        continue
+                    result = approval.authorize(plan, claim, env, self.now, self.responses.__getitem__)
                 self.assertEqual(result["atomic_release"], selected)
 
     def test_attendance_apply_refuses_without_protected_recovery(self):

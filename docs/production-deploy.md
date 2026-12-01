@@ -129,8 +129,16 @@ grants lag the migrations. Migrations create tables but grant nothing: the
 2026-10-16 deploy applied migrations 0424–0441 without reapplying the role
 plan, the runtime role lacked grants on the new tables (SQLSTATE 42501), and
 the gateway crash-looped while the schema gate stayed green. After every
-`production-migrate` apply, the operator reapplies the full role plan
-(`two-bot db roles plan`) and `verify` must read 0; the gate enforces it.
+`production-migrate` apply outside a protected atomic bundle, the operator
+reapplies the full role plan (`two-bot db roles plan`). The gate requires zero
+findings in both cases.
+The exact 0483–0502 Cutover expansion and Store 0490 commit both ledgers,
+Web contract 1.3 and the new-object grants in one protected transaction.
+A failed check before commit rolls back the transaction. If the commit outcome
+is uncertain, reconcile both ledgers, contract and roles before retrying.
+After a committed expansion, roll back the Worker and image while retaining
+the compatible schema. Use the verified provider backup if database recovery
+is needed.
 Rollback and live-SHA redeploy skip this gate job the same way (they
 serve no new-table grants), so recovery never waits on it either. Applying
 the role plan stays an operator/host action; the gate is read-only.
