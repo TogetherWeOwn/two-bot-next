@@ -134,6 +134,9 @@ reapplies the full role plan (`two-bot db roles plan`). The gate requires zero
 findings in both cases.
 The exact 0483–0502 Cutover expansion and Store 0490 commit both ledgers,
 Web contract 1.3 and the new-object grants in one protected transaction.
+Its trusted runner uses the reviewed source through Cutover 0502 and Store
+0490 and compares the candidate role matrix with the pinned expansion matrix.
+The source projection hashes still cover every migration in the admitted source.
 A failed check before commit rolls back the transaction. If the commit outcome
 is uncertain, reconcile both ledgers, contract and roles before retrying.
 After a committed expansion, roll back the Worker and image while retaining
