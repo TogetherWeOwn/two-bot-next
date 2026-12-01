@@ -2,8 +2,8 @@
   "version": 1,
   "migrations": {
     "crates/cutover/migrations/0504_gateway_funnel_table_locks.sql": {
-      "sha256": "7a148938f2512e2c8d84f2262298adb5c17433b9da4483c069457f38bc29d391",
-      "justification": "Document rollback compatibility before 0504 is applied to staging or production. The only revoked grant is on the new trigger function."
+      "sha256": "2366b22deb38ab114cc5656859756925961ede51acfe480c349ee091fde9582a",
+      "justification": "Acquire the existing privacy table locks within the gateway checkpoint statement."
     },
     "crates/cutover/migrations/0503_gateway_funnel_commit.sql": {
       "sha256": "9ce8e79338be4c82739ad666920c7bb2a68cc1cab45531832d00da5dd08bc9db",

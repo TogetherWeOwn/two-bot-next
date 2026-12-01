@@ -25,8 +25,10 @@ still fits the candidate's schema before the deploy:
    NOT NULL constraint (or a NOT NULL column without a default), drops a
    default, truncates, deletes all rows or revokes refuses, unless the file
    carries a reviewed
-   `-- rollback-compatible: <reason>` line. A rewritten or deleted migration
-   always refuses. The serving SHA must be an ancestor of the candidate.
+   `-- rollback-compatible: <reason>` line or the exact revocation is
+   reviewed and bound to the immutable migration bytes below. A rewritten or
+   deleted migration always refuses. The serving SHA must be an ancestor of
+   the candidate.
 
 Evidence carries allowlisted IDs, file names and fixed-vocabulary codes only:
 never SQL text, API bodies or credentials. Exit 0 passes, 1 refuses.
@@ -38,6 +40,7 @@ Usage (from the `production` job, working directory `wrangler`):
 """
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -65,6 +68,14 @@ GIT_TIMEOUT_SECONDS = 30
 COMMAND_TIMEOUT_SECONDS = 120
 COMMAND_OUTPUT_CAP = 1024 * 1024
 MIGRATION = re.compile(r"crates/[a-z0-9_-]+/migrations/[0-9]{4}_[a-z][a-z0-9_]*\.sql")
+# 0504 creates this trigger function before removing its default PUBLIC grant.
+# The prior writer takes its own table locks and never requests the new locks.
+# Keep the SQLx checksum intact and admit only this statement at this digest.
+REVIEWED_NEW_FUNCTION_REVOKES = {
+    ("crates/cutover/migrations/0504_gateway_funnel_table_locks.sql",
+     "2366b22deb38ab114cc5656859756925961ede51acfe480c349ee091fde9582a"):
+        "REVOKE ALL ON FUNCTION gateway_lock_funnel_tables() FROM PUBLIC",
+}
 # A reviewed exception: the author states why the serving build still runs
 # against this schema. At least a short sentence, never an empty marker.
 # The reason must stay on the marker's own line: \s would also span the
@@ -260,7 +271,7 @@ def without_trigger_events(statement):
     return TRIGGER_HEAD.sub(blank, statement, count=1)
 
 
-def incompatible_code(sql):
+def incompatible_code(sql, *, reviewed_revoke=None):
     """The first backward-incompatible statement's code, or None."""
     if UNTERMINATED in lex(sql):
         return "unparseable_migration"
@@ -273,6 +284,8 @@ def incompatible_code(sql):
                 if code == "delete_all_rows" and _unqualified_delete(statement):
                     return code
             elif pattern.search(statement):
+                if code == "revoke" and statement == reviewed_revoke:
+                    continue
                 return code
         for alter in ALTER_TABLE.finditer(statement):
             for action in actions(statement[alter.start():]):
@@ -309,9 +322,11 @@ def migration_findings(repo, serving_sha, sha, git_fn=git):
             # rewritten history is never proven compatible.
             refusals.append({"migration": name, "code": "migration_rewritten"})
             continue
-        sql = git_fn(repo, "show", f"{sha}:{path}").decode("utf-8", "replace")
+        source = git_fn(repo, "show", f"{sha}:{path}")
+        sql = source.decode("utf-8", "replace")
         checked.append(name)
-        code = incompatible_code(sql)
+        reviewed_revoke = REVIEWED_NEW_FUNCTION_REVOKES.get((path, sha256(source).hexdigest()))
+        code = incompatible_code(sql, reviewed_revoke=reviewed_revoke)
         # A marker vouches only for statements the lexer could read. An
         # unreadable migration never passes (docs/migrations.md), so the
         # marker must not waive unparseable_migration.
