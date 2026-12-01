@@ -200,84 +200,100 @@ scan and SBOM** to regenerate the handoff and run the verifier, `ci-ok` and
 
 ## CodeQL scanning
 
-`.github/workflows/codeql.yml` runs CodeQL in advanced setup for four
-languages: GitHub Actions, JavaScript/TypeScript, Python and Rust. GitHub's
-default setup must stay disabled; while it is on, code scanning rejects
-uploads from this workflow.
+CodeQL runs in advanced setup for four languages: GitHub Actions,
+JavaScript/TypeScript, Python and Rust. GitHub's default setup must stay
+disabled. While it is on, code scanning rejects advanced uploads.
 
-- **Pull requests.** Every ready PR runs a full `Analyze (<language>)` job
-  for each language. Draft PRs are not scanned; marking one ready starts the
-  scan. A newer push cancels an older run, but a rerun of an older run waits
-  rather than cancelling the current one. Retargeting a PR to main rescans
-  it, and other PR edits do not.
-- **Main.** Every push to main gets a full analysis of every language, and
-  no main run is cancelled. A squash can differ from the merge commit its
-  PR scan saw, and main's results are the baseline PR scans compare
-  against. A weekly run (Monday 05:41 UTC) and manual dispatch from main
-  also analyse it.
-- **Merge protection.** The `baseline-codeql` ruleset waits for a result from
-  every configuration main has. A path filter on the trigger would leave the
-  PRs it skips blocked, so the workflow has none.
+- **Pull requests.** The org ruleset `two-bot-next trusted CodeQL required`
+  requires `.github/workflows/codeql.yml` from `TogetherWeOwn/.github` at a
+  pinned commit. That copy runs one `Analyze (<language>)` job per language
+  on every PR targeting main and on merge groups. A PR cannot edit it, so it
+  cannot narrow the scan or the verdict that judges it. Each job fails if its
+  own SARIF has a result whose rule has security severity 7.0 or higher, or
+  an `error` result from a rule without one. The ruleset passes only when
+  every job passes. Only an alert a person dismissed excuses a result: one
+  alert per result, matched on rule, file and message. A dismissal by a bot
+  or by GitHub Actions does not count. The verdict never reads uploaded
+  results, because any PR workflow holding `security-events: write` can
+  upload SARIF.
+- **Drafts.** Required workflows start only on `opened`, `synchronize` and
+  `reopened`. A draft PR's run reads the live draft state and cancels
+  itself, so it never passes. When the PR is marked ready,
+  `.github/workflows/codeql-ready.yml` reruns that held run and the rerun
+  scans. If the helper can't, as with a fork PR, rerun the cancelled
+  `CodeQL` run or push. A newer push cancels an older scan. A rerun of an
+  older run never cancels the current one.
+- **Main.** `.github/workflows/codeql.yml` here analyses main on every push,
+  weekly (Monday 05:41 UTC) and on manual dispatch. A newer main run cancels
+  an older one, as default setup did. It analyses all of main, so an alert
+  that a skipped SHA added is still found unless a later commit removed it.
+  These results are the baseline that PR results compare against.
+- **Merge protection.** The `baseline-codeql` ruleset also waits for a
+  result from every configuration main has. The trusted copy's upload is
+  best effort, so a PR whose upload failed stays blocked there.
 - **Configuration key.** Each configuration is keyed by the workflow path,
-  the `analyze` job id, the matrix and the category. Renaming any of them
-  creates new configurations, and every PR then waits for the old ones until
-  a maintainer deletes them on the code scanning tool status page.
-  `scripts/ci/test_workflows.py` pins these values.
-- **Change control.** A PR runs its own copy of the workflow, so a change to
-  it could narrow the scan that judges that same PR. `codeql.yml` is a T0
-  path in `.github/scripts/pr_standards.py`, which `pr-lint` imports from the
-  base branch, so changing it needs a T0 attestation and two reviews.
+  the `analyze` job id, the matrix and the category. For a required run,
+  codeql-action takes the path from the run, which is the trusted file's
+  repository path, so both copies use the same path, job id, matrix and
+  category. Renaming any of them in one copy creates new configurations, and
+  every PR then waits for them. Change both copies together.
+  `scripts/ci/test_workflows.py` pins this copy, and
+  `.github/scripts/test_two_bot_next_codeql_required.py` in
+  `TogetherWeOwn/.github` pins the trusted one.
+- **Change control.** A change to the trusted copy takes effect only when an
+  org admin moves the ruleset's pinned SHA to a reviewed commit. This copy
+  only builds main's baseline. It is still a T0 path in
+  `.github/scripts/pr_standards.py`.
 
 ### Cut over from default setup
 
-A maintainer with admin access follows these steps once, in order, and
-records the run links and SHAs on the migration PR.
+A maintainer with org admin access follows these steps once, in order, and
+records the run links and SHAs on the migration PR (#2915).
 
-1. Before you start, record the default setup state
+1. Export every org ruleset and this repository's rulesets to a dated JSON
+   backup. Record the default setup state
    (`gh api repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup`)
-   and the open CodeQL alert count. Keep the migration PR a draft until its
-   reviews approve its exact head. Ask the task lead to hold other merges
-   until step 6 passes or the rollback is verified.
-2. Disable default setup:
-   `gh api -X PATCH repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup -f state=not-configured`.
-   Read the setting back and confirm `state` is `not-configured` before you
-   go on. Until the migration PR merges, other PRs get no CodeQL result.
-   After it merges, their next PR event runs this workflow.
-3. Mark the migration PR ready. Confirm that all four `Analyze` jobs
-   uploaded results for its head. If code scanning says it is still
-   expecting the legacy `dynamic/github-code-scanning/codeql:analyze`
-   configurations, recount the open CodeQL alerts immediately before you
-   delete anything. Delete those configurations on the tool status page
-   only when that fresh count is zero. Otherwise triage those alerts first.
-4. Merge only when code scanning no longer blocks the PR.
-5. The merge push runs this workflow on main. Confirm that all four jobs
-   uploaded results for the merged main SHA. If any did not, rerun it or
-   dispatch it (`gh workflow run codeql.yml --ref main`). A push run whose
-   actor is Dependabot can get a read-only token and fail to upload. Verify
-   one Dependabot-merged main SHA after cutover, and rerun any failed main
-   upload before main advances again.
-6. Push to, or close and reopen, one open ready PR. Confirm that it gets
-   all four results and is not blocked by code scanning. Then list every
-   open ready PR targeting main whose current head lacks any one of the
-   four successful uploads from this workflow. That includes PRs last
-   updated before the cutover and PRs with a failed language. Each one
-   needs a push, a rerun, or a close and reopen before it can merge. Give
-   the task lead the list, then lift the hold.
+   and the open CodeQL alert count.
+2. Create the org ruleset `two-bot-next trusted CodeQL required`, active.
+   It targets the default branch of this repository only, by repository ID.
+   Its `workflows` rule names the `TogetherWeOwn/.github` repository,
+   `.github/workflows/codeql.yml` and the merged commit SHA, with
+   `do_not_enforce_on_create`, and it has no bypass actors. Default setup
+   stays on, so for now its upload is rejected and its verdict alone decides.
+3. Prove the gate on throwaway PRs. A clean PR passes. A PR that edits this
+   repository's `codeql.yml` and adds a high-severity result still gets the
+   trusted scan, and that scan fails. Close both.
+4. Ask the task lead to hold other merges. Disable default setup
+   (`gh api -X PATCH repos/TogetherWeOwn/two-bot-next/code-scanning/default-setup -f state=not-configured`)
+   and read it back until `state` is `not-configured`.
+5. Push to the migration PR or rerun its trusted run. Confirm that all four
+   jobs passed and uploaded. If code scanning still expects the legacy
+   `dynamic/github-code-scanning/codeql:analyze` configurations, recount the
+   open CodeQL alerts. Delete those configurations on the tool status page
+   only when that fresh count is zero. Merge when code scanning no longer
+   blocks the PR.
+6. The merge push runs `codeql.yml` on main. Confirm that all four jobs
+   uploaded for the merged SHA, and dispatch it if not
+   (`gh workflow run codeql.yml --ref main`). A push whose actor is
+   Dependabot can get a read-only token. Verify one Dependabot-merged main
+   SHA after cutover.
+7. Open a draft PR, confirm its run was cancelled, mark it ready, and confirm
+   that `CodeQL ready` reran the run and the rerun scanned. Ready PRs last
+   updated before step 4 have no accepted upload. Each needs a push, a rerun
+   or a close and reopen. Give the task lead the list, then lift the hold.
 
-**Roll back** if step 3, 5 or 6 fails and the fix is not quick, including
-when code scanning still blocks the migration PR after step 3. Keep the
-merge hold throughout. Disable this workflow first
-(`gh workflow disable codeql.yml`), then re-enable default setup with the
-state recorded in step 1 (`-f state=configured -f query_suite=default`).
-While default setup is on, code scanning rejects this workflow's uploads.
-The API can accept the change before its validation run finishes. Read the
-setting back until `state` is `configured`. Confirm that all four default
-setup analyses uploaded for the current main SHA and for one ready PR, and
-that code scanning does not block that PR. Only then lift the hold.
+**Roll back** if step 5, 6 or 7 fails and the fix is not quick. Keep the
+merge hold. Disable this repository's workflow first
+(`gh workflow disable codeql.yml`). Then re-enable default setup with the
+state recorded in step 1 (`-f state=configured -f query_suite=default`), and
+read it back until `state` is `configured`. The trusted ruleset can stay:
+its verdict still gates PRs and its rejected upload is harmless. If the
+trusted run itself misbehaves, disable that ruleset:
+`gh api -X PUT orgs/TogetherWeOwn/rulesets/<id> -f enforcement=disabled`.
 
 ## Recover a failed CodeQL upload
 
-Use this maintainer checklist when the CodeQL workflow run on a PR has
+Use this maintainer checklist when the trusted CodeQL run on a PR has
 completed with a runner or results-upload failure.
 
 1. Open the failed run and its job logs. Record the run URL, attempt, full

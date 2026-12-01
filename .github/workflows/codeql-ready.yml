@@ -1,0 +1,50 @@
+name: CodeQL ready
+
+# Ruleset-required workflows start only on `opened`, `synchronize` and
+# `reopened`. The trusted CodeQL gate cancels its run while a PR is a draft,
+# so when the PR is marked ready this reruns that held run; the rerun reads
+# the live draft state and scans. It decides nothing: if it fails or finds no
+# held run, the PR stays blocked until someone reruns the CodeQL run or pushes.
+on:
+  pull_request:
+    branches: [main]
+    types: [ready_for_review]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Rerun held CodeQL scan
+    # A fork PR gets a read-only token; a maintainer reruns its scan.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # Rerun the trusted CodeQL run for this head.
+      contents: read
+    steps:
+      - name: Rerun the held run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # A draft hold ends within about a minute; a run still going after
+          # that is a scan of a ready PR.
+          for _ in 1 2 3 4 5 6 7 8; do
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/codeql.yml"
+                and (.workflow_url | contains("/required_workflows/")))]
+                | sort_by(.created_at) | last // empty | "\(.id) \(.status) \(.conclusion)"')
+            read -r id status conclusion <<< "$latest" || true
+            if [ "${status:-}" = completed ]; then
+              if [ "$conclusion" = cancelled ]; then
+                gh run rerun "$id"
+                echo "Reran CodeQL run $id"
+              else
+                echo "CodeQL run $id already concluded $conclusion"
+              fi
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::notice::No held CodeQL run to rerun; the latest is still running or missing."

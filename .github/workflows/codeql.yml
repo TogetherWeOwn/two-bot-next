@@ -1,23 +1,18 @@
 name: CodeQL
 
-# Advanced CodeQL setup. It replaces GitHub's default setup, which analysed
-# every language on every pull request push and on every main push.
+# Advanced CodeQL setup, main only. It replaces GitHub's default setup, which
+# analysed every language on every pull request push and on every main push.
 #
-# The `baseline-codeql` ruleset waits for a result from every configuration
-# main has, here one per language. A PR without one stays blocked, so the
-# trigger has no path filter and every ready PR gets all four analyses.
-# Every push to main is analysed too: a squash can differ from the merge
-# commit its PR scan saw, and main's results are the comparison baseline.
+# Pull requests are judged by the trusted copy of this workflow that an org
+# ruleset requires from TogetherWeOwn/.github at a pinned commit, so a PR
+# cannot change the scan that judges it (docs/ci-security.md). This file only
+# analyses main, whose results are the baseline PR results compare against.
 #
 # The configuration key is this file path, the `analyze` job id, the matrix
-# values and the category. Changing any of them creates new configurations
-# and leaves the old ones expected on every PR until they are deleted, so
-# keep the matrix to `language`.
+# values and the category, and the trusted copy uses the same ones. Changing
+# any of them here creates new configurations that every PR then waits for,
+# so change both copies together and keep the matrix to `language`.
 on:
-  pull_request:
-    branches: [main]
-    # `edited` covers a PR retargeted to main without a new push.
-    types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main]
   schedule:
@@ -27,29 +22,16 @@ on:
 permissions: {}
 
 concurrency:
-  # Main runs, reruns and events that skip the scan (a draft PR, a
-  # metadata-only edit) get their own group. No main SHA is dropped, and
-  # neither a skipped event nor a rerun of an older head can cancel or
-  # displace a scan of the current head. A newer PR event cancels an older
-  # scan.
-  group: >-
-    codeql-${{ github.event.pull_request.number || github.ref }}-${{
-    (github.event_name != 'pull_request' || github.run_attempt != '1'
-    || github.event.pull_request.draft
-    || (github.event.action == 'edited' && !github.event.changes.base.ref.from))
-    && github.run_id || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer main run analyses all of main, so it supersedes an older one,
+  # as default setup did. An alert a skipped SHA added is still in main
+  # unless a later commit removed it.
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    # Draft PRs cannot merge; marking one ready starts the scan. Of the
-    # `edited` events, only a base change needs a new scan. Push, scheduled
-    # and dispatched runs analyse main only.
-    if: >-
-      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'pull_request' && !github.event.pull_request.draft
-      && (github.event.action != 'edited' || github.event.changes.base.ref.from))
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
