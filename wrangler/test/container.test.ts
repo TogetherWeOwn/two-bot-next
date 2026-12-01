@@ -72,7 +72,6 @@ const LEGACY_WEBHOOK_TOKEN = "synthetic-webhook-token";
 const LEGACY_WEBHOOK_URL = `https://discord.com/api/webhooks/123456789012345678/${LEGACY_WEBHOOK_TOKEN}`;
 const OPS_ALERT_CHANNEL_ID = "123456789012345678";
 const OPS_ALERT_URL = `https://discord.com/api/v10/channels/${OPS_ALERT_CHANNEL_ID}/messages`;
-
 const WORKER_ENV = {
   CF_VERSION_METADATA: { id: ID },
   OWNERSHIP_CONTROL_TOKEN: CONTROL_TOKEN,
@@ -3695,7 +3694,7 @@ test("Worker /ops/backfill/progress: over-budget caller is 429 without reaching 
 // Readiness monitoring uses synthetic responses only. Global fetch is stubbed
 // in every alert test: no configured webhook, Worker or database is contacted.
 async function alertHarness(t: TestContext, env: Partial<Env> = {}, values?: Map<string, unknown>) {
-  const h = await harness(t, { KEEPALIVE_SECONDS: "60", ...env }, values);
+  const h = await harness(t, { KEEPALIVE_SECONDS: "60", DISCORD_TOKEN: WORKER_ENV.DISCORD_TOKEN, ...env }, values);
   let status: number | Error = 503;
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     if (status instanceof Error) throw status;
@@ -4398,8 +4397,6 @@ for (const sender of ["readiness", "metrics"] as const) {
       assert.equal(h.posts.length, 1, "at most one attempt per persisted transition");
       assertAlertRecorded(h, sender);
       const post = h.posts[0]!;
-      // Cloudflare stores the complete outbound fetch URL. Keep the route exact,
-      // including its host, and reject every injected credential in that field.
       assert.equal(post.url, `https://discord.com/api/v10/channels/${channelId}/messages`);
       for (const secret of [LEGACY_WEBHOOK_TOKEN, WORKER_ENV.DISCORD_TOKEN, apiKey, inviteKey]) {
         assert.ok(!post.url.includes(secret), "a credential must never reach url.full");

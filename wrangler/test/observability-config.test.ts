@@ -47,7 +47,6 @@ function observabilityErrors(raw: RawConfig): string[] {
       errors.push(`${prefix}: logs and invocation logs must stay on`);
     }
     if (o.redact_query_string !== true) errors.push(`${prefix}: query redaction must be enabled`);
-    // Production waits until privacy policy V12 is live.
     const expectedTraces = name === "staging";
     if (o.traces?.enabled !== expectedTraces) {
       errors.push(`${prefix}: traces must stay ${expectedTraces ? "on" : "off"}`);
@@ -98,7 +97,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     removed: real.replace(/^\[env\.production\.observability(?:\.\w+)?\]\n(?:[^[\n].*\n|\n)*/gm, ""),
     removedMainBlock: real.replace(block, ""),
     disabled: real.replace(block, (b) => b.replace(/^enabled = true$/m, "enabled = false")),
-    sampled: real.replace(block, (b) => b.replace(/^head_sampling_rate = 1$/m, "head_sampling_rate = 0.5")),
+    sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
