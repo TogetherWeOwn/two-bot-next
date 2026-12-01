@@ -7088,14 +7088,15 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("--no-report", sweep)
                 self.assertIn("--features two-bot-core/db", sweep)
                 self.assertIn("--locked", sweep)
-        # Both sweeps gate (test_run): the ignored sweep is the per-head run
-        # of the `--ignored` database suites the plain lanes no longer repeat.
-        for gating in sweeps:
-            with self.subTest(gating=gating):
-                self.assertTrue(gating.startswith("test_run "), gating)
-                self.assertIn("--no-fail-fast", gating)
-                self.assertNotIn("--ignore-run-fail", gating)
+        # The non-ignored sweep is the gating test run (test_run); so is the
+        # ignored sweep, the per-head gate of the ignored database suites.
+        [gating] = [run for run in sweeps if "-- --ignored" not in run]
+        self.assertTrue(gating.startswith("test_run "), gating)
+        self.assertIn("--no-fail-fast", gating)
+        self.assertNotIn("--ignore-run-fail", gating)
         ignored_sweeps = [run for run in sweeps if "-- --ignored" in run]
+        self.assertTrue(ignored_sweeps[0].startswith("test_run "), ignored_sweeps[0])
+        self.assertNotIn("--ignore-run-fail", ignored_sweeps[0])
         self.assertEqual(len(ignored_sweeps), 1)
         self.assertIn("--test-threads=1", ignored_sweeps[0])
         self.assertIn("--skip regenerate_reference_docs", ignored_sweeps[0])
@@ -7430,7 +7431,7 @@ class WorkflowTests(unittest.TestCase):
             and "-- --ignored" in line
         ]
         sweep_skips = re.findall(r"--skip (\S+)", sweep)
-        # Fail-closed command lines only; a tolerated run would drop out.
+        # Fail-closed command lines only: both tolerated sweeps drop out.
         runs = [
             line
             for job in jobs.values() for candidate in job.get("steps", [])
@@ -7926,11 +7927,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual([shlex.split(command) for command in described], executed,
                                  f"{leg['id']} must describe every actual command, including all skips")
                 supplemental = leg.get("supplemental_commands", [])
-                # Both sweeps gate every head; neither may tolerate failures.
-                self.assertIn("--no-fail-fast", leg["command"])
-                self.assertNotIn("--ignore-run-fail", leg["command"])
-                self.assertTrue(all(command.startswith("test_run ") for command in commands), commands)
                 if leg["id"] == "sweep-nonignored":
+                    self.assertIn("--no-fail-fast", leg["command"])
+                    self.assertNotIn("--ignore-run-fail", leg["command"])
                     self.assertEqual(supplemental, [
                         "cargo llvm-cov --no-report -p two-bot --bin two-bot "
                         "--features two-bot-core/db --locked -- "

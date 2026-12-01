@@ -193,13 +193,18 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("--no-fail-fast", sweep)
         self.assertNotIn("--ignore-run-fail", sweep)
         self.assertIn("-- --ignored --test-threads=1", sweep)
+        # Nothing may clear a sweep failure before the step's final verdict.
+        self.assertEqual(step["run"].count("tests_failed=0"), 1)
+        self.assertTrue(step["run"].rstrip().endswith('[ "$tests_failed" -eq 0 ] || { echo "::error::gating coverage tests failed" >&2; exit 1; }'))
         planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
         self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
         skips = re.findall(r"--skip (\S+)", sweep)
-        # libtest matches a skip anywhere in the full test path.
-        for path in ("containment_runtime_evidence_tests::containment_runtime_evidence_",
-                     "ops_backfill::tests::configured_database_reports_seeded_family_frontier"):
-            self.assertFalse([skip for skip in skips if skip in path or path in skip], path)
+        # libtest skips a test whose full path contains the filter.
+        evidence = re.findall(r"fn (containment_runtime_evidence_\w+)", "\n".join(
+            path.read_text(errors="replace") for path in (ROOT / "crates").rglob("*.rs")))
+        for path in ["ops_backfill::tests::configured_database_reports_seeded_family_frontier",
+                     *(f"containment_runtime_evidence_tests::{name}" for name in evidence)]:
+            self.assertFalse([skip for skip in skips if skip in path], path)
 
         # Each filter substring must still match its ignored test fns in the
         # source tree: a renamed test would otherwise keep every gate green

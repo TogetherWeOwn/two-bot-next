@@ -67,8 +67,7 @@ explicitly deselects it.
   shard index to the checkout SHA, selector outputs and full coverage matrix.
   The merge requires a matching report and identity file for every planned
   shard. A retained shard from an earlier attempt can satisfy the merge when
-  those inputs still match. The `sweep-nonignored` and `sweep-ignored` legs are
-  the gating test runs, and the planner selects both on every Rust run
+  those inputs still match. The `sweep-nonignored` and `sweep-ignored` legs are the gating test runs
   (`--no-fail-fast`; a failure fails the shard after the LCOV upload). The
   ignored-db lanes keep exact-URL fixtures and the plain 60 s lifecycle
   budget run. A build or report-generation failure fails this gate. Each shard probes the

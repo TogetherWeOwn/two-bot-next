@@ -12,9 +12,7 @@ Coverage rules, in order:
    in ``check.yml`` or ``nightly.yml``: a ``--test <name>`` (or
    ``--test=<name>``) argument in a non-echo, non-comment shell command, or
    membership in an explicit ``for <var> in <list>`` loop whose body runs
-   ``--test "$<var>"``, or a gating ignored workspace sweep (see
-   :func:`sweep_skip_lists`) that leaves at least one of the target's
-   ``#[ignore]``d tests unskipped. A name that appears only in display text (a step or
+   ``--test "$<var>"``, or the gating sweep (:func:`sweep_skip_lists`). A name that appears only in display text (a step or
    job ``name:``), an ``env:`` value, an ``if:`` expression, a comment, an
    ``echo``/``printf`` line, or a ``--skip`` argument is a mention, not a
    route, and the target is orphaned.
@@ -51,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # is required: an orphan without one is a regression, not an exemption.
 EXEMPT = {
     # Manual regen: rewrites docs/commands.md and docs/configuration.md in the
-    # checkout, so CI must never run it (every sweep skips it by name).
+    # checkout, so CI must never run it (ignored-db-runtime documents this).
     "reference_docs": "manual doc regen; rewrites committed files",
 }
 
@@ -263,6 +261,8 @@ def executable_block_text(body):
     return "\n".join(kept)
 
 
+SWEEP_RE = re.compile(r"cargo llvm-cov --workspace --lib --bins --tests --features two-bot-core/db --locked"
+                      r" --no-fail-fast --no-report -- --ignored --test-threads=1(?: --skip [\w:]+)+")
 LEGS_STEP = "      - name: Patch coverage legs (shard instrumented run, no report)\n"
 LEGS_IF = ("        if: always() && !cancelled() && steps.prepare_test_databases.outcome == 'success'"
            " && steps.verify_disposable_postgres.outcome == 'success'\n")
@@ -277,24 +277,33 @@ def sweep_skip_lists(text):
     planner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(planner)
     [leg] = [leg for leg in planner.FULL_LEGS if leg["id"] == "sweep-ignored"]
+    if not SWEEP_RE.fullmatch(leg["command"]):  # no positional filter or narrowing flag
+        return []
     command = 'test_run "$COV" ' + leg["command"].removeprefix("cargo ")
     job = re.split(r"\n  [\w-]+:\n", text.partition("\n  coverage-shard:\n")[2], maxsplit=1)[0]
     head, _, step = job.partition(LEGS_STEP)
     step = step.split("\n      - ", 1)[0]
     if "continue-on-error" in head.split("\n    steps:\n")[0] + step or LEGS_IF not in step.split("run:")[0]:
         return []
-    lines = [" ".join(line.split()) for body in extract_run_blocks(step) for line in _logical_lines(body)]
-    found = any(pair == ("if selected sweep-ignored; then", command) for pair in zip(lines, lines[1:]))
-    return [re.findall(r"--skip (\S+)", command)] if found else []
+    depth, lines = 0, [" ".join(_strip_inline_comment(line).split())
+                       for body in extract_run_blocks(step) for line in _logical_lines(body)]
+    for line, following in zip(lines, lines[1:]):  # reachable only at top level
+        if depth == 0 and (line, following) == ("if selected sweep-ignored; then", command):
+            return [re.findall(r"--skip (\S+)", command)]
+        if depth == 0 and re.match(r"(?:exit|return)\b", line):
+            return []
+        depth += (len(re.findall(r"\b(?:then|do|case)\b|\{$|<<", line))
+                  - len(re.findall(r"\b(?:fi|done|esac)\b|^\}$", line)))
+    return []
 
 
 def sweep_runs_ignored_test(source, skips):
     """True when the sweep runs an ``#[ignore]``d test of ``source``; a skip
     filter hides any fn containing its last segment, or the file via a mod."""
-    # The sweep enables only `db` features and llvm-cov sets `cfg(coverage)`.
-    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    # The sweep enables only `db` features and llvm-cov sets `cfg(coverage)`;
+    # block comments can hide tests, so a file with either is not credited.
     if (set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}
-            or re.search(r"cfg(?:_attr)?\([^\n]*coverage", source)):
+            or "/*" in source or re.search(r"\bcoverage\b", source)):
         return False
     needles = [skip.rstrip(":").rsplit("::", 1)[-1] for skip in skips]
     if any(needle in module for needle in needles
@@ -358,7 +367,9 @@ def check(root=ROOT):
             continue
         if name in routed:
             continue
-        if has_ignored and any(sweep_runs_ignored_test(source, skips) for skips in sweeps):
+        manifest = path.parents[1] / "Cargo.toml"
+        if (has_ignored and manifest.is_file() and "required-features" not in manifest.read_text()
+                and any(sweep_runs_ignored_test(source, skips) for skips in sweeps)):
             continue
         if not has_ignored and blanket_routed:
             continue
