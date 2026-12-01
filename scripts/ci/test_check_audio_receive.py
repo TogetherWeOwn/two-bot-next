@@ -63,6 +63,19 @@ class AudioReceiveGuardTests(unittest.TestCase):
                 self.assertIn(POLICY_MESSAGE, result.stderr)
                 self.assertIn("crates/fixture/src/lib.rs:2:", result.stderr)
 
+    def test_workspace_root_source_is_checked(self):
+        locations = ("src/lib.rs", "tests/audio.rs", "examples/audio.rs", "benches/audio.rs", "build.rs")
+        for location in locations:
+            with self.subTest(location=location):
+                path = self.root / location
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("use CoreEvent::RtpPacket;\n")
+                result = self.run_guard()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(POLICY_MESSAGE, result.stderr)
+                self.assertIn(f"{location}:1:", result.stderr)
+                path.unlink()
+
     def test_empty_package_inventory_fails(self):
         (self.root / "Cargo.lock").write_text("version = 4\npackage = []\n")
         result = self.run_guard()

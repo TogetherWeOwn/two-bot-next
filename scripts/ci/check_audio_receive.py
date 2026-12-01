@@ -7,6 +7,9 @@ import tomllib
 from pathlib import Path
 
 DENYLIST = Path(__file__).with_name("audio-receive-denylist.toml")
+RUST_PATHS = (
+    "*.rs", "crates/**/*.rs", "src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "benches/**/*.rs",
+)
 BLOCKED = (
     "Blocked: TWO Privacy Policy v12 promises TWO Bot never listens to, records or "
     "stores voice/audio in voice channels. Adding audio-receive code needs a Privacy "
@@ -24,9 +27,9 @@ def check(root: Path) -> list[str]:
     package_pattern = re.compile("|".join(denylist["packages"]))
     source_pattern = re.compile("|".join(denylist["rust"]))
     packages = load_toml(root / "Cargo.lock")["package"]
-    sources = sorted((root / "crates").rglob("*.rs"))
+    sources = sorted(path for pattern in RUST_PATHS for path in root.glob(pattern))
     if not packages or not sources:
-        raise ValueError("expected packages in Cargo.lock and Rust files under crates/")
+        raise ValueError("expected packages in Cargo.lock and workspace Rust files")
 
     violations = []
     for package in packages:
@@ -56,7 +59,7 @@ def main() -> int:
     if violations:
         print(BLOCKED, *violations, sep="\n", file=sys.stderr)
         return 1
-    print("Audio-receive check passed (Cargo.lock and crates/**/*.rs).")
+    print("Audio-receive check passed (Cargo.lock and workspace Rust files).")
     return 0
 
 
