@@ -82,9 +82,9 @@ KEEPALIVE_SECONDS = "60"
 # Named environments repeat the full Container/DO/vars wiring: Wrangler
 # bindings are non-inheritable, so an [env.*] with only `vars` deploys a
 # Worker whose env.TWO_BOT is undefined (staging HTTP 1101, TOG-9907).
-# Staging deploys automatically via deploy-staging.yml; production deploys are
-# manual and owned by B4 (TOG-9699): only the dispatch-only deploy-production.yml,
-# behind the `production` GitHub Environment (docs/production-deploy.md).
+# Staging deploys by manual dispatch of deploy-staging.yml. The protected
+# deploy-production.yml supports manual deploys and rollbacks, and can promote
+# verified staging builds automatically (docs/production-deploy.md).
 # Secrets per environment (never here). Stage each secret on a new version
 # stamped with the serving SHA, then deploy that version, so every serving
 # version keeps its provenance receipt (docs/production-deploy.md). Precheck
