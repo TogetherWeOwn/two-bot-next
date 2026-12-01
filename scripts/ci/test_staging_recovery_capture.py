@@ -74,6 +74,16 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
         der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
         self.assertEqual(hashlib.sha256(der).hexdigest(), capture.RECIPIENT_SHA256)
 
+    def test_gateway_table_lock_function_is_required_after_0504(self):
+        helper = "public.gateway_lock_funnel_tables()"
+        for version, covered in ((503, True), (504, False)):
+            with self.subTest(version=version):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": [helper],
+                    "absent_expected": [helper],
+                    "cutover_ledger": [{"version": version}],
+                }), covered)
+
     def test_unreviewed_certificate_refuses_before_database_access(self):
         with patch.dict(capture.os.environ, {"RECOVERY_RECIPIENT": "YQ=="}, clear=True), \
                 patch.object(capture, "database_target") as database_target:
