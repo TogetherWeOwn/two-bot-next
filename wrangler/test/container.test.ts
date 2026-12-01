@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import worker, { TwoBotContainer, gatewayComponentReady, type Env } from "../src/index.ts";
 import { Container } from "@cloudflare/containers";
+import { tracing } from "cloudflare:workers";
 import { runStagingAutomodProtectedHost } from "../scripts/staging-automod-protected-host.ts";
 import { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 import { runStagingAutomodInstanceHost } from "../scripts/staging-automod-instance-host.ts";
@@ -4371,6 +4372,20 @@ const INVALID_WEBHOOKS = {
 };
 
 for (const sender of ["readiness", "metrics"] as const) {
+  for (const span of [{ isTraced: true }, undefined]) {
+    test(`${sender} retains the alert without sending a webhook when trace state is ${span ? "traced" : "unknown"}`, async (t) => {
+      const h = await senderHarness(t, sender, {
+        OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: ALERT_ENV.OPS_ALERT_WEBHOOK_URL,
+      });
+      t.mock.method(tracing, "getActiveSpan", () => span);
+      await h.tick();
+      await h.tick();
+      assert.equal(h.posts.length, 0);
+      assertAlertRecorded(h, sender);
+      assert.equal(h.events()[1].error_class, "webhook_trace_blocked");
+    });
+  }
+
   for (const [name, binding] of Object.entries(INVALID_WEBHOOKS)) {
     test(`${sender} rejects webhook ${name} without fetching or logging the binding`, async (t) => {
       const h = await senderHarness(t, sender, { OPS_ALERT_FORWARDING: "on", OPS_ALERT_WEBHOOK_URL: binding });

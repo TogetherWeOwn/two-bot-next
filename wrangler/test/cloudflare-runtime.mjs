@@ -9,6 +9,8 @@ export class DurableObject {
 
 export class WorkerEntrypoint extends DurableObject {}
 
+export const tracing = { getActiveSpan: () => ({ isTraced: false }) };
+
 // The SDK pipes nonempty HTTP bodies through workerd's identity transform.
 // Node's standard TransformStream has the same no-transform behavior.
 globalThis.IdentityTransformStream = TransformStream;

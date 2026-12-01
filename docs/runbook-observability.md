@@ -12,6 +12,10 @@ No Gatus or third-party monitor is used.
   unsampled invocations and seven-day retention in both named environments.
   `npm --prefix wrangler run logs -- --env staging --format pretty` tails Worker
   and DO logs only; it is not a Rust container log command.
+- **Worker and Durable Object traces:** Select the staging or production
+  Worker in Workers Observability and open **Traces**. Both environments
+  record every invocation. Wrangler removes query strings from stored logs
+  and traces. Use the Ray ID to find a request without copying a raw URL.
 - **Container logs:** Workers Observability's `containers` dataset, or the
   Cloudflare dashboard's logs for the affected Container application. The
   read-only `scripts/container_stdout_read.py --service <application-id>` query
@@ -27,8 +31,11 @@ No Gatus or third-party monitor is used.
   [`wrangler/src/alert-rules.ts`](../wrangler/src/alert-rules.ts), persists
   alert transitions, and writes structured alert events to Worker logs. The
   optional Discord webhook is sent only when `OPS_ALERT_FORWARDING` is exactly
-  `on` and `OPS_ALERT_WEBHOOK_URL` is configured. Forwarding defaults off;
-  never put the webhook URL in a command, log, screenshot, or report.
+  `on` and `OPS_ALERT_WEBHOOK_URL` is configured. Forwarding also requires an
+  untraced invocation because Cloudflare records the URL path of outbound
+  fetches. Both deployed environments use full tracing and deliver alerts
+  through Workers Logs. Never put the webhook URL in a command, log,
+  screenshot, or report.
 - **Deploy identity:** `/readyz` reports the Container's `build_revision` and
   `build_id`; deploy workflows stamp these values and gate on the expected
   revision. The Worker version ID is distinct from the Git SHA. Production
@@ -37,9 +44,8 @@ No Gatus or third-party monitor is used.
 ## Log retention for postmortems
 
 Postmortems query Workers Logs directly; no separate log export exists.
-Both named environments keep unsampled Worker, Durable Object, and container
-logs for seven days on the Workers Paid plan (20 million events per month
-included; the Free plan keeps three days). Seven days is the Cloudflare-side
+Both named environments keep Worker, Durable Object, and container logs for
+seven days on the Workers Paid plan. Seven days is the Cloudflare-side
 maximum, so an incident's log window must be captured — queries plus the
 quoted lines — in the incident record within that week; it cannot be
 re-queried later. Sources: the Workers Logs
@@ -47,8 +53,11 @@ re-queried later. Sources: the Workers Logs
 and [pricing](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#pricing)
 tables, and the [dataset retention table](https://developers.cloudflare.com/observability/logs/datasets/)
 (workers and containers: 7 days). From December 1, 2026 Workers Logs moves to
-[Observability pricing](https://developers.cloudflare.com/observability/pricing/),
-which keeps a default seven-day retention for the shared allowance.
+[Observability pricing](https://developers.cloudflare.com/observability/pricing/).
+The former 20 million events per month is a planning reference. Cloudflare
+now meters logs and spans together by uncompressed bytes, with 50 GB of
+ingestion and 10 GB-month of storage included per billing cycle on Paid.
+Check the account's **Billable Usage** for both meters before promotion.
 
 No Logpush job or Tail Worker export is planned: the
 [October production postmortem](production-incident-2026-10-15-postmortem.md)
@@ -249,9 +258,7 @@ claim them as shipped acceptance:
   `failed_step`/`error_code`/`build_revision`/`log_url` detail. Filter a deploy
   window by `release`; group gateway failures by `class` and metrics alerts by
   the alert rule in `content`. A last error class is available only when
-  metrics-alert `content` includes a validated one. Production Workers Logs are
-  enabled unsampled; traces remain disabled to avoid recording
-  credential-bearing URLs.
+  metrics-alert `content` includes a validated one.
 - The five-minute user-flow synthetic (`synthetic-user-flow` workflow, see
   [synthetic-user-flow](synthetic-user-flow.md)) defines staging and passive
   production probes, with one alert after two consecutive failures and one

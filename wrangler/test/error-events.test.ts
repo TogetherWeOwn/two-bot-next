@@ -6,8 +6,6 @@
  * container git SHA from /readyz `build_revision`) so a new error after a deploy
  * points at that release. Gateway failures group by `class`; metrics alerts
  * group by rule in `content`.
- * Traces stay disabled: fetch spans would record `url.full`, copying the ops
- * webhook token into trace storage.
  * Reads fixtures only; never touches a live Worker.
  */
 import { test } from "node:test";

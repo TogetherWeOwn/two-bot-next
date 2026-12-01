@@ -21,6 +21,7 @@
  */
 
 import { Container } from "@cloudflare/containers";
+import { tracing } from "cloudflare:workers";
 import type { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 // SDK 0.3.7 reattaches outbound callbacks even for an already-running process.
 // https://developers.cloudflare.com/containers/container-package/
@@ -2640,7 +2641,12 @@ export class TwoBotContainer extends Container<Env> {
 
   private async postWebhook(notification: KeepaliveNotification, signal: AbortSignal): Promise<void> {
     let status: number | null = null;
+    let traceBlocked = false;
     try {
+      // Automatic fetch spans retain the Discord token in the URL path.
+      // Only a positively untraced invocation may send a webhook.
+      traceBlocked = tracing.getActiveSpan()?.isTraced !== false;
+      if (traceBlocked) throw new Error("webhook_trace_blocked");
       const url = opsAlertWebhookUrl(this.env.OPS_ALERT_WEBHOOK_URL!);
       const response = await deadlineFetch(fetch(url, {
         method: "POST",
@@ -2661,6 +2667,7 @@ export class TwoBotContainer extends Container<Env> {
     console.warn(JSON.stringify({
       event: notification.readinessEvent ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed",
       ...(notification.readinessEvent ? { notification: notification.readinessEvent } : {}),
+      ...(traceBlocked ? { error_class: "webhook_trace_blocked" } : {}),
       status,
       release: releaseTag(this.lastRelease),
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
