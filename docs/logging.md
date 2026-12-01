@@ -141,9 +141,13 @@ It adds no `.await` or I/O to the dispatch path.
   `custom_id` text.
 
 To trace a member report, query Workers Logs for the `ref` the member quoted
-(or `t3-trace <ref>`), for example `ref = "1A2B3C4D5E6F7"`. Every line of that
-flow, including its `interaction_completed` summary, has that field. To find
-the snowflake, run `Reference::parse`. The interaction id is also on every line.
+(or `t3-trace <ref>`), for example `ref = "1A2B3C4D5E6F7"`. Every logged line
+of that flow, including its `interaction_completed` summary, has that field.
+The summary is INFO, so a lookup needs `LOG_LEVEL=info` (the default): at
+`warn`, a flow whose only failure was a successful busy or refusal callback can
+leave no line. Interaction flows also carry `interaction_id`; message flows
+carry `message_id` and the message-derived `ref` instead. To recover the
+snowflake from a member's text, run `Reference::parse`.
 
 ## Lifecycle event catalog
 
