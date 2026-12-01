@@ -40,6 +40,45 @@ No Gatus or third-party monitor is used.
   revision. The Worker version ID is distinct from the Git SHA. Production
   release tags are created by the successful promotion flow, not by hand.
 
+## Command counters in Analytics Engine
+
+Use `two_bot_command_production` for live commands and
+`two_bot_command_staging` for smoke and fault tests. The index is the command
+key. The five blob columns carry command, interaction kind, outcome, error
+class and latency bucket. `double1` is the number of completions in that
+series since the previous batch. For example, count completions in the last
+hour with:
+
+```sql
+SELECT blob1 AS command, blob3 AS outcome, blob4 AS error_class,
+       blob5 AS latency_bucket, SUM(double1 * _sample_interval) AS completions
+FROM two_bot_command_production
+WHERE timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY command, outcome, error_class, latency_bucket
+ORDER BY completions DESC
+```
+
+The counter uses the interaction-completion hook for slash commands,
+components and modals. Built-in names and fixed component prefixes are
+dimensions. Custom or unrecognized names group under `other`; ordinary
+messages do not contribute. The latency buckets are <100, <500, <1,000,
+<3,000 and ≥3,000 milliseconds. Points carry no ref, message text, member
+identifier or guild identifier. Use the structured completion log by
+reference for an individual interaction.
+
+The Durable Object reads the counters from the private container listener
+after rearming keepalive. It records the batch receipt before writing points.
+A failed scrape retries the same batch, and a duplicate batch is skipped.
+A container restart can lose pending counters and a failure after the receipt
+can lose some or all of that batch, so use the dataset for operational
+trends. Each batch contains up to 95 distinct series plus one overflow row.
+Treat `outcome = 'overflow'` as evidence that some labels were grouped during
+that interval. Both minute-level environments can write at most about 8.6
+million points in a 31-day cycle with the tracked keepalive. The Paid
+Analytics Engine allowance includes 10 million writes per cycle across the
+account. Check actual point usage before promotion.
+[Analytics Engine pricing](https://developers.cloudflare.com/analytics/analytics-engine/pricing/)
+
 ## Log retention for postmortems
 
 Postmortems query Workers Logs directly; no separate log export exists.

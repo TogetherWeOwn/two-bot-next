@@ -54,6 +54,20 @@ leaves scrape-bearer access open (and vice versa); doubly-unconfigured still
 404s, otherwise unauthenticated callers get 401. The static page stays
 reachable (it holds no data).
 
+## Web Analytics
+
+Cloudflare Web Analytics measures the complete `/ops/dashboard` page on each
+Worker hostname, including sessions that connect to the summary. Staging and
+production use separate manual-install sites with full collection enabled.
+`WEB_ANALYTICS_SITE_TAG` is the public site identifier included in the beacon
+attribute. It is separate from the service credentials the dashboard accepts.
+
+The dashboard pins the Cloudflare script by version and integrity. To update
+it, verify the Cloudflare-published script and its digest, then update both pins
+in [ops-dashboard.ts](../wrangler/src/ops-dashboard.ts). The CSP authorizes that
+digest and the Cloudflare beacon endpoint. The tag is deferred at low priority. The invite redirect returns HTTP redirects
+with no HTML page of its own.
+
 ## Observation freshness
 
 - Connect immediately retires the prior observation while waiting for a fresh
@@ -98,8 +112,9 @@ reachable (it holds no data).
 
 ## Read-only guarantee
 
-- The page contains no `POST`/`PUT`/`DELETE`/`PATCH` and stores credentials
-  only in memory (never `localStorage`); disconnect clears them.
+- The application uses GET for summary requests and stores credentials only
+  in memory. Disconnect clears them. The Web Analytics beacon sends
+  observations to Cloudflare.
 - The summary rejects non-`GET` with 404 and proxies at most 64 KiB of the
   container's `/ops/summary` roll-up JSON with `cache-control: no-store`,
   mapping `ready: false` to 503 so the page renders NOT READY.

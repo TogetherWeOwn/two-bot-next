@@ -82,6 +82,10 @@ pub(crate) fn router_with_guard(
 ) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
+        .route(
+            "/ops/command-analytics",
+            get(crate::command_analytics::scrape),
+        )
         .layer(axum::Extension(guard))
 }
 

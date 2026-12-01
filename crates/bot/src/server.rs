@@ -217,8 +217,7 @@ const REDACTED_PATH: &str = "[REDACTED]";
 ///
 /// tower-http's default span records the full request URI, query string
 /// included, so a misrouted `webhooks/{app}/{token}` path or a `?token=`
-/// query would copy a credential into trace storage (the same `url.full`
-/// finding that keeps Worker traces off). Query strings are dropped outright
+/// query would copy a credential into trace storage. Query strings are dropped outright
 /// and any path that is not one of the listener's own routes is replaced by a
 /// constant marker, so encoded, mixed-case, parameterized and unknown paths
 /// never reach a span. Headers are never recorded.

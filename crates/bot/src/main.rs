@@ -24,6 +24,7 @@ mod backup_stable_error_codes_acceptance_tests;
 mod burn_rate;
 #[cfg(test)]
 mod burn_rate_tests;
+mod command_analytics;
 mod command_runtime;
 #[cfg(test)]
 mod command_runtime_tests;
@@ -284,6 +285,7 @@ async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
 }
 
 async fn run(cli_args: &[String]) {
+    command_analytics::install();
     let receiver_config = two_bot_core::internal_action_config::InternalActionConfig::from_env()
         .unwrap_or_else(|_| {
             tracing::error!(
