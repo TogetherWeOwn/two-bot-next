@@ -34,7 +34,7 @@ use two_bot_core::gateway_session::{
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture, TouchOutcome,
+    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -887,25 +887,22 @@ impl CheckpointLiveness {
         if self.in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
-        let liveness = Arc::clone(self);
+        // Clears `in_flight` even if the task panics or is never polled.
+        let guard = RefreshInFlight(Arc::clone(self));
         tokio::spawn(async move {
-            let started = tokio::time::Instant::now();
-            let deadline = started + CHECKPOINT_TOUCH_IO_MAX;
+            let liveness = &guard.0;
+            let deadline = tokio::time::Instant::now() + CHECKPOINT_TOUCH_IO_MAX;
             let attempt =
                 tokio::time::timeout_at(deadline, store.touch(&touched, deadline.into_std())).await;
             let reason = match attempt {
-                Ok(Ok(TouchOutcome::Refreshed | TouchOutcome::Unchanged)) => {
-                    liveness
-                        .last_touch_ms
-                        .store(touched.updated_at_ms, Ordering::Release);
-                    None
-                }
-                // The writer's commit in flight stamps the checkpoint itself.
-                Ok(Ok(TouchOutcome::Busy)) => None,
-                Ok(Ok(TouchOutcome::Expired)) | Err(_) => Some("deadline"),
+                Ok(Ok(_)) => None,
                 Ok(Err(_)) => Some("database"),
+                Err(_) => Some("deadline"),
             };
-            liveness.in_flight.store(false, Ordering::Release);
+            if reason.is_none() {
+                let stamp = touched.updated_at_ms;
+                liveness.last_touch_ms.store(stamp, Ordering::Release);
+            }
             if let Some(reason) = reason {
                 warn!(
                     msg = "gateway_checkpoint_touch_failed",
@@ -913,6 +910,14 @@ impl CheckpointLiveness {
                 );
             }
         });
+    }
+}
+
+struct RefreshInFlight(Arc<CheckpointLiveness>);
+
+impl Drop for RefreshInFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.store(false, Ordering::Release);
     }
 }
 

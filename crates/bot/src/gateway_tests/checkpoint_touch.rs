@@ -5,7 +5,6 @@
 //! a connection Discord accepted now refreshes the durable checkpoint age.
 use super::*;
 use two_bot_core::gateway_session::{boot_action, BootAction, CHECKPOINT_TOUCH_AFTER_MS};
-use two_bot_cutover::gateway_session::TouchOutcome;
 
 const QUIET_SESSION: &str = "quiet-session";
 const ACK: &str = "{\"op\":11,\"d\":null}";
@@ -90,8 +89,8 @@ async fn touch_moves_only_the_same_session_forward() {
         ("durable sequence ahead", variant(QUIET_SESSION, 41, now)),
         ("backwards stamp", variant(QUIET_SESSION, 42, stamped - 1)),
     ] {
-        let outcome = db.store.touch(&refused, later()).await.expect(label);
-        assert_eq!(outcome, TouchOutcome::Unchanged, "{label}");
+        let moved = db.store.touch(&refused, later()).await.expect(label);
+        assert!(!moved, "{label}");
         let row = db.store.load().await.unwrap().unwrap();
         assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
     }
@@ -99,8 +98,7 @@ async fn touch_moves_only_the_same_session_forward() {
     // Reception may lead the durable row (presence updates skip the commit):
     // the row still refreshes and keeps its own committed sequence.
     let leading = variant(QUIET_SESSION, 43, now);
-    let outcome = db.store.touch(&leading, later()).await.expect("touch");
-    assert_eq!(outcome, TouchOutcome::Refreshed);
+    assert!(db.store.touch(&leading, later()).await.expect("touch"));
     let row = db.store.load().await.unwrap().unwrap();
     assert_eq!(row.session_id, QUIET_SESSION);
     assert_eq!(row.sequence, 42, "a refresh never moves the sequence");
@@ -109,19 +107,15 @@ async fn touch_moves_only_the_same_session_forward() {
 
     // A cleared checkpoint stays cleared: the refresh never recreates it.
     db.store.clear().await.expect("clear");
-    let outcome = db
-        .store
-        .touch(&leading, later())
-        .await
-        .expect("after clear");
-    assert_eq!(outcome, TouchOutcome::Unchanged);
+    let moved = db.store.touch(&leading, later()).await;
+    assert!(!moved.expect("after clear"));
     assert!(db.store.load().await.unwrap().is_none());
     db.close().await;
 }
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn a_cancelled_or_late_refresh_never_commits() {
+async fn a_blocked_or_late_refresh_never_commits() {
     let db = TestDb::new().await;
     let saved = aged(QUIET_SESSION, 42, RESUME_URL, 10 * 60 * 1000);
     db.store
@@ -135,19 +129,16 @@ async fn a_cancelled_or_late_refresh_never_commits() {
     };
     // The deadline has passed by the time the UPDATE answers: no COMMIT.
     let late = db.store.touch(&live, std::time::Instant::now()).await;
-    assert_eq!(late.expect("touch"), TouchOutcome::Expired);
-    // A writer holds the row past the caller's deadline; the dropped
-    // transaction must roll back, never land once the lock is released.
+    assert!(late.is_err(), "a refresh past its deadline must not commit");
+    // A writer holds the row: the server-side lock timeout ends the refresh
+    // (it can never wait out the writer's checkpoint deadline) and nothing lands.
     let mut blocker = db.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM gateway_sessions FOR UPDATE")
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let held = tokio::time::timeout(Duration::from_millis(300), db.store.touch(&live, later()));
-    assert!(
-        held.await.is_err(),
-        "the held row must outlast the deadline"
-    );
+    let held = tokio::time::timeout(Duration::from_secs(5), db.store.touch(&live, later()));
+    assert!(held.await.expect("server-side bound").is_err());
     blocker.rollback().await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let row = db.store.load().await.unwrap().unwrap();
