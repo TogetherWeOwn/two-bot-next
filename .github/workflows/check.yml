@@ -869,7 +869,7 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: `ignored-db-runtime` writes `check` on pushes.
+      # Restore-only: `ignored-db-stores` writes `check` on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1172,6 +1172,7 @@ jobs:
           legs = plan["legs"]
           shards = plan["shards"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
+          assert sum(shard.count("sweep-nonignored") for _, shard in nonempty) == 1, shards
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1542,10 +1543,6 @@ jobs:
         id: rsvp_reply_capture
         if: contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
-          # The PR job can test a synthetic merge; record the actual source tree.
-          checkout=$(git rev-parse HEAD)
-          tree=$(git rev-parse 'HEAD^{tree}')
-          printf 'RSVP capture source: %s (tree %s)\n' "$checkout" "$tree"
           directory=$(mktemp -d "$RUNNER_TEMP/rsvp-replies.XXXXXX")
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
 
@@ -1596,7 +1593,7 @@ jobs:
               exit 1
             fi
           }
-          # Gating runs: a failure keeps measuring; `Gating test verdict` fails.
+          # Gating runs: a failure keeps measuring; the step fails at the end.
           tests_failed=0
           test_run() {
             if ! "$@"; then
@@ -1867,10 +1864,12 @@ jobs:
             du -sh target/llvm-cov-target 2>/dev/null || true
             exit 1
           fi
-          # The `Gating test verdict` step fails the shard after the upload.
-          printf 'tests_failed=%s\n' "$tests_failed" >> "$GITHUB_OUTPUT"
+          # Fail on exit status (not a PR-writable output); bind/upload still run.
+          [ "$tests_failed" -eq 0 ] || { echo "::error::gating coverage tests failed" >&2; exit 1; }
 
       - name: Bind shard coverage report
+        id: bind
+        if: always() && !cancelled() && steps.legs.outcome != 'skipped'
         env:
           COVERAGE_SELECTOR: ${{ toJSON(needs.job-inputs.outputs) }}
           COVERAGE_MATRIX: ${{ needs.coverage-plan.outputs.matrix }}
@@ -1882,6 +1881,7 @@ jobs:
             --expected-shards "$EXPECTED_SHARDS"
 
       - name: Upload shard coverage report
+        if: always() && !cancelled() && steps.bind.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-shard-${{ matrix.shard_index }}
@@ -1926,17 +1926,6 @@ jobs:
       - name: Measure metrics RSS (local fixtures only)
         if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
         run: cargo run -p two-bot-core --example metrics_rss --locked
-
-      # Fail-closed: a skipped or interrupted legs step never sets the output.
-      - name: Gating test verdict
-        if: always() && !cancelled()
-        env:
-          TESTS_FAILED: ${{ steps.legs.outputs.tests_failed }}
-        run: |
-          if [ "$TESTS_FAILED" != "0" ]; then
-            echo "::error::gating coverage tests failed or did not report (tests_failed=${TESTS_FAILED:-unset})" >&2
-            exit 1
-          fi
 
       - name: sccache stats (advisory speed evidence)
         if: steps.sccache_ready.outputs.enabled == 'true'
@@ -2251,13 +2240,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: the entry is written by the `ignored-db-runtime` lane on pushes.
+      # Sole `check` cache writer, on main pushes (GitHub-hosted, as before).
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: false
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Prepare isolated test databases
         run: |
@@ -2731,13 +2720,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # The one writer of the shared `check` entry, on pushes to main only.
+      # Restore-only: the entry is written by the `ignored-db-stores` lane on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: false
 
       - name: Prepare isolated test databases
         run: |

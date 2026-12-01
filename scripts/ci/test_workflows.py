@@ -6147,7 +6147,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["patch-coverage"]["timeout-minutes"], "15")
 
     def test_rust_lane_cargo_cache_entries_are_pinned(self):
-        # The `check` entry is written by `ignored-db-runtime` and restored by the
+        # The `check` entry is written by `ignored-db-stores` and restored by the
         # ignored-db lanes, which rebuild the same non-instrumented graph. The
         # coverage shards build a unique instrumented graph under
         # `target/llvm-cov-target` that no other lane produces, so each shard
@@ -6162,8 +6162,8 @@ class WorkflowTests(unittest.TestCase):
             "rust-tests": ("check", "false"),
             "coverage-shard": ("coverage-shard-${{ matrix.shard_index }}",
                                "${{ github.event_name == 'push' }}"),
-            "ignored-db-stores": ("check", "false"),
-            "ignored-db-runtime": ("check", "${{ github.event_name == 'push' }}"),
+            "ignored-db-stores": ("check", "${{ github.event_name == 'push' }}"),
+            "ignored-db-runtime": ("check", "false"),
         }
         writers = []
         for job_id, (shared_key, save_if) in expected.items():
@@ -6180,6 +6180,7 @@ class WorkflowTests(unittest.TestCase):
                 writers.append((job_id, shared_key))
                 # A push-only writer must itself run on pushes.
                 self.assertNotIn("github.event_name", jobs[job_id].get("if", ""), job_id)
+                self.assertIn("github.event_name == 'pull_request'", jobs[job_id]["runs-on"], job_id)
         seen = set()
         for job_id, shared_key in writers:
             self.assertNotIn(
@@ -6876,25 +6877,35 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(len(ignored), int("sweep-ignored" in legs.split()))
 
     def test_coverage_gating_test_verdict_fails_closed_after_upload(self):
-        # The legs step records test failures without aborting measurement;
-        # a later always-run step turns them, or a missing record, into red.
+        # The legs step keeps measuring after a test failure, exports LCOV,
+        # then fails on its own exit status (never a PR-writable output); the
+        # bind and upload steps still run so `patch-coverage` gets the report.
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         steps = job["steps"]
         names = [step.get("name") for step in steps]
         legs = steps[names.index("Patch coverage legs (shard instrumented run, no report)")]
         self.assertEqual(legs["id"], "legs")
         run = legs["run"]
-        self.assertLess(run.index('llvm-cov report --workspace --lcov --output-path'),
-                        run.index('printf \'tests_failed=%s\\n\' "$tests_failed" >> "$GITHUB_OUTPUT"'))
-        verdict = steps[names.index("Gating test verdict")]
-        self.assertEqual(verdict["if"], "always() && !cancelled()")
-        self.assertEqual(verdict["env"]["TESTS_FAILED"], "${{ steps.legs.outputs.tests_failed }}")
-        self.assertLess(names.index("Upload shard coverage report"), names.index("Gating test verdict"))
-        for value, code in (("0", 0), ("1", 1), ("", 1), ("true", 1)):
-            with self.subTest(tests_failed=value):
-                result = subprocess.run(["bash", "-e", "-c", verdict["run"]],
-                                        env=dict(os.environ, TESTS_FAILED=value),
-                                        capture_output=True, text=True, timeout=15)
+        verdict = '[ "$tests_failed" -eq 0 ] || { echo "::error::gating coverage tests failed" >&2; exit 1; }'
+        self.assertLess(run.index('llvm-cov report --workspace --lcov --output-path'), run.index(verdict))
+        self.assertNotIn("GITHUB_OUTPUT", run)
+        for value, code in (("0", 0), ("1", 1)):
+            result = subprocess.run(["bash", "-e", "-c", f"tests_failed={value}; {verdict}"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, code, result.stderr)
+        bind = steps[names.index("Bind shard coverage report")]
+        self.assertEqual(bind["if"], "always() && !cancelled() && steps.legs.outcome != 'skipped'")
+        self.assertEqual(steps[names.index("Upload shard coverage report")]["if"],
+                         "always() && !cancelled() && steps.bind.outcome == 'success'")
+        plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
+        script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        for shards, code in (([["sweep-nonignored"], ["sweep-ignored"]], 0), ([["sweep-ignored"]], 1),
+                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1)):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
+                Path(directory, "plan.json").write_text(json.dumps(
+                    {"legs": sum(shards, []), "shards": shards, "widened": True, "reason": "t"}))
+                result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
+                                        env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
         sweep_only = {step["name"]: step["run"].strip() for step in steps if step.get("if")
                       == "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}"}
