@@ -879,8 +879,6 @@ class WorkflowSurfaceTests(unittest.TestCase):
     # form; both are pinned by test_coverage_plan_and_merge_skip_without_rust.
     RUST_LANES = ("rust-tests", "coverage-shard", "ignored-db-stores", "ignored-db-runtime")
     LANE_GUARD = "if: needs.job-inputs.outputs.rust != 'false'"
-    # The uninstrumented superset lanes run weekly and on manual dispatch
-    # only; the coverage shards carry the per-head gating test execution.
     WEEKLY_LANES = ("rust-tests", "nextest")
     WEEKLY_GUARD = (
         "if: needs.job-inputs.outputs.rust != 'false' && "

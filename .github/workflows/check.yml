@@ -869,18 +869,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Dependency build cache, saved on pushes to main only. `shared-key: check` keeps
-      # the pre-split entry key so the test-profile dependency cache stays warm; this
-      # lane writes it and the two ignored-db lanes restore it (same non-instrumented
-      # graph). The coverage shards own per-shard `coverage-shard-N` entries: their
-      # llvm-cov graph never builds here, so sharing would cold-build every run
-      # after a rotation.
+      # Restore-only: `ignored-db-runtime` writes `check` on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: false
 
       - name: Prepare isolated test databases
         id: prepare_test_databases
@@ -1215,9 +1210,8 @@ jobs:
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     # One shard's legs plus the instrumented build stay far below the 60-minute
     # ceiling the old single job needed (its llvm-cov replay alone measured
-    # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). The
-    # sweep-nonignored shard (~32 min) also carries the gating test steps,
-    # so 55 minutes keeps headroom for a cache-cold or slow runner.
+    # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
+    # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -1533,11 +1527,8 @@ jobs:
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
       - name: Generate command reference before coverage compilation
-        if: ${{ !contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
         run: python3 scripts/generate_command_reference.py
 
-      # The sweep-nonignored shard carries the steps the per-head
-      # `rust-tests` lane used to run.
       - name: Generate command reference and verify isolated lifecycle
         if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
         run: python3 scripts/generate_command_reference.py --verify-lifecycle
@@ -1557,8 +1548,6 @@ jobs:
           printf 'RSVP capture source: %s (tree %s)\n' "$checkout" "$tree"
           directory=$(mktemp -d "$RUNNER_TEMP/rsvp-replies.XXXXXX")
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
-          # Keep CI-only artifact output out of the later dedicated legs.
-          printf 'RSVP_REPLY_CAPTURE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
@@ -1575,6 +1564,7 @@ jobs:
         env:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
+          RSVP_REPLY_CAPTURE_DIR: ${{ steps.rsvp_reply_capture.outputs.directory }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -1606,8 +1596,7 @@ jobs:
               exit 1
             fi
           }
-          # Gating test runs: a failure keeps measuring and uploading LCOV;
-          # the `Gating test verdict` step fails the shard afterwards.
+          # Gating runs: a failure keeps measuring; `Gating test verdict` fails.
           tests_failed=0
           test_run() {
             if ! "$@"; then
@@ -1683,7 +1672,6 @@ jobs:
           # Global metric deltas: a fresh process with serial tests.
           test_run "$COV" llvm-cov --no-report -p two-bot --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
           test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
-          # Pure fixtures on the graph built above: measures execution only.
           property_start=$SECONDS
           test_run "$COV" llvm-cov --no-report --workspace --lib --bins --tests --features two-bot-core/db --locked -- property_
           property_elapsed=$((SECONDS - property_start))
@@ -1692,6 +1680,8 @@ jobs:
             echo "::error::property suite took ${property_elapsed}s (budget <30)" >&2
             tests_failed=1
           }
+          # Invite saturation runs on every Rust run, here or in its own leg.
+          selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           # Do not capture synthetic RSVP replies from any later leg.
           unset RSVP_REPLY_CAPTURE_DIR
           fi
@@ -2262,7 +2252,7 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: the entry is written by the `rust-tests` lane.
+      # Restore-only: the entry is written by the `ignored-db-runtime` lane on pushes.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -2742,13 +2732,13 @@ jobs:
           print('cpu pressure:', pathlib.Path('/proc/pressure/cpu').read_text().strip())
           PY
 
-      # Restore-only: the entry is written by the `rust-tests` lane.
+      # The one writer of the shared `check` entry, on pushes to main only.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           shared-key: check
-          save-if: false
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Prepare isolated test databases
         run: |

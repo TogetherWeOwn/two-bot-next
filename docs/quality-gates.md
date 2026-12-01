@@ -67,11 +67,10 @@ explicitly deselects it.
   shard index to the checkout SHA, selector outputs and full coverage matrix.
   The merge requires a matching report and identity file for every planned
   shard. A retained shard from an earlier attempt can satisfy the merge when
-  those inputs still match. The `sweep-nonignored` leg is also the gating test
-  run: it uses `--no-fail-fast`, so every test runs and a failure fails the
-  shard's `Gating test verdict` step after the LCOV upload. The ignored sweep
-  keeps `--ignore-run-fail` because its fail-closed runs live in the ignored-db
-  lanes. A build or report-generation failure fails this gate. Each shard probes the
+  those inputs still match. The `sweep-nonignored` leg is the gating test run
+  (`--no-fail-fast`; `Gating test verdict` fails after the LCOV upload). The
+  ignored sweep keeps `--ignore-run-fail`; the ignored-db lanes gate those
+  suites. A build or report-generation failure fails this gate. Each shard probes the
   compiler cache before measurement with a 30-second limit. If its backend cannot
   start, the shard warns and clears `RUSTC_WRAPPER` so the same coverage commands
   compile directly; no test or report is skipped. Cache installation and checksum

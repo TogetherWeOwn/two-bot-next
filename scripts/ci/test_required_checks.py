@@ -225,9 +225,6 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("NEXTEST_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
 
     def test_plain_test_lanes_run_weekly_and_coverage_gates_every_head(self):
-        # FLOOR-CI-DEDUP: the instrumented coverage sweep is the one gating
-        # test execution per head; the uninstrumented `rust-tests` and
-        # `nextest` copies run on the weekly schedule and manual dispatch.
         jobs = self.workflows["check.yml"]["jobs"]
         for name in ("rust-tests", "nextest"):
             with self.subTest(job=name):
@@ -248,9 +245,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                 self.assertEqual(
                     self.run_aggregator("ci-ok", {**plain, job: "skipped"}, plain_tests="false"), 1)
         for result in ("failure", "cancelled"):
-            with self.subTest(result=result):
-                self.assertEqual(
-                    self.run_aggregator("ci-ok", {"rust-tests": result}, plain_tests="false"), 1)
+            self.assertEqual(self.run_aggregator("ci-ok", {"rust-tests": result}, plain_tests="false"), 1)
 
     def test_db_compatibility_is_a_read_only_pr_gate(self):
         jobs = self.workflows["check.yml"]["jobs"]

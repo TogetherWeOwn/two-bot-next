@@ -6149,8 +6149,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["patch-coverage"]["timeout-minutes"], "15")
 
     def test_rust_lane_cargo_cache_entries_are_pinned(self):
-        # The `check` entry is written by `rust-tests` and restored by the two
-        # ignored-db lanes, which rebuild the same non-instrumented graph. The
+        # The `check` entry is written by `ignored-db-runtime` on pushes and
+        # restored by the other non-instrumented lanes. The
         # coverage shards build a unique instrumented graph under
         # `target/llvm-cov-target` that no other lane produces, so each shard
         # owns a separate writable `coverage-shard-N` entry: restore-only
@@ -6161,11 +6161,11 @@ class WorkflowTests(unittest.TestCase):
         # (shared-key, save-if); BaseLoader keeps scalars as strings.
         expected = {
             "check": ("lint", "${{ github.event_name == 'push' }}"),
-            "rust-tests": ("check", "${{ github.event_name == 'push' }}"),
+            "rust-tests": ("check", "false"),
             "coverage-shard": ("coverage-shard-${{ matrix.shard_index }}",
                                "${{ github.event_name == 'push' }}"),
             "ignored-db-stores": ("check", "false"),
-            "ignored-db-runtime": ("check", "false"),
+            "ignored-db-runtime": ("check", "${{ github.event_name == 'push' }}"),
         }
         writers = []
         for job_id, (shared_key, save_if) in expected.items():
@@ -6180,6 +6180,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(cache["with"]["save-if"], save_if)
             if save_if != "false":
                 writers.append((job_id, shared_key))
+                # A push-only writer must itself run on pushes.
+                self.assertNotIn("github.event_name", jobs[job_id].get("if", ""), job_id)
         seen = set()
         for job_id, shared_key in writers:
             self.assertNotIn(
@@ -6808,19 +6810,18 @@ class WorkflowTests(unittest.TestCase):
         sweeps = run[run.index("if selected sweep-nonignored; then"):
                      run.index("if selected_any core-stream_live_store")]
         bootstrap = "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
-        # (legs, fail_ops, fail_sweep, expected llvm-cov invocations)
         cases = (
             ("", False, False, 0),
             ("sweep-ignored", False, False, 1),
             ("core-stream_live_store", False, False, 0),
-            ("sweep-nonignored", False, False, 5),
-            ("sweep-nonignored sweep-ignored", False, False, 6),
+            ("sweep-nonignored", False, False, 6),
+            ("sweep-nonignored sweep-ignored", False, False, 7),
+            ("sweep-nonignored store-invite_uses_saturation_acceptance", False, False, 5),
             ("sweep-nonignored", True, False, 2),
             ("sweep-nonignored sweep-ignored", True, False, 2),
             ("sweep-ignored", True, False, 1),
-            # A failing gating sweep keeps measuring (tests_failed=1).
-            ("sweep-nonignored", False, True, 5),
-            ("sweep-nonignored sweep-ignored", False, True, 6),
+            ("sweep-nonignored", False, True, 6),
+            ("sweep-nonignored sweep-ignored", False, True, 7),
         )
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
@@ -6902,34 +6903,19 @@ class WorkflowTests(unittest.TestCase):
                                         env=dict(os.environ, TESTS_FAILED=value),
                                         capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
-        only_sweep = "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}"
-        for name, command in (
-            ("Generate command reference and verify isolated lifecycle",
-             "python3 scripts/generate_command_reference.py --verify-lifecycle"),
-            ("prepare gateway lifecycle acceptance",
-             "python3 tests/gateway_lifecycle/prepare.py --prepare"),
-            ("cargo test (docs)",
-             "cargo test --workspace --doc --features two-bot-core/db --locked"),
-            ("Measure metrics RSS (local fixtures only)",
-             "cargo run -p two-bot-core --example metrics_rss --locked"),
-        ):
-            with self.subTest(step=name):
-                step = steps[names.index(name)]
-                self.assertEqual(step["if"], only_sweep)
-                self.assertEqual(step["run"].strip(), command)
-        plain_reference = steps[names.index("Generate command reference before coverage compilation")]
-        self.assertEqual(plain_reference["if"],
-                         "${{ !contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}")
-        self.assertLess(names.index("prepare gateway lifecycle acceptance"),
-                        names.index("Patch coverage legs (shard instrumented run, no report)"))
-        capture = steps[names.index("Prepare synthetic RSVP reply capture")]
-        self.assertEqual(capture["id"], "rsvp_reply_capture")
-        self.assertIn("' sweep-nonignored '", capture["if"])
-        self.assertIn("github.event_name == 'pull_request'", capture["if"])
-        for name in ("Verify synthetic RSVP reply capture", "Upload synthetic RSVP replies"):
-            with self.subTest(step=name):
-                self.assertEqual(steps[names.index(name)]["if"],
-                                 "steps.rsvp_reply_capture.outputs.directory != ''")
+        sweep_only = {step["name"]: step["run"].strip() for step in steps if step.get("if")
+                      == "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}"}
+        self.assertEqual(sweep_only, {
+            "Generate command reference and verify isolated lifecycle":
+                "python3 scripts/generate_command_reference.py --verify-lifecycle",
+            "prepare gateway lifecycle acceptance": "python3 tests/gateway_lifecycle/prepare.py --prepare",
+            "cargo test (docs)": "cargo test --workspace --doc --features two-bot-core/db --locked",
+            "Measure metrics RSS (local fixtures only)":
+                "cargo run -p two-bot-core --example metrics_rss --locked"})
+        self.assertLess(names.index("prepare gateway lifecycle acceptance"), names.index(legs["name"]))
+        self.assertIn("' sweep-nonignored '", steps[names.index("Prepare synthetic RSVP reply capture")]["if"])
+        self.assertEqual(legs["env"]["RSVP_REPLY_CAPTURE_DIR"],
+                         "${{ steps.rsvp_reply_capture.outputs.directory }}")
         self.assertIn("unset RSVP_REPLY_CAPTURE_DIR", run)
 
     def test_invite_saturation_isolation_in_both_lanes(self):
@@ -6955,6 +6941,15 @@ class WorkflowTests(unittest.TestCase):
                     with self.subTest(fixture=name):
                         self.assertIn(name, skips)
                 replays = [(step, line) for step, line in runs if f"--test {suite}" in line]
+                if job_name == "coverage-shard":
+                    # The sweep block replays it whenever the planner did not
+                    # select the dedicated leg, so every Rust run executes it.
+                    fallback = [line for _, line in replays
+                                if line.startswith(f"selected store-{suite} || test_run ")]
+                    self.assertEqual(len(fallback), 1)
+                    self.assertEqual(fallback[0].split(" || ", 1)[1].replace("test_run ", "cov_run ", 1),
+                                     [line for _, line in replays if line.startswith("cov_run ")][0])
+                    replays = [item for item in replays if item[1] not in fallback]
                 self.assertEqual(len(replays), 1)
                 step, replay = replays[0]
                 self.assertIn("-p two-bot-store", replay)

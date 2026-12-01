@@ -240,7 +240,8 @@ database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` coverage shard is the one gating run of the unit, binary,
 integration and doc tests; its `Gating test verdict` step fails after the LCOV
 upload, so test and coverage verdicts stay separate. The uninstrumented
-`rust tests` and `rust nextest` lanes run only weekly and on manual dispatch. The single `ci-ok` aggregate waits on both selectors
+`rust tests` and `rust nextest` lanes run only weekly and on manual dispatch.
+Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
 SBOM dry-run and standalone database jobs. Both selectors and lint must always
 succeed; a heavy lane may skip only when selection explicitly deselects it.
