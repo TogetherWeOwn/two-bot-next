@@ -6138,12 +6138,14 @@ class WorkflowTests(unittest.TestCase):
         # The old single coverage job needed a 60-minute ceiling: the llvm-cov
         # replay alone measured ~30 min of a 42m16s job, with one 60m07s
         # mid-measurement kill. Shards carry a subset of the legs plus one
-        # instrumented build, so 45 minutes keeps headroom for a cache-cold or
-        # slow runner; the merge only downloads, unions and gates, so 15 is
-        # plenty. A slow runner reports a coverage verdict, not a job timeout.
+        # instrumented build; the sweep-nonignored shard measured ~32 min and
+        # now also carries the gating test steps `rust-tests` ran per head, so
+        # 55 minutes keeps headroom for a cache-cold or slow runner; the merge
+        # only downloads, unions and gates, so 15 is plenty. A slow runner
+        # reports a coverage verdict, not a job timeout.
         jobs = self.workflows["check.yml"]["jobs"]
         # BaseLoader keeps scalars as strings.
-        self.assertEqual(jobs["coverage-shard"]["timeout-minutes"], "45")
+        self.assertEqual(jobs["coverage-shard"]["timeout-minutes"], "55")
         self.assertEqual(jobs["patch-coverage"]["timeout-minutes"], "15")
 
     def test_rust_lane_cargo_cache_entries_are_pinned(self):
@@ -6787,8 +6789,9 @@ class WorkflowTests(unittest.TestCase):
                         step["run"], re.DOTALL,
                     )
                     block_runs = [line for line in shell_logical_lines(block)
-                                  if line.startswith("cov_run ")]
-                    self.assertEqual(block_runs, [broad[0], command])
+                                  if line.startswith(("cov_run ", "test_run "))]
+                    self.assertEqual(block_runs[:2], [broad[0], command])
+                    self.assertTrue(broad[0].startswith("test_run "), broad[0])
                     self.assertLess(
                         step["run"].index(command),
                         step["run"].index("export TWO_TEST_DATABASE_URL="),
@@ -6805,15 +6808,19 @@ class WorkflowTests(unittest.TestCase):
         sweeps = run[run.index("if selected sweep-nonignored; then"):
                      run.index("if selected_any core-stream_live_store")]
         bootstrap = "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
+        # (legs, fail_ops, fail_sweep, expected llvm-cov invocations)
         cases = (
-            ("", False, 0),
-            ("sweep-ignored", False, 1),
-            ("core-stream_live_store", False, 0),
-            ("sweep-nonignored", False, 2),
-            ("sweep-nonignored sweep-ignored", False, 3),
-            ("sweep-nonignored", True, 2),
-            ("sweep-nonignored sweep-ignored", True, 2),
-            ("sweep-ignored", True, 1),
+            ("", False, False, 0),
+            ("sweep-ignored", False, False, 1),
+            ("core-stream_live_store", False, False, 0),
+            ("sweep-nonignored", False, False, 5),
+            ("sweep-nonignored sweep-ignored", False, False, 6),
+            ("sweep-nonignored", True, False, 2),
+            ("sweep-nonignored sweep-ignored", True, False, 2),
+            ("sweep-ignored", True, False, 1),
+            # A failing gating sweep keeps measuring (tests_failed=1).
+            ("sweep-nonignored", False, True, 5),
+            ("sweep-nonignored sweep-ignored", False, True, 6),
         )
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
@@ -6821,26 +6828,37 @@ class WorkflowTests(unittest.TestCase):
                 '#!/bin/bash\nprintf "%s\\t%s\\n" "$TWO_TEST_DATABASE_URL" "$*"\n'
                 f'if [ "$FAIL_OPS" = 1 ] && [[ " $* " == *" -- {suite} "* ]]; '
                 'then exit 23; fi\n'
+                'if [ "$FAIL_SWEEP" = 1 ] && [[ " $* " == *" --no-fail-fast "* ]]; '
+                'then exit 101; fi\n'
             )
             stub.chmod(0o755)
-            for legs, fail_ops, expected_count in cases:
-                with self.subTest(legs=legs, fail_ops=fail_ops):
+            for legs, fail_ops, fail_sweep, expected_count in cases:
+                with self.subTest(legs=legs, fail_ops=fail_ops, fail_sweep=fail_sweep):
                     result = subprocess.run(
-                        ["bash", "-c", "set -euo pipefail; " + wrapper + sweeps],
+                        ["bash", "-c", "set -euo pipefail; " + wrapper + sweeps
+                         + '\nprintf "tests_failed=%s\\n" "$tests_failed"'],
                         env=dict(os.environ, COV=str(stub), SHARD_LEGS=legs,
                                  TWO_TEST_DATABASE_URL=bootstrap,
-                                 FAIL_OPS="1" if fail_ops else "0"),
+                                 FAIL_OPS="1" if fail_ops else "0",
+                                 FAIL_SWEEP="1" if fail_sweep else "0"),
                         capture_output=True, text=True, check=False, timeout=15,
                     )
                     selected = "sweep-nonignored" in legs.split()
                     must_fail = selected and fail_ops
+                    tests_failed = selected and fail_sweep
                     self.assertEqual(result.returncode, 1 if must_fail else 0, result.stderr)
                     if must_fail:
                         self.assertIn("patch coverage measurement failed", result.stderr)
+                    elif tests_failed:
+                        self.assertIn("tests failed in a gating coverage run", result.stderr)
+                        self.assertIn("tests_failed=1", result.stdout.splitlines())
                     else:
                         self.assertEqual(result.stderr, "")
-                    invocations = result.stdout.splitlines()
+                        self.assertIn("tests_failed=0", result.stdout.splitlines())
+                    invocations = [line for line in result.stdout.splitlines() if "\t" in line]
                     self.assertEqual(len(invocations), expected_count, result.stdout)
+                    if selected and not must_fail:
+                        self.assertIn("Property suite: ", result.stdout)
                     commands = []
                     for invocation in invocations:
                         url, command = invocation.split("\t", 1)
@@ -6861,6 +6879,58 @@ class WorkflowTests(unittest.TestCase):
                     ignored = [command for command in commands if "-- --ignored" in command]
                     self.assertEqual(len(ignored), int("sweep-ignored" in legs.split()
                                                       and not must_fail))
+
+    def test_coverage_gating_test_verdict_fails_closed_after_upload(self):
+        # The legs step records test failures without aborting measurement;
+        # a later always-run step turns them, or a missing record, into red.
+        job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        steps = job["steps"]
+        names = [step.get("name") for step in steps]
+        legs = steps[names.index("Patch coverage legs (shard instrumented run, no report)")]
+        self.assertEqual(legs["id"], "legs")
+        run = legs["run"]
+        self.assertIn("tests_failed=0", run)
+        self.assertLess(run.index('llvm-cov report --workspace --lcov --output-path'),
+                        run.index('printf \'tests_failed=%s\\n\' "$tests_failed" >> "$GITHUB_OUTPUT"'))
+        verdict = steps[names.index("Gating test verdict")]
+        self.assertEqual(verdict["if"], "always() && !cancelled()")
+        self.assertEqual(verdict["env"]["TESTS_FAILED"], "${{ steps.legs.outputs.tests_failed }}")
+        self.assertLess(names.index("Upload shard coverage report"), names.index("Gating test verdict"))
+        for value, code in (("0", 0), ("1", 1), ("", 1), ("true", 1)):
+            with self.subTest(tests_failed=value):
+                result = subprocess.run(["bash", "-e", "-c", verdict["run"]],
+                                        env=dict(os.environ, TESTS_FAILED=value),
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, code, result.stderr)
+        only_sweep = "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}"
+        for name, command in (
+            ("Generate command reference and verify isolated lifecycle",
+             "python3 scripts/generate_command_reference.py --verify-lifecycle"),
+            ("prepare gateway lifecycle acceptance",
+             "python3 tests/gateway_lifecycle/prepare.py --prepare"),
+            ("cargo test (docs)",
+             "cargo test --workspace --doc --features two-bot-core/db --locked"),
+            ("Measure metrics RSS (local fixtures only)",
+             "cargo run -p two-bot-core --example metrics_rss --locked"),
+        ):
+            with self.subTest(step=name):
+                step = steps[names.index(name)]
+                self.assertEqual(step["if"], only_sweep)
+                self.assertEqual(step["run"].strip(), command)
+        plain_reference = steps[names.index("Generate command reference before coverage compilation")]
+        self.assertEqual(plain_reference["if"],
+                         "${{ !contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}")
+        self.assertLess(names.index("prepare gateway lifecycle acceptance"),
+                        names.index("Patch coverage legs (shard instrumented run, no report)"))
+        capture = steps[names.index("Prepare synthetic RSVP reply capture")]
+        self.assertEqual(capture["id"], "rsvp_reply_capture")
+        self.assertIn("' sweep-nonignored '", capture["if"])
+        self.assertIn("github.event_name == 'pull_request'", capture["if"])
+        for name in ("Verify synthetic RSVP reply capture", "Upload synthetic RSVP replies"):
+            with self.subTest(step=name):
+                self.assertEqual(steps[names.index(name)]["if"],
+                                 "steps.rsvp_reply_capture.outputs.directory != ''")
+        self.assertIn("unset RSVP_REPLY_CAPTURE_DIR", run)
 
     def test_invite_saturation_isolation_in_both_lanes(self):
         suite = "invite_uses_saturation_acceptance"
@@ -7003,23 +7073,35 @@ class WorkflowTests(unittest.TestCase):
         # --ignore-run-fail removed from either sweep). Join line
         # continuations, then assert flags on each cov_run separately.
         logical_lines = shell_logical_lines(step["run"])
-        cov_runs = [line for line in logical_lines if line.startswith("cov_run ")]
+        cov_runs = [line for line in logical_lines
+                    if line.startswith(("cov_run ", "test_run "))]
         # cov_run's failure annotation must go to stderr: the stdout report
         # retry redirects cov_run's stdout into the lcov file.
         self.assertIn(
             'echo "::error::patch coverage measurement failed to build or report" >&2',
             step["run"],
         )
-        sweeps = [run for run in cov_runs if "--workspace --lib --bins --tests" in run]
+        self.assertIn(
+            'echo "::error::tests failed in a gating coverage run: $*" >&2',
+            step["run"],
+        )
+        sweeps = [run for run in cov_runs if "--workspace --lib --bins --tests" in run
+                  and "-- property_" not in run]
         self.assertEqual(len(sweeps), 2)
         for sweep in sweeps:
             with self.subTest(sweep=sweep):
-                # A failing test must never suppress coverage collection.
-                self.assertIn("--ignore-run-fail", sweep)
                 self.assertIn("--no-report", sweep)
                 self.assertIn("--features two-bot-core/db", sweep)
                 self.assertIn("--locked", sweep)
+        # The non-ignored sweep is the gating test run (test_run); the ignored
+        # sweep only measures suites the ignored-db lanes run fail-closed.
+        [gating] = [run for run in sweeps if "-- --ignored" not in run]
+        self.assertTrue(gating.startswith("test_run "), gating)
+        self.assertIn("--no-fail-fast", gating)
+        self.assertNotIn("--ignore-run-fail", gating)
         ignored_sweeps = [run for run in sweeps if "-- --ignored" in run]
+        self.assertTrue(ignored_sweeps[0].startswith("cov_run "), ignored_sweeps[0])
+        self.assertIn("--ignore-run-fail", ignored_sweeps[0])
         self.assertEqual(len(ignored_sweeps), 1)
         self.assertIn("--test-threads=1", ignored_sweeps[0])
         self.assertIn("--skip regenerate_reference_docs", ignored_sweeps[0])
@@ -7162,8 +7244,16 @@ class WorkflowTests(unittest.TestCase):
             "--skip list_is_guild_scoped_selector_shaped_and_read_only",
             ignored_sweep,
         )
-        guarded = [run for run in cov_runs if "llvm-cov --no-report -p " in run]
+        guarded = [run for run in cov_runs
+                   if run.startswith("cov_run ") and "llvm-cov --no-report -p " in run]
         self.assertEqual(len(guarded), 17)
+        isolated = [run for run in cov_runs
+                    if run.startswith("test_run ") and "llvm-cov --no-report -p " in run]
+        self.assertEqual(
+            [run.split(" -- ", 1)[1] for run in isolated],
+            ["voice_rooms::tests::name_filter_acceptance --test-threads=1",
+             "ticket_runtime::cursor_budget --test-threads=1"],
+        )
         for run in guarded:
             with self.subTest(guarded=run):
                 self.assertIn("--test-threads=1", run)
@@ -7232,13 +7322,15 @@ class WorkflowTests(unittest.TestCase):
             "always() && !cancelled() && steps.prepare_test_databases.outcome == 'success' "
             "&& steps.verify_disposable_postgres.outcome == 'success'",
         )
-        # The measurement rides alone in its own job: no plain `cargo test`
-        # step may re-merge the suite signal into this lane.
-        self.assertEqual(
-            [candidate.get("name") for candidate in job["steps"]
-             if "cargo test" in str(candidate.get("run", ""))],
-            [],
-        )
+        # The only uninstrumented `cargo test` is the sweep shard's doc tests.
+        plain = [candidate for candidate in job["steps"]
+                 if "cargo test" in str(candidate.get("run", ""))]
+        self.assertEqual([candidate.get("name") for candidate in plain],
+                         ["cargo test (docs)"])
+        self.assertEqual(plain[0]["run"],
+                         "cargo test --workspace --doc --features two-bot-core/db --locked")
+        self.assertEqual(plain[0]["if"],
+                         "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}")
         self.assertEqual(
             next(candidate for candidate in job["steps"]
                  if candidate.get("name") == "Prepare isolated test databases")["id"],
@@ -7830,7 +7922,7 @@ class WorkflowTests(unittest.TestCase):
                     step["run"], re.DOTALL,
                 )
                 commands = [line for line in shell_logical_lines(block)
-                            if line.startswith("cov_run ")]
+                            if line.startswith(("cov_run ", "test_run "))]
                 executed = [
                     ["cargo" if token == "$COV" else token
                      for token in shlex.split(command)[1:]]
@@ -7841,11 +7933,21 @@ class WorkflowTests(unittest.TestCase):
                                  f"{leg['id']} must describe every actual command, including all skips")
                 supplemental = leg.get("supplemental_commands", [])
                 if leg["id"] == "sweep-nonignored":
+                    self.assertIn("--no-fail-fast", leg["command"])
+                    self.assertNotIn("--ignore-run-fail", leg["command"])
                     self.assertEqual(supplemental, [
                         "cargo llvm-cov --no-report -p two-bot --bin two-bot "
                         "--features two-bot-core/db --locked -- "
                         "settings_jobs::tests::ops_overrides_acceptance_tests:: "
-                        "--test-threads=1 --skip regenerate_reference_docs"
+                        "--test-threads=1 --skip regenerate_reference_docs",
+                        "cargo llvm-cov --no-report -p two-bot --lib "
+                        "--features two-bot-core/db --locked -- "
+                        "voice_rooms::tests::name_filter_acceptance --test-threads=1",
+                        "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+                        "--features two-bot-core/db --locked -- "
+                        "ticket_runtime::cursor_budget --test-threads=1",
+                        "cargo llvm-cov --no-report --workspace --lib --bins --tests "
+                        "--features two-bot-core/db --locked -- property_",
                     ])
                 else:
                     self.assertEqual(supplemental, [])

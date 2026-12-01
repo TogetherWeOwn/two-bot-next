@@ -233,14 +233,14 @@ Use these cases to check the decision before proceeding.
 ### CI lanes
 
 `check.yml` runs its Rust work as parallel lanes that all start once `job-inputs`
-finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), `rust tests`
-(unit, integration and doc tests), the sharded `patch coverage` measurement
-(`coverage-plan` selects the legs, the `coverage-shard` matrix runs them,
-`patch-coverage` merges and gates, so the unit-test signal and the coverage
-verdict fail independently),
-`rust nextest` (workspace lib/bins under
-cargo-nextest with one retry, JUnit and a flake ledger) and two database lanes,
-`ignored db (stores)` and `ignored db (runtime)`. The single `ci-ok` aggregate waits on both selectors
+finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), the sharded
+`patch coverage` measurement (`coverage-plan` selects the legs, the
+`coverage-shard` matrix runs them, `patch-coverage` merges and gates) and two
+database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
+`sweep-nonignored` coverage shard is the one gating run of the unit, binary,
+integration and doc tests; its `Gating test verdict` step fails after the LCOV
+upload, so test and coverage verdicts stay separate. The uninstrumented
+`rust tests` and `rust nextest` lanes run only weekly and on manual dispatch. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
 SBOM dry-run and standalone database jobs. Both selectors and lint must always
 succeed; a heavy lane may skip only when selection explicitly deselects it.

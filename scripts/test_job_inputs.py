@@ -879,6 +879,13 @@ class WorkflowSurfaceTests(unittest.TestCase):
     # form; both are pinned by test_coverage_plan_and_merge_skip_without_rust.
     RUST_LANES = ("rust-tests", "coverage-shard", "ignored-db-stores", "ignored-db-runtime")
     LANE_GUARD = "if: needs.job-inputs.outputs.rust != 'false'"
+    # The uninstrumented superset lanes run weekly and on manual dispatch
+    # only; the coverage shards carry the per-head gating test execution.
+    WEEKLY_LANES = ("rust-tests", "nextest")
+    WEEKLY_GUARD = (
+        "if: needs.job-inputs.outputs.rust != 'false' && "
+        "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+    )
 
     # What a step must not do on a rust=false PR: that run never installs the
     # toolchain (no `cargo`) and never creates `two_bot_test_ci`, so any step
@@ -928,7 +935,8 @@ class WorkflowSurfaceTests(unittest.TestCase):
         for job in self.RUST_LANES:
             with self.subTest(job=job):
                 head = self.job_text(self.text, job).split("\n    steps:\n", 1)[0]
-                self.assertIn(f"\n    {self.LANE_GUARD}\n", head)
+                guard = self.WEEKLY_GUARD if job in self.WEEKLY_LANES else self.LANE_GUARD
+                self.assertIn(f"\n    {guard}\n", head)
                 self.assertGreater(len(list(self.job_steps(self.text, job))), 10)
                 for name, body in self.job_steps(self.text, job):
                     self.assertNotRegex(

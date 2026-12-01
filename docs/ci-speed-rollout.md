@@ -3,6 +3,12 @@
 One definition, inherited everywhere. Anything on this page used by more
 than one repo lives ONCE at org level; per-repo files only call it.
 
+## Weekly only (2026-12-01): coverage is the per-head test run
+
+The `nextest` lib/bins scope is a subset of the fail-closed coverage
+`sweep-nonignored` leg, so `nextest` runs only on the weekly schedule and
+manual dispatch; `ci-ok` accepts its skip on every other event.
+
 ## Promotion (2026-10-15): nextest is required
 
 The advisory pilot graduated. `check.yml` calls the shared lane as the
