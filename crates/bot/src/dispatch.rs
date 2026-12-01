@@ -18,7 +18,7 @@ pub const DISPATCH_DRAIN_MAX: Duration = Duration::from_secs(30);
 pub async fn dispatch_ordered<T, S, F>(
     stream: S,
     capacity: usize,
-    handle: F,
+    mut handle: F,
 ) -> Result<(), &'static str>
 where
     T: Send + 'static,
@@ -28,12 +28,41 @@ where
     dispatch_bounded(
         stream,
         capacity,
-        handle,
+        move |event, _| handle(event),
         || async {},
         DISPATCH_IO_MAX,
         DISPATCH_DRAIN_MAX,
     )
     .await
+}
+
+pub struct DispatchWorker<T> {
+    rx: mpsc::Receiver<T>,
+    barrier: Option<T>,
+    progress: watch::Sender<Option<tokio::time::Instant>>,
+    cancelled: Arc<AtomicBool>,
+    io_max: Duration,
+}
+
+impl<T> DispatchWorker<T> {
+    // Renew each phase within the supervisor's total drain deadline.
+    pub fn renew_deadline(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        self.progress
+            .send_replace(Some(tokio::time::Instant::now() + self.io_max));
+        true
+    }
+
+    pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
+        let queued = self.rx.try_recv().ok()?;
+        if compatible(&queued) {
+            return Some(queued);
+        }
+        self.barrier = Some(queued);
+        None
+    }
 }
 
 /// Stop reception/readiness before draining a retained overflow tail. Both an
@@ -52,22 +81,31 @@ pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
 where
     T: Send + 'static,
     S: Stream<Item = T>,
-    F: FnMut(T) + Send + 'static,
+    F: FnMut(T, &mut DispatchWorker<T>) + Send + 'static,
     Stop: FnOnce() -> Stopped,
     Stopped: std::future::Future<Output = ()>,
 {
-    let (tx, mut rx) = mpsc::channel(capacity);
+    let (tx, rx) = mpsc::channel(capacity);
     let (progress, mut deadline) = watch::channel(None);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
+    let mut dispatcher = DispatchWorker {
+        rx,
+        barrier: None,
+        progress,
+        cancelled: Arc::clone(&cancelled),
+        io_max,
+    };
     let mut worker = tokio::task::spawn_blocking(move || {
-        while let Some(event) = rx.blocking_recv() {
-            if worker_cancelled.load(Ordering::Acquire) {
+        while let Some(event) = dispatcher
+            .barrier
+            .take()
+            .or_else(|| dispatcher.rx.blocking_recv())
+        {
+            if !dispatcher.renew_deadline() {
                 break;
             }
-            progress.send_replace(Some(tokio::time::Instant::now() + io_max));
-            handle(event);
-            progress.send_replace(None);
+            handle(event, &mut dispatcher);
+            dispatcher.progress.send_replace(None);
         }
     });
     futures_util::pin_mut!(stream);
@@ -146,7 +184,19 @@ where
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+
+    #[test]
+    fn empty_queue_lookahead_needs_no_runtime() {
+        let (_sender, rx) = mpsc::channel::<u8>(1);
+        let mut worker = DispatchWorker {
+            rx,
+            barrier: None,
+            progress: watch::channel(None).0,
+            cancelled: Arc::default(),
+            io_max: DISPATCH_IO_MAX,
+        };
+        assert_eq!(worker.next_if(|_| true), None);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_dispatch_does_not_stop_receiver_heartbeat_polling_and_preserves_order() {
@@ -173,14 +223,24 @@ mod tests {
                 Some((n, (n + 1, start)))
             }
         });
-        let task = tokio::spawn(dispatch_ordered(stream, 8, move |n| {
-            if n == 0 {
-                started.take().unwrap().send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(2))
-                    .expect("receiver stopped polling");
-            }
-            rows.lock().unwrap().push(n);
-        }));
+        let task = tokio::spawn(dispatch_bounded(
+            stream,
+            8,
+            move |n, worker| {
+                if n == 0 {
+                    started.take().unwrap().send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2))
+                        .expect("receiver stopped polling");
+                }
+                let next = worker.next_if(|next| n == 1 && *next == 2);
+                assert_eq!(next, (n == 1).then_some(2));
+                assert!(worker.renew_deadline());
+                rows.lock().unwrap().extend(std::iter::once(n).chain(next));
+            },
+            || async {},
+            DISPATCH_IO_MAX,
+            DISPATCH_DRAIN_MAX,
+        ));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
@@ -245,7 +305,7 @@ mod tests {
             dispatch_bounded(
                 stream,
                 8,
-                move |_| {
+                move |_, _| {
                     started.take().unwrap().send(()).unwrap();
                     wait.recv().unwrap();
                 },
@@ -313,7 +373,7 @@ mod tests {
         let mut task = tokio::spawn(dispatch_bounded(
             stream,
             1,
-            move |n| {
+            move |n, _| {
                 if n == 0 {
                     started.take().unwrap().send(()).unwrap();
                     wait.recv().unwrap();
@@ -364,7 +424,7 @@ mod tests {
         let task = tokio::spawn(dispatch_bounded(
             stream,
             8,
-            move |_| {
+            move |_, _| {
                 started.take().unwrap().send(()).unwrap();
                 wait.recv().unwrap();
             },

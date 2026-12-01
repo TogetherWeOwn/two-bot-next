@@ -58,7 +58,7 @@ fn counter(code: &str, uses: u64, inviter: u64) -> InviteState {
     }
 }
 
-fn message(id: &str, clock: &str) -> Value {
+pub(super) fn message(id: &str, clock: &str) -> Value {
     json!({"guild_id":GUILD,"id":id,"channel_id":"4444","author":user("77"),
         "timestamp":payload_stamp(clock),"type":0,"content":"hello","attachments":[],
         "embeds":[],"mentions":[],"mention_roles":[],"mention_everyone":false,

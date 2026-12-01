@@ -157,7 +157,7 @@ async fn shutdown_dispatch(stalled: bool, signal_before_http_finishes: bool) {
         crate::dispatch::dispatch_bounded(
             stream,
             8,
-            move |n| {
+            move |n, _| {
                 if n == 0 {
                     started.take().unwrap().send(()).unwrap();
                     // No handler-side timer: fatal supervision must finish

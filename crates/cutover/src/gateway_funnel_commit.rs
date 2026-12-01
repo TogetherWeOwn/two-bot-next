@@ -61,6 +61,7 @@ impl GatewaySessionStore {
         &self,
         writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
+        let _turn = self.writer.lock().await;
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
@@ -121,6 +122,7 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
+        tx.commit().await?;
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",
@@ -130,7 +132,6 @@ impl GatewaySessionStore {
                 "rollback_journal record failed; primary gateway batch write kept",
             );
         }
-        tx.commit().await?;
         Ok(sequences
             .into_iter()
             .map(|sequence| {

@@ -4,6 +4,7 @@
 //! sqlx 0.9 transaction executor: <https://docs.rs/sqlx/0.9.0/sqlx/struct.Transaction.html>
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -206,6 +207,7 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
+    writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewaySessionStore {
@@ -215,6 +217,7 @@ impl GatewaySessionStore {
             guild_id,
             shard_id,
             resume_policy: Default::default(),
+            writer: Arc::default(),
         }
     }
 
@@ -337,6 +340,7 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
+        let _turn = self.writer.lock().await;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
@@ -425,6 +429,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
+        let _turn = self.writer.lock().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;

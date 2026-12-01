@@ -498,16 +498,37 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     assert_eq!(saved.session_id, session.session_id);
     assert_eq!(saved.sequence, session.sequence);
 
-    let write = |sequence| FunnelDispatch {
+    let write = |sequence, at: &str| FunnelDispatch {
         session: GatewaySession {
             sequence,
             ..session.clone()
         },
-        batch: FunnelBatch::default(),
+        batch: FunnelBatch {
+            events: vec![FunnelEvent {
+                guild_id: guild_u64(),
+                member_id: Some(member_u64(MEMBER_B)),
+                event_type: EventType::FirstMessage,
+                occurred_at: at.into(),
+                source: "gateway".into(),
+                metadata: None,
+                dedupe_token: None,
+            }],
+            activity: vec![ActivityTouch {
+                guild_id: guild_u64(),
+                member_id: member_u64(MEMBER_B),
+                at: at.into(),
+                family: AnalyticsCategory::Activity,
+            }],
+            ..Default::default()
+        },
     };
+    let observed = "2026-10-12T00:00:00Z";
     assert_eq!(
         store
-            .commit_funnel_group(vec![write(session.sequence), write(session.sequence + 1)])
+            .commit_funnel_group(vec![
+                write(session.sequence, "2026-10-13T00:00:00Z"),
+                write(session.sequence + 1, observed),
+            ])
             .await
             .unwrap(),
         [DispatchAction::Duplicate, DispatchAction::Apply]
@@ -516,7 +537,22 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
         store.load().await.unwrap().unwrap().sequence,
         session.sequence + 1
     );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT last_active_at = $1::timestamptz AND first_message_at = $1::timestamptz
+         FROM members WHERE member_id = $2",
+    )
+    .bind(observed)
+    .bind(MEMBER_B)
+    .fetch_one(db.pool())
+    .await
+    .unwrap());
 
+    session.sequence = u64::MAX;
+    tokio::select! {
+        biased;
+        result = tokio::task::unconstrained(store.commit_dispatch(&session, FunnelBatch::default())) => assert!(matches!(result, Err(sqlx::Error::Decode(_)))),
+        _ = std::future::ready(()) => panic!("a solo checkpoint delayed validation"),
+    }
     db.close().await;
     test_db.close().await.unwrap();
 }
