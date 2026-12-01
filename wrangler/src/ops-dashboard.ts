@@ -361,7 +361,7 @@ const DASHBOARD_CSP = (rum: boolean) => [
 export function dashboardPageResponse(siteTag?: string): Response {
   // The tag is Cloudflare's public site identifier. Restrict its alphabet
   // before interpolating it into an HTML attribute.
-  const rum = siteTag !== undefined && /^[a-f0-9]{32}$/.test(siteTag);
+  const rum = siteTag?.length === 32 && /^[a-f0-9]{32}$/.test(siteTag);
   const html = rum ? DASHBOARD_HTML.replace("</body>", [
     `<script defer fetchpriority="low" src="${RUM_SCRIPT}" integrity="${RUM_INTEGRITY}" crossorigin="anonymous" data-cf-beacon='{"token":"${siteTag}"}'></script>`,
     "</body>",

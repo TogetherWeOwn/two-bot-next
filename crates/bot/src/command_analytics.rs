@@ -2,12 +2,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock, PoisonError},
-    time::Duration,
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use axum::{http::HeaderMap, Json};
 use serde::Serialize;
+use two_bot_core::interaction_scope::{self, FlowKind, InteractionSummary};
 
 const ACK_HEADER: &str = "x-two-command-analytics-ack";
 const ROW_LIMIT: usize = 96;
@@ -31,19 +31,13 @@ const OVERFLOW: Series = Series {
 };
 
 impl Series {
-    fn new(
-        command: Option<&'static str>,
-        kind: &'static str,
-        outcome: &'static str,
-        error_class: Option<&'static str>,
-        duration: Duration,
-    ) -> Self {
+    fn completed(event: &InteractionSummary<'_>) -> Self {
         Self {
-            command: command.unwrap_or("other"),
-            kind,
-            outcome,
-            error_class: error_class.unwrap_or("none"),
-            latency_bucket: match duration.as_millis() {
+            command: event.command_static.unwrap_or("other"),
+            kind: event.kind.as_str(),
+            outcome: event.outcome.as_str(),
+            error_class: event.error_class.unwrap_or("none"),
+            latency_bucket: match event.duration.as_millis() {
                 0..=99 => "lt_100",
                 100..=499 => "lt_500",
                 500..=999 => "lt_1000",
@@ -55,16 +49,9 @@ impl Series {
 }
 
 #[derive(Clone, Serialize)]
-struct Count {
-    #[serde(flatten)]
-    series: Series,
-    count: u64,
-}
-
-#[derive(Clone, Serialize)]
 pub(crate) struct Batch {
     id: String,
-    rows: Vec<Count>,
+    rows: Vec<(Series, u64)>,
 }
 
 #[derive(Default)]
@@ -85,50 +72,30 @@ impl Counters {
     }
 
     fn scrape(&mut self, ack: Option<&str>) -> Option<Batch> {
-        if self
-            .in_flight
-            .as_ref()
-            .is_some_and(|batch| ack == Some(&batch.id))
-        {
+        let in_flight_id = self.in_flight.as_ref().map(|batch| batch.id.as_str());
+        if ack.is_some() && ack == in_flight_id {
             self.in_flight = None;
         }
         if self.in_flight.is_none() && !self.pending.is_empty() {
             self.in_flight = Some(Batch {
                 id: format!("{:032x}", rand::random::<u128>()),
-                rows: self
-                    .pending
-                    .drain()
-                    .map(|(series, count)| Count { series, count })
-                    .collect(),
+                rows: self.pending.drain().collect(),
             });
         }
         self.in_flight.clone()
     }
 }
 
-fn counters() -> &'static Mutex<Counters> {
-    static COUNTERS: OnceLock<Mutex<Counters>> = OnceLock::new();
-    COUNTERS.get_or_init(Mutex::default)
+fn counters() -> MutexGuard<'static, Counters> {
+    static COUNTERS: LazyLock<Mutex<Counters>> = LazyLock::new(Mutex::default);
+    COUNTERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn install() {
-    let installed = two_bot_core::interaction_scope::set_completion_hook(|event| {
-        let kind = event.kind.as_str();
-        // MessageCreate also covers ordinary chat and is not a command counter.
-        if kind == "message" {
-            return;
+    let installed = interaction_scope::set_completion_hook(|event| {
+        if event.kind != FlowKind::Message {
+            counters().record(Series::completed(event));
         }
-        let series = Series::new(
-            event.command_static,
-            kind,
-            event.outcome.as_str(),
-            event.error_class,
-            event.duration,
-        );
-        counters()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(series);
     });
     if !installed {
         tracing::warn!(
@@ -142,59 +109,62 @@ pub(crate) async fn scrape(headers: HeaderMap) -> Json<Option<Batch>> {
     let ack = headers
         .get(ACK_HEADER)
         .and_then(|value| value.to_str().ok());
-    Json(
-        counters()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .scrape(ack),
-    )
+    Json(counters().scrape(ack))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use two_bot_core::interaction_scope::Outcome;
 
     #[test]
     fn caps_cardinality_and_counts_overflow() {
         let mut counters = Counters::default();
         for command in ["help", "rank", "lfg", "ticket", "voice"] {
-            for outcome in ["ok", "failed", "panicked", "cancelled"] {
+            for outcome in [
+                Outcome::Ok,
+                Outcome::Failed,
+                Outcome::Panicked,
+                Outcome::Cancelled,
+            ] {
                 for ms in [0, 100, 500, 1000, 3000] {
-                    counters.record(Series::new(
-                        Some(command),
-                        "slash",
+                    counters.record(Series::completed(&InteractionSummary {
+                        command,
+                        command_static: Some(command),
+                        kind: FlowKind::Slash,
                         outcome,
-                        None,
-                        Duration::from_millis(ms),
-                    ));
+                        error_class: None,
+                        duration: Duration::from_millis(ms),
+                    }));
                 }
             }
         }
-        let batch = counters.scrape(None).unwrap();
-        assert_eq!(batch.rows.len(), ROW_LIMIT);
-        assert_eq!(batch.rows.iter().map(|row| row.count).sum::<u64>(), 100);
-        assert_eq!(
-            batch
-                .rows
-                .iter()
-                .find(|row| row.series == OVERFLOW)
-                .unwrap()
-                .count,
-            5
-        );
+        assert_eq!(counters.pending.len(), ROW_LIMIT);
+        assert_eq!(counters.pending.values().sum::<u64>(), 100);
+        assert_eq!(counters.pending.get(&OVERFLOW), Some(&5));
     }
 
     #[test]
     fn aggregates_commands_and_retries_until_the_batch_is_acknowledged() {
         let mut counters = Counters::default();
-        let ok = Series::new(Some("help"), "slash", "ok", None, Duration::from_millis(99));
-        let failed = Series::new(
-            None,
-            "slash",
-            "failed",
-            Some("handler_error"),
-            Duration::from_millis(100),
-        );
+        let event = InteractionSummary {
+            command: "help",
+            command_static: Some("help"),
+            kind: FlowKind::Slash,
+            outcome: Outcome::Ok,
+            error_class: None,
+            duration: Duration::from_millis(99),
+        };
+        let ok = Series::completed(&event);
+        let failed = Series::completed(&InteractionSummary {
+            command: "synthetic custom name",
+            command_static: None,
+            outcome: Outcome::Failed,
+            error_class: Some("handler_error"),
+            duration: Duration::from_millis(100),
+            ..event
+        });
         assert_eq!(ok.latency_bucket, "lt_100");
         assert_eq!(failed.latency_bucket, "lt_500");
         assert_eq!(failed.command, "other");
@@ -203,15 +173,15 @@ mod tests {
 
         let first = counters.scrape(None).unwrap();
         assert_eq!(first.rows.len(), 1);
-        assert_eq!(first.rows[0].count, 2);
+        assert_eq!(first.rows[0].1, 2);
         counters.record(failed);
         assert_eq!(counters.scrape(Some("wrong")).unwrap().id, first.id);
 
         let next = counters.scrape(Some(&first.id)).unwrap();
         assert_ne!(next.id, first.id);
         assert_eq!(next.rows.len(), 1);
-        assert_eq!(next.rows[0].count, 1);
-        assert_eq!(next.rows[0].series.error_class, "handler_error");
+        assert_eq!(next.rows[0].1, 1);
+        assert_eq!(next.rows[0].0.error_class, "handler_error");
         assert!(counters.scrape(Some(&next.id)).is_none());
     }
 }

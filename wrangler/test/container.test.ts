@@ -4207,7 +4207,7 @@ for (const status of [200, 503]) {
   });
 }
 
-test("command counters use the private keepalive scrape and acknowledge each batch once", async (t) => {
+test("keepalive writes a private command batch once", async (t) => {
   const points: unknown[] = [];
   const h = await alertHarness(t, { COMMAND_ANALYTICS: { writeDataPoint: (point) => points.push(point) } });
   const fetchContainer = h.bot.containerFetch.bind(h.bot);
@@ -4217,11 +4217,8 @@ test("command counters use the private keepalive scrape and acknowledge each bat
     const req = new Request(input, init);
     if (new URL(req.url).pathname !== "/ops/command-analytics") return fetchContainer(input, init);
     acknowledgements.push(req.headers.get("x-two-command-analytics-ack"));
-    return Response.json({
-      id: batchId,
-      rows: [{ command: "help", kind: "slash", outcome: "failed", error_class: "handler_error",
-        latency_bucket: "lt_100", count: 2 }],
-    });
+    const series = { command: "help", kind: "slash", outcome: "failed", error_class: "handler_error", latency_bucket: "lt_100" };
+    return Response.json({ id: batchId, rows: [[series, 2]] });
   });
   await h.tick();
   await h.tick();
@@ -4229,11 +4226,9 @@ test("command counters use the private keepalive scrape and acknowledge each bat
   assert.deepEqual(points, [{
     indexes: ["help"], blobs: ["help", "slash", "failed", "handler_error", "lt_100"], doubles: [2],
   }]);
-
-  const publicReply = await worker.fetch(new Request("https://bot.invalid/ops/command-analytics"), h.bot["env"], {
+  assert.equal((await worker.fetch(new Request("https://bot.invalid/ops/command-analytics"), h.bot["env"], {
     waitUntil() {},
-  });
-  assert.equal(publicReply.status, 404);
+  })).status, 404);
   assert.deepEqual(acknowledgements, [null, batchId]);
 });
 

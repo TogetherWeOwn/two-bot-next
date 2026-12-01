@@ -17,7 +17,7 @@ type Point = { indexes: [string]; blobs: [string, string, string, string, string
 type Batch = { id: string; points: Point[] };
 
 export function isCommandAnalyticsBatchId(value: unknown): value is string {
-  return typeof value === "string" && batchId.test(value);
+  return typeof value === "string" && value.length === 32 && batchId.test(value);
 }
 
 export function parseCommandAnalyticsBatch(body: string): Batch | null {
@@ -28,8 +28,10 @@ export function parseCommandAnalyticsBatch(body: string): Batch | null {
     throw new Error("invalid_command_analytics_batch");
   }
   const points = value.rows.map((row): Point => {
-    if (!row || typeof row !== "object") throw new Error("invalid_command_analytics_row");
-    const { command, kind, outcome, error_class: errorClass, latency_bucket: bucket, count } = row;
+    if (!Array.isArray(row) || row.length !== 2 || !row[0] || typeof row[0] !== "object") {
+      throw new Error("invalid_command_analytics_row");
+    }
+    const [{ command, kind, outcome, error_class: errorClass, latency_bucket: bucket }, count] = row;
     const overflow = command === "other" && kind === "other" && outcome === "overflow"
       && errorClass === "none" && bucket === "any";
     const completion = typeof command === "string" && label.test(command) && kinds.has(kind)
