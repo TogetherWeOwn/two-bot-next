@@ -491,9 +491,16 @@ mod tests {
     #[tokio::test]
     async fn decoration_starts_only_after_a_recorded_failure() {
         assert_eq!(decorate_failure("ok"), None, "outside a flow");
+        assert_eq!(current_reference(), None, "outside a flow");
         run(meta(1_445_123_456_789_012_345), async {
             assert_eq!(decorate_failure("ok"), None);
+            let reference = Reference::from_snowflake(1_445_123_456_789_012_345);
+            assert_eq!(current_reference(), Some(reference), "before any failure");
+            assert_eq!(failed_reference(), None);
             record_failure("first");
+            // The generic copy already names the reference inline: unchanged.
+            let generic = format!("Something went wrong (ref {reference}). Please try again.");
+            assert_eq!(decorate_failure(&generic), Some(generic.clone()));
             let line = reference_line(Reference::from_snowflake(1_445_123_456_789_012_345));
             assert_eq!(
                 decorate_failure("Could not save."),
