@@ -1979,7 +1979,7 @@ jobs:
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')
     uses: ./.github/workflows/reusable-rust-nextest.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
     with:
-      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      ref: ${{ github.sha }}
     # R2 write credentials flow only on push and workflow_dispatch runs on
     # `main`: the lane compiles and executes code, and any other event
     # (pull_request, merge_group, ...) or ref (a manual dispatch can target
@@ -3851,6 +3851,7 @@ jobs:
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
           PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+          NEXTEST_OUTPUT: ${{ needs.job-inputs.outputs.nextest }}
           NEXTEST_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true') }}
           DB_COMPAT_RESULT: ${{ needs.db-compatibility.result }}
           DB_COMPAT_SELECTED: ${{ needs.job-inputs.outputs.db-compat }}
@@ -3886,7 +3887,8 @@ jobs:
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
               selector_vars = {sel_var for _, _, sel_var in gated}
-              selector_vars.update({"MIGRATIONS_SELECTED", "WORKER_SELECTED", "WORKFLOW_FIXTURES_SELECTED"})
+              selector_vars.update({"MIGRATIONS_SELECTED", "WORKER_SELECTED", "WORKFLOW_FIXTURES_SELECTED",
+                                    "NEXTEST_OUTPUT"})
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")

@@ -6,7 +6,7 @@ than one repo lives ONCE at org level; per-repo files only call it.
 ## Promotion (2026-10-15): nextest is required
 
 The advisory pilot graduated. `check.yml` calls the shared lane as the
-`nextest` job (weekly and manual dispatch only since 2026-12-01, `ci-ok`, 45-minute
+`nextest` job (weekly, manual dispatch and PRs that change its inputs, `ci-ok`, 45-minute
 ceiling pinned in `scripts/ci/test_workflows.py`); `ci-speed.yml` keeps
 the affected-paths selection and the minutes-per-merged-PR report.
 No new required-check context was created: `ci-ok` stays the single

@@ -308,6 +308,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         for weekly, expected in (("false", 0), ("true", 1)):
             with self.subTest(weekly=weekly):
                 self.assertEqual(self.run_aggregator("ci-ok", plain, plain_tests=weekly), expected)
+        # A missing selector output never reads as "not selected".
+        self.assertEqual(self.run_aggregator("ci-ok", {}, nextest_output=""), 1)
         # A PR that selects nextest must not accept its skip.
         for nextest, expected in (("false", 0), ("true", 1)):
             with self.subTest(nextest=nextest):
@@ -350,7 +352,8 @@ class RequiredChecksReportTests(unittest.TestCase):
                     self.assertEqual(len(consumed), 1, f"{name}: {needed} result is not mapped into the gate")
                     self.assertIn(consumed[0], script, f"{name}: {needed} result is mapped but never read")
 
-    def run_aggregator(self, name, results, selected="true", plain_tests=None, nextest=None):
+    def run_aggregator(self, name, results, selected="true", plain_tests=None, nextest=None,
+                       nextest_output=None):
         _, env, script = self.aggregator(name)
         environ = {key: "" for key in env}
         for key, value in env.items():
@@ -363,6 +366,8 @@ class RequiredChecksReportTests(unittest.TestCase):
             environ["PLAIN_TESTS_SELECTED"] = environ["NEXTEST_SELECTED"] = plain_tests
         if nextest is not None:
             environ["NEXTEST_SELECTED"] = nextest
+        if nextest_output is not None:
+            environ["NEXTEST_OUTPUT"] = nextest_output
         environ["JOB_INPUTS_RESULT"] = results.get("job-inputs", "success")
         run = subprocess.run([sys.executable, "-c", script], env={**os.environ, **environ},
                              capture_output=True, text=True)

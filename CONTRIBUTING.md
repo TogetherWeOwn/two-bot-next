@@ -240,7 +240,8 @@ database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
 integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
 test and coverage verdicts stay separate. The uninstrumented
-`rust tests` and `rust nextest` lanes run only weekly and on manual dispatch.
+`rust tests` and `rust nextest` lanes run weekly and on manual dispatch; `rust nextest`
+also runs on a PR that changes its own inputs (job-inputs `nextest`).
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
 SBOM dry-run and standalone database jobs. Both selectors and lint must always
