@@ -138,6 +138,49 @@ async fn inclusive_source_cutoffs_are_utc_instants_with_cadence_headroom() {
 }
 
 #[tokio::test]
+async fn detailed_snapshots_expire_at_ninety_days() {
+    with_database(|pool| async move {
+        let at = instant("2026-10-13T12:00:00Z");
+        let deadline = at + Duration::seconds(60);
+        let cutoff = deadline - Duration::days(90);
+        for kind in ["SNAPSHOT_REACTION_USER", "SNAPSHOT_POLL_VOTER"] {
+            for (suffix, observed) in [("equal", cutoff), ("newer", cutoff + Duration::seconds(1))]
+            {
+                sqlx::query(
+                    "INSERT INTO event_store (guild_id, event_type, dedup_key, event_time)
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(GUILD_A.to_string())
+                .bind(kind)
+                .bind(format!("{kind}-{suffix}"))
+                .bind(observed)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let dry = run_raw_expiry_batch(&pool, RetentionMode::DryRun, at, deadline, 20)
+            .await
+            .unwrap();
+        assert_eq!(dry.analytics_raw_deleted, 2);
+        let live = run_raw_expiry_batch(&pool, RetentionMode::Execute, at, deadline, 20)
+            .await
+            .unwrap();
+        assert_eq!(live.analytics_raw_deleted, 2);
+        let survivors: Vec<String> =
+            sqlx::query_scalar("SELECT dedup_key FROM event_store ORDER BY dedup_key")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            survivors,
+            ["SNAPSHOT_POLL_VOTER-newer", "SNAPSHOT_REACTION_USER-newer"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn global_row_budget_drains_backlog_in_bounded_catch_up_batches() {
     with_database(|pool| async move {
         let at = instant("2026-10-13T12:00:00Z");
