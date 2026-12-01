@@ -78,30 +78,16 @@ async fn touch_moves_only_the_same_session_forward() {
     let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
     let now = two_bot_core::funnel::now_millis_for_test();
 
+    let variant = |session_id: &str, sequence, updated_at_ms| GatewaySession {
+        session_id: session_id.into(),
+        sequence,
+        updated_at_ms,
+        ..saved.clone()
+    };
     for (label, refused) in [
-        (
-            "other session",
-            GatewaySession {
-                session_id: "other".into(),
-                updated_at_ms: now,
-                ..saved.clone()
-            },
-        ),
-        (
-            "durable sequence ahead of reception",
-            GatewaySession {
-                sequence: 41,
-                updated_at_ms: now,
-                ..saved.clone()
-            },
-        ),
-        (
-            "backwards stamp",
-            GatewaySession {
-                updated_at_ms: stamped - 1,
-                ..saved.clone()
-            },
-        ),
+        ("other session", variant("other", 42, now)),
+        ("durable sequence ahead", variant(QUIET_SESSION, 41, now)),
+        ("backwards stamp", variant(QUIET_SESSION, 42, stamped - 1)),
     ] {
         assert!(!db.store.touch(&refused).await.expect(label), "{label}");
         let row = db.store.load().await.unwrap().unwrap();
@@ -110,11 +96,7 @@ async fn touch_moves_only_the_same_session_forward() {
 
     // Reception may lead the durable row (presence updates skip the commit):
     // the row still refreshes and keeps its own committed sequence.
-    let leading = GatewaySession {
-        sequence: 43,
-        updated_at_ms: now,
-        ..saved.clone()
-    };
+    let leading = variant(QUIET_SESSION, 43, now);
     assert!(db.store.touch(&leading).await.expect("touch"));
     let row = db.store.load().await.unwrap().unwrap();
     assert_eq!(row.session_id, QUIET_SESSION);
