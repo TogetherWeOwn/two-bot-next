@@ -147,6 +147,11 @@ mod tests {
             "multibyte input is rejected, not sliced"
         );
         assert_eq!(
+            Reference::parse("Refé: 0"),
+            None,
+            "byte 4 inside a scalar never panics"
+        );
+        assert_eq!(
             Reference::parse("0000000000O1L"),
             Reference::parse("0000000000011")
         );
@@ -155,6 +160,20 @@ mod tests {
             Some(reference),
             "decimal snowflakes are accepted"
         );
+    }
+
+    #[test]
+    fn decimal_dispatch_and_overflow_boundaries_are_pinned() {
+        // Thirteen digits are always a reference, never a decimal id.
+        assert_eq!(
+            Reference::parse("1000000000000"),
+            Some(Reference::from_snowflake(1 << 60))
+        );
+        assert_eq!(
+            Reference::parse("18446744073709551615"),
+            Some(Reference::from_snowflake(u64::MAX))
+        );
+        assert_eq!(Reference::parse("18446744073709551616"), None);
     }
 
     #[test]
