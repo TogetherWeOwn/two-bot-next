@@ -54,6 +54,21 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
                     "store_ledger": [{"version": version} for version in store],
                 }), allowed)
 
+    def test_gateway_funnel_function_is_required_after_0503(self):
+        funnel = "public.gateway_apply_funnel()"
+        for absent, version, covered in (
+            ([funnel], 502, True),
+            ([funnel], 503, False),
+            ([], 502, False),
+        ):
+            with self.subTest(absent=absent, version=version):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": [funnel],
+                    "absent_expected": absent,
+                    "cutover_ledger": [{"version": version}],
+                    "store_ledger": [{"version": 490}],
+                }), covered)
+
     def test_shipped_pin_matches_staging_recipient_certificate(self):
         cert = Path(__file__).with_name("fixtures") / "staging_recovery_recipient.pem"
         der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
