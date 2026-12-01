@@ -471,11 +471,18 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         .unwrap();
     sqlx::query("INSERT INTO internal_idempotency (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id) VALUES (repeat('a', 64), repeat('b', 64), 'role.assign', repeat('c', 64), 'unknown', $1, $2, $2)")
         .bind(GUILD).bind(MEMBER).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO automod_processed_messages VALUES ($1, '1', '2', 'invalid-date')")
+        .bind(GUILD)
+        .execute(pool)
+        .await
+        .unwrap();
     let id = request_user_deletion(pool, GUILD, MEMBER).await.unwrap();
     sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
     for _ in 0..2 {
         let before = snapshot(pool).await;
-        let (_, logs) = tick(pool, RetentionMode::Execute).await;
+        let (result, logs) = tick(pool, RetentionMode::Execute).await;
+        result.unwrap();
+        assert!(logs.contains("moderation_retention_failed"));
         let report = report_line(&logs);
         assert!(
             report.starts_with("WARN "),

@@ -419,8 +419,8 @@ reactions and poll votes move from 90 days to 25 calendar months. REST
 snapshots use observation time, except for cached audit entries, which use
 Discord's entry time. With v12 inactive, the lifecycle selects rows at or
 before `next_sweep_deadline - retention_window` (inclusive UTC), up to one
-cadence early. Active v12 sweeps use strictly older cutoffs evaluated at
-the sweep time.
+cadence early. Active v12 sweeps keep the legacy cohort's cadence headroom
+and use strict calendar cutoffs at sweep time for the new window.
 
 The scheduler uses the old rules when `V12_EFFECTIVE_AT` is missing,
 invalid, or in the future. After activation it deletes records beyond the
@@ -428,15 +428,13 @@ new window and records from before the cutover beyond their original
 window. The new windows are calendar periods in UTC. Capture replay and
 backfill use the original event or observation time. For operational Discord
 audit entries, the earlier of occurrence and insertion determines the cohort.
-Other operational log kinds keep their 45-day window. The
-separate moderation sweep expires eligible anti-raid, anti-nuke, moderation,
-AutoMod, and room vote-kick records older than three calendar years even
-while the v12 cutover is inactive. It keeps records needed by unresolved
-enforcement or recovery guards, processes containment incidents before
-their event, and caps each batch at 500 rows per table. The
-`moderation_retention` log counts candidates in dry-run mode and committed
-deletions in execute mode. The bot database has no dedicated report,
-join-attempt, or member-data access log tables.
+Other operational log kinds keep their 45-day window.
+
+The separate moderation sweep expires historical safety records after three
+calendar years, including while v12 is inactive. It keeps active enforcement
+and recovery guards and processes up to 500 rows per table per tick. The
+`moderation_retention` log reports counts. The bot database has no dedicated
+report, join-attempt, or member-data access log tables.
 
 Execute drains up to six independently committed batches of 10,000 rows
 per tick across all classes, oldest `event_time` first, after member

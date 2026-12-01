@@ -57,8 +57,9 @@
 mod moderation;
 mod windows;
 
+pub use moderation::sweep as run_moderation_retention;
+pub(crate) use windows::pg_cutoff;
 pub use windows::V12Cutover;
-pub(crate) use windows::{pg_cutoff, TICKET_MONTHS};
 use windows::{AUDIT, DETAIL, RAW};
 
 use sqlx::PgPool;
@@ -425,18 +426,6 @@ async fn run_retention_inner(
             );
             return Err(error);
         }
-    }
-    if mode == RetentionMode::Execute {
-        *active_step = RetentionStep::Expiry;
-    }
-    let moderation_rows = moderation::sweep(pool, mode).await?;
-    if moderation_rows > 0 {
-        tracing::info!(
-            message = "moderation_retention",
-            mode = ?mode,
-            rows = moderation_rows,
-            "moderation retention batch"
-        );
     }
     report.duration_ms = started.elapsed().as_millis() as u64;
     Ok(report)
@@ -945,19 +934,11 @@ impl RawCutoffs {
         at: OffsetDateTime,
         deadline: OffsetDateTime,
     ) -> Self {
-        let cutoff = |window: windows::Window| {
-            let timestamp = window.raw_cutoff(effective, at, deadline);
-            if effective.is_some() {
-                windows::pg_cutoff(timestamp)
-            } else {
-                timestamp
-            }
-        };
         Self {
             comparison: if effective.is_some() { "<" } else { "<=" },
-            raw: cutoff(RAW),
-            audit: cutoff(AUDIT),
-            detail: cutoff(DETAIL),
+            raw: RAW.raw_cutoff(effective, at, deadline),
+            audit: AUDIT.raw_cutoff(effective, at, deadline),
+            detail: DETAIL.raw_cutoff(effective, at, deadline),
         }
     }
 }

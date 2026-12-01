@@ -85,7 +85,7 @@
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
-    run_retention, DeletionReceipt, RetentionMode, RetentionReport,
+    run_moderation_retention, run_retention, DeletionReceipt, RetentionMode, RetentionReport,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -1187,12 +1187,16 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         .execute(pool)
         .await
         .unwrap();
-    run_retention(pool, RetentionMode::DryRun).await.unwrap();
+    run_moderation_retention(pool, RetentionMode::DryRun)
+        .await
+        .unwrap();
     assert_eq!(
         count(pool, "SELECT count(*) FROM containment_events").await,
         3
     );
-    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    run_moderation_retention(pool, RetentionMode::Execute)
+        .await
+        .unwrap();
     for table in [
         "join_risk_flags",
         "containment_events",

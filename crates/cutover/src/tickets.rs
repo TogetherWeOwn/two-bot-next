@@ -13,7 +13,7 @@ use two_bot_core::tickets::{
     decide_open, OpenDecision, Ticket, TicketError, TicketStatus, Transcript, TranscriptSnapshot,
 };
 
-use crate::retention::{pg_cutoff, V12Cutover, TICKET_MONTHS};
+use crate::retention::{pg_cutoff, V12Cutover};
 use time::OffsetDateTime;
 
 /// The member-visible window for a newly captured transcript.
@@ -369,16 +369,9 @@ impl TicketStore {
         let effective = ticket_instant(now)
             .and_then(|at| cutover.active_at(at))
             .map(pg_cutoff);
-        // Keep purge_after as the original deadline for the inactive policy.
-        // Active sweeps use the capture timestamp to classify both old and
-        // new rows, including rows captured before a delayed rollout.
-        let expiry = format!(
-            "CASE WHEN $3::timestamptz IS NULL THEN tt.purge_after::timestamptz <= $2::timestamptz
-             ELSE tt.created_at::timestamptz < (($2::timestamptz AT TIME ZONE 'UTC'
-                    - make_interval(months => {TICKET_MONTHS})) AT TIME ZONE 'UTC')
-                   OR (tt.created_at::timestamptz < $3 AND tt.purge_after::timestamptz < $2::timestamptz)
-             END"
-        );
+        let expiry = "CASE WHEN $3::timestamptz IS NULL THEN tt.purge_after::timestamptz <= $2::timestamptz
+            ELSE tt.created_at::timestamptz < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
+                OR (tt.created_at::timestamptz < $3 AND tt.purge_after::timestamptz < $2::timestamptz) END";
         // Native comparisons handle legacy timestamps with different UTC offsets.
         // Retention is a privacy ceiling, even when channel cleanup is pending.
         // Reconcile first, atomically with the body delete: a closing row whose

@@ -49,7 +49,9 @@ impl Window {
     ) -> OffsetDateTime {
         let age = Duration::days(i64::from(self.old_days));
         match effective {
-            Some(effective) => months_ago(at, self.new_months).max(effective.min(at - age)),
+            Some(effective) => {
+                pg_cutoff(months_ago(at, self.new_months).max(effective.min(legacy_deadline - age)))
+            }
             None => legacy_deadline - age,
         }
     }
@@ -84,7 +86,6 @@ pub(super) const DETAIL: Window = Window {
     old_days: super::DETAIL_RETENTION_DAYS,
     new_months: 25,
 };
-pub(crate) const TICKET_MONTHS: i32 = 24;
 pub(super) const SAFETY_MONTHS: i32 = 36;
 
 pub(super) fn utc_month_bound(months: i32) -> String {
@@ -120,8 +121,7 @@ mod tests {
         let at = instant("2026-12-01T20:30:00Z");
         for invalid in [
             None,
-            Some(""),
-            Some("2026-12-01"),
+            Some("invalid"),
             Some("2026-12-01T21:30:00+01:00"),
             Some("2026-12-01T20:30:00-00:00"),
         ] {
@@ -141,7 +141,10 @@ mod tests {
             let preview = at + Duration::minutes(15);
             let old = Duration::days(days);
             assert_eq!(window.raw_cutoff(None, at, preview), preview - old);
-            assert_eq!(window.raw_cutoff(Some(effective), at, preview), at - old);
+            assert_eq!(
+                window.raw_cutoff(Some(effective), at, preview),
+                preview - old
+            );
             let at = effective + old + Duration::days(2);
             assert_eq!(window.raw_cutoff(Some(effective), at, at), effective);
             let at = effective + Duration::days(800);

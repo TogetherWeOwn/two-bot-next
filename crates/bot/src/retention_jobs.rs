@@ -302,6 +302,23 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
                         "retention run completed",
                     );
                 }
+                use two_bot_cutover::retention::run_moderation_retention;
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    run_moderation_retention(&pool, mode),
+                )
+                .await
+                {
+                    Ok(Ok(rows)) => {
+                        tracing::info!(message = "moderation_retention", mode = ?mode, rows)
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(message = "moderation_retention_failed", mode = ?mode, cause = db_class(&err))
+                    }
+                    Err(_) => {
+                        tracing::warn!(message = "moderation_retention_failed", mode = ?mode, cause = "timeout")
+                    }
+                }
                 Ok(())
             })
         }),

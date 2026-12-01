@@ -63,20 +63,18 @@ const EXPIRIES: &[SafetyExpiry] = &[
 
 /// A separate transaction keeps a safety backlog from rolling back privacy
 /// receipts or raw expiry. The dry run reports the current bounded selection.
-pub(super) async fn sweep(pool: &PgPool, mode: RetentionMode) -> Result<u64, sqlx::Error> {
+pub async fn sweep(pool: &PgPool, mode: RetentionMode) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     if mode == RetentionMode::DryRun {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("SET LOCAL statement_timeout = '15s'")
-            .execute(&mut *tx)
-            .await?;
-    } else {
+    }
+    sqlx::query("SET LOCAL statement_timeout = '15s'")
+        .execute(&mut *tx)
+        .await?;
+    if mode == RetentionMode::Execute {
         sqlx::query("SET LOCAL lock_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '15s'")
             .execute(&mut *tx)
             .await?;
         // Cross-table fences are inspected after simultaneous writers finish.
