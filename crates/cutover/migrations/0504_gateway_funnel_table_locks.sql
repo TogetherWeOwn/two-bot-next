@@ -1,3 +1,4 @@
+-- rollback-compatible: Only PUBLIC access to the new trigger function is revoked. The retained writer still acquires its own table locks.
 -- Older writers take the table locks before issuing the checkpoint.
 -- The current writer requests them here, before gateway_apply_funnel
 -- takes the shard lock and reads the privacy and checkpoint state.
