@@ -27,7 +27,10 @@ use std::{
 use futures_util::FutureExt;
 use tracing::Instrument;
 
-use crate::reference::Reference;
+use crate::{
+    message_safety::{text_len, truncate, CONTENT_LIMIT},
+    reference::Reference,
+};
 
 /// What triggered the flow. The label is a bounded static string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +189,64 @@ pub fn record_failure(error_class: &'static str) {
     let _ = SCOPE.try_with(|state| state.failure.set(error_class));
 }
 
+/// The current flow's reference, if inside one.
+#[must_use]
+pub fn current_reference() -> Option<Reference> {
+    SCOPE
+        .try_with(|state| Reference::from_snowflake(state.meta.source_id))
+        .ok()
+}
+
+/// The current flow's reference once a failure has been recorded.
+#[must_use]
+pub fn failed_reference() -> Option<Reference> {
+    SCOPE
+        .try_with(|state| {
+            let failed = state.failure.get().is_some();
+            failed.then(|| Reference::from_snowflake(state.meta.source_id))
+        })
+        .ok()
+        .flatten()
+}
+
+/// The line shown to members: Discord `-#` subtext, plain and short.
+#[must_use]
+pub fn reference_line(reference: Reference) -> String {
+    format!("-# Ref: {reference}")
+}
+
+/// Append the reference line to member-visible content, keeping the total
+/// within Discord's ceiling (the body is shortened, never the reference).
+/// Content that fits and already shows this reference as a `Ref:` line or
+/// the generic failure copy's inline `(ref …)` is returned unchanged.
+#[must_use]
+pub fn with_reference(content: &str, reference: Reference) -> String {
+    let line = reference_line(reference);
+    // Only an exact `Ref:` line or the generic copy's `(ref …)` counts; a
+    // longer token such as `-# Ref: <ref>0` must not suppress the real one.
+    let shown = content.lines().any(|candidate| candidate == line)
+        || content.contains(&format!("(ref {reference})"));
+    if shown && text_len(content) <= CONTENT_LIMIT {
+        return content.to_owned();
+    }
+    if content.trim().is_empty() {
+        return line;
+    }
+    // Discord measures the ceiling in UTF-16 units (`message_safety`).
+    let budget = CONTENT_LIMIT.saturating_sub(text_len(&line) + 1);
+    let mut body = truncate(content, budget);
+    body.push('\n');
+    body.push_str(&line);
+    body
+}
+
+/// `with_reference` for the current flow, only after a recorded failure.
+/// `None` (no allocation) on the success path and outside a flow.
+#[must_use]
+pub fn decorate_failure(content: &str) -> Option<String> {
+    failed_reference().map(|reference| with_reference(content, reference))
+}
+
 struct Completion {
     state: Arc<State>,
     span: tracing::Span,
@@ -252,6 +313,37 @@ fn notify(hook: fn(&InteractionSummary<'_>), summary: &InteractionSummary<'_>) {
         std::mem::forget(payload);
         tracing::error!(msg = "interaction_completion_hook_panicked");
     }
+}
+
+/// Built-in slash command names, leaked once into a bounded static set so a
+/// metric dimension can never carry a custom (admin-chosen) command name.
+#[must_use]
+pub fn builtin_command(name: &str) -> Option<&'static str> {
+    static BUILTINS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = BUILTINS.get_or_init(|| {
+        let mut names: Vec<String> = [
+            crate::commands::core_commands(),
+            crate::commands::lobby_beacon_commands(),
+            crate::feature_commands::feature_commands(),
+            crate::moderation::moderation_commands(),
+            crate::voice_rooms::voice_commands(),
+            crate::voice_assistant::assistant_commands(),
+            // Published separately by the router when staging enables it.
+            vec![crate::automod_preview::automod_preview_definition()],
+        ]
+        .into_iter()
+        .flatten()
+        .map(|definition| definition.name)
+        .collect();
+        names.sort_unstable();
+        names.dedup();
+        // One leak per distinct built-in name, bounded by the static registry.
+        names
+            .into_iter()
+            .map(|name| &*Box::leak(name.into_boxed_str()))
+            .collect()
+    });
+    names.binary_search(&name).ok().map(|index| names[index])
 }
 
 #[cfg(test)]
@@ -394,5 +486,63 @@ mod tests {
         };
         notify(hook, &summary);
         assert!(CALLED.load(Ordering::Relaxed), "the observer actually ran");
+    }
+
+    #[tokio::test]
+    async fn decoration_starts_only_after_a_recorded_failure() {
+        assert_eq!(decorate_failure("ok"), None, "outside a flow");
+        run(meta(1_445_123_456_789_012_345), async {
+            assert_eq!(decorate_failure("ok"), None);
+            record_failure("first");
+            let line = reference_line(Reference::from_snowflake(1_445_123_456_789_012_345));
+            assert_eq!(
+                decorate_failure("Could not save."),
+                Some(format!("Could not save.\n{line}"))
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn with_reference_respects_the_content_ceiling_and_is_idempotent() {
+        let reference = Reference::from_snowflake(42);
+        let long = "x".repeat(2500);
+        let decorated = with_reference(&long, reference);
+        assert_eq!(text_len(&decorated), CONTENT_LIMIT);
+        let wide = with_reference(&"😀".repeat(1000), reference);
+        assert!(text_len(&wide) <= CONTENT_LIMIT);
+        assert!(wide.ends_with(&reference_line(reference)));
+        assert!(decorated.ends_with(&reference_line(reference)));
+        assert_eq!(with_reference(&decorated, reference), decorated);
+        // A shown reference never bypasses the ceiling, and a bare match
+        // inside other text does not count as shown.
+        let over = format!("(ref {reference}) {}", "x".repeat(2000));
+        let fixed = with_reference(&over, reference);
+        assert!(text_len(&fixed) <= CONTENT_LIMIT && fixed.ends_with(&reference_line(reference)));
+        let suffixed = format!("{}0", reference_line(reference));
+        assert!(with_reference(&suffixed, reference)
+            .ends_with(&format!("\n{}", reference_line(reference))));
+        let at_limit = format!(
+            "{}\n{}",
+            "x".repeat(CONTENT_LIMIT - 1 - text_len(&reference_line(reference))),
+            reference_line(reference)
+        );
+        assert_eq!(text_len(&at_limit), CONTENT_LIMIT);
+        assert_eq!(
+            with_reference(&at_limit, reference),
+            at_limit,
+            "exact marker at the limit"
+        );
+        let bare = format!("id{reference}");
+        assert!(with_reference(&bare, reference).ends_with(&reference_line(reference)));
+        assert_eq!(with_reference("  ", reference), reference_line(reference));
+    }
+
+    #[test]
+    fn builtin_commands_are_bounded_and_exclude_unknown_names() {
+        assert_eq!(builtin_command("rank"), Some("rank"));
+        assert_eq!(builtin_command("help"), Some("help"));
+        assert_eq!(builtin_command("automod-preview"), Some("automod-preview"));
+        assert_eq!(builtin_command("my-custom-thing"), None);
     }
 }
