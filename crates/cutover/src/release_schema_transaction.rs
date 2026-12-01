@@ -15,6 +15,7 @@ const MATRIX: &str = include_str!("../../../sql/release_schema_0482_matrix.sql")
 const INVERSE: &str = include_str!("../../../sql/release_schema_inverse.sql");
 const WEB_CONTRACT: &str = include_str!("../../../sql/web_v1.sql");
 const EXPANSION_GRANTS: &str = include_str!("../../../sql/release_schema_0502_grants.sql");
+const EXPANSION_MATRIX: &str = include_str!("../../../sql/release_schema_0502_matrix.sql");
 const EXPANSION_CUTOVER: [i64; 13] = [
     483, 484, 485, 486, 488, 489, 491, 492, 495, 496, 497, 499, 502,
 ];
@@ -74,11 +75,25 @@ pub(super) fn source_is_release(cutover: &Migrator, store: &Migrator) -> bool {
 // Scope historical operations to their release inventory. An applied later
 // version remains visible in the ledger and reconcile rejects it.
 pub(super) fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
+    scoped_migrator(chain, release_limit(chain))
+}
+
+/// Keep the trusted runner scoped to the expansion's reviewed source.
+#[doc(hidden)]
+pub fn expansion_migrator(chain: Chain) -> Result<Migrator, RunError> {
+    let limit = match chain {
+        Chain::Cutover => EXPANSION_CUTOVER[EXPANSION_CUTOVER.len() - 1],
+        Chain::Store => EXPANSION_STORE[EXPANSION_STORE.len() - 1],
+    };
+    scoped_migrator(chain, limit)
+}
+
+fn scoped_migrator(chain: Chain, limit: i64) -> Result<Migrator, RunError> {
     let source = chain.migrator().map_err(RunError::Refused)?;
     Ok(Migrator::with_migrations(
         source
             .iter()
-            .filter(|m| m.version <= release_limit(chain))
+            .filter(|m| m.version <= limit)
             .cloned()
             .collect(),
     ))
@@ -88,6 +103,12 @@ pub(super) fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
 #[doc(hidden)]
 pub fn release_verification_sql() -> String {
     super::AUDIT_VERIFY.replace("-- @matrix", MATRIX)
+}
+
+/// Render the role verifier against the historical expansion matrix.
+#[doc(hidden)]
+pub fn expansion_verification_sql() -> String {
+    super::AUDIT_VERIFY.replace("-- @matrix", EXPANSION_MATRIX)
 }
 
 async fn ledgers(conn: &mut PgConnection) -> Result<(Vec<LedgerRow>, Vec<LedgerRow>), RunError> {
@@ -347,7 +368,7 @@ pub async fn apply_expansion(
             "release schema baseline changed".to_owned(),
         ));
     }
-    let verification = super::AUDIT_VERIFY.replace("-- @matrix", super::AUDIT_MATRIX);
+    let verification = expansion_verification_sql();
     let findings: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(verification.clone()))
         .fetch_all(&mut *tx)
         .await
