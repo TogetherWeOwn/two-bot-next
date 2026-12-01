@@ -145,13 +145,24 @@ async fn reference_follows_sanitization_and_keeps_the_content_ceiling() {
         exec.edit_interaction_response(5555, "fixture-interaction-token", &body)
             .await
             .unwrap();
+        // Raw-text original edits: the deferred finish and the router edit.
+        exec.finish_interaction(5555, "fixture-interaction-token", &body)
+            .await
+            .unwrap();
+        let edit = ReplyOperation::EditOriginal {
+            content: body.clone(),
+        };
+        exec.execute_reply_operation(5555, INTERACTION_ID, "fixture-interaction-token", edit)
+            .await
+            .unwrap();
     })
     .await;
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
     for request in requests {
         let content = content_of(&request.body);
         assert!(content.ends_with(&format!("\n{line}")), "{content:?}");
+        assert_eq!(content.matches("Ref:").count(), 1, "{content:?}");
         assert!(
             text_len(&content) <= CONTENT_LIMIT,
             "{}",
@@ -209,5 +220,45 @@ async fn router_followups_and_embed_edits_are_sanitized_and_decorated() {
             "Board".to_owned(),
         ]
     );
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_router_handler_shows_exactly_one_reference() {
+    use two_bot_core::router::replies::{run_handler, ReplyPolicy};
+    use two_bot_discord::interactions::InteractionReplyTransport;
+    let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
+    let exec = ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap();
+    let interaction: twilight_model::application::interaction::Interaction =
+        serde_json::from_value(json!({
+            "id": INTERACTION_ID.to_string(), "application_id": "1111", "type": 2,
+            "token": "fixture-interaction-token", "version": 1,
+            "attachment_size_limit": 10485760, "guild_id": "2222",
+            "channel": {"id": "4444", "type": 0, "name": "commands"},
+            "authorizing_integration_owners": {"0": "2222"}, "entitlements": [],
+            "data": {"id": "5555", "name": "lfg", "type": 1},
+        }))
+        .unwrap();
+    let transport = InteractionReplyTransport::new(&exec, &interaction);
+    run(flow(), async {
+        run_handler(&transport, ReplyPolicy::default(), true, |_| async {
+            record_failure("handler_saw_error");
+            Err::<InteractionReply, _>("boom")
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let content = content_of(&requests[0].body);
+    let reference = Reference::from_snowflake(INTERACTION_ID).to_string();
+    assert!(
+        content.contains(&format!("(ref {reference})")),
+        "{content:?}"
+    );
+    // The flow's own reference, once: no random fallback and no second line.
+    assert_eq!(content.matches("(ref ").count(), 1, "{content:?}");
+    assert!(!content.contains("Ref:"), "{content:?}");
     mock.shutdown().await;
 }

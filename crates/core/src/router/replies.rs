@@ -309,11 +309,21 @@ fn completed_reply<E: Debug>(
     if let Ok(Ok(reply)) = result {
         return Ok(reply);
     }
-    // Eight hex digits, independent of user data/interaction tokens.
-    let reference = format!("{:08X}", rand::random::<u32>());
+    // Inside a flow the reference is the flow's own `ref` (its interaction
+    // id, see `crate::reference`), the join key on every log line of the
+    // flow. Outside one (tests, unscoped callers) it stays eight random hex
+    // digits. Neither form derives from user data or interaction tokens.
+    let reference = match crate::interaction_scope::current_reference() {
+        Some(reference) => reference.to_string(),
+        None => format!("{:08X}", rand::random::<u32>()),
+    };
     match result {
-        Ok(Err(error)) => tracing::error!(%reference, ?error, "interaction handler failed"),
+        Ok(Err(error)) => {
+            crate::interaction_scope::record_failure("handler_error");
+            tracing::error!(%reference, ?error, "interaction handler failed");
+        }
         Err(panic) => {
+            crate::interaction_scope::record_failure("handler_panic");
             let error = panic
                 .downcast_ref::<String>()
                 .map(String::as_str)
@@ -362,6 +372,37 @@ mod tests {
         );
         assert_eq!(tail, SUFFIX, "generic failure keeps its suffix: {content}");
         format!("{PREFIX}<REF>{SUFFIX}")
+    }
+
+    #[tokio::test]
+    async fn generic_failure_inside_a_flow_shows_the_flow_reference() {
+        use crate::{
+            interaction_scope::{failed_reference, run, FlowKind, FlowMeta},
+            reference::Reference,
+        };
+        let id = 1_445_123_456_789_012_345;
+        let meta = FlowMeta {
+            source_id: id,
+            guild_id: None,
+            kind: FlowKind::Slash,
+            command: "rank".into(),
+            command_static: Some("rank"),
+        };
+        let content = run(meta, async {
+            let Err(content) = completed_reply::<&str>(Ok(Err("boom"))) else {
+                panic!("handler errors must produce the generic failure reply");
+            };
+            assert_eq!(failed_reference(), Some(Reference::from_snowflake(id)));
+            content
+        })
+        .await;
+        assert_eq!(
+            content,
+            format!(
+                "Something went wrong (ref {}). Please try again — if it keeps happening, share this reference with a server admin.",
+                Reference::from_snowflake(id)
+            )
+        );
     }
 
     #[test]
