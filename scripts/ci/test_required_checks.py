@@ -308,9 +308,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         for weekly, expected in (("false", 0), ("true", 1)):
             with self.subTest(weekly=weekly):
                 self.assertEqual(self.run_aggregator("ci-ok", plain, plain_tests=weekly), expected)
-        # A missing selector output never reads as "not selected".
         self.assertEqual(self.run_aggregator("ci-ok", {}, nextest_output=""), 1)
-        # A PR that selects nextest must not accept its skip.
         for nextest, expected in (("false", 0), ("true", 1)):
             with self.subTest(nextest=nextest):
                 self.assertEqual(self.run_aggregator("ci-ok", {"nextest": "skipped"},

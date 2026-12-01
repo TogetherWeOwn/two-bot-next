@@ -64,7 +64,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                         output = Path(tmp) / "output"
                         result = ("rust=false\\nworker=false\\nparity=false\\nsupply=false\\n"
                                   "docs=true\\nvoice=false\\ndb-compat=false\\nmigrations=false\\n"
-                                  "workflow-fixtures=false\\n" if job_id == "job-inputs" else "false\\n")
+                                  "workflow-fixtures=false\\nnextest=false\\n" if job_id == "job-inputs" else "false\\n")
                         if succeeds is None and job_id == "job-inputs":
                             # An older or malformed selector cannot grant a partial skip.
                             result = "rust=false\\nworker=false\\n"
