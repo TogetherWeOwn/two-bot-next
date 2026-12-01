@@ -70,11 +70,11 @@ pub async fn sweep(pool: &PgPool, mode: RetentionMode) -> Result<u64, sqlx::Erro
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("SET LOCAL statement_timeout = '15s'")
+    sqlx::query("SET LOCAL statement_timeout = '4s'")
         .execute(&mut *tx)
         .await?;
     if mode == RetentionMode::Execute {
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
+        sqlx::query("SET LOCAL lock_timeout = '2s'")
             .execute(&mut *tx)
             .await?;
         // Cross-table fences are inspected after simultaneous writers finish.

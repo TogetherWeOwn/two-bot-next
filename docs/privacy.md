@@ -422,19 +422,16 @@ before `next_sweep_deadline - retention_window` (inclusive UTC), up to one
 cadence early. Active v12 sweeps keep the legacy cohort's cadence headroom
 and use strict calendar cutoffs at sweep time for the new window.
 
-The scheduler uses the old rules when `V12_EFFECTIVE_AT` is missing,
-invalid, or in the future. After activation it deletes records beyond the
-new window and records from before the cutover beyond their original
-window. The new windows are calendar periods in UTC. Capture replay and
-backfill use the original event or observation time. For operational Discord
-audit entries, the earlier of occurrence and insertion determines the cohort.
-Other operational log kinds keep their 45-day window.
+With `V12_EFFECTIVE_AT` missing, invalid, or in the future, the legacy rules
+apply. Once active, rows expire past their new window or, for pre-cutover
+records, their old window. Periods use UTC calendar months. Replays use the
+original capture time. Operational Discord audit entries use the earlier of
+occurrence and insertion for cohort. Other operational log kinds keep 45 days.
 
-The separate moderation sweep expires historical safety records after three
-calendar years, including while v12 is inactive. It keeps active enforcement
-and recovery guards and processes up to 500 rows per table per tick. The
-`moderation_retention` log reports counts. The bot database has no dedicated
-report, join-attempt, or member-data access log tables.
+Moderation history expires after three calendar years, including before v12.
+The sweep preserves active enforcement and recovery guards and processes up
+to 500 rows per table per tick. The bot database has no dedicated report,
+join-attempt, or member-data access log tables.
 
 Execute drains up to six independently committed batches of 10,000 rows
 per tick across all classes, oldest `event_time` first, after member

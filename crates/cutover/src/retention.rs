@@ -929,16 +929,12 @@ struct RawCutoffs {
 }
 
 impl RawCutoffs {
-    fn new(
-        effective: Option<OffsetDateTime>,
-        at: OffsetDateTime,
-        deadline: OffsetDateTime,
-    ) -> Self {
+    fn new(cutover: Option<OffsetDateTime>, at: OffsetDateTime, deadline: OffsetDateTime) -> Self {
         Self {
-            comparison: if effective.is_some() { "<" } else { "<=" },
-            raw: RAW.raw_cutoff(effective, at, deadline),
-            audit: AUDIT.raw_cutoff(effective, at, deadline),
-            detail: DETAIL.raw_cutoff(effective, at, deadline),
+            comparison: if cutover.is_some() { "<" } else { "<=" },
+            raw: RAW.raw_cutoff(cutover, at, deadline),
+            audit: AUDIT.raw_cutoff(cutover, at, deadline),
+            detail: DETAIL.raw_cutoff(cutover, at, deadline),
         }
     }
 }
@@ -1595,6 +1591,7 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
             );
             format!(
                 r#"CASE WHEN {effective}::timestamptz IS NULL
+                    OR NOT pg_input_is_valid(observed_at, 'timestamptz')
                 THEN observed_at < to_char({daily}, 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
                 ELSE {age} END"#
             )
