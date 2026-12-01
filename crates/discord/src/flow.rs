@@ -15,7 +15,7 @@ use twilight_model::{
         application_command::{CommandData, CommandOptionValue},
         Interaction, InteractionData, InteractionType,
     },
-    channel::Message,
+    channel::{message::MessageFlags, Message},
     http::interaction::{InteractionResponse, InteractionResponseType},
 };
 use two_bot_core::interaction_scope::{self, builtin_command, FlowKind, FlowMeta};
@@ -46,8 +46,22 @@ fn component_label(custom_id: &str) -> &'static str {
         .map_or("other", |(_, label)| label)
 }
 
+/// Discord's command-name shape (1-32 letters, digits, `-` or `_`). Names
+/// are checked again here, so a malformed payload can't put free text,
+/// control characters or oversized strings into a log line.
+fn command_name(name: &str) -> Option<&str> {
+    let valid = (1..=32).contains(&name.chars().count())
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(name)
+}
+
 fn slash_label(data: &CommandData) -> String {
-    let mut label = data.name.clone();
+    let Some(name) = command_name(&data.name) else {
+        return "other".to_owned();
+    };
+    let mut label = name.to_owned();
     let mut options = &data.options;
     // At most a group and a subcommand: Discord's nesting limit.
     for _ in 0..2 {
@@ -59,8 +73,11 @@ fn slash_label(data: &CommandData) -> String {
         }) else {
             break;
         };
+        let Some(name) = command_name(nested.0) else {
+            return "other".to_owned();
+        };
         label.push(' ');
-        label.push_str(nested.0);
+        label.push_str(name);
         options = nested.1;
     }
     label
@@ -165,7 +182,12 @@ pub fn raw_reply_content(content: &str) -> Cow<'_, str> {
 #[must_use]
 pub fn reply_response(mut response: InteractionResponse) -> InteractionResponse {
     if response.kind == InteractionResponseType::ChannelMessageWithSource {
-        if let Some(data) = response.data.as_mut() {
+        // Components V2 messages may not carry `content` (Discord rejects it).
+        let components_v2 = |data: &twilight_model::http::interaction::InteractionResponseData| {
+            data.flags
+                .is_some_and(|flags| flags.contains(MessageFlags::IS_COMPONENTS_V2))
+        };
+        if let Some(data) = response.data.as_mut().filter(|data| !components_v2(data)) {
             let current = data.content.as_deref().unwrap_or_default();
             if let Cow::Owned(decorated) = reply_content(current) {
                 data.content = Some(decorated);
@@ -293,6 +315,17 @@ mod tests {
                 after.data.and_then(|data| data.content),
                 Some(format!("Saved.\n{line}"))
             );
+            let mut v2 = callback(InteractionResponseType::ChannelMessageWithSource);
+            if let Some(data) = v2.data.as_mut() {
+                data.content = None;
+                data.flags = Some(MessageFlags::IS_COMPONENTS_V2);
+            }
+            let v2 = reply_response(v2);
+            assert_eq!(
+                v2.data.and_then(|data| data.content),
+                None,
+                "Components V2 stays valid"
+            );
             let update = reply_response(callback(InteractionResponseType::UpdateMessage));
             assert_eq!(
                 update.data.and_then(|data| data.content).as_deref(),
@@ -300,6 +333,25 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn malformed_command_names_collapse_to_other() {
+        for (name, sub) in [
+            ("x".repeat(33), "create".to_owned()),
+            ("lfg".to_owned(), "cre\nate".to_owned()),
+            ("bad name".to_owned(), "create".to_owned()),
+            ("lfg".to_owned(), String::new()),
+        ] {
+            let payload = interaction(
+                2,
+                serde_json::json!({"id": "5555", "name": name, "type": 1, "options": [{
+                    "name": sub, "type": 1, "options": [],
+                }]}),
+            );
+            let meta = interaction_meta(&payload).expect("slash flow");
+            assert_eq!(meta.command, "other", "{name:?} / {sub:?}");
+        }
     }
 
     #[test]
