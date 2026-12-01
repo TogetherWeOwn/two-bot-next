@@ -194,18 +194,22 @@ pub(crate) async fn record_snapshot_page(
              FROM jsonb_to_recordset($2) AS p(event_type text, key text, channel_id text,
                  parent_id text, user_id text, target_id text, actor_id text, entity_type integer,
                  permission_allow text, permission_deny text, action_type integer, roles jsonb,
-                 event_status integer, invite_code_hash text, scheduled_event_id text)
+                 event_status integer, invite_code_hash text, scheduled_event_id text,
+                 archived boolean, message_id text)
          )
          INSERT INTO public.event_store (guild_id, event_type, dedup_key, event_time, channel_id,
             parent_id, user_id, target_id, entity_type, permission_allow, permission_deny,
-            actor_id, action_type, roles, event_status, invite_code_hash, scheduled_event_id, audit_log_entry_id)
+            actor_id, action_type, roles, event_status, invite_code_hash, scheduled_event_id, audit_log_entry_id,
+            thread_id, archived, message_id)
          SELECT $1, event_type, concat_ws(':', 'snapshot', $1, event_type, channel_id, entity_type,
-                    scheduled_event_id, key, CASE WHEN event_type <> 'SNAPSHOT_AUDIT_LOG'
+                    scheduled_event_id, message_id, key, CASE WHEN event_type <> 'SNAPSHOT_AUDIT_LOG'
                          THEN (statement_timestamp() AT TIME ZONE 'UTC')::date::text END),
                 observed_at, channel_id, parent_id, user_id, target_id, entity_type,
                 permission_allow, permission_deny, actor_id, action_type, COALESCE(roles, '[]'::jsonb),
                 event_status, invite_code_hash, scheduled_event_id,
-                CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END
+                CASE WHEN event_type = 'SNAPSHOT_AUDIT_LOG' THEN key END,
+                CASE WHEN event_type = 'SNAPSHOT_THREAD' THEN channel_id END,
+                archived, message_id
          FROM projected p
          WHERE observed_at > statement_timestamp() - make_interval(secs => $3::bigint)
            AND observed_at <= statement_timestamp()
@@ -216,11 +220,19 @@ pub(crate) async fn record_snapshot_page(
                            AND a.member_id IN (p.user_id, p.target_id, p.actor_id))
            AND NOT EXISTS (SELECT FROM public.retention_deletion_requests d WHERE d.guild_id = $1
                            AND d.user_id IN (p.user_id, p.target_id, p.actor_id))
+           AND (p.event_type <> 'SNAPSHOT_PIN' OR EXISTS (
+               SELECT FROM event_store m WHERE m.guild_id = $1 AND m.channel_id = p.channel_id
+                 AND m.message_id = p.message_id AND m.event_type = 'MESSAGE_CREATE'
+                 AND m.user_id = p.user_id
+                 AND m.dedup_key IN ('MESSAGE_CREATE:' || p.message_id,
+                      'activity:message:' || $1 || ':' || p.channel_id || ':' || p.message_id)
+                 AND m.event_time >= statement_timestamp() - make_interval(days => $4)))
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(guild)
     .bind(sqlx::types::Json(rows))
     .bind(i64::from(crate::retention::AUDIT_CACHE_RETENTION_DAYS) * 86_400 - RETENTION_CADENCE_SECONDS as i64)
+    .bind(ANALYTICS_RAW_RETENTION_DAYS)
     .execute(&mut *tx)
     .await?;
     tx.commit().await.map_err(HistoryError::from)

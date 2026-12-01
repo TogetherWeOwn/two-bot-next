@@ -104,7 +104,7 @@ pub async fn run(
     Ok(false)
 }
 
-async fn prove_public(
+pub(crate) async fn prove_public(
     pool: &PgPool,
     rest: &RestClient,
     scope: HistoryChannel,

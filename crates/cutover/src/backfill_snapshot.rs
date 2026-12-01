@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use twilight_model::id::{
-    marker::{ChannelMarker, GenericMarker, GuildMarker, RoleMarker},
+    marker::{ChannelMarker, GenericMarker, GuildMarker, MessageMarker, RoleMarker},
     Id,
 };
 
 use crate::{backfill_metadata::record_snapshot_page, cli::Args, RestClient};
 
 mod inventory;
+mod scoped;
 
 type Snowflake = Id<GenericMarker>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -21,6 +22,7 @@ enum Resource {
     Roles,
     Channels,
     Inventory(inventory::Inventory),
+    Scoped(scoped::Scoped),
 }
 
 pub struct Snapshot {
@@ -68,6 +70,8 @@ pub(crate) struct SnapshotRow {
     roles: Option<Vec<Snowflake>>,
     invite_code_hash: Option<String>,
     scheduled_event_id: Option<Snowflake>,
+    message_id: Option<Id<MessageMarker>>,
+    archived: Option<bool>,
     permission_allow: Option<String>,
     permission_deny: Option<String>,
 }
@@ -81,7 +85,10 @@ impl Snapshot {
         let resource = match args.get("snapshot") {
             Some("roles") => Resource::Roles,
             Some("channels") => Resource::Channels,
-            _ => Resource::Inventory(inventory::Inventory::parse(args)?),
+            _ => match scoped::Scoped::parse(args)? {
+                Some(scoped) => Resource::Scoped(scoped),
+                None => Resource::Inventory(inventory::Inventory::parse(args)?),
+            },
         };
         if matches!(resource, Resource::Roles | Resource::Channels)
             && (args.has("cursor") || args.has("max-pages") || args.has("channel"))
@@ -119,12 +126,16 @@ impl Snapshot {
         let (rows, next) = match &self.resource {
             Resource::Roles => (self.read_roles(rest).await?, None),
             Resource::Channels => (self.read_channels(rest).await?, None),
-            Resource::Inventory(inventory) => inventory.read(self.guild, rest).await?,
+            Resource::Inventory(inventory) => {
+                let (rows, next) = inventory.read(self.guild, rest).await?;
+                (rows, next.map(|id| id.to_string()))
+            }
+            Resource::Scoped(scope) => scope.read(pool, self.guild, rest).await?,
         };
         record_snapshot_page(pool, self.guild, &rows)
             .await
             .map_err(|_| "Discord snapshot database operation failed.")?;
-        Ok(next.map(|id| id.to_string()))
+        Ok(next)
     }
 
     async fn read_roles(&self, rest: &RestClient) -> Result<Vec<SnapshotRow>> {
