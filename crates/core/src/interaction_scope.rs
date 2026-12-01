@@ -136,20 +136,29 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         started: Instant::now(),
         finished: false,
     };
-    // Catch at this future's own poll boundary, so an enclosing select!
-    // whose sibling panics reports this pending flow as cancelled.
-    let caught = SCOPE.scope(Arc::clone(&state), AssertUnwindSafe(work).catch_unwind());
-    match caught.instrument(span).await {
-        Ok(output) => {
-            guard.finished = true;
-            output
+    // The guard lives inside the scoped future, so completion (and any
+    // observer) runs with this flow's task-local and span, even on a drop:
+    // TaskLocalFuture and Instrumented both drop their inner future in scope.
+    // The catch is at this flow's own poll boundary (a sibling's panic in an
+    // enclosing select! reports this pending flow as cancelled) and wraps an
+    // owning block, so the work's own drop after Ready is inside it too.
+    let flow = async move {
+        match AssertUnwindSafe(async move { work.await })
+            .catch_unwind()
+            .await
+        {
+            Ok(output) => {
+                guard.finish();
+                output
+            }
+            Err(payload) => {
+                guard.state.panicked.store(true, Ordering::Relaxed);
+                drop(guard);
+                std::panic::resume_unwind(payload)
+            }
         }
-        Err(payload) => {
-            state.panicked.store(true, Ordering::Relaxed);
-            drop(guard);
-            std::panic::resume_unwind(payload)
-        }
-    }
+    };
+    SCOPE.scope(state, flow).instrument(span).await
 }
 
 /// Bot release version (one workspace version) on every flow line.
@@ -182,31 +191,17 @@ pub fn record_failure(error_class: &'static str) {
     let _ = SCOPE.try_with(|state| state.failure.set(error_class));
 }
 
-/// The current flow's reference, if inside one.
-#[must_use]
-pub fn current_reference() -> Option<Reference> {
-    SCOPE
-        .try_with(|state| Reference::from_snowflake(state.meta.source_id))
-        .ok()
-}
-
-/// The current flow's reference once a failure has been recorded.
-#[must_use]
-pub fn failed_reference() -> Option<Reference> {
-    SCOPE
-        .try_with(|state| {
-            let failed = state.failure.get().is_some();
-            failed.then(|| Reference::from_snowflake(state.meta.source_id))
-        })
-        .ok()
-        .flatten()
-}
-
 struct Completion {
     state: Arc<State>,
     span: tracing::Span,
     started: Instant,
     finished: bool,
+}
+
+impl Completion {
+    fn finish(&mut self) {
+        self.finished = true;
+    }
 }
 
 impl Drop for Completion {
@@ -281,29 +276,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn failure_reference_appears_only_after_a_recorded_failure() {
-        assert_eq!(failed_reference(), None, "outside a flow");
-        run(meta(1_445_123_456_789_012_345), async {
-            assert_eq!(
-                current_reference(),
-                Some(Reference::from_snowflake(1_445_123_456_789_012_345))
-            );
-            assert_eq!(failed_reference(), None);
-            record_failure("first");
-            record_failure("second");
-            assert_eq!(
-                failed_reference(),
-                Some(Reference::from_snowflake(1_445_123_456_789_012_345))
-            );
-            assert_eq!(
-                SCOPE.with(|state| state.failure.get().copied()),
-                Some("first")
-            );
-        })
-        .await;
-    }
-
     /// Outcomes per command label, from the one recording hook core tests
     /// install (no other core test sets the process-global hook).
     fn outcomes(command: &str) -> Vec<(Outcome, Option<&'static str>)> {
@@ -312,6 +284,12 @@ mod tests {
         fn record(summary: &InteractionSummary<'_>) {
             if let Ok(mut seen) = SEEN.lock() {
                 seen.push((summary.command.into(), summary.outcome, summary.error_class));
+                // Observers see the completing flow's own task-local.
+                if summary.command == "inner"
+                    && SCOPE.try_with(|state| state.meta.source_id) == Ok(2)
+                {
+                    seen.push(("inner-ref".into(), summary.outcome, None));
+                }
             }
         }
         let _ = set_completion_hook(record);
@@ -354,6 +332,35 @@ mod tests {
         assert_eq!(outcomes("cancelled"), [(Outcome::Cancelled, None)]);
         assert_eq!(outcomes("panicked"), [(Outcome::Panicked, Some("panic"))]);
         assert_eq!(outcomes("sibling"), [(Outcome::Cancelled, None)]);
+        // The work returns Ready, then its destructor panics.
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                std::panic::panic_any("cleanup bug");
+            }
+        }
+        let cleanup = tokio::spawn(run(named("cleanup"), async {
+            let _owned = PanicsOnDrop;
+        }));
+        assert!(cleanup.await.is_err());
+        assert_eq!(outcomes("cleanup"), [(Outcome::Panicked, Some("panic"))]);
+        // A nested flow completes under its own task-local, not the outer one.
+        let outer = FlowMeta {
+            source_id: 1,
+            ..named("outer")
+        };
+        run(
+            outer,
+            run(
+                FlowMeta {
+                    source_id: 2,
+                    ..named("inner")
+                },
+                async {},
+            ),
+        )
+        .await;
+        assert_eq!(outcomes("inner-ref"), [(Outcome::Ok, None)]);
     }
 
     #[test]
@@ -364,7 +371,9 @@ mod tests {
                 std::panic::panic_any("payload drop");
             }
         }
+        static CALLED: AtomicBool = AtomicBool::new(false);
         fn hook(_: &InteractionSummary<'_>) {
+            CALLED.store(true, Ordering::Relaxed);
             std::panic::panic_any(Bomb);
         }
         let summary = InteractionSummary {
@@ -376,5 +385,6 @@ mod tests {
             duration: Duration::ZERO,
         };
         notify(hook, &summary);
+        assert!(CALLED.load(Ordering::Relaxed), "the observer actually ran");
     }
 }
