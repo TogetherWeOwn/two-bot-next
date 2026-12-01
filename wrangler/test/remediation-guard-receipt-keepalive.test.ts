@@ -30,7 +30,7 @@ const BASE_ENV = {
   KEEPALIVE_SECONDS: "60",
   REDIRECT_FALLBACK_CODE: "not-a-container-var",
   REDIRECT_MAPPINGS_JSON: "[]",
-  OPS_ALERT_WEBHOOK_URL: "https://discord.com/api/webhooks/123456789012345678/synthetic-token-not-a-secret",
+  OPS_ALERT_CHANNEL_ID: "123456789012345678",
   OPS_ALERT_FORWARDING: "off",
   UNREADY_ALERT_FAILURES: "10",
 };
@@ -316,7 +316,7 @@ test("receipts never carry secrets or webhook bindings", async (t) => {
   for (const secret of [
     BASE_ENV.DISCORD_TOKEN,
     BASE_ENV.DATABASE_URL,
-    BASE_ENV.OPS_ALERT_WEBHOOK_URL,
+    BASE_ENV.OPS_ALERT_CHANNEL_ID,
     CONTROL_TOKEN,
   ]) {
     assert.ok(!text.includes(secret), "receipt must not carry secret material");

@@ -25,7 +25,7 @@ and the Worker (`packetFilename` in `wrangler/src/alert-rules.ts`).
 | `container_unready_alert` | keepalive `/readyz` probes fail 2 consecutive samples (≈2 min at default 60 s cadence) | Worker logs (structured JSON event) | [container-readiness.md](container-readiness.md#responding-to-an-alert) |
 | `container_unready_recovery` | first ready sample after an alert | Worker logs | same as above |
 | `container_keepalive_arm_failed` | keepalive schedule lookup/insert fails (monitoring outage, not a readiness sample) | Worker logs | [container-readiness.md](container-readiness.md) |
-| `container_unready_webhook_failed` | alert/recovery webhook POST failed or timed out (type, HTTP status, release, log URL; never the binding or body) | Worker logs | [container-readiness.md](container-readiness.md) |
+| `container_unready_webhook_failed` | alert/recovery Discord POST failed or timed out (type, HTTP status, release, log URL; never the binding or body) | Worker logs | [container-readiness.md](container-readiness.md) |
 | `job_stale:<job>` | job's last success older than 2 x its cadence (never-succeeded is ignored) | `/ops/metrics` scrape | [runbook.md](runbook.md#alert-job-stale) |
 | `job_consecutive_failures:<job>` | 3 failed completions in a row; page includes the latest fixed error class when available | `/ops/metrics` scrape | [runbook.md](runbook.md#alert-job-failures) |
 | `rest_429_rate` | 429s above 10% of REST requests between samples (min 10 requests; restarts skip the window) | `/ops/metrics` scrape | [runbook.md](runbook.md#alert-rest-429) |
@@ -145,13 +145,12 @@ See the query pack.
 
 The checked-in `wrangler/wrangler.toml` sets `OPS_ALERT_FORWARDING = "off"`
 in every environment, including production. This is a config-file fact,
-not verification of deployed private bindings or overrides. When forwarding
-is off, the `metrics_alert` log event is the only metrics-alert delivery,
-even if a webhook secret exists; a secret alone does not enable paging.
+subject to deployed bindings. When forwarding is off, the `metrics_alert`
+log event is the delivery signal.
 
-Delivery limits the watch lead must plan around: without forwarding on and
-the webhook secret, monitoring is log-only; a failed/timed-out metrics
-webhook emits `metrics_alert_webhook_failed` and is not retried. A crash
+Discord delivery requires a configured channel, bot token and forwarding
+enabled. A failed or timed-out send emits the established event
+`metrics_alert_webhook_failed` and is not retried. A crash
 between persistence and notification can lose that notification (the
 structured log line is the primary signal); this monitor covers a running
 keepalive loop, not a missing Worker/alarm or a total monitoring outage —

@@ -4,7 +4,7 @@
  * The Container DO pulls `/metrics` on each keepalive tick (it is the only
  * thing that can reach the container-internal listener), evaluates these rules
  * against the sample and the previous one, and posts transitions to the
- * optional `OPS_ALERT_WEBHOOK_URL`. Every rule links to a section of
+ * optional `OPS_ALERT_CHANNEL_ID`. Every rule links to a section of
  * docs/runbook.md; a test keeps the anchors honest.
  */
 

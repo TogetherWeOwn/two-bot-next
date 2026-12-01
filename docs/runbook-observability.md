@@ -13,9 +13,10 @@ No Gatus or third-party monitor is used.
   `npm --prefix wrangler run logs -- --env staging --format pretty` tails Worker
   and DO logs only; it is not a Rust container log command.
 - **Worker and Durable Object traces:** Select the staging or production
-  Worker in Workers Observability and open **Traces**. Both environments
-  record every invocation. Wrangler removes query strings from stored logs
-  and traces. Use the Ray ID to find a request without copying a raw URL.
+  Worker in Workers Observability and open **Traces**. Staging records every
+  invocation. Production traces are held until privacy policy V12 is live.
+  Wrangler removes query strings from stored logs and traces. Use the Ray ID
+  to find a request from its report.
 - **Container logs:** Workers Observability's `containers` dataset, or the
   Cloudflare dashboard's logs for the affected Container application. The
   read-only `scripts/container_stdout_read.py --service <application-id>` query
@@ -30,12 +31,10 @@ No Gatus or third-party monitor is used.
   scrapes it on keepalive ticks, evaluates the rules in
   [`wrangler/src/alert-rules.ts`](../wrangler/src/alert-rules.ts), persists
   alert transitions, and writes structured alert events to Worker logs. The
-  optional Discord webhook is sent only when `OPS_ALERT_FORWARDING` is exactly
-  `on` and `OPS_ALERT_WEBHOOK_URL` is configured. Forwarding also requires an
-  untraced invocation because Cloudflare records the URL path of outbound
-  fetches. Both deployed environments use full tracing and deliver alerts
-  through Workers Logs. Never put the webhook URL in a command, log,
-  screenshot, or report.
+  optional Discord channel notification is sent when `OPS_ALERT_FORWARDING`
+  is exactly `on` and a channel ID and bot token are configured. The outbound
+  URL contains the channel ID. The bot token goes in the Authorization
+  header, which Workers fetch spans omit.
 - **Deploy identity:** `/readyz` reports the Container's `build_revision` and
   `build_id`; deploy workflows stamp these values and gate on the expected
   revision. The Worker version ID is distinct from the Git SHA. Production
@@ -57,7 +56,12 @@ tables, and the [dataset retention table](https://developers.cloudflare.com/obse
 The former 20 million events per month is a planning reference. Cloudflare
 now meters logs and spans together by uncompressed bytes, with 50 GB of
 ingestion and 10 GB-month of storage included per billing cycle on Paid.
-Check the account's **Billable Usage** for both meters before promotion.
+Allow about 6 GB of monthly ingestion for both bot environments together.
+Check account-wide **Billable Usage** for ingestion and storage before
+promotion. Measure the bot Workers and Container after 24 hours and record
+GB/day in the project release log. If volume exceeds the planned share,
+reduce verbose log fields first. Keep command error counts in Analytics
+Engine independent of trace sampling.
 
 No Logpush job or Tail Worker export is planned: the
 [October production postmortem](production-incident-2026-10-15-postmortem.md)

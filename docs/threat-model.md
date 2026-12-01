@@ -139,9 +139,11 @@ an authenticated human or that they may moderate a target. Private addressing is
 not authentication, and a Cloudflare public route is not private merely because
 its upstream Container socket is private. Production/staging signing secrets,
 Discord guilds and database bindings must be disjoint. Staging and production
-[observability](../wrangler/wrangler.toml) retains every invocation and span
-with query strings removed. Outbound fetch spans retain URL paths, so the DO
-checks for an untraced invocation before sending a Discord webhook.
+[observability](../wrangler/wrangler.toml) retains every invocation with query
+strings removed. Staging traces also capture outbound fetch URL paths. The
+DO sends alerts to a channel-ID-only Discord URL with the bot token in
+Authorization, which the fetch span omits. No deployed isolation, TLS
+setting, key custody or Cloudflare WAF configuration was verified here.
 
 ## Trust boundaries and data flows
 

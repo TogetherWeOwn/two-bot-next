@@ -85,7 +85,7 @@ test("unlisted names, secrets and non-string values are dropped", () => {
     DISCORD_TOKEN: "synthetic-discord-token",
     DATABASE_URL: "synthetic-database-value",
     GUILD_ID: "111222333444555666",
-    OPS_ALERT_WEBHOOK_URL: "https://ops.invalid/synthetic-secret",
+    OPS_ALERT_CHANNEL_ID: "123456789012345678",
     REDIRECT_MAPPINGS_JSON: "[]",
     TWO_DATABASE_URL: "synthetic-legacy-database-value",
     TWO_MODERATION_AUDIT_SECRET: "synthetic-mac-secret",

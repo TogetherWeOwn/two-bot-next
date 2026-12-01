@@ -21,7 +21,6 @@
  */
 
 import { Container } from "@cloudflare/containers";
-import { tracing } from "cloudflare:workers";
 import type { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 // SDK 0.3.7 reattaches outbound callbacks even for an already-running process.
 // https://developers.cloudflare.com/containers/container-package/
@@ -213,8 +212,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   KEEPALIVE_SECONDS?: string;
   /** Consecutive failed probes; default covers ~2 minutes of keepalive ticks. */
   UNREADY_ALERT_FAILURES?: string;
-  /** Optional Worker secret; never forwarded to the container or logged. */
-  OPS_ALERT_WEBHOOK_URL?: string;
+  /** Optional Worker-only channel snowflake for status alerts. */
+  OPS_ALERT_CHANNEL_ID?: string;
   /** Worker-only forwarding switch. Only "on" posts; all other values are log-only. */
   OPS_ALERT_FORWARDING?: string;
   /** Optional Worker secret: bearer token for GET /ops/metrics and the
@@ -320,18 +319,6 @@ function liveSnapshotScope(env: Env): SnapshotScope | undefined {
       isLiveId(env.GUILD_ID)) {
     return { keyId, guildId: env.GUILD_ID };
   }
-}
-
-/** Both alert senders share this exact Discord-only destination boundary. */
-function opsAlertWebhookUrl(binding: string): URL {
-  // Validate the literal spelling before URL parsing can normalize whitespace,
-  // userinfo, backslashes or dot segments. Only the default HTTPS port is allowed.
-  // https://docs.discord.com/developers/resources/webhook#execute-webhook
-  if (binding !== binding.trim() ||
-      !/^https:\/\/discord\.com(?::443)?\/api\/webhooks\/[0-9]+\/[A-Za-z0-9_-]+$/.test(binding)) {
-    throw new Error("invalid webhook binding");
-  }
-  return new URL(binding);
 }
 
 // Per-isolate crawler cap (60 burst, 1/sec refill — matches legacy
@@ -2626,7 +2613,8 @@ export class TwoBotContainer extends Container<Env> {
 
   /** One turn-local allowance, not a durable queue or a per-POST timeout. */
   private async forwardNotifications(notifications: KeepaliveNotification[], turnStartedAt: number): Promise<void> {
-    if (!notifications.length || this.env.OPS_ALERT_FORWARDING !== "on" || !this.env.OPS_ALERT_WEBHOOK_URL) return;
+    const { OPS_ALERT_FORWARDING, OPS_ALERT_CHANNEL_ID: channelId, DISCORD_TOKEN: token } = this.env;
+    if (!notifications.length || OPS_ALERT_FORWARDING !== "on" || !channelId || !token) return;
     const allowance = Math.min(NOTIFICATION_TIMEOUT_MS, KEEPALIVE_FORWARDING_CUTOFF_MS - (Date.now() - turnStartedAt));
     if (allowance <= 0) return;
     const deadline = Date.now() + allowance;
@@ -2635,22 +2623,24 @@ export class TwoBotContainer extends Container<Env> {
       // The wall-clock check also refuses a fresh attempt before a delayed
       // abort event is dispatched. Never resume this drain from late I/O.
       if (signal.aborted || Date.now() >= deadline) break;
-      await this.postWebhook(notification, signal);
+      await this.postDiscordAlert(notification, channelId, token, signal);
     }
   }
 
-  private async postWebhook(notification: KeepaliveNotification, signal: AbortSignal): Promise<void> {
+  private async postDiscordAlert(
+    notification: KeepaliveNotification, channelId: string, token: string, signal: AbortSignal,
+  ): Promise<void> {
     let status: number | null = null;
-    let traceBlocked = false;
     try {
-      // Automatic fetch spans retain the Discord token in the URL path.
-      // Only a positively untraced invocation may send a webhook.
-      traceBlocked = tracing.getActiveSpan()?.isTraced !== false;
-      if (traceBlocked) throw new Error("webhook_trace_blocked");
-      const url = opsAlertWebhookUrl(this.env.OPS_ALERT_WEBHOOK_URL!);
+      // The traced URL contains only a canonical snowflake. Cloudflare's
+      // fetch spans omit Authorization. Never follow a Discord redirect.
+      if (channelId !== channelId.trim() || !/^[1-9][0-9]{0,19}$/.test(channelId) || !isSnowflake(channelId)) {
+        throw new Error("invalid_alert_channel");
+      }
+      const url = new URL(`https://discord.com/api/v10/channels/${channelId}/messages`);
       const response = await deadlineFetch(fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { authorization: `Bot ${token}`, "content-type": "application/json" },
         redirect: "error",
         signal,
         body: JSON.stringify({ content: notification.content, allowed_mentions: { parse: [], replied_user: false } }),
@@ -2661,13 +2651,13 @@ export class TwoBotContainer extends Container<Env> {
       await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
       if (response.ok && !signal.aborted) return;
     } catch {
-      // Fetch/cancel errors can contain the secret URL. Never log their text.
+      // Never log upstream errors, bodies or request headers.
       // Keep an already-received HTTP status when cleanup fails or times out.
     }
+    // Keep established operational event IDs so saved queries still find failures.
     console.warn(JSON.stringify({
       event: notification.readinessEvent ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed",
       ...(notification.readinessEvent ? { notification: notification.readinessEvent } : {}),
-      ...(traceBlocked ? { error_class: "webhook_trace_blocked" } : {}),
       status,
       release: releaseTag(this.lastRelease),
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),

@@ -95,7 +95,7 @@ const WORKER_ENV = {
   KEEPALIVE_SECONDS: "60",
   // Readiness stays silent unless a test opts into the transition.
   UNREADY_ALERT_FAILURES: "1000",
-  OPS_ALERT_WEBHOOK_URL: WEBHOOK_URL,
+  OPS_ALERT_CHANNEL_ID: WEBHOOK_ID,
   OPS_ALERT_FORWARDING: "on",
 };
 

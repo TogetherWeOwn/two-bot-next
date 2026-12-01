@@ -69,7 +69,7 @@ storage = "sqlite"
 # REDIRECT_FALLBACK_CODE is the invite code for `/` and DB outages.
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: installing a webhook secret alone never sends.
+# Worker-only paging switch: a channel ID alone never sends.
 # Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
 # Container HTTP port (must match the Rust LISTEN_ADDR port).
@@ -130,7 +130,7 @@ storage = "sqlite"
 # S1 lands the shared DB (vars are not inherited, so this must be repeated).
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: installing a webhook secret alone never sends.
+# Worker-only paging switch: a channel ID alone never sends.
 # Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
 # Container HTTP port (must match the Rust LISTEN_ADDR port).
@@ -225,7 +225,7 @@ storage = "sqlite"
 # B3 (TOG-9696) redirect snapshot placeholder (see staging block above).
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: installing a webhook secret alone never sends.
+# Worker-only paging switch: a channel ID alone never sends.
 # Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
 BOT_PORT = "8080"
@@ -245,8 +245,9 @@ enabled = true
 head_sampling_rate = 1
 invocation_logs = true
 
+# Keep production dark until privacy policy V12 is live.
 [env.production.observability.traces]
-enabled = true
+enabled = false
 head_sampling_rate = 1
 
 [env.staging.observability.logs]

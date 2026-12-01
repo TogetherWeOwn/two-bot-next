@@ -79,7 +79,7 @@ const WORKER_ENV = {
   // Readiness stays a non-actor in this file: the probe answers 200 and the
   // unready threshold is far away, so every post is a metrics transition.
   UNREADY_ALERT_FAILURES: "1000",
-  OPS_ALERT_WEBHOOK_URL: WEBHOOK_URL,
+  OPS_ALERT_CHANNEL_ID: WEBHOOK_ID,
   OPS_ALERT_FORWARDING: "on",
 };
 
@@ -231,7 +231,8 @@ test("scrape loss: one failed scrape stays quiet, the third consecutive failure 
   assert.match(h.posts[0]!.content, /ALERT metrics_scrape_lost \(ticket\)/);
   assert.ok(h.posts[0]!.content.includes("runbook.md#alert-metrics-scrape-lost"),
     "the ticket carries the scrape-loss runbook deep link");
-  assert.equal(h.posts[0]!.url, WEBHOOK_URL, "the existing validated destination is used");
+  assert.equal(h.posts[0]!.url, `https://discord.com/api/v10/channels/${WEBHOOK_ID}/messages`, "the validated ops channel is used");
+  assert.notEqual(h.posts[0]!.url, WEBHOOK_URL, "the legacy credential URL never reaches fetch");
   h.assertNoBodyEcho();
 });
 

@@ -18,7 +18,7 @@ spec.loader.exec_module(checker)
 # in our synthetic fixtures or change the omitted-binding test's meaning.
 def fixture_base(content):
     return re.sub(
-        r"^[ \t]*(?:UNREADY_ALERT_FAILURES|OPS_ALERT_WEBHOOK_URL|STAGING_RUNTIME_POLICY)[ \t]*=.*(?:\n|$)",
+        r"^[ \t]*(?:UNREADY_ALERT_FAILURES|OPS_ALERT_CHANNEL_ID|OPS_ALERT_WEBHOOK_URL|STAGING_RUNTIME_POLICY)[ \t]*=.*(?:\n|$)",
         "",
         content,
         flags=re.MULTILINE,
@@ -69,6 +69,15 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn("must be an optional Worker secret", errors[0])
                 self.assertNotIn("synthetic-secret", errors[0])
+
+    def test_optional_alert_channel_is_a_canonical_snowflake(self):
+        for value in ['"123456789012345678"', '"18446744073709551615"']:
+            config = BASE.replace("[env.staging.vars]", f"[env.staging.vars]\nOPS_ALERT_CHANNEL_ID = {value}")
+            self.assertEqual(self.check_config(config), [])
+        for value in ['"0"', '"01"', '" 5 "', '"18446744073709551616"', '3', '"https://discord.com/api/webhooks/1/synthetic"']:
+            config = BASE.replace("[env.staging.vars]", f"[env.staging.vars]\nOPS_ALERT_CHANNEL_ID = {value}")
+            errors = self.check_config(config)
+            self.assertEqual(errors, ["[env.staging.vars]: OPS_ALERT_CHANNEL_ID must be a canonical Discord snowflake string"])
 
     def test_threshold_can_be_env_specific_or_omitted(self):
         for section in ["vars", "env.staging.vars", "env.production.vars"]:

@@ -13,6 +13,8 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 // staging: deploy-staging.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
+// Remove this production hold after the live privacy policy is V12.
+const tracesEnabled = (name: string) => name !== "production";
 
 const MISSING = "missing (an inherited top-level block does not count)";
 
@@ -38,8 +40,9 @@ function observabilityErrors(raw: RawConfig): string[] {
     if (o.head_sampling_rate !== 1) errors.push(`${prefix}: head_sampling_rate must be 1`);
     if (o.redact_query_string !== true) errors.push(`${prefix}: redact_query_string must be true`);
     for (const [signal, config] of [["logs", o.logs], ["traces", o.traces]] as const) {
-      if (config?.enabled !== true || config.head_sampling_rate !== 1 || config.persist === false) {
-        errors.push(`${prefix}: ${signal} must be enabled, unsampled and persisted`);
+      const enabled = signal === "logs" || tracesEnabled(name);
+      if (config?.enabled !== enabled || config.head_sampling_rate !== 1 || config.persist === false) {
+        errors.push(`${prefix}: ${signal} must be ${enabled ? "enabled" : "disabled"}, unsampled and persisted`);
       }
     }
     if (o.logs?.invocation_logs !== true) errors.push(`${prefix}: invocation logs must stay on`);
@@ -66,7 +69,7 @@ test("every environment explicitly defaults ops alert forwarding to off", () => 
   }
 });
 
-test("every named env deploys unsampled Logs and Traces with query redaction", () => {
+test("named envs deploy full Logs and keep production Traces on hold", () => {
   const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
   // What wrangler deploys per env is exactly the declared block.
@@ -99,7 +102,7 @@ enabled = true
 head_sampling_rate = 1
 redact_query_string = true
 logs = { enabled = true, head_sampling_rate = 1, invocation_logs = true }
-traces = { enabled = true, head_sampling_rate = 1 }
+traces = { enabled = ${tracesEnabled(name)}, head_sampling_rate = 1 }
 `;
   const staging = block("staging");
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
@@ -117,10 +120,10 @@ traces = { enabled = true, head_sampling_rate = 1 }
     [valid.replace("logs = { enabled = true", "logs = { enabled = false"), "logs must be enabled, unsampled and persisted"],
     [valid.replace("1, invocation_logs", "0.1, invocation_logs"), "logs must be enabled, unsampled and persisted"],
     [valid.replace("invocation_logs = true", "invocation_logs = false"), "invocation logs must stay on"],
-    [valid.replace(/traces = .*\n/, ""), "traces must be enabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = true", "traces = { enabled = false"), "traces must be enabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = true, head_sampling_rate = 1", "traces = { enabled = true, head_sampling_rate = 0.1"), "traces must be enabled, unsampled and persisted"],
-    [valid.replace("traces = { enabled = true", "traces = { enabled = true, persist = false"), "traces must be enabled, unsampled and persisted"],
+    [valid.replace(/traces = .*\n/, ""), "traces must be disabled, unsampled and persisted"],
+    [valid.replace("traces = { enabled = false", "traces = { enabled = true"), "traces must be disabled, unsampled and persisted"],
+    [valid.replace("traces = { enabled = false, head_sampling_rate = 1", "traces = { enabled = false, head_sampling_rate = 0.1"), "traces must be disabled, unsampled and persisted"],
+    [valid.replace("traces = { enabled = false", "traces = { enabled = false, persist = false"), "traces must be disabled, unsampled and persisted"],
   ] as const;
   for (const [body, error] of cases) {
     assert.ok(
@@ -128,6 +131,10 @@ traces = { enabled = true, head_sampling_rate = 1 }
       JSON.stringify(body),
     );
   }
+  const disabledStaging = production(valid).replace("traces = { enabled = true", "traces = { enabled = false");
+  assert.deepEqual(observabilityErrors(parseFixture(disabledStaging)), [
+    "[env.staging.observability]: traces must be enabled, unsampled and persisted",
+  ]);
   // A future named env is held to the same rule without editing REQUIRED_ENVS.
   const canary = parseFixture(production(`${valid}[env.canary.vars]\nBOT_PORT = "8080"\n`));
   assert.deepEqual(observabilityErrors(canary), [`[env.canary.observability]: ${MISSING}`]);
