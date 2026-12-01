@@ -20,6 +20,10 @@ use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 use crate::db::{project_event, FunnelWrite};
 use crate::retention::CAPTURE_AUDIT;
 
+#[path = "gateway_funnel_commit.rs"]
+mod funnel_commit;
+pub use funnel_commit::FunnelDispatch;
+
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
 pub struct GatewayJob {
@@ -402,6 +406,25 @@ impl GatewaySessionStore {
         mut capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        if job.is_none()
+            && capture.is_none()
+            && lifecycle.is_empty()
+            && FunnelDispatch::compatible(&batch)
+        {
+            let outcomes = self
+                .commit_funnel_group(vec![FunnelDispatch {
+                    session: session.clone(),
+                    batch,
+                }])
+                .await?;
+            return outcomes
+                .into_iter()
+                .next()
+                .map(|action| (action, None))
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
+                });
+        }
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;

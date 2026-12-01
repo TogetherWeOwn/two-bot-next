@@ -32,7 +32,7 @@ use two_bot_core::{EventType, FunnelEvent, InviteState};
 use two_bot_cutover::db::{
     mark_bot, record_earliest, record_event, touch_activity, CutoverDb, FunnelWrite,
 };
-use two_bot_cutover::gateway_session::GatewaySessionStore;
+use two_bot_cutover::gateway_session::{FunnelDispatch, GatewaySessionStore};
 use two_bot_cutover::invite_store::{store_counters, CounterRow};
 use two_bot_cutover::privacy::{opt_out_member, set_analytics_settings};
 use two_bot_testsupport::TestDatabase;
@@ -497,6 +497,25 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     let saved = store.load().await.unwrap().unwrap();
     assert_eq!(saved.session_id, session.session_id);
     assert_eq!(saved.sequence, session.sequence);
+
+    let write = |sequence| FunnelDispatch {
+        session: GatewaySession {
+            sequence,
+            ..session.clone()
+        },
+        batch: FunnelBatch::default(),
+    };
+    assert_eq!(
+        store
+            .commit_funnel_group(vec![write(session.sequence), write(session.sequence + 1)])
+            .await
+            .unwrap(),
+        [DispatchAction::Duplicate, DispatchAction::Apply]
+    );
+    assert_eq!(
+        store.load().await.unwrap().unwrap().sequence,
+        session.sequence + 1
+    );
 
     db.close().await;
     test_db.close().await.unwrap();
