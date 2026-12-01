@@ -242,6 +242,30 @@ impl GatewaySessionStore {
         self.read(&mut *self.pool.acquire().await?).await
     }
 
+    /// Moves the checkpoint's age forward to `session.updated_at_ms` after a
+    /// heartbeat ACK proved the session alive, so a restart in a quiet guild
+    /// still RESUMEs it. Only the exact saved session and sequence qualify:
+    /// one single-row statement, so a commit that already advanced the
+    /// sequence, a cleared row or a different session is left untouched, and
+    /// the stamp never moves backwards. Returns whether the row moved.
+    pub async fn touch(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
+        let sequence =
+            i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+        let touched = sqlx::query(
+            "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
+             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq = $4
+               AND updated_at < to_timestamp($5::double precision / 1000)",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(&session.session_id)
+        .bind(sequence)
+        .bind(session.updated_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(touched.rows_affected() == 1)
+    }
+
     async fn read(
         &self,
         connection: &mut PgConnection,

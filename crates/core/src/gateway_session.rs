@@ -5,6 +5,25 @@
 /// about how long a gateway session remains resumable.
 pub const SESSION_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 
+/// How stale a live session's checkpoint may get before a heartbeat ACK
+/// refreshes its age. The age is meant to measure how long ago the session
+/// was last known to be alive, not how long ago the guild last produced a
+/// dispatch: in a quiet guild the last dispatch can be older than
+/// [`SESSION_MAX_AGE_MS`] while heartbeats keep the session resumable, and a
+/// restart then discarded it and IDENTIFYed fresh, dropping every dispatch
+/// sent while the process was down. A third of the budget leaves room for the
+/// ~41 s heartbeat interval plus a deploy's stop-to-boot gap.
+pub const CHECKPOINT_TOUCH_AFTER_MS: i64 = SESSION_MAX_AGE_MS / 3;
+
+/// Whether a heartbeat ACK should refresh a checkpoint last stamped at
+/// `updated_at_ms`. A future-dated stamp is never refreshed backwards.
+#[must_use]
+pub fn checkpoint_touch_due(updated_at_ms: i64, now_ms: i64) -> bool {
+    now_ms
+        .checked_sub(updated_at_ms)
+        .is_some_and(|age| age >= CHECKPOINT_TOUCH_AFTER_MS)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct GatewaySession {
     pub session_id: String,
@@ -208,6 +227,43 @@ mod tests {
             resume_url: "wss://gateway.discord.gg".into(),
             updated_at_ms: 1000,
         }
+    }
+
+    #[test]
+    fn checkpoint_touch_is_due_only_after_the_touch_interval() {
+        let stamped = 1_000_000;
+        assert!(!checkpoint_touch_due(stamped, stamped));
+        assert!(!checkpoint_touch_due(
+            stamped,
+            stamped + CHECKPOINT_TOUCH_AFTER_MS - 1
+        ));
+        assert!(checkpoint_touch_due(
+            stamped,
+            stamped + CHECKPOINT_TOUCH_AFTER_MS
+        ));
+        // A future-dated stamp (clock step) is never rewritten backwards.
+        assert!(!checkpoint_touch_due(stamped, stamped - 1));
+        assert!(!checkpoint_touch_due(i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn touched_checkpoint_stays_resumable_across_a_quiet_guild_restart() {
+        // Last dispatch 40 minutes before the restart; heartbeats refreshed
+        // the checkpoint at least every touch interval plus one heartbeat.
+        let heartbeat_ms = 41_250;
+        let worst_touched_age = CHECKPOINT_TOUCH_AFTER_MS + heartbeat_ms;
+        let deploy_gap_ms = 5 * 60 * 1000 + 30_000;
+        let mut touched = saved();
+        touched.updated_at_ms = 0;
+        let restart_at = worst_touched_age + deploy_gap_ms;
+        assert_eq!(boot_action(Some(&touched), restart_at), BootAction::Resume);
+        // Without the refresh the same restart discards the session.
+        let mut stale = saved();
+        stale.updated_at_ms = restart_at - 40 * 60 * 1000;
+        assert_eq!(
+            boot_action(Some(&stale), restart_at),
+            BootAction::DiscardAndIdentify
+        );
     }
 
     #[test]

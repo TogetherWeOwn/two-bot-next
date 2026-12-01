@@ -865,6 +865,9 @@ enum ReceivedWork {
         Vec<ActivityRow>,
     ),
     Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
+    /// A heartbeat ACK proved the checkpointed session alive: refresh its age
+    /// (sequence unchanged) so a restart in a quiet guild still RESUMEs it.
+    Touch(std::time::Duration, GatewaySession),
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
@@ -1974,6 +1977,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                         }
+                        // A heartbeat ACK proves the live session; keep its
+                        // checkpoint inside the boot RESUME budget even when
+                        // the guild sends no dispatches. Pending activity
+                        // keeps its own cursor stamp and flushes on its tick.
+                        if header.op == 11 && activity.is_empty() {
+                            let now_ms = two_bot_core::funnel::now_millis_for_test();
+                            let live = session_snapshot(&shard);
+                            if let Some(saved) = received.as_ref().filter(|saved| {
+                                live.as_ref().is_some_and(|live| live.id() == saved.session_id)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(saved.updated_at_ms, now_ms)
+                            }) {
+                                let touched = GatewaySession { updated_at_ms: now_ms, ..saved.clone() };
+                                received = Some(touched.clone());
+                                return Ok(Some(ReceivedWork::Touch(deadline, touched)));
+                            }
+                        }
                         if header.op != 0 { continue; }
                         let sequence = header.s.ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing sequence".into()))?;
                         let session = session_snapshot(&shard).ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing session".into()))?;
@@ -2330,6 +2349,25 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     cleared
                 }
                 ReceivedWork::Failed(error) => Err(error),
+                // Best effort: a missed refresh only risks one fresh
+                // IDENTIFY on the next restart, so it never fails the writer
+                // or readiness. Dispatch commits own the failure signal.
+                ReceivedWork::Touch(deadline, cursor) => {
+                    let reason = match handle
+                        .block_on(tokio::time::timeout(deadline, store.touch(&cursor)))
+                    {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(_)) => Some("database"),
+                        Err(_) => Some("deadline"),
+                    };
+                    if let Some(reason) = reason {
+                        warn!(
+                            msg = "gateway_checkpoint_touch_failed",
+                            reason, "gateway checkpoint refresh failed; a later heartbeat retries"
+                        );
+                    }
+                    Ok(())
+                }
                 ReceivedWork::VoiceSeedingCheckpoint(at, observed_generation) => {
                     if let Some(voice) = worker_voice
                         .as_ref()
