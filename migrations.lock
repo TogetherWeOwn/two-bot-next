@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0503_gateway_funnel_commit.sql": {
+      "sha256": "9ce8e79338be4c82739ad666920c7bb2a68cc1cab45531832d00da5dd08bc9db",
+      "justification": "Apply the ordered gateway funnel and rollback evidence in the checkpoint transaction."
+    },
     "crates/cutover/migrations/0502_event_store_snapshot_permissions.sql": {
       "sha256": "9827ae64b003fdb814181e216049ea4eaa17015b50addebb16f49f8e07d90aef",
       "justification": "Store validated Discord role and channel-overwrite bit masks."

@@ -20,6 +20,8 @@ CHECK_NAME = "production-migration-approval"
 ENVIRONMENT = "production-migrate-apply"
 POLICY = f"environments/{ENVIRONMENT}"
 EXTERNAL_ID = re.compile(r"production-apply:[1-9][0-9]{0,19}:[0-9a-f]{64}")
+EXPANSION_CUTOVER = ["483", "484", "485", "486", "488", "489", "491", "492", "495", "496", "497", "499", "502"]
+EXPANSION_STORE = ["490"]
 
 
 def stable_plan(plan):
@@ -118,9 +120,16 @@ def authorize(fresh, claim, env, now, api=github):
     created = moment(plan_run.get("created_at"))
     require(created <= approved_at, "independent_production_approval_stale")
     require_unused_plan(api, artifact["run_id"], run["id"], created)
-    atomic_release = claim["expected_pending"] == ["475", "479", "480", "481", "482"] and claim["expected_store_pending"] == ["478"]
+    cutover, store = claim["expected_pending"], claim["expected_store_pending"]
+    expansion = cutover == EXPANSION_CUTOVER and store == EXPANSION_STORE
+    touches_expansion = any(version in EXPANSION_CUTOVER for version in cutover) or any(
+        version in EXPANSION_STORE for version in store
+    )
+    require(not touches_expansion or expansion, "production_expansion_requires_exact_bundle")
+    atomic_release = expansion or (cutover == ["475", "479", "480", "481", "482"] and store == ["478"])
     return {"external_id": external_id, "check_id": check_id, "plan_sha256": digest_json(producing),
-            "atomic_release": "true" if atomic_release else "false"}
+            "atomic_release": "true" if atomic_release else "false",
+            "atomic_expansion": "true" if expansion else "false"}
 
 
 def recheck(producing, env, now, api=api_get):

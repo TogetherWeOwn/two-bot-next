@@ -42,12 +42,13 @@ use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 #[path = "release_schema_transaction.rs"]
 mod release_schema_transaction;
 pub use release_schema_transaction::{
-    apply_release_schema, classify_interrupted_release, confirm_release_pre,
-    recover_release_schema, release_verification_sql, undo_release_schema, AppliedRelease,
-    InterruptedRelease,
+    apply_expansion, apply_release_schema, classify_interrupted_release, confirm_release_pre,
+    expansion_migrator, expansion_verification_sql, recover_release_schema,
+    release_verification_sql, undo_release_schema, AppliedRelease, InterruptedRelease,
 };
 use release_schema_transaction::{
-    cutover_pending, release_pending, retained_fence, source_is_release,
+    cutover_pending, expansion_pending, release_pending, retained_fence, source_is_release,
+    touches_expansion,
 };
 
 /// Fixed binding names; each value is a secret and is never echoed.
@@ -1616,14 +1617,41 @@ async fn apply_chain(
     Ok((rows, applied))
 }
 
+fn migration_sources(
+    target: Target,
+    apply: bool,
+    cutover: &[i64],
+    store: &[i64],
+) -> Result<(Migrator, Migrator, bool), RunError> {
+    let expansion = target == Target::Production && apply && expansion_pending(cutover, store);
+    if expansion {
+        return Ok((
+            expansion_migrator(Chain::Cutover)?,
+            expansion_migrator(Chain::Store)?,
+            true,
+        ));
+    }
+    Ok((
+        Chain::Cutover.migrator().map_err(RunError::Refused)?,
+        Chain::Store.migrator().map_err(RunError::Refused)?,
+        false,
+    ))
+}
+
 async fn run_on_pool(
     req: &Request,
     pool: &PgPool,
     verified: &AtomicUsize,
 ) -> Result<Value, RunError> {
     let failed = |m: &str| RunError::Failed(m.to_owned(), Value::Null);
-    let cutover = Chain::Cutover.migrator().map_err(RunError::Refused)?;
-    let store = Chain::Store.migrator().map_err(RunError::Refused)?;
+    let parse_expected = |raw: Option<&str>| {
+        raw.map_or_else(|| Ok(Vec::new()), parse_expected_pending)
+            .map_err(RunError::Refused)
+    };
+    let expected = parse_expected(req.expected_pending.as_deref())?;
+    let expected_store = parse_expected(req.expected_store_pending.as_deref())?;
+    let (cutover, store, protected_expansion) =
+        migration_sources(req.target, req.apply, &expected, &expected_store)?;
     let mut conn = pool
         .acquire()
         .await
@@ -1643,6 +1671,13 @@ async fn run_on_pool(
     let store_pending = reconcile(&store_before, &store).map_err(RunError::Refused)?;
     let bundle = release_pending(&pending, &store_pending);
     let protected_bundle = req.target == Target::Production && bundle;
+    if req.apply
+        && req.target == Target::Production
+        && touches_expansion(&pending, &store_pending)
+        && !protected_expansion
+    {
+        return refuse("production expansion requires the exact protected bundle");
+    }
     let mut release_fence = if !req.apply && bundle && pending == cutover_pending(true) {
         Some(retained_fence(&mut conn).await?)
     } else {
@@ -1652,17 +1687,9 @@ async fn run_on_pool(
     // Plan binding: apply runs only the exact pending lists the reviewed plan
     // showed, one per chain. Validated in `validate_request`; compared here,
     // before any DDL.
-    let expected = match &req.expected_pending {
-        Some(raw) => parse_expected_pending(raw).map_err(RunError::Refused)?,
-        None => Vec::new(),
-    };
     if req.apply && expected != pending {
         return refuse("expected_pending does not match the computed pending list");
     }
-    let expected_store = match &req.expected_store_pending {
-        Some(raw) => parse_expected_pending(raw).map_err(RunError::Refused)?,
-        None => Vec::new(),
-    };
     if req.apply && expected_store != store_pending {
         return refuse("expected_store_pending does not match the computed store pending list");
     }
@@ -1697,6 +1724,20 @@ async fn run_on_pool(
         after = release.cutover;
         store_after = release.store;
         release_fence = Some(release.attendance_fence_sha256);
+        applied = after.len() - before.len();
+        store_applied = store_after.len() - store_before.len();
+    } else if req.apply && protected_expansion {
+        let Some(plan) = producing_plan.as_ref() else {
+            return refuse("production expansion requires the producing plan");
+        };
+        check_ledgers(plan, &before, &store_before)?;
+        (after, store_after) = apply_expansion(
+            pool,
+            (&cutover, &store),
+            (&before, &store_before),
+            &plan["audit"]["verify_findings"],
+        )
+        .await?;
         applied = after.len() - before.len();
         store_applied = store_after.len() - store_before.len();
     } else if req.apply {
@@ -1763,6 +1804,30 @@ fn with_attendance_fence(mut manifest: Value, fence: Option<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_runner_caps_only_the_exact_production_expansion() {
+        let pending = [
+            483, 484, 485, 486, 488, 489, 491, 492, 495, 496, 497, 499, 502,
+        ];
+        let (cutover, store, expansion) =
+            migration_sources(Target::Production, true, &pending, &[490]).unwrap();
+        assert!(expansion);
+        assert_eq!(cutover.iter().last().unwrap().version, 502);
+        assert_eq!(store.iter().last().unwrap().version, 490);
+        let newer_row = rows().into_iter().find(|row| row.version == 503).unwrap();
+        assert!(reconcile(&[newer_row], &cutover).is_err());
+        for (target, apply, versions) in [
+            (Target::Production, false, pending.as_slice()),
+            (Target::Staging, true, pending.as_slice()),
+            (Target::Production, true, &pending[1..]),
+        ] {
+            let (cutover, _, expansion) =
+                migration_sources(target, apply, versions, &[490]).unwrap();
+            assert!(!expansion);
+            assert!(cutover.iter().any(|migration| migration.version == 503));
+        }
+    }
 
     fn rows() -> Vec<LedgerRow> {
         MIGRATOR

@@ -1699,6 +1699,7 @@ jobs:
             --skip real_sqlx_runner_cases \
             --skip warning_history_recovers_on_current_schema \
             --skip warning_history_recovers_on_retained_schema \
+            --skip post_0482_expansion_reverts_both_chains_when_role_readback_fails \
             --skip post_failure_unreadable_ledger_is_unknown_not_empty \
             --skip post_failure_readable_ledger_keeps_array_output \
             --skip post_apply_unreadable_ledger_is_unknown_not_empty \

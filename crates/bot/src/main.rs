@@ -712,6 +712,7 @@ async fn run(cli_args: &[String]) {
         let token = token.to_owned();
         let url = url.to_owned();
         let failure_slot = state.failure.clone();
+        let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
@@ -1065,14 +1066,7 @@ async fn run(cli_args: &[String]) {
                             std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
                         ),
                         channel_activity,
-                        guild_dispatch_capture: gateway_capture::deployment_guild(
-                            guild_id,
-                            std::env::var("TWO_EVENT_STORE_GUILD_METADATA")
-                                .ok()
-                                .as_deref(),
-                            std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
-                        )
-                        .map(|guild| guild.get()),
+                        guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     // Voice-room game names need GUILD_PRESENCES; record
@@ -1092,6 +1086,18 @@ async fn run(cli_args: &[String]) {
                     pipeline.set_message_content_delivered(
                         intents.contains(twilight_gateway::Intents::MESSAGE_CONTENT),
                     );
+                    if let Some(grants) = preflight::boot_intent_grants(
+                        &token,
+                        db.pool(),
+                        activation.application_id(),
+                        std::env::var(preflight::INTENT_PREFLIGHT_ENV)
+                            .as_deref()
+                            .unwrap_or_default(),
+                    )
+                    .await
+                    {
+                        let _ = privileged_intent_grants.set(grants);
+                    }
                     let shard = build_shard(token, intents, saved.as_ref(), gateway_url.as_deref());
                     info!(
                         msg = "gateway_connecting",

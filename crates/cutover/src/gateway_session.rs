@@ -20,6 +20,10 @@ use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 use crate::db::{project_event, FunnelWrite};
 use crate::retention::CAPTURE_AUDIT;
 
+#[path = "gateway_funnel_commit.rs"]
+mod funnel_commit;
+pub use funnel_commit::FunnelDispatch;
+
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
 pub struct GatewayJob {
@@ -31,6 +35,7 @@ pub struct GatewayJob {
 #[derive(Default)]
 pub struct GatewayCapture {
     pub extra: Option<Box<crate::guild_dispatch_capture::GuildDispatchCapture>>,
+    pub activity: Vec<crate::guild_dispatch_capture::ActivityRow>,
     pub event_type: &'static str,
     pub user_id: Option<String>,
     pub channel_id: Option<String>,
@@ -364,6 +369,24 @@ impl GatewaySessionStore {
             .await
     }
 
+    pub async fn commit_activity(
+        &self,
+        session: &GatewaySession,
+        activity: Vec<crate::guild_dispatch_capture::ActivityRow>,
+    ) -> Result<(), sqlx::Error> {
+        self.commit_dispatch_with_capture(
+            session,
+            FunnelBatch::default(),
+            None,
+            Some(GatewayCapture {
+                activity,
+                ..Default::default()
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn commit_dispatch_with_capture(
         &self,
         session: &GatewaySession,
@@ -380,13 +403,35 @@ impl GatewaySessionStore {
         session: &GatewaySession,
         batch: FunnelBatch,
         job: Option<GatewayJob>,
-        capture: Option<GatewayCapture>,
+        mut capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        if job.is_none()
+            && capture.is_none()
+            && lifecycle.is_empty()
+            && FunnelDispatch::compatible(&batch)
+        {
+            let outcomes = self
+                .commit_funnel_group(vec![FunnelDispatch {
+                    session: session.clone(),
+                    batch,
+                }])
+                .await?;
+            return outcomes
+                .into_iter()
+                .next()
+                .map(|action| (action, None))
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
+                });
+        }
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
-        if capture.as_ref().is_some_and(|row| row.extra.is_some()) {
+        if capture
+            .as_ref()
+            .is_some_and(|row| row.extra.is_some() || !row.activity.is_empty())
+        {
             crate::privacy::lock_analytics_settings(&mut tx, &self.guild_id).await?;
         }
         // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
@@ -407,23 +452,27 @@ impl GatewaySessionStore {
         // Read the checkpoint and privacy state after both locks are held.
         // Match dispatch_action: only this session's same or older sequence
         // is a replay. Replays skip the privacy lookup and all durable writes.
-        let (duplicate, suppressed_list, presence_opt, activity_opt, voice_opt): (
-            bool,
-            Vec<String>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ) = sqlx::query_as(
+        #[derive(sqlx::FromRow)]
+        struct DispatchState {
+            duplicate: bool,
+            session_id: Option<String>,
+            seq: Option<i64>,
+            suppressed_members: Vec<String>,
+            presence_enabled: Option<bool>,
+            activity_enabled: Option<bool>,
+            voice_enabled: Option<bool>,
+        }
+        let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
-                SELECT EXISTS (
-                    SELECT 1 FROM gateway_sessions
-                    WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq >= $4
-                ) AS duplicate
+                SELECT prior.session_id, prior.seq,
+                       COALESCE(prior.session_id = $3 AND prior.seq >= $4, false) AS duplicate
+                FROM (SELECT 1) AS singleton
+                LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
-             SELECT duplicate,
+             SELECT duplicate, checkpoint.session_id, checkpoint.seq,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
-                    ) END,
+                    ) END AS suppressed_members,
                     s.presence_enabled, s.activity_enabled, s.voice_enabled
              FROM checkpoint
              LEFT JOIN guild_analytics_settings s ON s.guild_id = $1 AND NOT duplicate",
@@ -434,7 +483,7 @@ impl GatewaySessionStore {
         .bind(sequence)
         .fetch_one(&mut *tx)
         .await?;
-        if duplicate {
+        if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
@@ -473,8 +522,12 @@ impl GatewaySessionStore {
         };
         // Without a settings row, every family is enabled. Suppressed members
         // skip every per-user write below; disabled families skip their events.
-        let suppressed: HashSet<String> = suppressed_list.into_iter().collect();
-        let (presence_on, activity_on, voice_on) = match (presence_opt, activity_opt, voice_opt) {
+        let suppressed: HashSet<String> = state.suppressed_members.into_iter().collect();
+        let (presence_on, activity_on, voice_on) = match (
+            state.presence_enabled,
+            state.activity_enabled,
+            state.voice_enabled,
+        ) {
             (Some(presence), Some(activity), Some(voice)) => (presence, activity, voice),
             _ => (true, true, true),
         };
@@ -484,7 +537,30 @@ impl GatewaySessionStore {
             Some(AnalyticsCategory::Voice) => !voice_on,
             None => false,
         };
+        if let Some(row) = capture
+            .as_mut()
+            .filter(|row| activity_on && !row.activity.is_empty())
+        {
+            let saved_sequence = state
+                .seq
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            crate::guild_dispatch_capture::insert_activity(
+                &mut tx,
+                &self.guild_id,
+                std::mem::take(&mut row.activity),
+                state.session_id.as_deref().zip(saved_sequence),
+            )
+            .await?;
+        }
         if let Some(capture) = capture.filter(|row| {
+            if row.extra.is_none() && row.event_type.is_empty() {
+                return false;
+            }
+            if row.extra.as_ref().is_some_and(|extra| extra.is_voice()) {
+                return voice_on;
+            }
             row.event_type == CAPTURE_AUDIT
                 || (activity_on
                     && row

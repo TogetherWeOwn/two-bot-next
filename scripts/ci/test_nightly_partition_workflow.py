@@ -37,7 +37,7 @@ BROAD_STEP = "Full workspace sweep including ignored tests"
 PUBLIC_RUNNER = "ubuntu-latest"
 
 TIMEOUT_EXPR = "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 45 }}"
-CONTAINER_IMAGE = 'rust:1.100-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8'
+CONTAINER_IMAGE = 'rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254'
 POSTGRES_IMAGE = 'postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722'
 REQUIRED_ENV = {'TWO_LFG_TESTDB_CI': '1',
  'TWO_GATEWAY_TEST_DATABASE_URL': 'postgresql://agent_test@localhost:5432/agent_test',
@@ -253,6 +253,7 @@ ORIGINAL_SKIPS = ['regenerate_reference_docs',
  'real_sqlx_runner_cases',
  'warning_history_recovers_on_current_schema',
  'warning_history_recovers_on_retained_schema',
+ 'post_0482_expansion_reverts_both_chains_when_role_readback_fails',
  'post_failure_unreadable_ledger_is_unknown_not_empty',
  'post_failure_readable_ledger_keeps_array_output',
  'post_apply_unreadable_ledger_is_unknown_not_empty',

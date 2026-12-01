@@ -80,6 +80,7 @@ are outside this implementation's scope.
   enum fields only, no free text, plus invite rows with the code hash and the
   inviter ID and scheduled-event rows with IDs and status/entity-type enums)
   stores actor/target/user/inviter member IDs, erased as any one of them.
+- Additional guild dispatches keep IDs, flags and counts, including daily typing counts and premium lifecycle metadata. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
 - Automod violation counts and once-per-message ledgers store member and message
   IDs and filter names, never content (`automod_violations`,
   `automod_processed_messages`). Per-delivery replay claims may keep a matched

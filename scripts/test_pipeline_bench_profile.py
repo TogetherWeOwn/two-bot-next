@@ -10,9 +10,10 @@ import compare_pipeline_bench as bench
 import pipeline_bench_profile as profile
 
 
-def report(sqlx=11417, events=900, server=None, per_event=None):
+def report(sqlx=11417, events=900, server=None, per_event=None, commits=None):
     """A real-shaped qualified report: 600 messages, 300 voice updates."""
-    calls = sqlx + events
+    commits = events if commits is None else commits
+    calls = sqlx + commits
     server = server or {"-4611686018427387904": calls - 1000, "77": 600, "9223372036854775807": 400}
     per_event = per_event or {"MESSAGE_CREATE": [600, calls - 1500], "VOICE_STATE_UPDATE": [300, 1500]}
     return {
@@ -26,8 +27,8 @@ def report(sqlx=11417, events=900, server=None, per_event=None):
         },
         "evidence": {
             "measured_events": events, "sqlx_statements": sqlx,
-            "begin_exchanges": events, "commits": events,
-            "server_xact_commit": events, "server_xact_rollback": 0,
+            "begin_exchanges": commits, "commits": commits,
+            "server_xact_commit": commits, "server_xact_rollback": 0,
             "server_observer_transactions": 2, "server_statement_calls": calls,
             "server_statement_profile": server, "event_statement_profile": per_event,
             "expected_durable_events": 942, "durable_events": 942,
@@ -106,6 +107,20 @@ class ProfileDiffTest(unittest.TestCase):
         bad = report()
         bad["evidence"]["server_xact_commit"] -= 1
         self.invalid(report(), bad, "counter identity")
+
+    def test_group_commit_counts_one_begin_per_transaction(self):
+        grouped = report(sqlx=2, commits=1, server={"1": 3},
+                         per_event={"MESSAGE_CREATE": [600, 2], "VOICE_STATE_UPDATE": [300, 1]})
+        self.assertAlmostEqual(profile.qualify(grouped)["metric"], 3 / 900)
+        for field in ("begin_exchanges", "server_xact_commit"):
+            bad = copy.deepcopy(grouped)
+            bad["evidence"][field] = 900
+            self.invalid(report(), bad, "counter identity")
+        for commits in (0, 901):
+            self.invalid(report(), report(commits=commits), "commits")
+        bad = report(sqlx=1, commits=1, server={"1": 2},
+                     per_event={"MESSAGE_CREATE": [600, 1], "VOICE_STATE_UPDATE": [300, 1]})
+        self.invalid(report(), bad, "diagnostics missing")
 
     def test_lost_durability_is_invalid(self):
         for name in ("durable_events", "journal_rows", "journaled_events"):

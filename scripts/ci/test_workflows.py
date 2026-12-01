@@ -1619,7 +1619,7 @@ def staging_claim_errors(claim, name="staging-migrate.yml",
         approval = ("python3 scripts/production_migrate_approval.py authorize "
                     f"current-plan/{manifest}.json {claim_artifact}.json")
         outputs = {key: "${{ steps.request.outputs." + key + " }}"
-                   for key in ("external_id", "check_id", "plan_sha256", "atomic_release")}
+                   for key in ("external_id", "check_id", "plan_sha256", "atomic_release", "atomic_expansion")}
         if (str(publish.get("run", "")).strip().splitlines()[-1:] != [approval]
                 or publish.get("id") != "request" or claim.get("outputs") != outputs):
             errors.append(f"{prefix} must verify independent approval of the exact producing plan")
@@ -1662,7 +1662,7 @@ def reviewed_migrate_errors(workflow):
     # Pin the reviewed trigger, checkouts, containers, job order, shells and secret scopes.
     encoded = json.dumps(workflow, sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(encoded).hexdigest()
-    return [] if digest == "1ae7e3b5c9fa8aa270218aec8905f4011ce16d347f8cb322e0b7d7fe6aed48d3" else [
+    return [] if digest == "d7c6bb3bf299c2178cfe4c966dcce67b07dd6d1a9cbfe09cc7848ba17584bcd5" else [
         "reviewed staging migration workflow contract changed"]
 
 
@@ -1855,10 +1855,20 @@ def migrate_errors(workflow, *, name, plan_env, apply_env, plan_secret,
         if (len(source_build) != 1 or source_build[0].get("if") != "needs.claim.outputs.atomic_release == 'false'"
                 or len(release_build) != 1 or release_build[0].get("if") != "needs.claim.outputs.atomic_release == 'true'"
                 or release_build[0].get("working-directory") != "approval-tools"
-                or 'for path in database_role_matrix.sql verify_database_roles.sql web_v1.sql; do'
-                not in release_build[0].get("run", "")
-                or 'cmp "sql/$path" "../sql/$path"' not in release_build[0].get("run", "")
-                or release_build[0].get("run", "").splitlines()[-1:] != [source_build[0].get("run")]):
+                or release_build[0].get("env") != {"ATOMIC_EXPANSION": "${{ needs.claim.outputs.atomic_expansion }}"}
+                or release_build[0].get("run", "").splitlines() != [
+                    "set -eu",
+                    'case "$ATOMIC_EXPANSION" in',
+                    "  true) matrix=release_schema_0502_matrix.sql ;;",
+                    "  false) matrix=database_role_matrix.sql ;;",
+                    "  *) exit 2 ;;",
+                    "esac",
+                    'cmp "sql/$matrix" ../sql/database_role_matrix.sql',
+                    "for path in verify_database_roles.sql web_v1.sql; do",
+                    '  cmp "sql/$path" "../sql/$path"',
+                    "done",
+                    source_build[0].get("run"),
+                ]):
             errors.append(f"{name}:apply: must build the selected runner with matched role and contract files")
         checkouts = [step for step in steps if (step.get("with") or {}).get("path") == "approval-tools"]
         if (len(checkouts) != 1 or not str(checkouts[0].get("uses", "")).startswith("actions/checkout@")
@@ -3687,7 +3697,7 @@ def staging_active_errors(workflow):
 # Pinned build image shared with the migration plan jobs (same runner
 # binary, same toolchain). A digest bump must move all consumers together.
 SCHEMA_GATE_IMAGE = ("rust:1.100-trixie@sha256:"
-                     "223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8")
+                     "e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254")
 
 
 def schema_gate_errors(workflow, name="deploy-staging.yml"):
