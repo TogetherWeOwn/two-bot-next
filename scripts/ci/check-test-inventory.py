@@ -368,10 +368,11 @@ def check(root=ROOT):
             continue
         if name in routed:
             continue
-        manifest = path.parents[1] / "Cargo.toml"
-        # Credit only auto-discovered targets: Cargo builds every tests/*.rs.
-        if (has_ignored and manifest.is_file() and not re.search(
-                r"required-features|autotests|\[\[test\]\]", manifest.read_text())
+        try:  # credit only auto-discovered targets: Cargo builds every tests/*.rs
+            cargo = tomllib.loads((path.parents[1] / "Cargo.toml").read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            cargo = {"test": []}
+        if (has_ignored and "test" not in cargo and "autotests" not in cargo.get("package", {})
                 and any(sweep_runs_ignored_test(source, skips) for skips in sweeps)):
             continue
         if not has_ignored and blanket_routed:

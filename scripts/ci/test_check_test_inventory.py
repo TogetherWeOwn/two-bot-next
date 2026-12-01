@@ -249,7 +249,7 @@ class FixtureTests(unittest.TestCase):
             {"run": 'echo "setup done"\nif false; then\n' + block + "\nfi"},
             {"head": "        if: false\n"}, {"head": gate.LEGS_IF + "        continue-on-error: true\n"},
             {"manifest": '[[test]]\nname = "db_store"\nrequired-features = ["x"]\n'},
-            {"manifest": "autotests = false\n"}, {"manifest": '[[test]]\nname = "other"\n'},
+            {"manifest": "autotests = false\n"}, {"manifest": '[[ "test" ]]\nname = "db_store"\ntest = false\n'},
             {"source": '#![cfg(feature = "extra")]\n#[ignore]\n#[test]\nfn kept() {}\n'},
             {"source": "#![cfg(all(\n    not(coverage)))]\n#[ignore]\n#[test]\nfn kept() {}\n"},
             {"source": "/* /* */\n#[ignore]\n#[test]\nfn kept() {}\n*/\n"},

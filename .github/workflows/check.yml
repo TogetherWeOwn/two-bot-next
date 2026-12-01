@@ -3887,8 +3887,8 @@ jobs:
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
               selector_vars = {sel_var for _, _, sel_var in gated}
-              selector_vars.update({"MIGRATIONS_SELECTED", "WORKER_SELECTED", "WORKFLOW_FIXTURES_SELECTED",
-                                    "NEXTEST_OUTPUT"})
+              selector_vars.update({"MIGRATIONS_SELECTED", "WORKER_SELECTED", "WORKFLOW_FIXTURES_SELECTED"})
+              selector_vars.add("NEXTEST_OUTPUT")
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
