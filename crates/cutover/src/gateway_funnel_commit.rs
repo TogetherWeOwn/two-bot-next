@@ -91,23 +91,25 @@ impl GatewaySessionStore {
             write.append(&mut events, &mut touches);
         }
 
+        // Keep COMMIT as a separate client decision. A writer killed while
+        // the checkpoint is still blocked must leave the transaction open
+        // for PostgreSQL to roll back on disconnect.
         let mut tx = self.pool.begin().await?;
-        // Keep the opt-out lock order before the trigger takes the shard lock.
-        sqlx::query(
-            "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE",
-        )
-        .execute(&mut *tx)
-        .await?;
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
-                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true)
+                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
+                       set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
              )
              INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
              SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url, updated_at = EXCLUDED.updated_at
-             RETURNING nullif(current_setting('two_bot.gateway_funnel_reply', true), '')::jsonb",
+             RETURNING coalesce(
+                CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
+                     THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
+                'missing gateway funnel lock or receipt'
+             )::jsonb",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)

@@ -557,6 +557,87 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     test_db.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn inline_gateway_checkpoint_rolls_back_missing_locks_and_deferred_errors() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+    two_bot_store::migrate(db.pool()).await.unwrap();
+    let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
+    let session = GatewaySession {
+        session_id: "inline-locked-checkpoint".into(),
+        sequence: 1,
+        resume_url: "wss://gateway.discord.gg".into(),
+        updated_at_ms: 1_760_000_000_000,
+    };
+    let batch = || FunnelBatch {
+        events: vec![FunnelEvent {
+            guild_id: guild_u64(),
+            member_id: Some(member_u64(MEMBER_B)),
+            event_type: EventType::FirstMessage,
+            occurred_at: "2026-10-12T00:00:00Z".into(),
+            source: "gateway".into(),
+            metadata: None,
+            dedupe_token: None,
+        }],
+        ..Default::default()
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM rollback_journal)",
+        )
+        .fetch_one(db.pool())
+    };
+    sqlx::query("ALTER TABLE gateway_sessions DISABLE TRIGGER gateway_00_lock_funnel_tables")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let error = store.commit_dispatch(&session, batch()).await.unwrap_err();
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("22P02")
+    );
+    assert!(store.load().await.unwrap().is_none());
+    assert_eq!(counts().await.unwrap(), (0, 0));
+
+    sqlx::raw_sql(
+        "ALTER TABLE gateway_sessions ENABLE TRIGGER gateway_00_lock_funnel_tables;
+         CREATE FUNCTION refuse_checkpoint_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture deferred checkpoint failure'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_checkpoint_commit AFTER INSERT ON gateway_sessions
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_checkpoint_commit();",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let error = store.commit_dispatch(&session, batch()).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().message(),
+        "fixture deferred checkpoint failure"
+    );
+    assert!(store.load().await.unwrap().is_none());
+    assert_eq!(counts().await.unwrap(), (0, 0));
+
+    sqlx::query("DROP TRIGGER refuse_checkpoint_commit ON gateway_sessions")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.commit_dispatch(&session, batch()).await.unwrap(),
+        DispatchAction::Apply
+    );
+    assert_eq!(
+        store.commit_dispatch(&session, batch()).await.unwrap(),
+        DispatchAction::Duplicate
+    );
+    assert_eq!(counts().await.unwrap(), (1, 1));
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
 /// The gateway batch commit drops suppressed per-user writes, honors disabled
 /// families, and blanks suppressed inviters while other members persist.
 #[tokio::test]

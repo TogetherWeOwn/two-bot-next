@@ -49,7 +49,7 @@ pub fn plan_for_phase(phase: Phase) -> String {
         Phase::Bootstrap => {
             let matrix = format!(
                 "SELECT * FROM ({MATRIX}) AS matrix
-                 WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()')
+                 WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()', 'gateway_lock_funnel_tables()')
                          THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
                          ELSE true END"
             );
@@ -122,7 +122,7 @@ mod tests {
         let bootstrap = plan_for_phase(Phase::Bootstrap);
         assert!(full.contains(FULL_ABSENCE));
         assert!(bootstrap.contains(BOOTSTRAP_ABSENCE));
-        let filter = "WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()')
+        let filter = "WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()', 'gateway_lock_funnel_tables()')
                          THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
                          ELSE true END";
         assert!(bootstrap.contains(filter));

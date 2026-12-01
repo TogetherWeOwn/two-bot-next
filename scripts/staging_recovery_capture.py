@@ -52,6 +52,7 @@ OBJECT_MIGRATIONS = {
     "public.steam_member_games": ("cutover_ledger", 496),
     "public.steam_member_erasure_fences": ("cutover_ledger", 496),
     "public.gateway_apply_funnel()": ("cutover_ledger", 503),
+    "public.gateway_lock_funnel_tables()": ("cutover_ledger", 504),
 }
 
 
