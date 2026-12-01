@@ -46,7 +46,7 @@ async fn controlled_gateway() -> (GatewayFixture, tokio::sync::oneshot::Receiver
                             if ws.send(Message::text("{\"op\":11,\"d\":null}".to_owned())).await.is_err() {
                                 return;
                             }
-                            let _ = send_heartbeat.try_send(());
+                            let _ = send_heartbeat.try_send(packet["d"].as_u64());
                         }
                         _ => {}
                     }

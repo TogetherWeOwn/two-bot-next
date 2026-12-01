@@ -61,7 +61,7 @@ impl Drop for Runner {
 struct GatewayFixture {
     mock: MockGateway,
     dispatch: mpsc::Sender<(Value, tokio::sync::oneshot::Sender<std::time::Instant>)>,
-    heartbeats: mpsc::Receiver<()>,
+    heartbeats: mpsc::Receiver<Option<u64>>,
 }
 
 impl GatewayFixture {
@@ -140,7 +140,7 @@ async fn gateway_with_heartbeat(resume: bool, heartbeat_interval: u64) -> Gatewa
                     if message.is_text() {
                         let packet: Value = serde_json::from_str(message.as_text().unwrap()).unwrap();
                         if packet["op"] == 1 {
-                            let _ = send_heartbeat.try_send(());
+                            let _ = send_heartbeat.try_send(packet["d"].as_u64());
                             if ws.send(Message::text(
                                 "{\"op\":11,\"d\":null}".to_owned(),
                             )).await.is_err() {
@@ -156,6 +156,65 @@ async fn gateway_with_heartbeat(resume: bool, heartbeat_interval: u64) -> Gatewa
         mock: MockGateway { url, auth, task },
         dispatch,
         heartbeats,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn queued_gateway_messages_share_one_durable_checkpoint() {
+    let db = TestDb::exclusive().await;
+    sqlx::raw_sql(
+        "CREATE TABLE checkpoint_writes (seq bigint);
+         CREATE FUNCTION record_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO checkpoint_writes VALUES (NEW.seq); RETURN NEW; END $$;
+         CREATE TRIGGER record_checkpoint AFTER INSERT OR UPDATE ON gateway_sessions
+         FOR EACH ROW EXECUTE FUNCTION record_checkpoint();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut ws = gateway(false).await;
+    let (runner, _) = spawn_runner(&db, &ws.mock.url).await;
+    let result = AssertUnwindSafe(async {
+        assert_eq!(ws.mock.authentication().await["op"], 2);
+        wait_sequence(&db.store, 1).await;
+        let mut lock = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("gateway:{GUILD}:0"))
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        ws.send(leave(2)).await;
+        for (sequence, id, clock) in [(3, "300", "12:02:00"), (4, "400", "12:03:00")] {
+            ws.send(json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE",
+                "d":super::member_journey::message(id, clock)}))
+                .await;
+        }
+        // The heartbeat acknowledges reception through both messages while
+        // the earlier non-pairable dispatch still holds the writer.
+        ws.send(json!({"op":1,"d":null})).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ws.heartbeats.recv().await.expect("gateway heartbeat") != Some(4) {}
+        })
+        .await
+        .expect("queued messages must arrive before releasing the checkpoint lock");
+        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
+        lock.commit().await.unwrap();
+        wait_sequence(&db.store, 4).await;
+        let sequences: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM checkpoint_writes ORDER BY seq")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(sequences, [1, 2, 4]);
+    })
+    .catch_unwind()
+    .await;
+    runner.abort();
+    let _ = runner.await;
+    db.close().await;
+    if let Err(failure) = result {
+        std::panic::resume_unwind(failure);
     }
 }
 
