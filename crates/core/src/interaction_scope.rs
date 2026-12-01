@@ -346,7 +346,7 @@ mod tests {
                 )
             );
             assert_eq!(
-                SCOPE.with(|state| *state.failure.lock().unwrap()),
+                SCOPE.with(|state| state.failure.lock().ok().and_then(|failure| *failure)),
                 Some("first")
             );
         })
