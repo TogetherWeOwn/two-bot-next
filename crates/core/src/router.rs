@@ -2682,6 +2682,7 @@ mod tests {
         let play = &music(&router).expect("published").options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
         assert!(router.music_owns_command("music"));
+        assert!(crate::custom_commands::reserved_command_names().contains("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore

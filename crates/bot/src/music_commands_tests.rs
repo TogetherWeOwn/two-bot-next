@@ -14,6 +14,8 @@ fn only_a_bare_internal_http_origin_and_a_32_byte_key_are_accepted() {
         assert!(SignedMusic::new(origin, &key).is_none(), "{origin}");
     }
     assert!(SignedMusic::new("http://music.internal", "ab").is_none());
+    let upper = format!("A{}", &key[1..]);
+    assert!(SignedMusic::new("http://music.internal", &upper).is_none());
     assert!(SignedMusic::new("http://music.internal/", &key).is_some());
 }
 
@@ -85,4 +87,15 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
         let (music, _served) = serve(status, body.to_owned()).await;
         assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
     }
+}
+
+#[test]
+fn search_text_is_cut_to_whole_characters_within_the_worker_query_limit() {
+    assert_eq!(
+        bounded_query(&"a".repeat(160)),
+        format!("q={}", "a".repeat(160))
+    );
+    let query = bounded_query(&"あ".repeat(160));
+    assert!(query.len() < MAX_QUERY);
+    assert_eq!(query, format!("q={}", "%E3%81%82".repeat(113)));
 }

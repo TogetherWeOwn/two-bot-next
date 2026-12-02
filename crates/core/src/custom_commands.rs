@@ -358,6 +358,11 @@ pub fn reserved_command_names() -> HashSet<String> {
             .map(|def| def.name),
     );
     names.extend(
+        super::commands::MUSIC_COMMANDS
+            .iter()
+            .map(ToString::to_string),
+    );
+    names.extend(
         super::router::DARK_RESERVED_NAMES
             .iter()
             .map(|name| (*name).to_owned()),

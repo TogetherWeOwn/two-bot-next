@@ -18,6 +18,7 @@ use two_bot_core::Secret;
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
+const MAX_QUERY: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
@@ -87,7 +88,15 @@ impl SignedMusic {
     pub fn new(origin: &str, key: &str) -> Option<Self> {
         let url = url::Url::parse(origin).ok()?;
         let host = url.host_str()?;
-        let bytes: [u8; 32] = hex::decode(key).ok()?.try_into().ok()?;
+        // The Worker accepts only lowercase hex, so refuse a key it would reject.
+        let lowercase = key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        let bytes: [u8; 32] = hex::decode(key)
+            .ok()
+            .filter(|_| lowercase)?
+            .try_into()
+            .ok()?;
         if url.scheme() != "http"
             || !host.ends_with(".internal")
             || url.port().is_some()
@@ -138,13 +147,28 @@ impl SignedMusic {
     }
 }
 
+/// `q=<text>` cut to whole characters so `?q=...` stays within the Worker's
+/// 1,024-byte query limit; 160 multibyte characters can encode longer.
+fn bounded_query(text: &str) -> String {
+    let mut end = text.len();
+    loop {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", &text[..end])
+            .finish();
+        if query.len() < MAX_QUERY {
+            return query;
+        }
+        end = text[..end]
+            .char_indices()
+            .last()
+            .map_or(0, |(index, _)| index);
+    }
+}
+
 impl MusicControl for SignedMusic {
     fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("q", query)
-                .finish();
-            let target = format!("/internal/search?{query}");
+            let target = format!("/internal/search?{}", bounded_query(query));
             let body = tokio::time::timeout(TIMEOUT, self.get(&target)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
             let songs: Vec<Song> =
