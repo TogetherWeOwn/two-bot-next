@@ -1171,7 +1171,7 @@ jobs:
               assert sweep in legs and sweep not in tokens, shards
               parts = [token.split(":", 1)[1] for token in tokens if token.startswith(sweep + ":")]
               count = int(parts[0].split("/")[1])
-              assert sorted(parts) == sorted(f"{k}/{count}" for k in range(count)), shards
+              assert len(parts) == count and sorted(parts) == sorted(f"{k}/{count}" for k in range(count)), shards
           assert sorted(t for t in tokens if ":" not in t) == sorted(l for l in legs if not l.startswith("sweep-")), shards
           include = [
               {"shard_index": index, "legs": " ".join(shard)}

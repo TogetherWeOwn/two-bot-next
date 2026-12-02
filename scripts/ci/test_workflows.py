@@ -6885,7 +6885,7 @@ class WorkflowTests(unittest.TestCase):
                              (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
                              ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
                                ["sweep-ignored:0/2", "core-feeds_store"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1)):
+                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1), ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"]], 1)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
