@@ -1,13 +1,14 @@
 //! Card message lifecycle: one nonce-enforced create, controls decoded from `custom_id`,
-//! and crash recovery that finds a session's card by the marker every edit carries.
+//! and crash recovery that finds a session's card by the opaque marker every edit carries.
+use rand::seq::IndexedRandom;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::card::{render, Card, Rendered};
-use crate::lease::Session;
 
-/// Discord enforces a nonce only for "the past few minutes"; after this, scan instead of retrying.
+/// Local cutoff for same-nonce retries. Discord dedupes enforced nonces only for "the past few
+/// minutes", so past this the caller recovers the card from message history instead.
 pub const NONCE_TRUST_SECS: u64 = 120;
+const MARKER_CHARS: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -34,67 +35,79 @@ const ACTIONS: [(&str, Action); 9] = [
     ("favorite", Action::Favorite),
 ];
 
-/// A card button press: `twm:<epoch>:<revision>:<action>`.
+/// A fresh random marker for one session's card. Record it durably with the lease before the
+/// first create; it is both the create nonce and the marker in every button `custom_id`.
+pub fn new_marker(rng: &mut impl rand::Rng) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    (0..MARKER_CHARS)
+        .filter_map(|_| ALPHABET.choose(rng).map(|&b| b as char))
+        .collect()
+}
+
+fn is_marker(marker: &str) -> bool {
+    marker.len() == MARKER_CHARS
+        && marker
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// A card button press: `twm:<marker>:<revision>:<action>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Control {
-    pub epoch: u64,
+pub struct Control<'a> {
+    pub marker: &'a str,
     pub revision: u64,
     pub action: Action,
 }
 
-impl Control {
-    pub fn parse(custom_id: &str) -> Option<Self> {
+impl<'a> Control<'a> {
+    pub fn parse(custom_id: &'a str) -> Option<Self> {
         let mut parts = custom_id.strip_prefix("twm:")?.split(':');
-        let (epoch, revision, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let (marker, revision, name) = (parts.next()?, parts.next()?, parts.next()?);
         let action = ACTIONS.iter().find(|(known, _)| *known == name)?.1;
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if parts.next().is_some() || !digits(epoch) || !digits(revision) {
+        let digits = !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit());
+        if parts.next().is_some() || !digits || !is_marker(marker) {
             return None;
         }
-        let (epoch, revision) = (epoch.parse().ok()?, revision.parse().ok()?);
+        let revision = revision.parse().ok()?;
         Some(Self {
-            epoch,
+            marker,
             revision,
             action,
         })
     }
 }
 
-/// The first post. The same session always yields the same nonce, so a retry inside
-/// [`NONCE_TRUST_SECS`] returns the existing message instead of posting a second card.
-pub fn create(session: &Session, card: &Card) -> Rendered {
-    let mut rendered = render(card);
-    let key = format!("{}:{}:{}", session.guild, session.channel, session.epoch);
-    let digest = Sha256::digest(key);
-    let hex: String = digest[..10]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    rendered.body["nonce"] = json!(format!("twm{hex}"));
+/// The first post. The card's own marker is the nonce, so the nonce and the controls can never
+/// name different sessions, and a retry inside [`NONCE_TRUST_SECS`] returns the same message.
+pub fn create(card: &Card) -> Option<Rendered> {
+    let mut rendered = is_marker(card.marker).then(|| render(card))?;
+    rendered.body["nonce"] = json!(card.marker);
     rendered.body["enforce_nonce"] = json!(true);
-    rendered
+    Some(rendered)
 }
 
-/// After a create with an unknown result, retry with the same nonce while Discord still
-/// enforces it. Otherwise scan this identity's own recent messages with [`recover`].
+/// After a create with an unknown result, retry with the same nonce only inside the local cutoff.
+/// A clock that ran backwards also forces recovery with [`recover`].
 pub fn retry_create(first_attempt_at: u64, now: u64) -> bool {
-    now.saturating_sub(first_attempt_at) < NONCE_TRUST_SECS
+    now.checked_sub(first_attempt_at)
+        .is_some_and(|elapsed| elapsed < NONCE_TRUST_SECS)
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Recovery {
-    /// The oldest card for the epoch: adopt it for edits, or delete it at session end.
+    /// The oldest card with the marker: adopt it for edits, or delete it at session end.
     pub card: Option<u64>,
-    /// Later cards for the same epoch, to delete.
+    /// Later cards with the same marker, to delete.
     pub duplicates: Vec<u64>,
 }
 
-/// Find the card for `epoch` among this identity's own `(message id, message)` pairs.
-/// Cards from any other epoch, including a newer session's card, are left alone.
-pub fn recover(epoch: u64, messages: &[(u64, &Value)]) -> Recovery {
+/// Find the card with `marker` among this identity's own `(message id, message)` pairs, read
+/// from history. Only each message's own buttons count, never a quoted `referenced_message`,
+/// and any other marker, including a newer session's, is left alone.
+pub fn recover(marker: &str, messages: &[(u64, &Value)]) -> Recovery {
     let mut ids: Vec<u64> = messages
         .iter()
-        .filter(|(_, message)| marker(message) == Some(epoch))
+        .filter(|(_, message)| carries(&message["components"], marker))
         .map(|(id, _)| *id)
         .collect();
     ids.sort_unstable();
@@ -105,15 +118,9 @@ pub fn recover(epoch: u64, messages: &[(u64, &Value)]) -> Recovery {
     }
 }
 
-fn marker(value: &Value) -> Option<u64> {
-    match value {
-        Value::Object(map) => map
-            .get("custom_id")
-            .and_then(Value::as_str)
-            .and_then(Control::parse)
-            .map(|control| control.epoch)
-            .or_else(|| map.values().find_map(marker)),
-        Value::Array(items) => items.iter().find_map(marker),
-        _ => None,
-    }
+fn carries(components: &Value, marker: &str) -> bool {
+    components.as_array().into_iter().flatten().any(|node| {
+        let id = node["custom_id"].as_str().and_then(Control::parse);
+        id.is_some_and(|control| control.marker == marker) || carries(&node["components"], marker)
+    })
 }

@@ -1,89 +1,101 @@
 use music_core::card::{render, Status};
 use music_core::card_message::*;
-use music_core::lease::Session;
-use serde_json::json;
-#[path = "fixtures/card_data.rs"]
-#[allow(dead_code)] // Shared with the renderer tests.
-mod data;
-use data::*;
+use rand::SeedableRng;
+use serde_json::{json, Value};
+#[path = "fixtures/card_base.rs"]
+mod base;
+use base::*;
+
+fn button(body: &Value, row: usize, index: usize) -> Value {
+    let rows = body["components"][0]["components"].as_array().unwrap();
+    rows[rows.len() - 2 + row]["components"][index].clone()
+}
 
 #[test]
-fn controls_round_trip_and_reject_malformed_ids() {
-    let body = render(&card(Status::Playing, None)).body.to_string();
-    for (name, action) in [("pause", Action::Pause), ("favorite", Action::Favorite)] {
-        let id = format!("twm:{EPOCH}:{REVISION}:{name}");
-        assert!(body.contains(&id));
-        let parsed = Control::parse(&id);
+fn markers_are_random_and_controls_round_trip() {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let (first, second) = (new_marker(&mut rng), new_marker(&mut rng));
+    assert!(
+        first.len() == 20 && first != second && first.bytes().all(|b| b.is_ascii_alphanumeric())
+    );
+    let mut card = card(Status::Playing, None);
+    for (status, action) in [
+        (Status::Playing, Action::Pause),
+        (Status::Paused, Action::Play),
+    ] {
+        card.status = status;
+        let toggle = button(&render(&card).body, 0, 1);
+        let parsed = Control::parse(toggle["custom_id"].as_str().unwrap());
         assert_eq!(
             parsed,
             Some(Control {
-                epoch: EPOCH,
+                marker: MARKER,
                 revision: REVISION,
                 action
             })
         );
     }
     let bad = [
-        "twm:7:41:",
-        "twm:7:41:x",
-        "twm:7:41:play:1",
-        "twm:+7:41:play",
-        "twm::41:play",
+        "twm:k3v9q2m7x4c8b1n5z6w0:41:",
+        "twm:k3v9q2m7x4c8b1n5z6w0:41:x",
+        "twm:k3v9q2m7x4c8b1n5z6w0:41:play:1",
+        "twm:k3v9q2m7x4c8b1n5z6w0:+41:play",
+        "twm:k3v9q2m7x4c8b1n5z6w0:99999999999999999999:play",
+        "twm:K3V9Q2M7X4C8B1N5Z6W0:41:play",
+        "twm:short:41:play",
+        "two:k3v9q2m7x4c8b1n5z6w0:41:play",
     ];
-    for id in bad
-        .into_iter()
-        .chain(["two:7:41:play", "twm:7:99999999999999999999:play"])
-    {
+    for id in bad {
         assert_eq!(Control::parse(id), None, "{id}");
     }
 }
 
 #[test]
-fn create_uses_a_stable_nonce_per_session() {
-    let created = create(&SESSION, &card(Status::Playing, None)).body;
-    let nonce = created["nonce"].as_str().unwrap().to_owned();
-    assert!(nonce.len() <= 25 && created["enforce_nonce"] == true);
+fn create_uses_the_card_marker_as_its_nonce() {
+    let created = create(&card(Status::Playing, None)).unwrap().body;
     assert_eq!(
-        create(&SESSION, &card(Status::Paused, None)).body["nonce"],
-        nonce
+        (&created["nonce"], &created["enforce_nonce"]),
+        (&json!(MARKER), &json!(true))
     );
-    for other in [
-        Session {
-            channel: 31,
-            ..SESSION
-        },
-        Session {
-            epoch: 8,
-            ..SESSION
-        },
-    ] {
-        assert_ne!(
-            create(&other, &card(Status::Playing, None)).body["nonce"],
-            nonce
-        );
-    }
+    let mut invalid = card(Status::Playing, None);
+    invalid.marker = "not a marker";
+    assert!(create(&invalid).is_none());
+    assert!(retry_create(1_000, 1_000 + NONCE_TRUST_SECS - 1));
+    assert!(!retry_create(1_000, 1_000 + NONCE_TRUST_SECS));
+    assert!(
+        !retry_create(1_000, 999),
+        "a backwards clock must recover, not retry"
+    );
 }
 
 #[test]
 fn recovery_past_nonce_expiry_keeps_a_newer_card() {
-    // Crash after a create with an unknown result: retry inside the window, scan after it.
-    assert!(retry_create(1_000, 1_000 + NONCE_TRUST_SECS - 1));
-    assert!(!retry_create(1_000, 1_000 + NONCE_TRUST_SECS));
-    let created = create(&SESSION, &card(Status::Playing, None)).body;
-    let mut edited = card(Status::Stopped, None);
-    edited.revision = 99;
-    let edited = render(&edited).body;
+    let created = create(&card(Status::Playing, None)).unwrap().body;
+    let mut stopped = card(Status::Stopped, None);
+    (stopped.revision, stopped.resumable) = (99, false);
+    let stopped = render(&stopped).body;
+    let play = button(&stopped, 0, 1);
+    assert_eq!(play["disabled"], true);
+    assert_eq!(
+        Control::parse(play["custom_id"].as_str().unwrap())
+            .unwrap()
+            .marker,
+        MARKER
+    );
     let mut newer = card(Status::Playing, None);
-    newer.epoch = EPOCH + 1;
+    newer.marker = "z9y8x7w6v5u4t3s2r1q0";
     let newer = render(&newer).body;
+    let reply = json!({"components": [], "referenced_message": created.clone()});
     let other = json!({"components": [{"type": 1, "components": [{"custom_id": "poll:1"}]}]});
     let messages = [
+        (600, &reply),
         (500, &newer),
-        (300, &edited),
+        (300, &stopped),
         (200, &created),
         (100, &other),
     ];
-    let found = recover(EPOCH, &messages);
+    let found = recover(MARKER, &messages);
+    // Deleting at session end touches only this marker's cards: not the reply or the newer card.
     assert_eq!(
         found,
         Recovery {
@@ -91,8 +103,9 @@ fn recovery_past_nonce_expiry_keeps_a_newer_card() {
             duplicates: vec![300]
         }
     );
-    // Deleting at session end touches only this epoch's cards, never the newer session's.
-    assert!(![found.card, found.duplicates.first().copied()].contains(&Some(500)));
-    assert_eq!(recover(EPOCH + 1, &messages).card, Some(500));
-    assert_eq!(recover(EPOCH + 2, &messages), Recovery::default());
+    assert_eq!(recover("z9y8x7w6v5u4t3s2r1q0", &messages).card, Some(500));
+    assert_eq!(
+        recover("a0a0a0a0a0a0a0a0a0a0", &messages),
+        Recovery::default()
+    );
 }
