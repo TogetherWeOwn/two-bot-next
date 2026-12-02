@@ -259,6 +259,10 @@ impl GatewaySessionStore {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let _turn = self.writer.lock().await;
+        // In a transaction, like every checkpoint write: if the caller's
+        // deadline drops this future while the UPDATE waits on a row lock,
+        // no COMMIT is ever sent, so it cannot land after the runner failed.
+        let mut tx = self.pool.begin().await?;
         let advanced = sqlx::query(
             "UPDATE gateway_sessions
              SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000))
@@ -269,9 +273,10 @@ impl GatewaySessionStore {
         .bind(&session.session_id)
         .bind(sequence)
         .bind(session.updated_at_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(advanced == 1)
     }
 

@@ -398,6 +398,10 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     stays_at(&db, 42, "presence updates skip the commit").await;
     ack_go.send(()).expect("mock gated");
     stays_at(&db, 42, "an ACK must not advance across the gap at 43").await;
+    assert!(
+        !runner.is_finished(),
+        "the runner must keep serving after the gap, not stop on it"
+    );
 
     runner.abort();
     let _ = runner.await;
