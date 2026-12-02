@@ -55,7 +55,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   /** Pins this object to the deployment's one guild. */
   private bind(guild: string) {
-    if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID) throw RangeError("invalid guild");
+    // The object's own name must be that guild too, so one pool has exactly one allocator.
+    const name = (this.ctx.id as DurableObjectId | undefined)?.name;
+    if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID || (name !== undefined && name !== guild)) {
+      throw RangeError("invalid guild");
+    }
     const [bound] = this.rows<{ guild: string }>("INSERT INTO meta VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET guild = guild RETURNING guild", guild);
     if (bound!.guild !== guild) throw RangeError("guild mismatch");
   }
@@ -65,9 +69,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return this.env.MUSIC_BOT.getByName(`${guild}:${identity}`);
   }
 
-  private busy(now: number): { busy: string[] } {
+  private busy(): { busy: string[] } {
     return { busy: this.rows<{ channel: string }>(
-      "SELECT DISTINCT channel FROM slots WHERE channel IS NOT NULL AND identity <= ? ORDER BY channel", poolSize(this.env),
+      "SELECT DISTINCT channel FROM slots WHERE channel IS NOT NULL ORDER BY channel",
     ).map((row) => row.channel) };
   }
 
@@ -78,20 +82,26 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const pool = poolSize(this.env);
     for (let identity = 1; identity <= pool; identity++) this.sql.exec("INSERT OR IGNORE INTO slots VALUES (?, 0, NULL, NULL, 0)", identity);
     const now = Date.now();
-    const slots = this.rows<Slot>("SELECT * FROM slots WHERE identity <= ? ORDER BY identity", pool);
+    // Every held slot counts, including identities a smaller pool no longer grants.
+    const slots = this.rows<Slot>("SELECT * FROM slots ORDER BY identity");
     // A channel keeps its identity until that container's exit is confirmed: an
-    // expired or stopping holder is reaped and reused, never joined by a spare.
+    // expired or stopping holder is reaped first, never joined by a spare.
     const same = slots.find((slot) => slot.channel === channel);
     if (same && same.expires! > now && same.stopping === 0) return { identity: same.identity, epoch: same.epoch };
-    const candidates = same ? [same] : [
-      ...slots.filter((slot) => slot.expires === null && slot.stopping === 0),
-      ...slots.filter((slot) => slot.expires !== null && slot.expires <= now && slot.stopping <= now - STOP_CLAIM_MS),
+    const grantable = slots.filter((slot) => slot.identity <= pool && slot !== same);
+    const candidates = [...(same ? [same] : []),
+      ...grantable.filter((slot) => slot.expires === null && slot.stopping === 0),
+      ...grantable.filter((slot) => slot.expires !== null && slot.expires <= now && slot.stopping <= now - STOP_CLAIM_MS),
     ];
     for (const slot of candidates) {
-      if (slot.expires !== null && !await this.reap(slot)) continue;
+      if (slot.expires !== null && !await this.reap(slot)) {
+        if (slot === same) break;
+        continue;
+      }
       // Another request may have placed this channel while a stop was confirmed.
-      const placed = this.placed(channel, pool);
+      const placed = this.placed(channel);
       if (placed) return placed;
+      if (slot.identity > pool) continue; // a retired identity is reaped, never reassigned
       // Conditional on the slot still being vacant after any await above.
       const [taken] = this.rows<Slot>(
         "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
@@ -102,11 +112,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return { identity: taken.identity, epoch: taken.epoch };
       }
     }
-    return this.placed(channel, pool) ?? this.busy(Date.now());
+    await this.arm(); // a failed stop above needs its retry armed
+    return this.placed(channel) ?? this.busy();
   }
 
-  private placed(channel: string, pool: number) {
-    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND stopping = 0 AND identity <= ?", channel, Date.now(), pool);
+  private placed(channel: string) {
+    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND stopping = 0", channel, Date.now());
     return slot && { identity: slot.identity, epoch: slot.epoch };
   }
 

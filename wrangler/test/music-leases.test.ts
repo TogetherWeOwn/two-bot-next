@@ -137,3 +137,28 @@ test("a failed stop tries the next expired identity", async (t) => {
   assert.deepEqual(await music.lease(GUILD, C), { identity: 2, epoch: 2 }); // identity 1 stays held, identity 2 exits
   assert.deepEqual(stops, [102, 201]);
 });
+
+test("a shrunk pool still holds its old channels, a failed lease stop arms its retry, and one allocator serves the guild", async (t) => {
+  const time = clock(t);
+  const { music, stops } = guild(t, "2");
+  const internals = music as unknown as { env: MusicEnv; ctx: { id?: { name?: string } } };
+  await music.lease(GUILD, A);
+  await music.lease(GUILD, B);
+  internals.env.MUSIC_POOL_SIZE = "1";
+  assert.deepEqual(await music.lease(GUILD, B), { identity: 2, epoch: 1 });
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] });
+  time.now += LEASE_MS;
+  assert.deepEqual(await music.lease(GUILD, B), { identity: 1, epoch: 2 }); // identity 2 is reaped, never reassigned
+  assert.deepEqual(stops, [201, 101]);
+
+  let exit = false;
+  const failing = guild(t, "1", async () => exit);
+  await failing.music.lease(GUILD, A);
+  time.now += LEASE_MS;
+  failing.state.alarm = null; // the expiry alarm already fired
+  assert.deepEqual(await failing.music.lease(GUILD, C), { busy: [A] });
+  assert.equal(failing.state.alarm, time.now + 60_000);
+
+  internals.ctx.id = { name: "100000000000000009" };
+  await assert.rejects(music.lease(GUILD, C), /invalid guild/);
+});
