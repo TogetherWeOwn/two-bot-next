@@ -1,4 +1,5 @@
 FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake
 WORKDIR /app
 COPY . .
 RUN CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked -p music-worker
