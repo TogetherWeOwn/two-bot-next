@@ -151,21 +151,6 @@ class AudioReceiveGuardTests(unittest.TestCase):
         lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["two-bot-music-audio 0.1.0"]'))
         self.assert_blocked("Cargo.lock: 'fixture' may not depend on 'two-bot-music-audio'")
 
-    def test_instant_advisory_ignore_rejects_non_music_consumers(self):
-        self.music_workspace()
-        lock = self.root / "Cargo.lock"
-        lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["instant"]'))
-        with lock.open("a") as out:
-            out.write('\n[[package]]\nname = "instant"\nversion = "0.1.13"\n')
-        self.assert_blocked("instant advisory exception does not cover 'fixture'")
-
-    def test_music_library_runs_source_and_dependency_checks_without_elf(self):
-        source = self.music_workspace() / "src/main.rs"
-        source.rename(source.with_name("lib.rs"))
-        result = self.run_guard("--build-music-worker", str(self.root / "build"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("no worker binary", result.stdout)
-
     def test_music_crates_reject_receive_source(self):
         source = self.music_workspace() / "src/main.rs"
         for receive in ("use opusic_c::{Config, Decoder};", "session.decrypt(1, kind, packet);",

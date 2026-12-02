@@ -12,6 +12,17 @@ use tls_codec::{DeserializeBytes, Serialize, VLBytes};
 use super::*;
 
 #[test]
+fn every_voice_update_stays_self_deafened() {
+    let channels = [("join", 7), ("reconnect", 7), ("resume", 7), ("move", 9)];
+    for (phase, channel) in channels {
+        let command = serde_json::to_value(voice_state(5, Some(channel))).unwrap();
+        assert_eq!(command["op"], 4, "{phase}");
+        assert_eq!(command["d"]["self_deaf"], true, "{phase}");
+        assert_eq!(command["d"]["channel_id"], channel.to_string(), "{phase}");
+    }
+}
+
+#[test]
 fn dave_preserves_encoded_opus_bytes() {
     let mut sender = e2ee::Dave::default();
     sender.start(1, 4).unwrap();

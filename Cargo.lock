@@ -1856,6 +1856,7 @@ dependencies = [
  "tls_codec",
  "tokio",
  "tokio-websockets",
+ "twilight-model",
  "two-bot-voice-probe",
 ]
 
