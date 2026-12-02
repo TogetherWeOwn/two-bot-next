@@ -1067,6 +1067,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "music-core"
+version = "0.4.0"
+dependencies = [
+ "hmac",
+ "rand",
+ "serde",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2236,6 +2246,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "music-core",
  "rand",
  "rustls",
  "serde",
