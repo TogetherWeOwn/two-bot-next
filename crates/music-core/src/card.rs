@@ -61,8 +61,9 @@ impl Placeholder {
 }
 
 pub struct Card<'a> {
-    /// Every button `custom_id` is `twm:<epoch>:<revision>:<action>`, the card's marker.
-    pub epoch: u64,
+    /// The session's opaque card marker: every button `custom_id` is
+    /// `twm:<marker>:<revision>:<action>`, so the card is findable after any edit.
+    pub marker: &'a str,
     pub revision: u64,
     pub status: Status,
     pub track: Option<Track<'a>>,
@@ -173,7 +174,7 @@ fn controls(card: &Card) -> [Value; 2] {
         _ => ("play", "nt_play", "Play", !card.resumable),
     };
     let button = |action, asset, label, style, disabled| {
-        let custom_id = format!("twm:{}:{}:{action}", card.epoch, card.revision);
+        let custom_id = format!("twm:{}:{}:{action}", card.marker, card.revision);
         let mut button = json!({"type": 2, "style": style, "label": label, "custom_id": custom_id});
         button["disabled"] = json!(disabled);
         if let Some(Emoji { id, animated }) = (card.emoji)(asset) {

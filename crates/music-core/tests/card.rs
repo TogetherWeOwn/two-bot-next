@@ -1,7 +1,10 @@
 use music_core::card::*;
 use serde_json::{json, Value};
+#[path = "fixtures/card_base.rs"]
+mod base;
 #[path = "fixtures/card_data.rs"]
 mod data;
+use base::*;
 use data::*;
 
 /// Compare with `fixtures/<name>.json`; `BLESS_CARDS=1` rewrites it.
@@ -20,7 +23,7 @@ fn validate(body: &Value, revision: u64) {
     assert_eq!(body["allowed_mentions"], json!({"parse": []}));
     assert!(body.get("content").is_none() && body.get("embeds").is_none());
     let (mut count, mut chars) = (0, 0);
-    let marker = format!("twm:{EPOCH}:{revision}:");
+    let marker = format!("twm:{MARKER}:{revision}:");
     walk(body, 0, &mut |node| {
         count += 1;
         let text = |key: &str| node[key].as_str().unwrap().to_owned();
@@ -128,8 +131,8 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(status(&playing), PLAYING_STATUS);
     assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
-    assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));
-    assert_eq!(id(&paused), format!("twm:{EPOCH}:{}:play", REVISION + 1));
+    assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
+    assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
     assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
     for (shuffle, mode, labels, glyphs) in MODES {
         (card.shuffle, card.loop_mode) = (shuffle, mode);
