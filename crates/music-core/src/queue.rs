@@ -1,0 +1,264 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rand::seq::SliceRandom;
+
+const RECENT_TRACKS: usize = 50;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Track {
+    pub recording_mbid: String,
+    pub duration: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Admission cap including the playing track. Previous may restore one entry.
+    pub per_member: usize,
+    pub max_track_length: Duration,
+    pub fair: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum LoopMode {
+    Off,
+    Track,
+    Queue,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum AddError {
+    TrackLength,
+    MemberCap,
+}
+
+#[derive(Clone)]
+struct Entry {
+    track: Arc<Track>,
+    requester: Option<u64>,
+}
+
+/// Public views expose tracks without their requesters. Drop or stop on session teardown.
+pub struct Queue {
+    loop_mode: LoopMode,
+    revision: u64,
+    limits: Limits,
+    upcoming: VecDeque<Entry>,
+    current: Option<Entry>,
+    previous: Option<Entry>,
+    recent: VecDeque<String>,
+    position: Duration,
+}
+
+impl Queue {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            upcoming: VecDeque::new(),
+            current: None,
+            previous: None,
+            recent: VecDeque::new(),
+            position: Duration::ZERO,
+            loop_mode: LoopMode::Off,
+            revision: 0,
+        }
+    }
+
+    /// Place the track in the next slot when `play_next` is set.
+    pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
+        self.check_length(&track)?;
+        let requester = Some(requester);
+        let count = self
+            .upcoming
+            .iter()
+            .chain(&self.current)
+            .filter(|entry| entry.requester == requester)
+            .count();
+        if count >= self.limits.per_member {
+            return Err(AddError::MemberCap);
+        }
+        let entry = Entry {
+            track: Arc::new(track),
+            requester,
+        };
+        if play_next {
+            self.upcoming.push_front(entry);
+        } else {
+            self.push(entry);
+        }
+        self.bump();
+        Ok(())
+    }
+
+    fn check_length(&self, track: &Track) -> Result<(), AddError> {
+        (!track.duration.is_zero() && track.duration <= self.limits.max_track_length)
+            .then_some(())
+            .ok_or(AddError::TrackLength)
+    }
+
+    fn push(&mut self, entry: Entry) {
+        if !self.limits.fair {
+            self.upcoming.push_back(entry);
+            return;
+        }
+        // After the requester's last turn, give each other requester one turn.
+        let first = self
+            .upcoming
+            .iter()
+            .rposition(|queued| queued.requester == entry.requester)
+            .map_or(0, |index| index + 1);
+        let mut served = HashSet::new();
+        if first == 0 {
+            for entry in self.current.iter().chain(self.upcoming.front()) {
+                served.insert(entry.requester);
+            }
+        }
+        let index = self
+            .upcoming
+            .iter()
+            .enumerate()
+            .skip(first.max(1))
+            .find_map(|(index, queued)| (!served.insert(queued.requester)).then_some(index))
+            .unwrap_or(self.upcoming.len());
+        self.upcoming.insert(index, entry);
+    }
+
+    pub fn upcoming(&self) -> impl ExactSizeIterator<Item = &Track> {
+        self.upcoming.iter().map(|entry| entry.track.as_ref())
+    }
+
+    pub fn current(&self) -> Option<&Track> {
+        self.current.as_ref().map(|entry| entry.track.as_ref())
+    }
+
+    /// Queue positions are zero-based, excluding the playing track.
+    pub fn remove(&mut self, index: usize) -> Option<Track> {
+        let entry = self.upcoming.remove(index)?;
+        self.bump();
+        Some(Arc::unwrap_or_clone(entry.track))
+    }
+
+    pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
+        if to >= self.upcoming.len() {
+            return None;
+        }
+        let entry = self.upcoming.remove(from)?;
+        self.upcoming.insert(to, entry);
+        self.bump();
+        Some(())
+    }
+
+    pub fn shuffle(&mut self, rng: &mut impl rand::Rng) {
+        self.upcoming.make_contiguous().shuffle(rng);
+        self.bump();
+    }
+
+    pub fn clear(&mut self) {
+        self.upcoming.clear();
+        self.bump();
+    }
+
+    pub fn stop(&mut self) {
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            ..Self::new(self.limits)
+        };
+    }
+
+    pub fn set_loop(&mut self, mode: LoopMode) {
+        self.loop_mode = mode;
+        self.bump();
+    }
+
+    pub fn seek(&mut self, position: Duration) -> bool {
+        if self.current().is_none_or(|track| position > track.duration) {
+            return false;
+        }
+        self.position = position;
+        true
+    }
+
+    pub fn position(&self) -> Option<Duration> {
+        self.current.as_ref().map(|_| self.position)
+    }
+
+    pub fn start_next(&mut self) -> Option<&Track> {
+        if self.current.is_some() {
+            return None;
+        }
+        self.upcoming.pop_front().map(|entry| self.start(entry))
+    }
+
+    /// The caller must fence audio completions to the playback that emitted them.
+    pub fn finish(&mut self) -> Option<&Track> {
+        self.advance(self.loop_mode)
+    }
+
+    pub fn skip(&mut self) -> Option<&Track> {
+        self.advance(LoopMode::Off)
+    }
+
+    fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
+        if let Some(finished) = self.current.take() {
+            if loop_mode == LoopMode::Track
+                && (finished.requester.is_some() || self.upcoming.is_empty())
+            {
+                return Some(self.start(finished));
+            }
+            if loop_mode == LoopMode::Queue && finished.requester.is_some() {
+                self.push(finished.clone());
+            }
+            self.previous = Some(finished);
+            self.bump();
+        }
+        self.start_next()
+    }
+
+    /// Rewind one track. Resume the interrupted track next, from its start.
+    pub fn previous(&mut self) -> Option<&Track> {
+        let entry = self.previous.take()?;
+        // A queue loop may already have put this exact entry back in rotation.
+        self.upcoming
+            .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
+        if let Some(interrupted) = self.current.take() {
+            self.upcoming.push_front(interrupted);
+        }
+        Some(self.start(entry))
+    }
+
+    pub fn autoplay_revision(&self) -> Option<u64> {
+        (self.current.is_none() && self.upcoming.is_empty()).then_some(self.revision)
+    }
+
+    pub fn recently_played(&self, recording_mbid: &str) -> bool {
+        self.recent.iter().any(|id| id == recording_mbid)
+    }
+
+    pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
+        if self.autoplay_revision() != Some(revision)
+            || self.recently_played(&track.recording_mbid)
+            || self.check_length(&track).is_err()
+        {
+            return None;
+        }
+        Some(self.start(Entry {
+            track: Arc::new(track),
+            requester: None,
+        }))
+    }
+
+    fn start(&mut self, entry: Entry) -> &Track {
+        self.bump();
+        let id = &entry.track.recording_mbid;
+        self.recent.retain(|recent| recent != id);
+        self.recent.truncate(RECENT_TRACKS - 1);
+        self.recent.push_front(id.clone());
+        self.position = Duration::ZERO;
+        self.current.insert(entry).track.as_ref()
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
