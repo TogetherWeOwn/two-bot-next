@@ -634,22 +634,21 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
+      # Official Semgrep 1.187.0 image; see docs/quality-gates.md.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
-        shell: bash
+        uses: docker://semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python3 -m pip --isolated --disable-pip-version-check --no-cache-dir install \
-            --only-binary=:all: --require-hashes --requirement scripts/ci/semgrep-requirements.txt \
-            --target "$RUNNER_TEMP/semgrep"
-          export PATH="$RUNNER_TEMP/semgrep/bin:$PATH"
-          export PYTHONPATH="$RUNNER_TEMP/semgrep${PYTHONPATH:+:$PYTHONPATH}"
-          python3 scripts/ci/check-semgrep-trust-store.py
-          python3 scripts/ci/check-semgrep-warn.py \
-            --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD" --semgrep semgrep
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: "*"
+        with:
+          entrypoint: /bin/sh
+          args: scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests

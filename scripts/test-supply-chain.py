@@ -30,6 +30,13 @@ selector = load("release-sbom-target")
 SHA = "a" * 40
 
 
+def workflow_uses(node):
+    """Every `uses` value anywhere in a parsed workflow, whatever its YAML form."""
+    if isinstance(node, dict):
+        return [v for k, v in node.items() if k == "uses"] + workflow_uses(list(node.values()))
+    return [u for item in node for u in workflow_uses(item)] if isinstance(node, list) else []
+
+
 class SupplyChainTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get("RUNNER_TEMP"))
@@ -270,10 +277,20 @@ class SupplyChainTests(unittest.TestCase):
                     validator.read_bom(self.directory / "rust-workspace.cdx.json")
                 self.assertEqual(str(ctx.exception), "SBOM components exceed the nesting bound")
 
+    def test_uses_scan_sees_every_yaml_form(self):
+        text = ('a: [{"uses": docker://x:1}, {uses: a/b@v1}, {? uses : c/d@v2}]\n'
+                'b:\n  - uses: >-\n      e/f@v3\n  - uses:\n      g/h@v4 # uses: i@j\n')
+        self.assertEqual(sorted(workflow_uses(yaml.load(text, Loader=yaml.BaseLoader))),
+                         ["a/b@v1", "c/d@v2", "docker://x:1", "e/f@v3", "g/h@v4"])
+
     def test_all_remote_workflow_actions_are_sha_pinned(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            for action in re.findall(r"^\s*-?\s*uses:\s*(\S+)", path.read_text(), re.MULTILINE):
-                if not action.startswith(("./", "$/.github/workflows/")):
+            for action in workflow_uses(yaml.load(path.read_text(), Loader=yaml.BaseLoader)):
+                if action.startswith("docker://"):
+                    # Container actions pin an OCI image digest, not a commit.
+                    self.assertRegex(action, r"\Adocker://[^@\s]+@sha256:[0-9a-f]{64}\Z",
+                                     f"Unpinned container action in {path}: {action}")
+                elif not action.startswith(("./", "$/.github/workflows/")):
                     self.assertRegex(action, r"@[0-9a-f]{40}$", f"Unpinned action in {path}: {action}")
 
     def test_all_workflow_container_and_service_images_are_digest_pinned(self):
