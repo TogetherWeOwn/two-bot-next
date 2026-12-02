@@ -3632,7 +3632,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         RestResponse::status(404),
     ])
     .await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_without_db_reads(gates(true, true), true, origin);
     assert!(runtime.interaction_ack_metrics.set(&ACKS).is_ok());
     // A malformed option is handled after the defer and finishes by edit,
     // so both the initial ACK and completion run without a database.
