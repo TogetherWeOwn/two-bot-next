@@ -6,16 +6,17 @@ const SESSION = "session";
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
 
-type Session = { guild: string; channel: string; identity: number; epoch: number; phase?: "starting" | "running" };
+type Session = { guild: string; channel: string; identity: number; epoch: number };
+type Stored = Session & { key: string; phase: "starting" | "running" };
 
-/** The container's 30 s heartbeat, attributed by the platform-supplied container ID. */
+/** The container's 30 s heartbeat: its DO by platform container ID, its launch by the per-launch key. */
 async function heartbeat(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/heartbeat" || !/^[1-9]\d{0,15}$/.test(raw)) {
-    return new Response(null, { status: 400 });
-  }
+  const key = request.headers.get("x-music-session") ?? "";
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/heartbeat" || !/^[1-9]\d{0,15}$/.test(raw)
+    || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
-  return new Response(null, { status: await bot.heartbeat(Number(raw)) ? 204 : 409 });
+  return new Response(null, { status: await bot.heartbeat(Number(raw), key) ? 204 : 409 });
 }
 
 /**
@@ -29,6 +30,9 @@ export class MusicBot extends Container<MusicEnv> {
   override sleepAfter = "5m";
   // Voice UDP needs internet; the worker's HTTP client enforces its own allowlist.
   override enableInternet = true;
+  // In-memory ordering between a launch in flight and a stop of its epoch.
+  private launching: Promise<unknown> | undefined;
+  private stopped = 0;
 
   static {
     // Calls to two-bot arrive with its Rust receiver (Phase 9a.2), epoch-checked here.
@@ -36,55 +40,75 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   private session() {
-    return this.ctx.storage.get<Session>(SESSION);
+    return this.ctx.storage.get<Stored>(SESSION);
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
   async launch(session: Session): Promise<void> {
     const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
-    if ((await this.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch) throw RangeError("stale epoch");
-    if (this.ctx.container?.running) throw Error("previous container still running");
+    if ((await this.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || this.stopped >= session.epoch) throw RangeError("stale epoch");
+    if (this.launching || this.ctx.container?.running) throw Error("previous container still running");
+    const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     // A late exit event from the previous process ignores a "starting" session.
-    await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...session, phase: "starting" } });
+    await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...session, key, phase: "starting" } });
+    const run = this.startAndWaitForPorts({ startOptions: { envVars: {
+      MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
+      MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
+      NNTUNE_API_BASE: this.env.NNTUNE_API_BASE ?? "", NNTUNE_API_KEY: this.env.NNTUNE_API_KEY ?? "",
+    } } });
+    this.launching = run.catch(() => {});
     try {
-      await this.startAndWaitForPorts({ startOptions: { envVars: {
-        MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
-        MUSIC_EPOCH: String(session.epoch), NNTUNE_API_BASE: this.env.NNTUNE_API_BASE ?? "", NNTUNE_API_KEY: this.env.NNTUNE_API_KEY ?? "",
-      } } });
+      await run;
     } catch (error) {
-      await this.end(session);
+      await this.retire(session);
       throw error;
+    } finally {
+      this.launching = undefined;
     }
-    await this.ctx.storage.put(SESSION, { ...session, phase: "running" });
+    // A stop of this epoch during startup wins: the process never serves it.
+    if (this.stopped >= session.epoch) {
+      await this.retire(session);
+      throw Error("stopped during launch");
+    }
+    await this.ctx.storage.put(SESSION, { ...session, key, phase: "running" });
+  }
+
+  /** Destroys the process; only a confirmed exit ends the lease, otherwise it expires and is reaped. */
+  private async retire(session: Session) {
+    await this.destroy().catch(() => {});
+    if (!this.ctx.container?.running) await this.end(session);
   }
 
   private async end(session: Session) {
-    await this.ctx.storage.delete(SESSION);
+    if ((await this.session())?.epoch === session.epoch) await this.ctx.storage.delete(SESSION);
     await this.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
   }
 
   /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
-  async heartbeat(epoch: number): Promise<boolean> {
+  async heartbeat(epoch: number, key: string): Promise<boolean> {
     const session = await this.session();
-    // A queued beat from an earlier, already-stopped process never touches the current one.
-    if (session?.epoch !== epoch) return false;
-    if (!await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
-      await this.destroy();
-      return false;
+    // A beat from an earlier process, or a forged key, never touches the current one.
+    if (session?.epoch !== epoch || session.key !== key) return false;
+    if (await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
+      this.renewActivityTimeout();
+      return true;
     }
-    this.renewActivityTimeout();
-    return true;
+    // Only if this launch is still the current one after the await.
+    if ((await this.session())?.key === key) await this.destroy();
+    return false;
   }
 
   /** Stops this identity's container and reports whether its exit is confirmed. */
   async stopAndConfirm(epoch: number): Promise<boolean> {
+    this.stopped = Math.max(this.stopped, epoch);
     const session = await this.session();
     if (session && session.epoch > epoch) return false;
     await this.ctx.storage.put(FENCE, Math.max(epoch, await this.ctx.storage.get<number>(FENCE) ?? 0));
+    await this.launching;
     if (this.ctx.container?.running) await this.destroy();
     if (this.ctx.container?.running) return false;
-    await this.ctx.storage.delete(SESSION);
+    if ((await this.session())?.epoch === session?.epoch) await this.ctx.storage.delete(SESSION);
     return true;
   }
 

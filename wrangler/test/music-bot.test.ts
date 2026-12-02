@@ -5,19 +5,22 @@ import { MusicBot } from "../src/music/bot.ts";
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
+const KEY = "ab".repeat(16); // a fixture launch key, not a credential
+const SESSION = { guild: GUILD, channel: A, identity: 1, epoch: 3, key: KEY, phase: "running" };
 
-function bot(session?: object, running = true, fence?: number) {
+function bot(session?: object, running = true, fence?: number, renewed = (epoch: number) => epoch === 3) {
   const values = new Map<string, unknown>(Object.entries({ session, fence }).filter(([, value]) => value !== undefined));
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
-    renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), epoch === 3),
+    renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
   }) } };
   const put = async (key: string | Record<string, unknown>, value?: unknown) => {
     for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
   };
   const instance = Object.assign(Object.create(MusicBot.prototype), {
+    stopped: 0,
     env, ctx: { container: runtime, storage: { get: async (key: string) => values.get(key), put, delete: async (key: string) => values.delete(key) } },
     destroy: async () => { calls.push("destroy"); runtime.running = false; },
     renewActivityTimeout: () => calls.push("activity"),
@@ -26,29 +29,38 @@ function bot(session?: object, running = true, fence?: number) {
   return { instance, calls, values, runtime };
 }
 
-const SESSION = { guild: GUILD, channel: A, identity: 1, epoch: 3, phase: "running" };
-
-test("heartbeats renew the lease and inactivity timer; only the current epoch can stop its process", async () => {
+test("heartbeats need the current epoch and launch key; only the current launch can be stopped", async () => {
   const live = bot(SESSION);
-  assert.equal(await live.instance.heartbeat(3), true);
+  assert.equal(await live.instance.heartbeat(3, KEY), true);
   assert.deepEqual(live.calls, [`renew ${GUILD} 1 3`, "activity"]);
-  const replaced = bot(SESSION);
-  assert.equal(await replaced.instance.heartbeat(2), false); // a queued beat from the retired epoch
-  assert.deepEqual(replaced.calls, []);
+  const other = bot(SESSION);
+  assert.equal(await other.instance.heartbeat(2, KEY), false); // a queued beat from the retired epoch
+  assert.equal(await other.instance.heartbeat(3, "f".repeat(32)), false); // a retiring process guessing the epoch
+  assert.deepEqual(other.calls, []);
   const expired = bot({ ...SESSION, epoch: 4 });
-  assert.equal(await expired.instance.heartbeat(4), false);
+  assert.equal(await expired.instance.heartbeat(4, KEY), false);
   assert.deepEqual(expired.calls, [`renew ${GUILD} 1 4`, "destroy"]);
 
+  // The renewal fails only after a replacement launched: the replacement survives.
+  const replaced = bot({ ...SESSION, epoch: 4 }, true, 4, () => false);
+  replaced.instance.env.GUILD_MUSIC.getByName = () => ({
+    renew: async () => (replaced.values.set("session", { ...SESSION, epoch: 5, key: "a".repeat(32) }), false),
+  }) as never;
+  assert.equal(await replaced.instance.heartbeat(4, KEY), false);
+  assert.equal(replaced.runtime.running, true);
+
   const handler = MusicBot.outboundByHost![MUSIC_HOST]!;
-  const beats: number[] = [];
+  const beats: unknown[] = [];
   const env = { MUSIC_BOT: { idFromString: (id: string) => id, get: (id: string) => ({
-    heartbeat: async (epoch: number) => (assert.equal(id, "container-1"), beats.push(epoch), true),
+    heartbeat: async (epoch: number, key: string) => (assert.equal(id, "container-1"), beats.push([epoch, key]), true),
   }) } };
-  const beat = (epoch: string) => handler(new Request("http://music.internal/heartbeat", { method: "POST", headers: { "x-music-epoch": epoch } }),
-    env, { containerId: "container-1", className: "MusicBot", params: undefined });
+  const beat = (epoch: string, key = KEY) => handler(new Request("http://music.internal/heartbeat", {
+    method: "POST", headers: { "x-music-epoch": epoch, "x-music-session": key },
+  }), env, { containerId: "container-1", className: "MusicBot", params: undefined });
   for (const epoch of ["", "0", "1e3", "-1", "99999999999999999"]) assert.equal((await beat(epoch)).status, 400);
+  assert.equal((await beat("3", "KEY")).status, 400);
   assert.equal((await beat("3")).status, 204);
-  assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[3], [MUSIC_HOST]]);
+  assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
 test("stops are confirmed and fenced, and only the running process's exit ends its lease", async () => {
@@ -72,14 +84,35 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
     fresh.calls.push(JSON.stringify(options));
     fresh.runtime.running = true;
   };
-  await fresh.instance.launch({ ...SESSION, epoch: 4 });
+  await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
   const [options] = fresh.calls.map((call) => JSON.parse(call));
-  assert.equal(options.startOptions.envVars.MUSIC_DISCORD_TOKEN, "token-1");
+  const vars = options.startOptions.envVars;
+  assert.equal(vars.MUSIC_DISCORD_TOKEN, "token-1");
   assert.ok(!JSON.stringify(options).includes("token-2"));
-  assert.deepEqual(fresh.values.get("session"), { ...SESSION, epoch: 4, phase: "running" });
+  assert.deepEqual(fresh.values.get("session"), { guild: GUILD, channel: A, identity: 1, epoch: 4, key: vars.MUSIC_HEARTBEAT_KEY, phase: "running" });
+});
 
+test("a failed or stopped launch never leaves a credentialed process holding a released lease", async () => {
+  // Readiness fails while the process still runs and cannot be confirmed down: the lease is kept to expire.
+  const hung = bot(undefined, false, 4);
+  hung.instance.startAndWaitForPorts = async () => { hung.runtime.running = true; throw Error("ports not ready"); };
+  hung.instance.destroy = async () => { hung.calls.push("destroy"); };
+  await assert.rejects(hung.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 }), /ports not ready/);
+  assert.deepEqual(hung.calls, ["destroy"]);
   const failed = bot(undefined, false, 4);
   failed.instance.startAndWaitForPorts = async () => { throw Error("start failed"); };
-  await assert.rejects(failed.instance.launch({ ...SESSION, epoch: 5 }), /start failed/);
-  assert.deepEqual([failed.calls, failed.values.has("session")], [[`release ${GUILD} 1 5`], false]);
+  await assert.rejects(failed.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 }), /start failed/);
+  assert.deepEqual([failed.calls, failed.values.has("session")], [["destroy", `release ${GUILD} 1 5`], false]);
+
+  // A stop arrives while startup is pending: it waits, and the started process is retired.
+  const racing = bot(undefined, false, 4);
+  let started!: () => void;
+  racing.instance.startAndWaitForPorts = () => new Promise<void>((resolve) => { started = () => { racing.runtime.running = true; resolve(); }; });
+  const launch = racing.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 });
+  await new Promise((resolve) => setImmediate(resolve));
+  const stop = racing.instance.stopAndConfirm(5);
+  started();
+  await assert.rejects(launch, /stopped during launch/);
+  assert.equal(await stop, true);
+  assert.equal(racing.runtime.running, false);
 });
