@@ -871,7 +871,12 @@ struct CheckpointLiveness {
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
-    /// Wall-clock stamp of the last queued cursor advance (0 before any).
+    /// Reception saw a sequence gap since the last committing work: an
+    /// advance would move the cursor past dispatches the writer never got.
+    gapped: std::sync::atomic::AtomicBool,
+    /// Monotonic clock for the advance throttle; wall time only stamps rows.
+    clock: std::time::Instant,
+    /// `clock` milliseconds at the last queued cursor advance.
     last_advance_ms: std::sync::atomic::AtomicI64,
 }
 
@@ -885,8 +890,18 @@ impl CheckpointLiveness {
             in_flight: std::sync::atomic::AtomicBool::new(false),
             last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
             trailing: std::sync::atomic::AtomicBool::new(false),
-            last_advance_ms: std::sync::atomic::AtomicI64::new(0),
+            gapped: std::sync::atomic::AtomicBool::new(false),
+            clock: std::time::Instant::now(),
+            last_advance_ms: std::sync::atomic::AtomicI64::new(
+                -two_bot_core::gateway_session::CHECKPOINT_ADVANCE_AFTER_MS,
+            ),
         })
+    }
+
+    /// Reception queued work that commits the current cursor.
+    fn covered(&self) {
+        self.trailing.store(false, Ordering::Release);
+        self.gapped.store(false, Ordering::Release);
     }
 
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
@@ -1972,8 +1987,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
-                                    liveness.trailing.store(false, Ordering::Release);
- return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
+                                    liveness.covered();
+                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
                                 }
                                 continue;
                             }
@@ -2069,16 +2084,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // cursor past skipped presence updates through the
                             // ordered writer. Pending activity rows carry the
                             // cursor on their own flush.
-                            if activity.is_empty() {
+                            // A known gap waits for an ordinary commit to cover it.
+                            if activity.is_empty() && !liveness.gapped.load(Ordering::Acquire) {
                                 if let Some(saved) = received.as_ref().filter(|saved| {
                                     live.as_ref().is_some_and(|live| live.id() == saved.session_id)
                                 }) {
                                     // A peer's unsolicited ACKs cannot buy more than
-                                    // one queued write per interval.
-                                    if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), now_ms)
+                                    // one queued write per interval (monotonic).
+                                    let elapsed_ms = i64::try_from(liveness.clock.elapsed().as_millis()).unwrap_or(i64::MAX);
+                                    if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), elapsed_ms)
                                         && liveness.trailing.swap(false, Ordering::AcqRel)
                                     {
-                                        liveness.last_advance_ms.store(now_ms, Ordering::Release);
+                                        liveness.last_advance_ms.store(elapsed_ms, Ordering::Release);
                                         return Ok(Some(ReceivedWork::Advance(deadline, GatewaySession { updated_at_ms: now_ms, ..saved.clone() })));
                                     }
                                 }
@@ -2111,6 +2128,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             sequence,
                         );
                         if missed > 0 {
+                            liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
                         }
                         if missed > 0 || received.as_ref().is_none_or(|prev| prev.session_id != checkpoint.session_id) {
@@ -2123,8 +2141,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
-                                liveness.trailing.store(false, Ordering::Release);
- return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
+                                liveness.covered();
+                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
                             }
                             continue;
                         }
@@ -2337,11 +2355,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
                         // Any other dispatch commits this cursor, covering the
-                        // presence updates before it.
-                        liveness.trailing.store(
-                            dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))),
-                            Ordering::Release,
-                        );
+                        // presence updates and any gap before it.
+                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
+                            liveness.trailing.store(true, Ordering::Release);
+                        } else {
+                            liveness.covered();
+                        }
                         return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)

@@ -230,6 +230,17 @@ async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
     db.close().await;
 }
 
+/// The durable sequence holds `sequence` for every poll across a window that
+/// comfortably covers the writer draining frames already sent.
+async fn stays_at(db: &TestDb, sequence: u64, why: &str) {
+    let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < until {
+        let row = db.store.load().await.unwrap().expect("checkpoint kept");
+        assert_eq!(row.sequence, sequence, "{why}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn presence(sequence: u64) -> Value {
     json!({"op":0,"s":sequence,"t":"PRESENCE_UPDATE","d":{
         "user": {"id": "42"},
@@ -277,12 +288,7 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
 
     // Both presence updates reach reception, but they alone move nothing.
     go.send(()).expect("mock waiting");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        db.store.load().await.unwrap().unwrap().sequence,
-        42,
-        "presence updates skip the commit"
-    );
+    stays_at(&db, 42, "presence updates skip the commit").await;
 
     let acked_from = two_bot_core::funnel::now_millis_for_test();
     ack_go.send(()).expect("mock gated");
@@ -306,12 +312,7 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     );
     // The mock's second ACK follows at once: one advance per interval, so a
     // peer's unsolicited ACKs cannot queue a write per presence update.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let held = db.store.load().await.unwrap().expect("checkpoint kept");
-    assert_eq!(
-        held.sequence, 44,
-        "a second ACK within the interval must wait"
-    );
+    stays_at(&db, 44, "a second ACK within the interval must wait").await;
 
     runner.abort();
     let _ = runner.await;
@@ -366,5 +367,40 @@ async fn advance_moves_only_the_same_session_forward_and_keeps_its_endpoint() {
         .await
         .expect("after clear"));
     assert!(db.store.load().await.unwrap().is_none());
+    db.close().await;
+}
+
+/// A sequence gap means a dispatch never reached the writer: an ACK-only
+/// advance must not move the cursor past it (a restart would skip it).
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
+    let db = TestDb::new().await;
+    let (go, wait) = tokio::sync::oneshot::channel();
+    let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
+    // 43 never arrives.
+    let (url, mut auth, mock) =
+        quiet_gateway(wait, vec![presence(44)], Some(ack_wait), Vec::new()).await;
+    db.store
+        .commit_dispatch(
+            &aged(QUIET_SESSION, 42, &url, 60_000),
+            FunnelBatch::default(),
+        )
+        .await
+        .expect("seed");
+    let (runner, _) = spawn_runner(&db, &url).await;
+    let resume = tokio::time::timeout(Duration::from_secs(20), auth.recv())
+        .await
+        .expect("auth deadline")
+        .expect("auth");
+    assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
+    go.send(()).expect("mock waiting");
+    stays_at(&db, 42, "presence updates skip the commit").await;
+    ack_go.send(()).expect("mock gated");
+    stays_at(&db, 42, "an ACK must not advance across the gap at 43").await;
+
+    runner.abort();
+    let _ = runner.await;
+    mock.abort();
     db.close().await;
 }
