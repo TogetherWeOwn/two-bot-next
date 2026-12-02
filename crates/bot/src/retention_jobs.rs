@@ -181,25 +181,21 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
         action: Arc::new(move || {
             let pool = pool.clone();
             Box::pin(async move {
-                let report = run_retention_with_cutover(&pool, mode, cutover)
-                    .await
-                    .map_err(|err| {
-                        let step = err.step();
-                        let failure = render_retention_failure(
-                            FailureClass::StoreUnavailable,
-                            step,
-                            err.cause(),
-                        );
-                        tracing::warn!(
-                            message = "retention_run_failed",
-                            mode = ?mode,
-                            class = FailureClass::StoreUnavailable.as_str(),
-                            step = step.as_str(),
-                            failure = %failure,
-                            "retention run aborted on a database error, retryable",
-                        );
-                        ErrorClass::Database
-                    })?;
+                let retention = run_retention_with_cutover(&pool, mode, cutover);
+                let report = retention.await.map_err(|err| {
+                    let step = err.step();
+                    let failure =
+                        render_retention_failure(FailureClass::StoreUnavailable, step, err.cause());
+                    tracing::warn!(
+                        message = "retention_run_failed",
+                        mode = ?mode,
+                        class = FailureClass::StoreUnavailable.as_str(),
+                        step = step.as_str(),
+                        failure = %failure,
+                        "retention run aborted on a database error, retryable",
+                    );
+                    ErrorClass::Database
+                })?;
                 // Stale per-guild game-activity aggregates expire on this same
                 // cadence, never on the hourly flush/send path: quiet guilds
                 // stop accumulating rows while active guilds keep every fresh
@@ -322,16 +318,16 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
 async fn expire_moderation(pool: &PgPool, mode: RetentionMode, cutover: V12Cutover) {
     use two_bot_cutover::retention::run_moderation_retention;
     const BUDGET: Duration = Duration::from_secs(10);
-    let cause =
-        match tokio::time::timeout(BUDGET, run_moderation_retention(pool, mode, cutover)).await {
-            Ok(Ok(0)) => return,
-            Ok(Ok(rows)) => {
-                tracing::info!(message = "moderation_retention", mode = ?mode, rows);
-                return;
-            }
-            Ok(Err(err)) => db_class(&err),
-            Err(_) => "timeout",
-        };
+    let sweep = run_moderation_retention(pool, mode, cutover);
+    let cause = match tokio::time::timeout(BUDGET, sweep).await {
+        Ok(Ok(0)) => return,
+        Ok(Ok(rows)) => {
+            tracing::info!(message = "moderation_retention", mode = ?mode, rows);
+            return;
+        }
+        Ok(Err(err)) => db_class(&err),
+        Err(_) => "timeout",
+    };
     tracing::warn!(message = "moderation_retention_failed", mode = ?mode, cause);
 }
 
