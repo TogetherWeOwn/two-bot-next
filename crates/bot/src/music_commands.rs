@@ -4,7 +4,7 @@
 //! with the shared control envelope and sent over the two-bot Worker's
 //! outbound route. It never goes to NNTune or the public internet.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, Request};
@@ -25,6 +25,7 @@ use twilight_model::http::interaction::{
 use two_bot_core::commands::MUSIC_QUERY_MAX;
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
+use two_bot_discord::voice_rooms::RoomHttp;
 
 use crate::voice_rooms::InteractionReplies;
 
@@ -397,6 +398,37 @@ fn line(song: &Song) -> String {
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 
+pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
+
+/// `/music` handling, only with `TWO_MUSIC=1` and a valid control key.
+#[must_use]
+pub fn from_env(guild_id: u64, token: String) -> Option<Observer> {
+    let vars: HashMap<String, String> = std::env::vars().collect();
+    let vars = vars
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    from_vars(guild_id, token, &vars)
+}
+
+fn from_vars(guild_id: u64, token: String, vars: &HashMap<&str, &str>) -> Option<Observer> {
+    if vars.get("TWO_MUSIC") != Some(&"1") {
+        return None;
+    }
+    let music = SignedMusic::new(vars.get("MUSIC_CONTROL_HMAC").unwrap_or(&""));
+    let (Some(music), Ok(replies)) = (music, RoomHttp::new(token)) else {
+        tracing::warn!("music commands not wired: control key missing or invalid");
+        return None;
+    };
+    let (music, replies) = (Arc::new(music), Arc::new(replies));
+    let commands = MusicCommands {
+        guild_id,
+        music,
+        replies,
+        jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+    };
+    Some(Arc::new(move |event, cache| commands.observe(event, cache)))
+}
 #[cfg(test)]
 #[path = "music_commands_tests.rs"]
 mod tests;

@@ -1043,7 +1043,11 @@ async fn run(cli_args: &[String]) {
                     // the voice sink so VoiceServerUpdate/self VoiceStateUpdate
                     // feed the Lavalink pairing without touching rooms. Inert
                     // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
-                    let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id));
+                    let music = two_bot::music_commands::from_env(guild_id, token.clone());
+                    if let (Some(_), Some(runtime)) = (&music, &runtime) {
+                        runtime.enable_music();
+                    }
+                    let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id), music);
 
                     let capture_flag = std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY").ok();
                     let (channel_activity, capture_worker) =

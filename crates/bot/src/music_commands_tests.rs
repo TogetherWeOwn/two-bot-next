@@ -1,5 +1,5 @@
 use serde_json::{json, Value as Json};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use twilight_model::gateway::payload::incoming::InteractionCreate;
 use twilight_model::http::interaction::InteractionResponseType::ApplicationCommandAutocompleteResult;
 use two_bot_discord::voice_rooms::RoomHttpError;
@@ -199,6 +199,18 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         said("play", unmatched, None).await,
         "No song matches that search."
     );
+}
+
+#[test]
+fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
+    let key = hex::encode(rand::random::<[u8; 32]>());
+    let upper = key.to_uppercase();
+    let on = HashMap::from([("TWO_MUSIC", "1"), ("MUSIC_CONTROL_HMAC", key.as_str())]);
+    assert!(from_vars(10, "token".into(), &on).is_some());
+    for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
+        let vars = HashMap::from([("TWO_MUSIC", gate), ("MUSIC_CONTROL_HMAC", key)]);
+        assert!(from_vars(10, "token".into(), &vars).is_none());
+    }
 }
 
 #[test]
