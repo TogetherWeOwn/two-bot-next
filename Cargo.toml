@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store", "crates/testsupport", "crates/voice-probe", "crates/music-core", "crates/music-audio", "crates/music-nntune", "crates/music-worker-dave", "crates/sqlx"]
+members = ["crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store", "crates/testsupport", "crates/voice-probe", "crates/music-core", "crates/music-audio", "crates/music-nntune", "crates/music-worker", "crates/music-worker-dave", "crates/sqlx"]
 exclude = ["fuzz"]
 default-members = [".", "crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store"]
 

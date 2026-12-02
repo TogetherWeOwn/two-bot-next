@@ -30,7 +30,7 @@ MUSIC_MANIFESTS = {
     DAVE_BINDINGS: "crates/music-worker-dave/Cargo.toml",
     "two-bot-music-audio": "crates/music-audio/Cargo.toml",
 }
-PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1", "davey": "0.1.2"}
+PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1"}
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 DECODER = (
     r"\b(?:opus_(?:(?:custom|dred|multistream|projection)_)?decod\w*"
@@ -39,7 +39,7 @@ DECODER = (
 MUSIC_RECEIVE = DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
 DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
 FORBIDDEN_SYMBOL = re.compile(
-    DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b"
+    DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen|daveDecryptor\w*)\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
@@ -200,9 +200,10 @@ def main() -> int:
     try:
         workspace = workspace_packages(root)
         violations = check(root, workspace)
-        if args.music_worker_binary is not None and WORKER not in workspace:
+        has_binary = any("bin" in target["kind"] for target in workspace.get(WORKER, {}).get("targets", []))
+        if args.music_worker_binary is not None and not has_binary:
             raise ValueError("a music-worker artifact requires the music-worker workspace package")
-        if not violations and WORKER in workspace:
+        if not violations and has_binary:
             binary = args.music_worker_binary
             if args.build_music_worker is not None:
                 binary = build_worker(root, args.build_music_worker)
@@ -216,7 +217,7 @@ def main() -> int:
         print(BLOCKED, *violations, sep="\n", file=sys.stderr)
         return 1
     print("Audio-receive check passed (Cargo manifests, Cargo.lock and workspace Rust files).")
-    status = "passed" if WORKER in workspace else "skipped: workspace package is absent"
+    status = "passed" if has_binary else ("skipped: no worker binary" if WORKER in workspace else "skipped: workspace package is absent")
     print(f"Music worker ELF check {status}.")
     return 0
 

@@ -235,3 +235,33 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   two-bot's reverse binding lands once `two-music-staging` exists, because
   Cloudflare refuses a binding to a missing Worker; until then the handler
   answers 503.
+
+### Session leases (Phase 5a.1)
+
+- `GuildMusic` (one per guild, pinned to `MUSIC_GUILD_ID`) is the single writer
+  for identity leases. A lease reuses the identity already in the channel,
+  else a free one; every assignment increments the epoch. Leases last 90 s
+  and heartbeats renew them every 30 s; stale epochs are refused.
+- An expired identity is reassigned only after its container's exit is
+  confirmed. The slot stays fenced while the stop runs; an unconfirmed stop,
+  or a claim abandoned by a reset, retries from the alarm, and renewals never
+  postpone that retry. An absent or invalid `MUSIC_POOL_SIZE` is an empty pool.
+- A channel keeps its identity until that container's exit is confirmed, so
+  a spare identity never joins it. Failed stops are retried once a minute,
+  whoever asks.
+- Shrinking `MUSIC_POOL_SIZE` drains the removed identities: their renewals
+  are refused and their channels stay held until exit is confirmed.
+- One deployment serves one guild with one credential pool, held by the
+  object named for that guild. Change
+  `MUSIC_GUILD_ID` only after draining: set `MUSIC_POOL_SIZE` to 0 and confirm
+  every music container has exited, because a new guild opens a fresh allocator.
+- `MusicBot` (one per guild and identity) starts the container with only that
+  identity's token and epoch, and fences every epoch it launched or stopped.
+  Heartbeats reach `music.internal/heartbeat`, attributed by the platform
+  container ID and a per-launch key; a beat from an older epoch never stops
+  the current process. Without beats the 5 min
+  inactivity timeout stops the container, and only the running process's exit
+  ends its lease.
+- Remaining staging proof: a long session, missed heartbeats, cooldown and
+  verified exit, plus the DO billable-duration measurement, once the staging
+  worker image and Container config land.

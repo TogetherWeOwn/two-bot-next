@@ -1,0 +1,23 @@
+[
+  {
+    "type": "library",
+    "name": "libdave",
+    "version": "b5463c443df74db75a713c775b09a847621e6d62",
+    "purl": "pkg:github/discord/libdave@b5463c443df74db75a713c775b09a847621e6d62",
+    "licenses": [{"license": {"id": "MIT"}}]
+  },
+  {
+    "type": "library",
+    "name": "mlspp",
+    "version": "1cc50a124a3bc4e143a787ec934280dc70c1034d",
+    "purl": "pkg:github/cisco/mlspp@1cc50a124a3bc4e143a787ec934280dc70c1034d",
+    "licenses": [{"license": {"id": "BSD-2-Clause"}}]
+  },
+  {
+    "type": "library",
+    "name": "nlohmann-json",
+    "version": "3.11.2-2",
+    "purl": "pkg:deb/debian/nlohmann-json3-dev@3.11.2-2?distro=bookworm",
+    "licenses": [{"license": {"id": "MIT"}}]
+  }
+]
