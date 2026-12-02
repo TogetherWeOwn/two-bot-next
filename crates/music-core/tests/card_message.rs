@@ -1,5 +1,7 @@
 use music_core::card::{render, Status};
 use music_core::card_message::*;
+use std::time::{Duration, Instant};
+
 use rand::SeedableRng;
 use serde_json::{json, Value};
 #[path = "fixtures/card_base.rs"]
@@ -60,11 +62,19 @@ fn create_uses_the_card_marker_as_its_nonce() {
     let mut invalid = card(Status::Playing, None);
     invalid.marker = "not a marker";
     assert!(create(&invalid).is_none());
-    assert!(retry_create(1_000, 1_000 + NONCE_TRUST_SECS - 1));
-    assert!(!retry_create(1_000, 1_000 + NONCE_TRUST_SECS));
+    let (first, secs) = (Instant::now(), |n| Duration::from_secs(n));
+    assert!(retry_create(
+        Some(first),
+        first + secs(NONCE_TRUST_SECS - 1)
+    ));
+    assert!(!retry_create(Some(first), first + secs(NONCE_TRUST_SECS)));
     assert!(
-        !retry_create(1_000, 999),
-        "a backwards clock must recover, not retry"
+        !retry_create(None, first),
+        "after a restart, recover instead of retrying"
+    );
+    assert!(
+        !retry_create(Some(first + secs(5)), first),
+        "never trust a backwards reading"
     );
 }
 

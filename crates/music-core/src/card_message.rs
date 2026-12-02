@@ -1,5 +1,7 @@
 //! Card message lifecycle: one nonce-enforced create, controls decoded from `custom_id`,
 //! and crash recovery that finds a session's card by the opaque marker every edit carries.
+use std::time::{Duration, Instant};
+
 use rand::seq::IndexedRandom;
 use serde_json::{json, Value};
 
@@ -86,11 +88,13 @@ pub fn create(card: &Card) -> Option<Rendered> {
     Some(rendered)
 }
 
-/// After a create with an unknown result, retry with the same nonce only inside the local cutoff.
-/// A clock that ran backwards also forces recovery with [`recover`].
-pub fn retry_create(first_attempt_at: u64, now: u64) -> bool {
-    now.checked_sub(first_attempt_at)
-        .is_some_and(|elapsed| elapsed < NONCE_TRUST_SECS)
+/// After a create with an unknown result, a same-nonce retry is safe only inside the local cutoff
+/// on this process's monotonic clock; wall time can roll back. Without the first attempt's
+/// instant (after a restart), recover with [`recover`] instead. Call this again at dispatch, after
+/// any rate-limit wait, and recover if the request missed the deadline.
+pub fn retry_create(first_attempt: Option<Instant>, now: Instant) -> bool {
+    let elapsed = first_attempt.and_then(|first| now.checked_duration_since(first));
+    elapsed.is_some_and(|elapsed| elapsed < Duration::from_secs(NONCE_TRUST_SECS))
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
