@@ -52,7 +52,14 @@ JOB_NAMES = _HISTORY_MODULE.JOB_NAMES
 PROBE_STEPS = _HISTORY_MODULE.PROBE_STEPS
 STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
+MUSIC_STAGING = "deploy-music-staging.yml"
+MUSIC_DRY_RUN = {
+    "name": "Dry-run the TWO Music staging Worker",
+    "if": "needs.job-inputs.outputs.worker != 'false'",
+    "run": "npx --no-install wrangler deploy --dry-run --containers-rollout=none --config music-smoke.wrangler.toml --env staging",
+}
 JOB_INVENTORY = {
+    MUSIC_STAGING: {"deploy"},
     "build-predecessor.yml": {"build"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
@@ -5121,6 +5128,8 @@ DISJOINT_PRE_REAPER_EXPRESSIONS = {
     for file, consumer in (("help-embed-synthetic.yml", "help"), ("voice-synthetic.yml", "voice"))
 }
 DISJOINT_PRE_REAPER_EXPRESSIONS.update({
+    (MUSIC_STAGING, None): "${{ github.ref == 'refs/heads/main' && github.ref_protected && "
+                          "'staging-lifecycle' || format('music-staging-refused-{0}', github.run_id) }}",
     (MEASUREMENT, None): measurement_queue("staging-lifecycle")["group"],
     (STAGING_SOAK, None): "${{ github.run_attempt == 1 && github.ref == 'refs/heads/main' && "
                           "github.ref_protected && 'staging-lifecycle' || "
@@ -5361,6 +5370,11 @@ def workflow_policy_errors(workflows):
             # Environment binding.
             errors.extend(staging_ownership_status_errors(workflow))
             continue
+        if name == MUSIC_STAGING:
+            contract = Path(__file__).parent / "fixtures/music_staging_workflow.json"
+            if workflow != json.loads(contract.read_text()):
+                errors.append(f"{name}: expected the reviewed staging-only music deployment")
+            continue
         if name == "production-ownership-status.yml":
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
             if workflow != json.loads(contract.read_text()):
@@ -5398,6 +5412,11 @@ def workflow_policy_errors(workflows):
                 uses = job.get("uses")
                 measured_staging = name == MEASUREMENT and measurement and job_id in MEASUREMENT_STAGING_JOBS
                 text = measurement_deploy_scan_text(job_id, job) if measured_staging else str(job).lower()
+                if (name, job_id) == ("check.yml", "worker"):
+                    steps = job.get("steps") or []
+                    if steps.count(MUSIC_DRY_RUN) != 1:
+                        errors.append(f"{name}:{job_id}: expected the literal music bundle dry-run")
+                    text = str({**job, "steps": [step for step in steps if step != MUSIC_DRY_RUN]}).lower()
                 if (("environment" in job and not measured_staging)
                         or (uses is not None and REUSABLE_CALLS.get((name, job_id)) != uses)
                         or any(marker in text for marker in DEPLOY_MARKERS)):

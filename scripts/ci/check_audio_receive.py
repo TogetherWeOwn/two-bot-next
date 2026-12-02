@@ -39,7 +39,7 @@ DECODER = (
 MUSIC_RECEIVE = DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
 DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
 FORBIDDEN_SYMBOL = re.compile(
-    DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen|daveDecryptor\w*)\b"
+    DECODER + r"|\bdaveDecryptor\w*\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"

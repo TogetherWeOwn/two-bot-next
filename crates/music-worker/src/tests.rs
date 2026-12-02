@@ -79,3 +79,24 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
     .await
     .unwrap();
 }
+
+#[test]
+fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
+    let mut dave = e2ee::Dave::default();
+    assert!(!dave.ready());
+    assert!(matches!(dave.active_session(), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(25, &[2]), Err(Failure::Dave)));
+    assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
+    assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
+    assert!(dave.control(0, &Value::Null).is_ok());
+    assert!(matches!(
+        dave.control(11, &Value::Null),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(
+        dave.control(13, &json!({"user_id": "x"})),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(dave.control(21, &Value::Null), Err(Failure::Dave)));
+    assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
+}

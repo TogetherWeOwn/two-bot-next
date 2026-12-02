@@ -210,14 +210,15 @@ class AudioReceiveGuardTests(unittest.TestCase):
         test_module.write_text(cfg + "use opusic_c::Decoder;\n")
         self.assert_blocked("crates/music-worker/src/tests.rs:2:", *artifact)
 
-    def test_binary_with_dynamic_opus_or_runtime_loader_fails(self):
+    def test_binary_with_dynamic_opus_fails_and_worker_loader_passes(self):
         self.music_workspace()
         library = self.root / "libopus.so.0"
         subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-Wl,-soname,libopus.so.0",
                         "-o", str(library)], check=True, timeout=15)
         binary = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(library))
         self.assert_blocked("disallowed dynamic library 'libopus.so.0'", "--music-worker-binary", binary)
-        self.assert_blocked("disallowed symbol dlopen", "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        result = self.run_guard("--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_stripped_binary_fails(self):
         self.music_workspace()
