@@ -11739,6 +11739,89 @@ async fn schedule_list_deep_pages_succeed_without_audit_when_no_query_fails() {
 /// Dead-pool control for a deep page: a closed pool fails the first read,
 /// so no audit write is possible either; asking for page 3 must still
 /// finish with the fixed safe reply — no panic, no leaked internals.
+/// On a dead pool every store read fails: each member-visible store-failure
+/// reply, run inside its flow with the production subscriber, ends with the
+/// flow's exact `Ref:` and completes `failed`.
+#[tokio::test]
+async fn store_failure_replies_on_a_dead_pool_carry_the_flow_reference() {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+        .expect("lazy pool");
+    pool.close().await;
+    let runtime = CommandRuntime::new(
+        pool,
+        executor_at(origin),
+        router_with_commands(gates(true, true)),
+        GUILD,
+        true,
+    );
+    let sub = |name: &str| option(name, CommandOptionValue::SubCommand(Vec::new()));
+    let id = |value: &str| option("id", CommandOptionValue::String(value.to_owned()));
+    let invocations = [
+        ("schedule-list", vec![]),
+        ("schedule-remove", vec![id("abc123")]),
+        ("feed-list", vec![]),
+        ("feed-remove", vec![id("abc123")]),
+        ("feed-resume", vec![id("abc123")]),
+        ("privacy", vec![sub("status")]),
+        ("privacy", vec![sub("opt-in")]),
+        ("privacy", vec![sub("opt-out")]),
+        (
+            "schedule",
+            vec![
+                option("body", CommandOptionValue::String("hello".to_owned())),
+                option("in-minutes", CommandOptionValue::Integer(30)),
+            ],
+        ),
+        ("rank", vec![]),
+        ("leaderboard", vec![]),
+        ("sticky-remove", vec![]),
+        (
+            "sticky",
+            vec![option(
+                "body",
+                CommandOptionValue::String("pinned".to_owned()),
+            )],
+        ),
+        ("privacy", vec![sub("leaderboard-opt-out")]),
+    ];
+    for (name, options) in invocations {
+        let interaction = slash(name, Some(CHANNEL), options);
+        let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+        let before = mock.requests().len();
+        two_bot_discord::flow::in_interaction_flow(
+            &interaction,
+            runtime.on_interaction(&interaction),
+        )
+        .await;
+        let requests = mock.requests();
+        assert!(requests.len() > before, "{name}: no reply");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[requests.len() - 1].body).unwrap_or_default();
+        let content = body["data"]["content"]
+            .as_str()
+            .or_else(|| body["content"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content.ends_with(&format!("\n-# Ref: {reference}")),
+            "{name}: {content:?}"
+        );
+        let completed = capture
+            .lines()
+            .into_iter()
+            .filter(|line| line["msg"] == "interaction_completed")
+            .last()
+            .map(|line| line["outcome"].clone());
+        assert_eq!(completed, Some("failed".into()), "{name}");
+    }
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn schedule_list_deep_page_on_dead_pool_replies_safely() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
