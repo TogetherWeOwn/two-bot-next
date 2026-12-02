@@ -87,7 +87,7 @@ impl SignedMusic {
     pub fn new(origin: &str, key: &str) -> Option<Self> {
         let url = url::Url::parse(origin).ok()?;
         let host = url.host_str()?;
-        let mut bytes = [0; 32];
+        let bytes: [u8; 32] = hex::decode(key).ok()?.try_into().ok()?;
         if url.scheme() != "http"
             || !host.ends_with(".internal")
             || url.port().is_some()
@@ -96,7 +96,6 @@ impl SignedMusic {
             || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
-            || hex::decode_to_slice(key, &mut bytes).is_err()
         {
             return None;
         }
