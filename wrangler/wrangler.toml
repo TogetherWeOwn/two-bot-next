@@ -234,8 +234,6 @@ OPS_ALERT_FORWARDING = "off"
 BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
-# Prove retention on the serving revision before setting the Voice Seeding gate.
-TWO_RETENTION_MODE = "execute"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 

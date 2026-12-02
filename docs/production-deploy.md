@@ -403,6 +403,10 @@ Voice Seeding disclosure at
 [`/privacy.md`](https://togetherweown.com/privacy.md). Confirm that the serving
 production revisions include all five bot slices and both web slices.
 
+Ship the baseline with production `TWO_RETENTION_MODE` and
+`TWO_VOICE_LOBBY_BEACON_P0` unset. Retention uses its dry-run default. Enable
+Execute in a separate protected release after the baseline is live.
+
 Before the retention-only release, check the production Worker's live binding
 names, including secrets, and record that `TWO_VOICE_LOBBY_BEACON_P0` is absent.
 While the live policy predates Version 12, confirm `V12_EFFECTIVE_AT` is also
