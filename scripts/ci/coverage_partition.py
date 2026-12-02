@@ -35,7 +35,8 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 # Linux caps argv+envp near 2 MiB; stay well below it.
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
-# A listing or result log larger than this fails (SIGXFSZ) instead of filling memory.
+# A larger listing fails (SIGXFSZ) and a larger result log is rejected, instead
+# of filling memory.
 OUTPUT_CAP_BYTES = 64 * 1024 * 1024
 
 
@@ -140,11 +141,14 @@ def main(argv=None):
         results = os.path.join(scratch, "results.log")
         # The result log is the run's receipt: a binary that exits 0 before
         # finishing its selection fails here.
-        code = subprocess.run(final + ["--logfile", results], preexec_fn=cap_file_size).returncode
+        # No file-size limit here: the tests themselves may write large files.
+        code = subprocess.run(final + ["--logfile", results]).returncode
         if code:
             return code if code > 0 else 1
         try:
-            if completed(open(results, encoding="utf-8").read()) != chosen:
+            with open(results, encoding="utf-8") as log:
+                records = log.read(OUTPUT_CAP_BYTES + 1)
+            if len(records) > OUTPUT_CAP_BYTES or completed(records) != chosen:
                 raise ValueError("libtest did not complete every selected test")
         except (OSError, ValueError) as error:
             print(f"::error::coverage partition {raw}: {label}: {error}", file=sys.stderr)

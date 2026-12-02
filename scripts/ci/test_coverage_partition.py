@@ -42,6 +42,7 @@ FAKE_LIBTEST = textwrap.dedent('''\
     ran = [n for n in names if "--ignored" in flags or not TESTS[n]][:int(os.environ.get("FAKE_STOP", "99"))]
     with open(os.environ["FAKE_LOG"], "a") as log:
         log.writelines(n + "\\n" for n in ran)
+        log.write("x" * int(os.environ.get("FAKE_WRITE", "0")))
     if "--logfile" in flags:
         with open(args[args.index("--logfile") + 1], "w") as results:
             results.writelines(f"{'ok' if n in ran else 'ignored: needs a db'} {n}\\n" for n in names if n in ran or TESTS[n])
@@ -138,6 +139,14 @@ class RunnerExecutionTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"FAKE_SILENT_LIST": "1"}):
             result = self.run_runner("0/2")
         self.assertEqual((result.returncode, self.ran()), (1, []), result.stderr)
+
+    def test_tests_may_write_files_larger_than_the_output_cap(self):
+        # Backup tests write large dumps; only listings and result logs are capped.
+        env = {"FAKE_LOG": str(self.log), "FAKE_WRITE": "4096", "TWO_COV_PARTITION": "0/2",
+               "TWO_COV_INVENTORY": str(Path(self.temp.name, "inventory.tsv"))}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(runner, "OUTPUT_CAP_BYTES", 1024):
+            self.assertEqual(runner.main([str(self.binary)]), 0)
+        self.assertGreater(self.log.stat().st_size, 4096)
 
     def test_early_successful_exit_fails_closed(self):
         # The binary exits 0 after running only one of its selected tests.
