@@ -76,9 +76,9 @@ fn fft_flush_and_reset() {
         if frames == 0 {
             assert_eq!(chunk, first);
         }
-        assert!(chunk
-            .chunks_exact(2)
-            .all(|pair| (pair[0] - pair[1]).abs() < 1e-6));
+        let (stereo, remainder) = chunk.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert!(stereo.iter().all(|pair| (pair[0] - pair[1]).abs() < 1e-6));
         frames += chunk.len() / 2;
     }
     assert_eq!(frames, (48_137 * 48_000_usize).div_ceil(44_100));
