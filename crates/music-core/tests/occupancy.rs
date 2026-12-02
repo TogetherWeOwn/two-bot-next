@@ -122,7 +122,10 @@ fn an_occupied_sample_older_than_a_signal_is_checked_again() {
         (Tick(30_000), check(2)),
         (Signal(30_000), NONE),
         (Answer(32_000, req(2), Occupied), check(3)),
-        (Answer(33_000, req(3), Empty), EMPTY),
+        // Churn can't hold the final check open past its fixed deadline.
+        (Signal(32_500), NONE),
+        (Answer(33_000, req(3), Occupied), check(4)),
+        (Tick(60_000), UNVERIFIED),
     ]);
     run(&[
         (Signal(10_000), check(1)),
@@ -134,15 +137,16 @@ fn an_occupied_sample_older_than_a_signal_is_checked_again() {
 }
 
 #[test]
-fn an_unanswered_final_check_ends_at_the_next_reconcile() {
-    run(&[
+fn an_unanswered_final_check_ends_at_its_deadline_in_any_order() {
+    let held = [
         (Signal(0), check(1)),
         (Answer(0, req(1), Empty), HOLD),
         (Tick(30_000), check(2)),
         (Wake(Some(60_000)), NONE),
-        (Tick(60_000), UNVERIFIED),
-        (Answer(61_000, req(2), Unverifiable), NONE),
-    ]);
+    ];
+    for last in [Tick(60_000), Answer(60_000, req(2), Occupied)] {
+        run(&[&held[..], &[(last, UNVERIFIED)]].concat());
+    }
 }
 
 #[test]
@@ -155,11 +159,11 @@ fn two_minutes_without_authority_ends_the_session_in_any_order() {
         (Wake(Some(120_000)), NONE),
     ];
     for last in [
-        (Answer(120_000, req(3), Occupied), UNVERIFIED),
-        (Tick(120_000), UNVERIFIED),
-        (Signal(120_000), UNVERIFIED),
+        Answer(120_000, req(3), Occupied),
+        Tick(120_000),
+        Signal(120_000),
     ] {
-        run(&[&unverified[..], &[last]].concat());
+        run(&[&unverified[..], &[(last, UNVERIFIED)]].concat());
     }
     // Authority dates from when the check was sent, not when the answer arrived.
     run(&[

@@ -95,7 +95,8 @@ impl Occupancy {
         }
         let (_, sent, signalled) = self.pending.filter(|(pending, ..)| *pending == request)?;
         self.pending = None;
-        if presence != Presence::Unverifiable {
+        // An `Occupied` sample that a later empty signal contradicts proves nothing.
+        if presence == Presence::Empty || (presence == Presence::Occupied && !signalled) {
             self.verified_at = self.verified_at.max(sent);
         }
         match (presence, self.grace) {
@@ -145,11 +146,10 @@ impl Occupancy {
             .is_some_and(|deadline| now >= deadline && !sent_after(deadline))
     }
 
-    /// When `tick` next has work to do: a reconcile, the grace's final check, or the limit.
+    /// When `tick` next has work to do: a reconcile, the grace's final check, or a limit.
     pub fn next_wake(&self) -> Option<u64> {
-        let limit = self.verified_at.saturating_add(UNVERIFIED_LIMIT);
         let final_check = self.grace.filter(|deadline| self.final_due(*deadline));
-        let wake = final_check.map_or(limit, |deadline| deadline.min(limit));
+        let wake = final_check.map_or(self.limit(), |deadline| deadline.min(self.limit()));
         (!self.ended).then_some(wake.min(self.next_check))
     }
 
@@ -158,8 +158,14 @@ impl Occupancy {
         if self.ended {
             return Some(None);
         }
+        (now >= self.limit()).then(|| self.end(End::Unverified))
+    }
+
+    // The two-minute limit, or a fixed reply deadline one grace after the final check is due.
+    fn limit(&self) -> u64 {
         let limit = self.verified_at.saturating_add(UNVERIFIED_LIMIT);
-        (now >= limit).then(|| self.end(End::Unverified))
+        self.grace
+            .map_or(limit, |deadline| limit.min(deadline.saturating_add(GRACE)))
     }
 
     fn check(&mut self, now: u64) -> Option<Action> {
