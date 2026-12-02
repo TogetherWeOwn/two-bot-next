@@ -2007,7 +2007,7 @@ jobs:
           TWO_EVENT_SOCIAL_WEBHOOK_SECRET: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_SECRET }}
         shell: python3 {0}
         run: |
-          import ipaddress, json, os
+          import ipaddress, json, os, re
           from urllib.parse import urlsplit
 
           url = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_URL"]
@@ -2015,13 +2015,15 @@ jobs:
           try:
               destination = urlsplit(url)
               port = destination.port
+              host = destination.hostname or ""
               try:
-                  ipaddress.ip_address(destination.hostname or "")
+                  ipaddress.ip_address(host)
                   domain = False
               except ValueError:
-                  domain = bool(destination.hostname)
-              valid = (destination.scheme == "https" and destination.hostname
-                       and (port is None or 0 <= port <= 65535)
+                  last_label = host.rstrip(".").rsplit(".", 1)[-1]
+                  domain = bool(last_label) and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last_label, re.I)
+              valid = (destination.scheme == "https"
+                       and (port is None or port > 0)
                        and domain and len(url.encode()) <= 2048 and "?" not in url and "#" not in url
                        and destination.username is None and destination.password is None
                        and not any(char.isspace() for char in url))

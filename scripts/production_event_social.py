@@ -61,8 +61,7 @@ def expected_binding_state(client, activate):
     require(active is None or latest is not None, "event_social_latest_version_missing")
     latest_pair = latest is not None and (inherited if latest == active else version_binding_state(client, latest))
     script_pair = paired_secret_state(client.api(f"{SCRIPT}/secrets"))
-    require(inherited == latest_pair == script_pair and (not inherited or latest == active),
-            "event_social_secret_inheritance_unproved")
+    require(inherited == latest_pair == script_pair, "event_social_secret_inheritance_unproved")
     require(active == active_version(client) and latest == latest_version(client),
             "event_social_version_mismatch")
     return inherited

@@ -552,7 +552,9 @@ class StaticGuardTests(unittest.TestCase):
             env = {"RUNNER_TEMP": tmp, **secrets}
             url_key, secret_key = "TWO_EVENT_SOCIAL_WEBHOOK_URL", "TWO_EVENT_SOCIAL_WEBHOOK_SECRET"
             cases = ((url_key, ""), (secret_key, ""), (secret_key, f"{secrets[secret_key]} "),
-                     (url_key, "https://127.0.0.1/webhook"), (url_key, "https://receiver.example.test/webhook?"))
+                     (url_key, "https://127.0.0.1/webhook"), (url_key, "https://2130706433/webhook"),
+                     (url_key, "https://receiver.example.test:0/webhook"),
+                     (url_key, "https://receiver.example.test/webhook?"))
             for name, value in cases:
                 with self.subTest(binding=name, present=bool(value)):
                     rejected = {**env, name: value}
@@ -592,8 +594,9 @@ class StaticGuardTests(unittest.TestCase):
 
         self.assertFalse(verify([], [], [], inactive))
         self.assertTrue(verify(paired, [], paired, active))
+        self.assertTrue(verify(paired, paired, paired, inactive))
         self.assertTrue(verify([], paired, paired, inactive, activate=True))
-        for latest_bindings, script_bindings in ((paired, []), ([], paired)):
+        for latest_bindings, script_bindings in ((paired, []), ([], paired), (paired, paired)):
             with self.assertRaisesRegex(event_social.GateError, "event_social_secret_inheritance_unproved"):
                 verify([], latest_bindings, script_bindings, inactive)
         with self.assertRaisesRegex(event_social.GateError, "event_social_secret_pair_incomplete"):
