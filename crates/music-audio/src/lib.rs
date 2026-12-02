@@ -1,5 +1,6 @@
 //! Streaming FLAC playback into 48 kHz stereo float PCM.
 
+mod encoder;
 mod flac;
 mod gain;
 
@@ -8,6 +9,7 @@ use std::io;
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 
+pub use encoder::{EncodeError, OpusEncoder, FRAME_SAMPLES, MAX_PACKET_BYTES};
 pub use flac::RangeReader;
 pub use gain::Gain;
 
