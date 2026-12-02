@@ -1,6 +1,7 @@
 use sqlx::PgPool;
+use time::OffsetDateTime;
 
-use super::windows::{utc_month_bound, SAFETY_MONTHS};
+use super::windows::{utc_month_bound, V12Cutover, SAFETY_MONTHS};
 use super::RetentionMode;
 
 const BATCH_PER_TABLE: u32 = 500;
@@ -61,9 +62,17 @@ const EXPIRIES: &[SafetyExpiry] = &[
     SafetyExpiry { table: "voice_vote_kick_audit", time: "occurred_at", settled: "TRUE" },
 ];
 
-/// A separate transaction keeps a safety backlog from rolling back privacy
-/// receipts or raw expiry. The dry run reports the current bounded selection.
-pub async fn sweep(pool: &PgPool, mode: RetentionMode) -> Result<u64, sqlx::Error> {
+/// Once v12 takes effect, a separate transaction keeps a safety backlog from
+/// rolling back privacy receipts or raw expiry. Dry run reports the bounded
+/// selection without changing it.
+pub async fn sweep(
+    pool: &PgPool,
+    mode: RetentionMode,
+    cutover: V12Cutover,
+) -> Result<u64, sqlx::Error> {
+    if cutover.active_at(OffsetDateTime::now_utc()).is_none() {
+        return Ok(0);
+    }
     let mut tx = pool.begin().await?;
     if mode == RetentionMode::DryRun {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
