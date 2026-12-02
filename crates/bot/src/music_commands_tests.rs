@@ -64,7 +64,7 @@ async fn serve(status: &str, body: String) -> (SignedMusic, tokio::task::JoinHan
 #[tokio::test]
 async fn search_reads_at_most_25_songs_and_fails_closed() {
     let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
-    let (music, served) = serve("200 OK", format!("[{}]", [row; 30].join(","))).await;
+    let (music, served) = serve("200 OK", format!("[{}]", [row; 25].join(","))).await;
     let over = Err(ControlError::Unavailable);
     assert_eq!(
         music.search(&"あ".repeat(161)).await,
@@ -77,8 +77,13 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     assert!(request.contains("x-music-signature: "));
     let control = music.control(Invocation::default(), Control::Skip).await;
     assert_eq!(control, Err(ControlError::Unavailable));
-    for (status, body) in [("503 Service Unavailable", "[]"), ("200 OK", "{")] {
-        let (music, _served) = serve(status, body.to_owned()).await;
+    let over = format!("[{}]", [row; 26].join(","));
+    for (status, body) in [
+        ("503 Service Unavailable", "[]".into()),
+        ("200 OK", "{".into()),
+        ("200 OK", over),
+    ] {
+        let (music, _served) = serve(status, body).await;
         assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
     }
 }

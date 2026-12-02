@@ -20,6 +20,7 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> +
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_QUERY: usize = 1024;
+const MAX_ROWS: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
@@ -149,6 +150,32 @@ fn bounded_query(text: &str) -> String {
     }
 }
 
+/// The Worker's search answer. Decoding stops at the 26th row, which breaks the contract.
+struct Rows(Vec<Song>);
+
+impl<'de> serde::Deserialize<'de> for Rows {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Rows;
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("at most 25 songs")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
+                let mut songs = Vec::new();
+                while let Some(song) = seq.next_element()? {
+                    if songs.len() == MAX_ROWS {
+                        return Err(serde::de::Error::invalid_length(MAX_ROWS + 1, &self));
+                    }
+                    songs.push(song);
+                }
+                Ok(Rows(songs))
+            }
+        }
+        deserializer.deserialize_seq(Visit)
+    }
+}
+
 impl MusicControl for SignedMusic {
     fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
@@ -158,9 +185,9 @@ impl MusicControl for SignedMusic {
             let target = format!("/internal/search?{}", bounded_query(query));
             let body = tokio::time::timeout(TIMEOUT, self.get(&target)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
-            let songs: Vec<Song> =
+            let Rows(songs) =
                 serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;
-            Ok(songs.into_iter().take(25).collect())
+            Ok(songs)
         })
     }
 
