@@ -87,10 +87,11 @@ jobs:
       - name: Install pinned Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install --no-self-update
       - name: Enforce audio-receive privacy policy
-        if: hashFiles('crates/music-worker/Dockerfile') == ''
+        # The native runtime is buildable before the worker gets a binary target.
+        if: hashFiles('crates/music-worker/Dockerfile') == '' || hashFiles('crates/music-worker/src/main.rs') == ''
         run: python3 scripts/ci/check_audio_receive.py --build-music-worker "$RUNNER_TEMP/music-worker"
       - name: Verify the shipped worker executable from its container image
-        if: hashFiles('crates/music-worker/Dockerfile') != ''
+        if: hashFiles('crates/music-worker/Dockerfile') != '' && hashFiles('crates/music-worker/src/main.rs') != ''
         shell: bash
         run: |
           docker build --platform linux/amd64 --file crates/music-worker/Dockerfile --tag music-worker-audio-check .
@@ -512,7 +513,7 @@ jobs:
 
       # Lint lane: its own entry (compile-only artifacts), saved on pushes to main only.
       - name: Restore cargo cache
-        if: needs.job-inputs.outputs.rust != 'false'
+        if: needs.job-inputs.outputs.rust != 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -634,22 +635,21 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
+      # Official Semgrep 1.187.0 image; see docs/quality-gates.md.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
-        shell: bash
+        uses: docker://semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python3 -m pip --isolated --disable-pip-version-check --no-cache-dir install \
-            --only-binary=:all: --require-hashes --requirement scripts/ci/semgrep-requirements.txt \
-            --target "$RUNNER_TEMP/semgrep"
-          export PATH="$RUNNER_TEMP/semgrep/bin:$PATH"
-          export PYTHONPATH="$RUNNER_TEMP/semgrep${PYTHONPATH:+:$PYTHONPATH}"
-          python3 scripts/ci/check-semgrep-trust-store.py
-          python3 scripts/ci/check-semgrep-warn.py \
-            --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD" --semgrep semgrep
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: "*"
+        with:
+          entrypoint: /bin/sh
+          args: scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests
@@ -888,6 +888,7 @@ jobs:
 
       # Restore-only: `ignored-db-stores` writes `check` on pushes.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1185,10 +1186,10 @@ jobs:
           if [[ "$PLAN_FULL" == true ]]; then
             full=(--full)
           fi
-          # 6 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
+          # 10 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 2 --sweep-partitions 6 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards 2 --sweep-partitions 10 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
@@ -1278,8 +1279,13 @@ jobs:
       # backend is ref-scoped by the platform: pushes to main warm the entries
       # PR shards restore, and PR writes stay on the merge ref, so a PR can
       # never poison main's cache.
+      # Cache-restore policy (every Rust lane): restore compiled artifacts
+      # only when the cache scope chain is main's, i.e. a PR into main or a
+      # run on main. A stacked PR or an off-main dispatch could read entries
+      # another producer wrote to its base ref, so it compiles from source
+      # (sccache on local disk only, Swatinem restores skipped).
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_ENABLED: ${{ needs.job-inputs.outputs.trusted-cache == 'true' && 'true' || 'false' }}
     services:
       agent-testdb:
         image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
@@ -1491,6 +1497,7 @@ jobs:
       # writes it. Dedicated-leg shards keep one entry per index. The daily
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1744,10 +1751,10 @@ jobs:
           if base_partition sweep-nonignored; then
           # Run the env-mutating ops acceptance alone, before switching away
           # from its disposable bootstrap URL. Failure remains fail-closed.
-          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report --workspace --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
           # Global metric deltas: a fresh process with serial tests.
-          test_run "$COV" llvm-cov --no-report -p two-bot --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
-          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
+          test_run "$COV" llvm-cov --no-report --workspace --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
+          test_run "$COV" llvm-cov --no-report --workspace --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
           property_start=$SECONDS
           test_run "$COV" llvm-cov --no-report --workspace --lib --bins --tests --features two-bot-core/db --locked -- property_
           property_elapsed=$((SECONDS - property_start))
@@ -2073,6 +2080,7 @@ jobs:
     uses: ./.github/workflows/reusable-rust-nextest.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
     with:
       ref: ${{ github.sha }}
+      trusted-cache: ${{ needs.job-inputs.outputs.trusted-cache }}
     # R2 write credentials flow only on push and workflow_dispatch runs on
     # `main`: the lane compiles and executes code, and any other event
     # (pull_request, merge_group, ...) or ref (a manual dispatch can target
@@ -2298,6 +2306,7 @@ jobs:
 
       # Sole `check` cache writer, on main pushes (GitHub-hosted, as before).
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -2778,6 +2787,7 @@ jobs:
 
       # Restore-only: the entry is written by the `ignored-db-stores` lane on pushes.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -2984,7 +2994,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
-        if: needs.job-inputs.outputs.rust != 'false'
+        if: needs.job-inputs.outputs.rust != 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3076,12 +3086,32 @@ jobs:
       tested-base: ${{ steps.mode.outputs.tested-base }}
       reuse: ${{ steps.mode.outputs.reuse }}
       reuse-record: ${{ toJSON(steps.reuse.outputs) }}
+      trusted-cache: ${{ steps.cache_scope.outputs.trusted-cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
           fetch-depth: 0
           persist-credentials: false
+      # Cache-restore policy for every Rust lane (#2955): 'true' only for a PR
+      # into main or a run on main. Compared in the shell because expression
+      # `==` ignores case, so a branch named `Main` would otherwise pass.
+      - name: Cache scope (trusted only on main's chain)
+        id: cache_scope
+        shell: bash
+        env:
+          CACHE_EVENT: ${{ github.event_name }}
+          CACHE_BASE_REF: ${{ github.base_ref }}
+          CACHE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          trusted=false
+          if [ "$CACHE_EVENT" = pull_request ]; then
+            if [ "$CACHE_BASE_REF" = main ]; then trusted=true; fi
+          elif [ "$CACHE_REF" = refs/heads/main ]; then
+            trusted=true
+          fi
+          printf 'trusted-cache=%s\n' "$trusted" >> "$GITHUB_OUTPUT"
       # Exits 0 with reuse=false on any mismatch or lookup error; a crash or
       # timeout is continue-on-error and REUSE_OK needs success: never a red gate.
       - name: Tree-identical reuse lookup (main push)
@@ -3375,6 +3405,25 @@ jobs:
       - name: Set up BuildKit
         if: needs.container-inputs.outputs.build == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Same cache-restore policy as the Rust lanes (#2955): import BuildKit
+      # layers only on main's scope chain, compared case-sensitively here.
+      - name: Cache scope (trusted only on main's chain)
+        id: cache_scope
+        if: needs.container-inputs.outputs.build == 'true'
+        shell: bash
+        env:
+          CACHE_EVENT: ${{ github.event_name }}
+          CACHE_BASE_REF: ${{ github.base_ref }}
+          CACHE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          trusted=false
+          if [ "$CACHE_EVENT" = pull_request ]; then
+            if [ "$CACHE_BASE_REF" = main ]; then trusted=true; fi
+          elif [ "$CACHE_REF" = refs/heads/main ]; then
+            trusted=true
+          fi
+          printf 'trusted-cache=%s\n' "$trusted" >> "$GITHUB_OUTPUT"
       - name: Build runtime image (local only)
         id: build
         if: needs.container-inputs.outputs.build == 'true'
@@ -3386,7 +3435,7 @@ jobs:
           load: true
           push: false
           tags: ${{ env.IMAGE }}
-          cache-from: type=gha,scope=two-bot-runtime-amd64
+          cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
           cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
       - name: Runtime contract and size budgets
         if: needs.container-inputs.outputs.build == 'true'
@@ -3494,6 +3543,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3573,6 +3623,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3619,6 +3670,7 @@ jobs:
       # Key and prune the per-job cache using the separate fuzz workspace.
       # Keep the installed tool and registry data, and compile from source.
       - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo

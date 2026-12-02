@@ -133,6 +133,15 @@ jobs:
           format: json
           output: sbom/image-vulnerabilities.json
           exit-code: '1'
+      - name: Scan and inventory the music worker native runtime
+        if: hashFiles('source/crates/music-worker/Dockerfile') != ''
+        shell: bash
+        run: |
+          music_image="two-music:scan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker image rm "$music_image"' EXIT
+          docker build --platform linux/amd64 --tag "$music_image" --file source/crates/music-worker/Dockerfile source
+          trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --format cyclonedx --output sbom/music-worker.cdx.json "$music_image"
+          trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed=false --exit-code 1 "$music_image"
       - name: Save image for the verification job
         if: ${{ !cancelled() }}
         run: |

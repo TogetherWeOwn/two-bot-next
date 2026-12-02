@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Consume a staging migration request introduced by a protected squash merge."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ from staging_rollout import GateError, mapping, require
 REPO = "TogetherWeOwn/two-bot-next"
 WORKFLOW = "staging-migrate-reviewed.yml"
 APP_ID, APP_BOT_ID = 4685085, 319968614
+MAX_MERGE_EVENT_DELAY = timedelta(seconds=2)
 REQUEST = re.compile(r"\.github/staging-apply/[a-f0-9]{32}\.json")
 RECOVERY = re.compile(r"staging-recovery-capture/([1-9][0-9]{0,19})/artifacts/([1-9][0-9]{0,19})")
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
@@ -94,9 +95,11 @@ def authorize(env, event, api, now, run_git=git, fetch_plan=authenticated_plan):
     events = api(f"issues/{number}/events?per_page=100")
     require(isinstance(events, list) and len(events) < 100, "request_merge_history_unproved")
     merges = [event for event in events if mapping(event).get("event") == "merged"]
+    # GitHub can record the merge event shortly after the PR's merged_at.
     require(len(merges) == 1 and merges[0]["commit_id"] == sha
-            and merges[0]["created_at"] == pull["merged_at"]
-            and merges[0]["actor"]["id"] == pull["merged_by"]["id"], "request_merge_unproved")
+            and merges[0]["actor"]["id"] == pull["merged_by"]["id"]
+            and timedelta(0) <= moment(merges[0]["created_at"]) - moment(pull["merged_at"]) <= MAX_MERGE_EVENT_DELAY,
+            "request_merge_unproved")
     still_fresh(pull["merged_at"], now)
     require(APP_BOT_ID not in (pull["user"]["id"], pull["merged_by"]["id"]), "request_merge_actor_unproved")
     verify_approval(api, head, number, pull["merged_at"])

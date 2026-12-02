@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { MusicCallback, musicOutbound, TwoBotContainer } from "../src/index.ts";
+import { FORWARD_TIMEOUT_MS, MUSIC_HOST } from "../src/music-bridge.ts";
+import { deploymentId } from "../src/ownership.ts";
+
+const HMAC = "ab".repeat(32); // a fixture key, not a credential
+
+function recorder(response = () => Response.json({ ok: true })) {
+  const seen: Request[] = [];
+  return { seen, fetch: async (request: Request) => { seen.push(request); return response(); } } as unknown as Fetcher & { seen: Request[] };
+}
+
+test("the two-bot container reaches music only through the gated outbound host", async () => {
+  // Dark module load: no interception is registered, so container startup is unchanged.
+  assert.equal(TwoBotContainer.outboundByHost, undefined);
+  (globalThis as { __WORKER_ENV__?: object }).__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC };
+  const enabled = await import(`../src/index.ts?enabled`);
+  assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
+  const target = recorder();
+  const call = (env: object) => musicOutbound(new Request("http://music.internal/internal/search?q=a"), env as never);
+  for (const flag of [undefined, "0", "true", " 1"]) {
+    assert.equal((await call({ TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target })).status, 503);
+  }
+  assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC })).status, 503);
+  for (const key of [undefined, "", "AB".repeat(32), "ab".repeat(31)]) { // enabled without a usable key stays dark
+    assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: target })).status, 503);
+  }
+  assert.equal(target.seen.length, 0);
+  assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target })).status, 200);
+  assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search?q=a");
+});
+
+test("music callbacks enter only the fenced Durable Object route", async (t) => {
+  const seen: Request[] = [];
+  const env = (flag?: string) => ({
+    TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, CF_VERSION_METADATA: { id: "version-1" },
+    TWO_BOT: { getByName: (name: string) => ({ fetch: async (request: Request) => {
+      assert.equal(name, "two-bot");
+      seen.push(request);
+      return new Response(null, { status: 204 });
+    } }) },
+  });
+  const request = () => new Request("https://two-bot.internal/internal/music/humans-present", {
+    method: "POST", headers: { "x-two-bot-deployment-id": "spoof" }, body: "{}",
+  });
+  assert.equal((await new MusicCallback({} as ExecutionContext, env("0") as never).fetch(request())).status, 404);
+  assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(new Request("https://x/ops/config"))).status, 404);
+  assert.equal(seen.length, 0);
+  assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(request())).status, 204);
+  assert.equal(seen[0]!.headers.get("x-two-bot-deployment-id"), deploymentId("version-1"));
+  const stamped = Number(seen[0]!.headers.get("x-two-music-deadline")) - Date.now();
+  assert.ok(stamped > FORWARD_TIMEOUT_MS - 1_000 && stamped <= FORWARD_TIMEOUT_MS, String(stamped));
+  // A callback queued behind the Durable Object's input gate answers 503 at the deadline.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const queued = { ...env("1"), TWO_BOT: { getByName: () => ({ fetch: () => new Promise<Response>(() => {}) }) } };
+  const pending = new MusicCallback({} as ExecutionContext, queued as never).fetch(request());
+  t.mock.timers.tick(10_000);
+  assert.equal((await pending).status, 503);
+});
+
+test("the fenced callback reaches only an already-running container", async () => {
+  const ports: number[] = [];
+  const runtime = { running: true, start: () => assert.fail("a callback must never start the container"),
+    getTcpPort: (port: number) => (ports.push(port), recorder(() => new Response("ok", { status: 202 }))) };
+  const callback = (flag: string, onFence: () => unknown = () => {}, deadline = String(Date.now() + 10_000)) =>
+    (Object.assign(Object.create(TwoBotContainer.prototype), {
+      env: { TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
+      ownership: { require: async () => onFence() }, owned: async (operation: () => Promise<Response>) => operation(),
+    }) as { musicCallback(request: Request): Promise<Response> }).musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { cookie: "c", "x-two-music-deadline": deadline } }));
+  assert.equal((await callback("0")).status, 404);
+  const relayed = await callback("1");
+  assert.deepEqual([relayed.status, await relayed.text(), ports], [202, "ok", [8080]]);
+  // The process exits between admission and forwarding: refuse, never restart.
+  assert.equal((await callback("1", () => { runtime.running = false; })).status, 503);
+  runtime.running = true;
+  // A missing or spent deadline, or one that expires while queued at the gate, never dispatches.
+  for (const deadline of ["", "x", String(Date.now() - 1)]) assert.equal((await callback("1", () => {}, deadline)).status, 503);
+  const queued = callback("1", () => new Promise((resolve) => setTimeout(resolve, 80)), String(Date.now() + 30));
+  assert.equal((await queued).status, 503);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(ports, [8080]);
+});
+
+test("the container's own fetch routes the music prefix to the fenced callback", async () => {
+  const routed: string[] = [];
+  const container = Object.assign(Object.create(TwoBotContainer.prototype), {
+    musicCallback: async (request: Request) => (routed.push(new URL(request.url).pathname), new Response(null, { status: 202 })),
+  }) as { fetch(request: Request): Promise<Response> };
+  const response = await container.fetch(new Request("http://c/internal/music/humans-present", { method: "POST" }));
+  assert.deepEqual([response.status, routed], [202, ["/internal/music/humans-present"]]);
+});

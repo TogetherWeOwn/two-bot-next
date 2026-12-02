@@ -868,6 +868,16 @@ struct CheckpointLiveness {
     in_flight: std::sync::atomic::AtomicBool,
     /// Last completed refresh (the saved stamp at boot); failures leave it.
     last_touch_ms: std::sync::atomic::AtomicI64,
+    /// Reception passed a dispatch whose checkpoint the ordered writer skips
+    /// (presence updates), so the durable sequence trails the shard's.
+    trailing: std::sync::atomic::AtomicBool,
+    /// Reception saw a sequence gap since the last committing work: an
+    /// advance would move the cursor past dispatches the writer never got.
+    gapped: std::sync::atomic::AtomicBool,
+    /// Monotonic clock for the advance throttle; wall time only stamps rows.
+    clock: std::time::Instant,
+    /// `clock` milliseconds at the last queued cursor advance.
+    last_advance_ms: std::sync::atomic::AtomicI64,
 }
 
 impl CheckpointLiveness {
@@ -879,7 +889,19 @@ impl CheckpointLiveness {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
             last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+            trailing: std::sync::atomic::AtomicBool::new(false),
+            gapped: std::sync::atomic::AtomicBool::new(false),
+            clock: std::time::Instant::now(),
+            last_advance_ms: std::sync::atomic::AtomicI64::new(
+                -two_bot_core::gateway_session::CHECKPOINT_ADVANCE_AFTER_MS,
+            ),
         })
+    }
+
+    /// Reception queued work that commits the current cursor.
+    fn covered(&self) {
+        self.trailing.store(false, Ordering::Release);
+        self.gapped.store(false, Ordering::Release);
     }
 
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
@@ -928,6 +950,9 @@ enum ReceivedWork {
         Vec<ActivityRow>,
     ),
     Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
+    /// Commit only the cursor, past dispatches the writer applied without a
+    /// commit. Queued behind them, so it never skips unapplied work.
+    Advance(std::time::Duration, GatewaySession),
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
@@ -1962,6 +1987,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
+                                    liveness.covered();
                                     return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
                                 }
                                 continue;
@@ -1981,6 +2007,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let message = match item {
                             Ok(message) => message,
                             Err(error) if matches!(error.kind(), twilight_gateway::error::ReceiveMessageErrorType::Reconnect) => {
+                                liveness.confirmed.store(false, Ordering::Release);
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
                                 voice_disconnected(voice.as_ref());
@@ -2002,6 +2029,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
+                            // The next socket proves nothing until its own dispatch.
+                            liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &generation_wake).await;
@@ -2014,7 +2043,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
-                        if matches!(header.op, 7 | 9) { disconnect_live(live.as_deref()).await; }
+                        if matches!(header.op, 7 | 9) {
+                            liveness.confirmed.store(false, Ordering::Release);
+                            disconnect_live(live.as_deref()).await;
+                        }
                         if header.op == 10 {
                             // New connection: unconfirmed until its first dispatch.
                             liveness.confirmed.store(false, Ordering::Release);
@@ -2050,6 +2082,30 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
                             let live = session_snapshot(&shard);
+                            // Discord refused every production cold RESUME on
+                            // 2026-12-01/02 (op 9) whose committed sequence had
+                            // trailed the session for minutes; staging restarts
+                            // with a fresh sequence resumed. At most once per
+                            // CHECKPOINT_ADVANCE_AFTER_MS, an ACK commits the
+                            // cursor past skipped presence updates through the
+                            // ordered writer. Pending activity rows carry the
+                            // cursor on their own flush.
+                            // A known gap waits for an ordinary commit to cover it.
+                            if activity.is_empty() && !liveness.gapped.load(Ordering::Acquire) {
+                                if let Some(saved) = received.as_ref().filter(|saved| {
+                                    live.as_ref().is_some_and(|live| live.id() == saved.session_id)
+                                }) {
+                                    // A peer's unsolicited ACKs cannot buy more than
+                                    // one queued write per interval (monotonic).
+                                    let elapsed_ms = i64::try_from(liveness.clock.elapsed().as_millis()).unwrap_or(i64::MAX);
+                                    if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), elapsed_ms)
+                                        && liveness.trailing.swap(false, Ordering::AcqRel)
+                                    {
+                                        liveness.last_advance_ms.store(elapsed_ms, Ordering::Release);
+                                        return Ok(Some(ReceivedWork::Advance(deadline, GatewaySession { updated_at_ms: now_ms, ..saved.clone() })));
+                                    }
+                                }
+                            }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
                                     && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
@@ -2078,6 +2134,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             sequence,
                         );
                         if missed > 0 {
+                            liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
                         }
                         if missed > 0 || received.as_ref().is_none_or(|prev| prev.session_id != checkpoint.session_id) {
@@ -2090,6 +2147,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
+                                liveness.covered();
                                 return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
                             }
                             continue;
@@ -2302,6 +2360,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
+                        // Any other dispatch commits this cursor, covering the
+                        // presence updates and any gap before it.
+                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
+                            liveness.trailing.store(true, Ordering::Release);
+                        } else {
+                            liveness.covered();
+                        }
                         return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)
@@ -2390,6 +2455,19 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         deadline,
                         store.commit_activity(&cursor, activity),
                     ))
+                }
+                ReceivedWork::Advance(deadline, cursor) => {
+                    let advanced = handle.block_on(checkpoint_io(
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        deadline,
+                        store.advance(&cursor),
+                    ));
+                    if advanced.is_err() {
+                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    }
+                    advanced.map(|_| ())
                 }
                 ReceivedWork::Clear(deadline, cursor, activity) => {
                     let cleared = handle.block_on(checkpoint_io(

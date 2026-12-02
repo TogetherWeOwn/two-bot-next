@@ -557,8 +557,9 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job["if"], "needs.job-inputs.outputs.reuse != 'true'")
         source, image = job["steps"][-2:]
         dockerfile = "hashFiles('crates/music-worker/Dockerfile')"
-        self.assertEqual(source["if"], f"{dockerfile} == ''")
-        self.assertEqual(image["if"], f"{dockerfile} != ''")
+        entrypoint = "hashFiles('crates/music-worker/src/main.rs')"
+        self.assertEqual(source["if"], f"{dockerfile} == '' || {entrypoint} == ''")
+        self.assertEqual(image["if"], f"{dockerfile} != '' && {entrypoint} != ''")
         self.assertIn("--build-music-worker", source["run"])
         for command in ("--file crates/music-worker/Dockerfile", "^LD_(PRELOAD|AUDIT|LIBRARY_PATH)=",
                         'docker cp -L "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"',

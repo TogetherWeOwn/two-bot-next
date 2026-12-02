@@ -43,7 +43,7 @@ CLI_MODULES = {
 
 
 class ConsoleLintTests(unittest.TestCase):
-    def test_all_packages_inherit_console_lints(self):
+    def test_all_packages_enforce_workspace_console_lints(self):
         manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
         clippy = manifest["workspace"]["lints"]["clippy"]
         self.assertEqual(clippy["print_stdout"], "deny")
@@ -51,7 +51,10 @@ class ConsoleLintTests(unittest.TestCase):
         for path in [ROOT / "Cargo.toml", *(ROOT / "crates").glob("*/Cargo.toml")]:
             with self.subTest(path=path):
                 package = tomllib.loads(path.read_text())
-                self.assertEqual(package["lints"], {"workspace": True})
+                expected = {"workspace": True}
+                if path == ROOT / "crates/music-worker-dave/Cargo.toml":
+                    expected = {"clippy": clippy, "rust": {"unsafe_op_in_unsafe_fn": "deny"}}
+                self.assertEqual(package["lints"], expected)
 
     def test_preflight_stdout_is_limited_to_report_and_help(self):
         source = (ROOT / "crates/bot/src/preflight.rs").read_text()

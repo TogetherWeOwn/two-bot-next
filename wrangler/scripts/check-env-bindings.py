@@ -55,6 +55,8 @@ OPTIONAL_SECRET_BINDINGS = {
     "MCP_TOKEN",
     "OWNERSHIP_CONTROL_TOKEN",
     "TWO_BOT_STEAM_SOURCE_DATABASE_URL",
+    # TWO Music control signing key (docs/music-voice-node-spike.md).
+    "MUSIC_CONTROL_HMAC",
 }
 # TOG-22861 workers.dev break-glass: staging and production serve the public
 # suffix until a custom domain and Access app exist. Every named environment
@@ -108,6 +110,9 @@ VOICE_PRESENCE_ENVS = {"staging"}
 # never a committed var.
 MUSIC_GATE_VAR = "TWO_MUSIC"
 MUSIC_GATE_ENVS = {"staging"}
+# TWO Music control routing (docs/music-voice-node-spike.md) ships dark. A committed
+# value may only be "0"; activation goes through the protected config path.
+MUSIC_ENABLED_VAR = "TWO_MUSIC_ENABLED"
 # TOG-22862 (CISO AC4): the mutating admin controls (PUT /ops/config,
 # POST /ops/kill-switch) stay dark unless the environment opts in with these
 # exact-"1" switches. A top-level var would be required in every environment,
@@ -241,6 +246,8 @@ def _collect_errors(cfg: dict) -> list[str]:
             )
         if variables.get(MUSIC_GATE_VAR, "1") != "1":
             errors.append(f'{prefix}: {MUSIC_GATE_VAR} must be exactly "1" or absent')
+        if variables.get(MUSIC_ENABLED_VAR, "0") != "0":
+            errors.append(f'{prefix}: {MUSIC_ENABLED_VAR} must be exactly "0" or absent in wrangler.toml')
         if OPS_CONFIG_WRITES_VAR in variables and env_name not in OPS_CONFIG_WRITES_ENVS:
             errors.append(
                 f"{prefix}: {OPS_CONFIG_WRITES_VAR} is staging-only "

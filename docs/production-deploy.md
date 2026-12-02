@@ -225,6 +225,18 @@ rollback signal. A standalone `wrangler rollback` outside this workflow is
 superseded as a production rollback path: it restores the Worker version but
 not the container image.
 
+**Event-social recovery.** A failed first activation can leave the pair on
+the newest inactive Worker version after the protected rollback restores a
+version with the sender off. The next ordinary upload refuses the mismatch
+before changing traffic. Either run a fresh reviewed activation with
+`enable_event_social=true` or stage removal of both
+`TWO_EVENT_SOCIAL_WEBHOOK_URL` and `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` with
+`wrangler versions secret delete --env production <NAME> --message <sha>`.
+Use the SHA stamped on the newest uploaded version. That command stages the
+removal while the rolled-back version keeps serving. Confirm the active and
+newest versions and script secret listing agree that both names are absent,
+then use the normal protected deploy.
+
 **Stale bot, live SHA.** When the bot is stale but the live build is good
 (the owner's first-response cure), re-serve it without staging history:
 dispatch in deploy mode with `sha` set to the currently live commit,

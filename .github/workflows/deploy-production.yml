@@ -98,6 +98,11 @@ on:
         required: false
         type: boolean
         default: false
+      enable_event_social:
+        description: Upload both production event-social secrets with the explicitly pinned deployment
+        required: false
+        type: boolean
+        default: false
 
       release_plan_run_id:
         description: "Protected attendance release only: attempt-one reviewed production plan run ID"
@@ -154,6 +159,7 @@ jobs:
       staging_run_id: ${{ steps.guard.outputs.staging_run_id }}
       staging_attempt: ${{ steps.guard.outputs.staging_attempt }}
       protected_release: ${{ steps.guard.outputs.protected_release }}
+      enable_event_social: ${{ steps.guard.outputs.enable_event_social }}
     steps:
       - name: Refuse unverified SHA or unprotected Environment
         id: guard
@@ -173,6 +179,7 @@ jobs:
           TAKEOVER: ${{ inputs.takeover }}
           # B4 cutover hold: the only way a deploy skips the takeover.
           CUTOVER_HOLD: ${{ inputs.cutover_hold }}
+          ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -312,6 +319,19 @@ jobs:
           release_plan = os.environ.get("RELEASE_PLAN_ID", "")
           release_pins = os.environ.get("RELEASE_PINS", "")
           recovery_run = os.environ.get("RELEASE_RECOVERY_RUN_ID", "")
+          enable_event_social = os.environ.get("ENABLE_EVENT_SOCIAL") == "true"
+          if enable_event_social and (
+              event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
+              or os.environ.get("GITHUB_REPOSITORY_ID") != "1396224242"
+              or os.environ.get("GITHUB_REF") != "refs/heads/main"
+              or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+              or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+              or os.environ.get("AUTO_DISABLED") != "true"
+              or not re.fullmatch(r"[a-f0-9]{40}", os.environ.get("SHA", ""))
+              or version or image or allow_unstaged != "false" or takeover != "true"
+              or cutover_hold != "false" or release_plan or release_pins or recovery_run
+          ):
+              refuse("event-social requires a fresh protected, staged, exact-SHA deploy with automatic promotion disabled")
           if recovery_run:
               mode = "interrupted-recovery"
               if (event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
@@ -952,6 +972,8 @@ jobs:
                         f"protected_release={'true' if release_plan else 'false'}\n"
                         f"staging_run_id={staging_run['id'] if staging_run else ''}\n"
                         f"staging_attempt={staging_run.get('run_attempt', '') if staging_run else ''}\n")
+              if enable_event_social:
+                  out.write("enable_event_social=true\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(
                   f"### Production {mode} guard passed\n\n"
@@ -1720,6 +1742,7 @@ jobs:
       TARGET_IMAGE: ${{ needs.guard.outputs.restore_image }}
       TAKEOVER: ${{ needs.guard.outputs.takeover }}
       ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
+      ENABLE_EVENT_SOCIAL: ${{ needs.guard.outputs.enable_event_social }}
     defaults:
       run:
         working-directory: wrangler
@@ -1964,6 +1987,53 @@ jobs:
         working-directory: tooling
         env: *release-deploy-env
         run: python3 scripts/production_release.py authorize-deploy
+      - name: Verify safe inheritance of event-social secrets
+        if: env.MODE == 'deploy'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          enabled="$(python3 ../tooling/scripts/production_event_social.py)"
+          case "$enabled" in
+            true) echo "EXPECT_EVENT_SOCIAL=true" >> "$GITHUB_ENV" ;;
+            false) echo "EXPECT_EVENT_SOCIAL=false" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+      - name: Prepare the paired event-social secret upload
+        if: env.ENABLE_EVENT_SOCIAL == 'true'
+        env:
+          TWO_EVENT_SOCIAL_WEBHOOK_URL: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_URL }}
+          TWO_EVENT_SOCIAL_WEBHOOK_SECRET: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_SECRET }}
+        shell: python3 {0}
+        run: |
+          import ipaddress, json, os, re
+          from urllib.parse import urlsplit
+
+          url = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_URL"]
+          secret = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"]
+          try:
+              destination = urlsplit(url)
+              port = destination.port
+              host = destination.hostname or ""
+              try:
+                  ipaddress.ip_address(host)
+                  domain = False
+              except ValueError:
+                  last_label = host.rstrip(".").rsplit(".", 1)[-1]
+                  domain = bool(last_label) and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last_label, re.I)
+              valid = (destination.scheme == "https"
+                       and (port is None or port > 0)
+                       and domain and len(url.encode()) <= 2048 and "?" not in url and "#" not in url
+                       and destination.username is None and destination.password is None
+                       and not any(char.isspace() for char in url))
+          except ValueError:
+              valid = False
+          if not valid or secret.strip() != secret or not 32 <= len(secret.encode()) <= 256:
+              raise SystemExit("Event-social requires a valid HTTPS destination and signing secret")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "production-event-social.json")
+          with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+              json.dump({"TWO_EVENT_SOCIAL_WEBHOOK_URL": url, "TWO_EVENT_SOCIAL_WEBHOOK_SECRET": secret}, file)
       - name: Deploy to production
         id: deploy
         if: env.MODE == 'deploy'
@@ -1976,7 +2046,14 @@ jobs:
           # The guard proved this output is 40 hex; the message ties the
           # Worker version to its commit in `wrangler versions list`. The
           # rendered config carries the build identity the gate checks.
-          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle
+          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
+      - name: Remove the paired event-social upload file
+        if: always() && env.ENABLE_EVENT_SOCIAL == 'true'
+        shell: python3 {0}
+        run: |
+          import os
+          from pathlib import Path
+          (Path(os.environ["RUNNER_TEMP"]) / "production-event-social.json").unlink(missing_ok=True)
       - name: Record the exact Worker version produced by this upload
         id: release-version
         if: inputs.release_plan_run_id != ''
@@ -2270,6 +2347,19 @@ jobs:
             fi
             sleep 10
           done
+          if [ "${EXPECT_EVENT_SOCIAL:-}" = "true" ]; then
+            if ! python3 - "$readyz" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as file:
+              job = json.load(file).get("jobs", {}).get("event_social")
+          if not isinstance(job, dict) or job.get("parked") is not False:
+              raise SystemExit("Event-social job is missing or parked")
+          PY
+            then
+              echo "- Gate failed: event-social job is missing or parked. Roll back." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          fi
           echo "- /health 200, /readyz 200 with gateway ready, stable 18/18 polls ($first_state)" >> "$GITHUB_STEP_SUMMARY"
       - name: Recheck the promoted image after the stable readiness window
         id: promotion_recheck

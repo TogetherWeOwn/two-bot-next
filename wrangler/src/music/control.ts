@@ -1,11 +1,41 @@
 // Wire format matches music-core::control::Envelope (direction ToMusic).
 const utf8 = new TextEncoder();
+export const MAX_CONTROL_BODY = 64 * 1024;
 
 function hex(value: string | null, length: number): Uint8Array | undefined {
   if (value?.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) return;
   return Uint8Array.from(value.match(/../g) ?? [], (byte) => parseInt(byte, 16));
 }
 
+/** Reads at most `limit` bytes before `signal` aborts; a longer or late body is refused, never truncated. */
+export async function boundedBody(
+  message: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit = MAX_CONTROL_BODY, signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
+  const declared = message.headers.get("content-length");
+  if (declared !== null && !(/^\d{1,9}$/.test(declared) && Number(declared) <= limit)) return;
+  const body = new Uint8Array(limit);
+  let size = 0;
+  const reader = message.body?.getReader();
+  const aborted = new Promise<undefined>((resolve) => signal?.addEventListener("abort", () => resolve(undefined), { once: true }));
+  try {
+    for (;;) {
+      if (signal?.aborted) return;
+      const chunk = reader && await Promise.race([reader.read(), aborted]);
+      if (reader && !chunk) return;
+      if (!chunk || chunk.done) return body.slice(0, size);
+      if (size + chunk.value.byteLength > limit) return;
+      body.set(chunk.value, size);
+      size += chunk.value.byteLength;
+    }
+  } catch {
+    return; // A failed stream is refused like an oversized one.
+  } finally {
+    // Never wait on a stalled producer.
+    reader?.cancel().catch(() => {});
+  }
+}
+
+/** Verifies the envelope over the method, exact target, body hash, time and nonce. */
 export async function verifiedNonce(request: Request, secret: string, now: number) {
   const nonce = request.headers.get("x-music-nonce");
   const nonceBytes = hex(nonce, 16);
@@ -14,6 +44,8 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   const rawTime = request.headers.get("x-music-timestamp") ?? "";
   const time = Number(rawTime);
   if (!nonceBytes || !mac || !keyBytes || !/^\d{1,12}$/.test(rawTime) || Math.abs(time - now) > 60) return;
+  const body = await boundedBody(request, MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
+  if (!body) return;
   const url = new URL(request.url);
   const fields = [utf8.encode(request.method), utf8.encode(url.pathname + url.search)];
   const prefix = utf8.encode("two-music-control-v1\x01");
@@ -26,9 +58,28 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
     data.set(field, offset + 8);
     offset += 8 + field.length;
   }
-  data.set(new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array())), offset);
+  data.set(new Uint8Array(await crypto.subtle.digest("SHA-256", body)), offset);
   lengths.setBigUint64(offset + 32, BigInt(time));
   data.set(nonceBytes, offset + 40);
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time };
+  if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
+}
+
+/**
+ * Claims a verified nonce once, in one storage transaction, against a
+ * nondecreasing clock. Nonces stay recorded for 120 s.
+ */
+export function claimNonce(storage: DurableObjectStorage, signed: { nonce: string; time: number }): boolean {
+  const sql = storage.sql;
+  return storage.transactionSync(() => {
+    sql.exec("CREATE TABLE IF NOT EXISTS control_clock (id INTEGER PRIMARY KEY, clock INTEGER NOT NULL)");
+    sql.exec("CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+    const [row] = sql.exec<{ clock: number }>("SELECT clock FROM control_clock WHERE id = 1").toArray();
+    const time = Math.max(row?.clock ?? 0, Math.floor(Date.now() / 1000));
+    if (Math.abs(time - signed.time) > 60) return false;
+    sql.exec("INSERT INTO control_clock VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET clock = excluded.clock", time);
+    sql.exec("DELETE FROM nonces WHERE expires < ?", time);
+    return sql.exec("INSERT OR IGNORE INTO nonces VALUES (?, ?) RETURNING nonce", signed.nonce, time + 120)
+      .toArray().length === 1;
+  });
 }

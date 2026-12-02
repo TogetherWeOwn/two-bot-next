@@ -3269,7 +3269,21 @@ Switch to the TogetherWeOwn Page in Facebook before opening the composer. If Fac
 
 n8n must durably accept the event before returning 2xx and persist deduplication by key across retries and restarts. Recover uncertain Postiz submissions before retrying the post. The bot retries the same stored body and key after non-2xx, timeout or an interrupted acknowledgment. Retries stop when the start time in the queued copy arrives. The ledger keeps the key and clears the expired copy without posting it. Disabling the job pauses pending delivery. Read `/readyz` for the `event_social` job status. Its completed runs use the existing `other` metrics label.
 
-Keep the sender off until the TogetherWeOwn Facebook Page is connected in Postiz and the receiver is ready. In n8n, use the configured Page integration ID for one text/link `now` post with `event.url` and use the website key for recovery. Persist the Postiz post ID and verify `PUBLISHED` with a Facebook release URL. Track the operator notification independently by the same event key so a notification retry cannot submit another Page post. Leave native event automation paused.
+The production sender is on. The receiver is the n8n workflow
+**TWO event published: Facebook Page post via Postiz, else staff paste kit (no AI)**
+(`4LlQS1uN0geEfgPS`).
+
+To turn the sender off in the shared production window, confirm the newest
+Worker version is serving and record its full build SHA. Stage removal of both bindings with
+`wrangler versions secret delete --env production TWO_EVENT_SOCIAL_WEBHOOK_URL --message <sha>`
+and
+`wrangler versions secret delete --env production TWO_EVENT_SOCIAL_WEBHOOK_SECRET --message <sha>`.
+Deploy the resulting SHA-stamped Worker version with
+`wrangler versions deploy --env production` after confirming both names
+are absent. Verify that `/readyz` still reports the expected build SHA and
+the `event_social` job is absent.
+
+In n8n, use the configured Page integration ID for one text/link `now` post with `event.url` and use the website key for recovery. Persist the Postiz post ID and verify `PUBLISHED` with a Facebook release URL. Track the operator notification independently by the same event key so a notification retry cannot submit another Page post. Leave native event automation paused.
 
 ## Backup, restore and drill commands
 

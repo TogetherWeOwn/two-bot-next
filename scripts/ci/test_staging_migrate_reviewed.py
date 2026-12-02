@@ -68,10 +68,20 @@ class ReviewedMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(GateError, "staging_plan_changed"):
             compare_plans(self.plan, {**self.plan, "ledger_before": [475, 481]})
 
+    def test_accepts_merge_event_recorded_one_second_later(self):
+        self.merge["created_at"] = "2026-11-24T03:00:01Z"
+        self.assertEqual(self.authorize()["plan_run_id"], "25")
+
+    def test_refuses_merge_event_outside_delay_bound(self):
+        self.merge["created_at"] = "2026-11-24T03:00:03Z"
+        with self.assertRaisesRegex(GateError, "request_merge_unproved"):
+            self.authorize()
+
     def test_refuses_mismatched_merge_event(self):
         for field, value in {"commit_id": "e" * 40, "actor": {"id": 12}, "created_at": "2026-11-24T02:59:00Z"}.items():
             with self.subTest(field=field):
                 self.setUp()
+                self.merge["created_at"] = "2026-11-24T03:00:01Z"
                 self.merge[field] = value
                 with self.assertRaisesRegex(GateError, "request_merge_unproved"):
                     self.authorize()

@@ -21,6 +21,10 @@
  */
 
 import { Container } from "@cloudflare/containers";
+import { env as workerEnv, WorkerEntrypoint } from "cloudflare:workers";
+import {
+  controlRequest, forwardControl, FORWARD_TIMEOUT_MS, MUSIC_CALLBACK_PREFIX, MUSIC_HOST, musicEnabled, relayControl,
+} from "./music-bridge.ts";
 import type { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 // SDK 0.3.7 reattaches outbound callbacks even for an already-running process.
 // https://developers.cloudflare.com/containers/container-package/
@@ -189,6 +193,12 @@ function sameAutomodServingPin(pin: AutomodServingPin, observed: AutomodServingP
 
 export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv {
   TWO_BOT: DurableObjectNamespace<TwoBotContainer>;
+  /** Service binding to the two-music Worker's MusicControl entrypoint. */
+  MUSIC_CONTROL?: Fetcher;
+  /** Exact "1" routes music control both ways; anything else keeps it dark. */
+  TWO_MUSIC_ENABLED?: string;
+  /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
+  MUSIC_CONTROL_HMAC?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
   CF_VERSION_METADATA?: { id: string };
   /** Dedicated control bearer secret; absent means no control operations. */
@@ -907,6 +917,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.TWO_OPS_CONFIG_URL && env.OPS_CONTROL_TOKEN) {
     vars["TWO_OPS_CONFIG_TOKEN"] = env.OPS_CONTROL_TOKEN;
   }
+  // The music signing key reaches the container only while enabled; never logged.
+  // Read at container start: enabling or rotating it takes effect on the next start.
+  if (musicReady(env)) vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC!;
   return vars;
 }
 
@@ -1390,6 +1403,7 @@ export class TwoBotContainer extends Container<Env> {
     if (url.pathname === STAGING_AUTOMOD_PATH) return this.stagingAutomodBridge(request);
     if (url.pathname === ACTIONS_PATH) return this.internalActions(request);
     if (url.pathname === EVENTSUB_PATH) return this.internalEventsub(request);
+    if (url.pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return this.musicCallback(request);
     const mcpAuditRead = url.origin === "http://c" && url.pathname === OPS_AUDIT_PATH
       && !url.search && request.method === "GET" && request.headers.get(MCP_AUDIT_READ_HEADER) === "1";
     if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH
@@ -1700,6 +1714,38 @@ export class TwoBotContainer extends Container<Env> {
       status: upstream.status,
       headers: withSecurityHeaders({ "content-type": contentType, "cache-control": "no-store" }),
     });
+  }
+
+  /**
+   * MusicCallback's signed calls, under the deadline the entrypoint stamped:
+   * the body is read before the ownership gate, admission is bounded, and only
+   * an already-running process is reached. The Rust receiver verifies; until
+   * it exists (Phase 9a.2) the transport stays dark behind TWO_MUSIC_ENABLED.
+   */
+  private async musicCallback(request: Request): Promise<Response> {
+    if (!musicReady(this.env)) return notFound();
+    const remaining = Number(request.headers.get(MUSIC_DEADLINE_HEADER)) - Date.now();
+    if (!(remaining > 0)) return new Response(null, { status: 503 });
+    const signal = AbortSignal.timeout(Math.min(remaining, FORWARD_TIMEOUT_MS));
+    const forward = await controlRequest(request, "http://c", signal);
+    if (!forward) return new Response(null, { status: 400 });
+    const expired = new Promise<Response>((resolve) => {
+      signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true });
+    });
+    try {
+      if (signal.aborted) return new Response(null, { status: 503 });
+      return await Promise.race([expired, this.owned(async () => {
+        // A callback that expired while queued leaves no gated work behind.
+        if (signal.aborted) return new Response(null, { status: 503 });
+        await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        const container = this.ctx.container;
+        if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
+        return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
+      })]);
+    } catch (error) {
+      refused(error);
+      return new Response(null, { status: 503 });
+    }
   }
 
   /**
@@ -2750,6 +2796,40 @@ export class TwoBotContainer extends Container<Env> {
     // The SDK logs errors thrown by hooks too; replace rather than rethrow the
     // original exception, and do not retain a credential-bearing cause.
     throw new Error("container_lifecycle_failed");
+  }
+}
+
+const MUSIC_DEADLINE_HEADER = "x-two-music-deadline";
+
+/** Enabled and holding a well-formed signing key; anything less keeps both routes dark. */
+function musicReady(env: Partial<Env>): boolean {
+  return musicEnabled(env) && /^[0-9a-f]{64}$/.test(env.MUSIC_CONTROL_HMAC ?? "");
+}
+
+/** The two-bot container's calls to TWO Music, over the MUSIC_CONTROL binding. */
+export function musicOutbound(request: Request, env: Env): Promise<Response> | Response {
+  if (!musicReady(env)) return new Response(null, { status: 503 });
+  return forwardControl(request, env.MUSIC_CONTROL, "https://two-music.internal");
+}
+
+// Registered (via the SDK's static setter) only while enabled, so a dark
+// deployment starts the container exactly as before, with no interception.
+if (musicReady(workerEnv as Partial<Env>)) TwoBotContainer.outboundByHost = { [MUSIC_HOST]: musicOutbound };
+
+/** TWO Music's private service-binding entrypoint into two-bot. */
+export class MusicCallback extends WorkerEntrypoint<Env> {
+  override async fetch(request: Request): Promise<Response> {
+    if (!musicReady(this.env) || !new URL(request.url).pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return notFound();
+    const forwarded = new Request(request);
+    forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(this.env.CF_VERSION_METADATA?.id));
+    // The whole callback, including Durable Object admission, shares one deadline.
+    forwarded.headers.set(MUSIC_DEADLINE_HEADER, String(Date.now() + FORWARD_TIMEOUT_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([this.env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded), new Promise<Response>((resolve) => {
+        timer = setTimeout(() => resolve(new Response(null, { status: 503 })), FORWARD_TIMEOUT_MS);
+      })]);
+    } catch (error) { return refused(error); } finally { clearTimeout(timer); }
   }
 }
 
