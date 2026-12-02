@@ -316,7 +316,7 @@ class LegsStepTests(unittest.TestCase):
     def test_malformed_or_duplicate_tokens_fail_before_any_run(self):
         for legs in ("sweep-ignored:6/6", "sweep-ignored:1", "core-feeds_store:0/2",
                      "sweep-ignored:0/2 sweep-ignored:1/2", "sweep-ignored sweep-ignored:0/1",
-                     "sweep-ignored:01/2"):
+                     "sweep-ignored:01/2", "sweep-ignored\tcore-feeds_store"):
             with self.subTest(legs=legs):
                 run, calls = self.run_step(legs)
                 self.assertEqual(run.returncode, 1, run.stderr)

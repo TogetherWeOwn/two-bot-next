@@ -1617,8 +1617,7 @@ jobs:
               esac
             done
           }
-          # True for the shard that runs a sweep's extra steps once per run:
-          # the unpartitioned sweep or its partition 0.
+          # True on the unpartitioned sweep or its partition 0 (extra steps).
           base_partition() {
             local part
             part="$(partition_of "$1")"
@@ -1632,6 +1631,8 @@ jobs:
             done
             return 1
           }
+          # Space-separated canonical tokens only, so shell and Python split alike.
+          [[ "$SHARD_LEGS ${PLANNED_LEGS:-}" =~ ^[a-z0-9_:/\ -]*$ ]] || { echo "::error::non-canonical coverage legs" >&2; exit 1; }
           seen_legs=
           for token in $SHARD_LEGS; do
             leg="${token%%:*}"

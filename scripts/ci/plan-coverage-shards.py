@@ -262,13 +262,11 @@ FULL_LEGS = [
 # changes select no dedicated legs (acceptance contract).
 ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 
-# Test execution, not the ~7.5-minute instrumented build, is the long part of
-# the two sweeps (about 21 and 24 minutes on one runner). Each sweep therefore
-# runs as SWEEP_PARTITIONS libtest partitions ("<leg>:<k>/<n>" tokens, run by
-# scripts/ci/coverage_partition.py). Each sweep shard builds once and runs one
-# partition of each sweep. It pairs non-ignored partition k with ignored
-# partition n-1-k, so the two partition-0 shards, which also run each sweep's
-# extra steps, are different shards.
+# Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min
+# build, so each sweep runs as SWEEP_PARTITIONS libtest partitions
+# ("<leg>:<k>/<n>", scripts/ci/coverage_partition.py). Sweep shard k runs
+# non-ignored k and ignored n-1-k, so the two partition-0 shards (which run the
+# extra steps) differ.
 SWEEP_PARTITIONS = 6
 
 _CRATE_DIRS = {
