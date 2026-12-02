@@ -7,6 +7,7 @@
 - [Is it alive?](#is-it-alive)
 - [Persisted ownership control](#persisted-ownership-control)
 - [Redeploy and rollback](#redeploy-and-rollback)
+- [Privacy Policy v12 cutover](#privacy-policy-v12-cutover)
 - [Restart semantics: durable RESUME, not full state recovery](#restart-semantics-durable-resume-not-full-state-recovery)
 - [Containment, kill switches and feature flags](#containment-kill-switches-and-feature-flags)
 - [Backup, restore and drill commands](#backup-restore-and-drill-commands)
@@ -2401,6 +2402,14 @@ check. Backfills and repairs against this table are insert-only with fresh
 dedup keys: never rewrite history with `UPDATE` or `DELETE`, and never replay
 an uncertain Discord effect from a capture row. Full wiring, fence and staging
 steps live in the [event-store wiring note](event-store.md).
+
+## Privacy Policy v12 cutover
+
+After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected production Worker configuration (`[env.production.vars]`) to the exact reported RFC3339 UTC instant and deploy through the production release gate.
+
+Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort.
+
+TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control
 

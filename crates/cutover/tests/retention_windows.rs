@@ -1101,3 +1101,81 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn v12_cutover_preserves_each_legacy_window_until_publication() {
+    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+    use two_bot_cutover::retention::{run_retention_with_cutover, V12Cutover};
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let now = OffsetDateTime::now_utc();
+    sqlx::raw_sql(include_str!("fixtures/retention_v12_windows.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let after_event = (now - Duration::days(1)).format(&Rfc3339).unwrap();
+    let cutover = V12Cutover::from_setting(Some(&after_event));
+    run_retention_with_cutover(pool, RetentionMode::Execute, cutover)
+        .await
+        .unwrap();
+    assert_eq!(count(pool, "SELECT count(*) FROM operational_audit_log WHERE guild_id IN ('audit-reconcile', 'audit-non-discord')").await, 0);
+    // Moving the cutover independently of the sweep lets each case assert
+    // both sides of the old deadline and an aged post-cutover cohort.
+    for (cohort, effective_days, delta_days, expected) in [
+        ("unset", None, 1, false),
+        ("future", Some(-1), 1, false),
+        ("pre-old", Some(1), 1, false),
+        ("pre-fresh", Some(1), -1, true),
+        ("post-old", Some(100), 1, true),
+        ("new-expired", Some(900), 850, false),
+    ] {
+        let setting =
+            effective_days.map(|days| (now - Duration::days(days)).format(&Rfc3339).unwrap());
+        let cutover = V12Cutover::from_setting(setting.as_deref());
+        sqlx::query("SELECT seed_retention_v12($1, $2, $3)")
+            .bind(cohort)
+            .bind(delta_days)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, cutover)
+            .await
+            .unwrap();
+        let live = run_retention_with_cutover(pool, RetentionMode::Execute, cutover)
+            .await
+            .unwrap();
+        assert_eq!(dry.total_deleted(), live.total_deleted(), "{cohort}");
+        for table in [
+            "presence_probe",
+            "events",
+            "operational_audit_log",
+            "event_voice_sessions",
+            "voice_spark_events",
+            "lobby_beacons",
+        ] {
+            let query = sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} WHERE guild_id = $1)"
+            ));
+            let survived: bool = sqlx::query_scalar(query)
+                .bind(cohort)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(survived, expected, "{cohort} {table}");
+        }
+        let surviving_raw: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM event_store WHERE guild_id = $1")
+                .bind(cohort)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            surviving_raw,
+            if expected { 8 } else { 0 },
+            "{cohort} raw captures"
+        );
+    }
+    db.close().await.unwrap();
+}

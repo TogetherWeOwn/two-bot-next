@@ -61,8 +61,9 @@
 
 mod windows;
 
+pub(crate) use windows::pg_cutoff;
 pub use windows::V12Cutover;
-use windows::{AUDIT, RAW};
+use windows::{AUDIT, DETAIL, RAW};
 
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,9 +151,9 @@ pub struct RetentionReport {
     /// Raw voice rows deleted (older than 30 days): voice-session `events` voice-session `events`
     /// rows plus `event_store` voice captures by `event_time`.
     pub voice_raw_deleted: u64,
-    /// Raw attendance sessions older than 90 days by `joined_at`.
+    /// Raw attendance sessions expired by `joined_at`.
     pub attendance_raw_deleted: u64,
-    /// Spark events and closed lobby beacons older than 90 elapsed days.
+    /// Expired Spark events and closed lobby beacons.
     pub voice_seeding_detail_expired: u64,
     /// Audit-cache rows deleted (older than 45 days):
     /// `operational_audit_log` rows plus `event_store` cached Discord
@@ -353,11 +354,20 @@ pub async fn run_retention(
     pool: &PgPool,
     mode: RetentionMode,
 ) -> Result<RetentionReport, RetentionFailure> {
+    run_retention_with_cutover(pool, mode, V12Cutover::from_env()).await
+}
+
+/// Run with an explicit policy timestamp.
+pub async fn run_retention_with_cutover(
+    pool: &PgPool,
+    mode: RetentionMode,
+    cutover: V12Cutover,
+) -> Result<RetentionReport, RetentionFailure> {
     let mut step = match mode {
         RetentionMode::DryRun => RetentionStep::DryRun,
         RetentionMode::Execute => RetentionStep::Expiry,
     };
-    run_retention_inner(pool, mode, &mut step)
+    run_retention_inner(pool, mode, &mut step, cutover)
         .await
         .map_err(|error| RetentionFailure::from_sqlx(step, &error))
 }
@@ -366,10 +376,11 @@ async fn run_retention_inner(
     pool: &PgPool,
     mode: RetentionMode,
     active_step: &mut RetentionStep,
+    cutover: V12Cutover,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let at = OffsetDateTime::now_utc();
-    let effective = V12Cutover::from_env().active_at(at);
+    let effective = cutover.active_at(at);
     let next_sweep_deadline = at + Duration::seconds(RETENTION_CADENCE_SECONDS as i64);
     let core = run_retention_core(pool, mode, active_step, effective);
     let cutoffs = RawCutoffs::new(effective, at, next_sweep_deadline);
@@ -555,14 +566,16 @@ async fn run_retention_core(
                 .await?;
             let presence = count_presence_raw(&mut tx, effective).await?;
             let voice = count_voice_raw(&mut tx, effective).await?;
-            let attendance: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM event_voice_sessions
-                 WHERE joined_at < now() - make_interval(hours => $1 * 24)",
-            )
+            let attendance: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM event_voice_sessions WHERE {}",
+                window_predicate("event_voice_sessions", "$1", "$2")
+            )))
             .bind(ATTENDANCE_SESSION_RETENTION_DAYS)
+            .bind(effective)
             .fetch_one(&mut *tx)
             .await?;
-            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
+            let voice_seeding_detail_expired =
+                voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
             let audit = count_audit_cache(&mut tx, effective).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
@@ -676,15 +689,17 @@ async fn run_retention_core(
                 .rows_affected();
             // The member-erasure plan already includes the session table in
             // the sorted lock list. Mapped windows have no age-based expiry.
-            let attendance = sqlx::query(
-                "DELETE FROM event_voice_sessions
-                 WHERE joined_at < now() - make_interval(hours => $1 * 24)",
-            )
+            let attendance = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM event_voice_sessions WHERE {}",
+                window_predicate("event_voice_sessions", "$1", "$2")
+            )))
             .bind(ATTENDANCE_SESSION_RETENTION_DAYS)
+            .bind(effective)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            let voice_seeding_detail_expired = voice_seeding_detail_expiry(&mut tx, mode).await?;
+            let voice_seeding_detail_expired =
+                voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
             let audit = sqlx::query(window_query("DELETE FROM", "operational_audit_log"))
                 .bind(AUDIT_CACHE_RETENTION_DAYS)
                 .bind(effective)
@@ -910,7 +925,7 @@ impl RawCutoffs {
         Self {
             raw: RAW.raw_cutoff(cutover, at, deadline),
             audit: AUDIT.raw_cutoff(cutover, at, deadline),
-            detail: deadline - Duration::days(i64::from(DETAIL_RETENTION_DAYS)),
+            detail: DETAIL.raw_cutoff(cutover, at, deadline),
         }
     }
 }
@@ -1561,6 +1576,7 @@ fn window_query(operation: &str, table: &str) -> sqlx::AssertSqlSafe<String> {
 
 fn window_predicate(table: &str, days: &str, effective: &str) -> String {
     let daily = format!("now() - make_interval(days => {days})");
+    let elapsed = format!("now() - make_interval(hours => {days} * 24)");
     match table {
         "presence_probe" => {
             let age = RAW.predicate(
@@ -1587,6 +1603,12 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
                 "CASE WHEN event_kind = 'moderation_action' THEN {age}
                 ELSE occurred_at < {daily} END"
             )
+        }
+        "event_voice_sessions" => DETAIL.predicate("joined_at", "joined_at", &elapsed, effective),
+        "voice_spark_events" => DETAIL.predicate("occurred_at", "occurred_at", &elapsed, effective),
+        "lobby_beacons" => {
+            let age = DETAIL.predicate("closed_at", "created_at", &elapsed, effective);
+            format!("status = 'closed' AND {age}")
         }
         _ => unreachable!("retention tables come from fixed call sites"),
     }
@@ -1789,15 +1811,18 @@ const VOICE_SEEDING_EXPIRY: [(&str, &str); 2] = [
 async fn voice_seeding_detail_expiry(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mode: RetentionMode,
+    effective: Option<OffsetDateTime>,
 ) -> Result<u64, sqlx::Error> {
     let mut total = 0;
-    for (table, predicate) in VOICE_SEEDING_EXPIRY {
+    for (table, _) in VOICE_SEEDING_EXPIRY {
+        let predicate = window_predicate(table, "$1", "$2");
         let statement = match mode {
             RetentionMode::DryRun => {
                 let query =
                     sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table} WHERE {predicate}"));
                 sqlx::query_scalar::<_, i64>(query)
                     .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .bind(effective)
                     .fetch_one(&mut **tx)
                     .await? as u64
             }
@@ -1805,6 +1830,7 @@ async fn voice_seeding_detail_expiry(
                 let query = sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE {predicate}"));
                 sqlx::query(query)
                     .bind(VOICE_SEEDING_DETAIL_RETENTION_DAYS)
+                    .bind(effective)
                     .execute(&mut **tx)
                     .await?
                     .rows_affected()
@@ -1903,9 +1929,7 @@ async fn count_queued_guild_rows(
             let mut binds: Vec<ProjectionBind<'_>> = vec![ProjectionBind::Text(guild)];
             let mut next_placeholder = 2usize;
             for (legacy, days) in guild_projection_time_exclusions(&entry.table, next_placeholder) {
-                let condition = if let Some(cutover) = effective
-                    .filter(|_| matches!(entry.table.as_str(), "events" | "operational_audit_log"))
-                {
+                let condition = if let Some(cutover) = effective {
                     let days_param = format!("${next_placeholder}");
                     let cutover_param = format!("${}", next_placeholder + 1);
                     next_placeholder += 1;

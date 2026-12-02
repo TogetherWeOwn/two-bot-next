@@ -92,13 +92,15 @@ All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until th
 `TWO_EVENT_STORE_PREMIUM=1` captures app lifecycle signals for internal analytics when offering Discord app SKUs. Guild-less events require a current membership record.
 Use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-first-production-boot) when changing subscriptions.
 
-Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. New raw dispatches and typing counts expire after 30 days, and individual poll votes after 90. Voice effects and status changes use the voice analytics switch.
+Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
 
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
-Raw captures expire at 30 days. Cached Discord audit entries expire at 45 days,
-and per-member poll votes have a 90-day window. Execute drains up to six
+Raw captures move from 30 days to 13 months, cached Discord audit entries
+from 45 days to two years, and individual reactions and poll votes from
+90 days to 25 months. The previous windows still apply to records from
+before the configured v12 publication instant. Execute drains up to six
 10,000-row batches per 15-minute tick. The default dry run reports the full
 eligible backlog. See [privacy.md](privacy.md#retention-and-explicit-exceptions)
 for cutoff headroom, metrics and the per-run limit.

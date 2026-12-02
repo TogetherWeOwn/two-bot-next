@@ -76,13 +76,18 @@ pub(super) const AUDIT: Window = Window {
     old_days: super::AUDIT_CACHE_RETENTION_DAYS,
     new_months: 24,
 };
+pub(super) const DETAIL: Window = Window {
+    old_days: super::DETAIL_RETENTION_DAYS,
+    new_months: 25,
+};
+
 pub(super) fn utc_month_bound(months: i32) -> String {
     format!("((now() AT TIME ZONE 'UTC' - make_interval(months => {months})) AT TIME ZONE 'UTC')")
 }
 
 // A strict comparison against a PostgreSQL timestamp (microsecond resolution)
 // needs the first stored instant on or after the RFC3339 boundary.
-pub(super) fn pg_cutoff(at: OffsetDateTime) -> OffsetDateTime {
+pub(crate) fn pg_cutoff(at: OffsetDateTime) -> OffsetDateTime {
     let remainder = at.nanosecond() % 1_000;
     at + Duration::nanoseconds(i64::from((1_000 - remainder) % 1_000))
 }
@@ -124,7 +129,7 @@ mod tests {
     #[test]
     fn raw_capture_cutoffs_cover_each_family_and_cohort() {
         let effective = instant("2026-12-01T20:30:00Z");
-        for (window, days, months) in [(RAW, 30, 13), (AUDIT, 45, 24)] {
+        for (window, days, months) in [(RAW, 30, 13), (AUDIT, 45, 24), (DETAIL, 90, 25)] {
             let at = effective + Duration::days(1);
             let preview = at + Duration::minutes(15);
             let old = Duration::days(days);
