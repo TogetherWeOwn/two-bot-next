@@ -42,7 +42,7 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   const rawTime = request.headers.get("x-music-timestamp") ?? "";
   const time = Number(rawTime);
   if (!nonceBytes || !mac || !keyBytes || !/^\d{1,12}$/.test(rawTime) || Math.abs(time - now) > 60) return;
-  const body = await boundedBody(request);
+  const body = await boundedBody(request, MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
   if (!body) return;
   const url = new URL(request.url);
   const fields = [utf8.encode(request.method), utf8.encode(url.pathname + url.search)];

@@ -85,6 +85,11 @@ test("a stalled body or upstream misses the deadline and error text never crosse
   assert.equal(late.status, 503);
   const failed = await relayControl(async () => new Response("TypeError: secret stack", { status: 500 }), forward, deadline(20));
   assert.deepEqual([failed.status, await failed.text()], [503, ""]);
+  const refused = await relayControl(async () => new Response("diagnostic", { status: 429 }), forward, deadline(20));
+  assert.deepEqual([refused.status, await refused.text()], [429, ""]);
+  let sent = false;
+  const expired = await relayControl(async () => { sent = true; return new Response(); }, forward, AbortSignal.abort());
+  assert.deepEqual([expired.status, sent], [503, false]);
 });
 
 test("search answers keep whole best-ranked rows within the relay cap", () => {

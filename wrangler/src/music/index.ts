@@ -94,7 +94,7 @@ export class Catalogue extends DurableObject<Env> {
     super(ctx, env);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, published INTEGER, synced INTEGER, cursor TEXT, alerted INTEGER);
-      INSERT OR IGNORE INTO state VALUES (1, 0, 0, NULL, 0);
+      INSERT OR IGNORE INTO state (id, published, synced, cursor, alerted) VALUES (1, 0, 0, NULL, 0);
       CREATE TABLE IF NOT EXISTS cursors (cursor TEXT PRIMARY KEY);
     `);
     for (const slot of [0, 1]) {

@@ -34,18 +34,21 @@ export async function controlRequest(request: Request, origin: string, signal: A
 }
 
 /**
- * Sends one control call under the caller's deadline and relays only status,
- * content type and a bounded body. Upstream 5xx and every failure are a bare 503.
+ * Sends one control call under the caller's deadline. Only a 2xx relays its
+ * content type and bounded body; a 4xx relays its bare status; anything else
+ * and every failure is a bare 503.
  */
 export async function relayControl(send: (forward: Request) => Promise<Response>, forward: Request, signal: AbortSignal) {
   try {
+    if (signal.aborted) return unavailable();
     const upstream = await Promise.race([send(forward), new Promise<never>((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       if (signal.aborted) reject(signal.reason);
     })]);
-    if (upstream.status < 200 || upstream.status >= 500) {
+    if (upstream.status < 200 || upstream.status >= 300) {
       upstream.body?.cancel().catch(() => {});
-      return unavailable();
+      return upstream.status >= 400 && upstream.status < 500
+        ? new Response(null, { status: upstream.status, headers: { "cache-control": "no-store" } }) : unavailable();
     }
     const body = await boundedBody(upstream, MAX_CONTROL_BODY, signal);
     if (!body) return unavailable();
