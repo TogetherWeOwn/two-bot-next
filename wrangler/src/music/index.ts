@@ -1,5 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { claimNonce, verifiedNonce } from "./control.ts";
+import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
+
+const utf8 = new TextEncoder();
 
 interface Env {
   CATALOGUE: DurableObjectNamespace<Catalogue>;
@@ -29,6 +31,13 @@ export class MusicControl extends WorkerEntrypoint<Env> {
     if (!route(request)) return new Response(null, { status: 404 });
     return this.env.CATALOGUE.getByName("nntune").fetch(request);
   }
+}
+
+/** Whole, best-ranked rows that fit the control path's 64 KiB relay cap. */
+export function fitted(rows: unknown[]): string {
+  let body = JSON.stringify(rows);
+  while (utf8.encode(body).length > MAX_CONTROL_BODY) body = JSON.stringify(rows = rows.slice(0, -1));
+  return body;
 }
 
 function boundedText(value: unknown): string {
@@ -128,7 +137,7 @@ export class Catalogue extends DurableObject<Env> {
        ORDER BY bm25(${table}, 0, 0, 0, 5, 3, 1, 3), mbid LIMIT 25`,
       tokens.map((token) => `"${token}"*`).join(" AND "),
     ).toArray() : [];
-    return Response.json(results, { headers: { "cache-control": "no-store" } });
+    return new Response(fitted(results), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
 
   async alarm() {

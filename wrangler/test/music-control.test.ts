@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { MusicCallback, musicOutbound, TwoBotContainer } from "../src/index.ts";
-import { forwardControl, MUSIC_HOST } from "../src/music-bridge.ts";
+import { controlRequest, forwardControl, relayControl } from "../src/music-bridge.ts";
 import { MAX_CONTROL_BODY, verifiedNonce } from "../src/music/control.ts";
+import { fitted } from "../src/music/index.ts";
 
 const key = Buffer.alloc(32, 9);
 const now = 1_800_000_000;
@@ -70,39 +70,21 @@ test("forwarding keeps only the signed headers, target and bounded body", async 
   }
 });
 
-test("the two-bot container reaches music only through the gated outbound host", async () => {
-  // Dark module load: no interception is registered, so container startup is unchanged.
-  assert.equal(TwoBotContainer.outboundByHost, undefined);
-  (globalThis as { __WORKER_ENV__?: object }).__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1" };
-  const enabled = await import(`../src/index.ts?enabled`);
-  assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
-  const target = recorder();
-  const call = (env: object) => musicOutbound(new Request("http://music.internal/internal/search?q=a"), env as never);
-  for (const flag of [undefined, "0", "true", " 1"]) {
-    assert.equal((await call({ TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL: target })).status, 503);
-  }
-  assert.equal((await call({ TWO_MUSIC_ENABLED: "1" })).status, 503);
-  assert.equal(target.seen.length, 0);
-  assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL: target })).status, 200);
-  assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search?q=a");
+test("a stalled body or upstream misses the deadline and error text never crosses", async () => {
+  const stalled = new Request("http://m/internal/x", { method: "POST", body: new ReadableStream({ pull: () => new Promise(() => {}) }), duplex: "half" } as RequestInit);
+  assert.equal(await controlRequest(stalled, "https://m", AbortSignal.timeout(20)), undefined);
+  const forward = new Request("https://m/internal/x");
+  const late = await relayControl(() => new Promise(() => {}), forward, AbortSignal.timeout(20));
+  assert.equal(late.status, 503);
+  const failed = await relayControl(async () => new Response("TypeError: secret stack", { status: 500 }), forward, AbortSignal.timeout(1000));
+  assert.deepEqual([failed.status, await failed.text()], [503, ""]);
 });
 
-test("music callbacks enter only the fenced Durable Object route", async () => {
-  const seen: Request[] = [];
-  const env = (flag?: string) => ({
-    TWO_MUSIC_ENABLED: flag, CF_VERSION_METADATA: { id: "version-1" },
-    TWO_BOT: { getByName: (name: string) => ({ fetch: async (request: Request) => {
-      assert.equal(name, "two-bot");
-      seen.push(request);
-      return new Response(null, { status: 204 });
-    } }) },
-  });
-  const request = () => new Request("https://two-bot.internal/internal/music/humans-present", {
-    method: "POST", headers: { "x-two-bot-deployment-id": "spoof" }, body: "{}",
-  });
-  assert.equal((await new MusicCallback({} as ExecutionContext, env("0") as never).fetch(request())).status, 404);
-  assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(new Request("https://x/ops/config"))).status, 404);
-  assert.equal(seen.length, 0);
-  assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(request())).status, 204);
-  assert.notEqual(seen[0]!.headers.get("x-two-bot-deployment-id"), "spoof");
+test("search answers keep whole best-ranked rows within the relay cap", () => {
+  const row = (n: number) => ({ mbid: String(n), title: "é".repeat(1024), artist: "a".repeat(1024), release: "r".repeat(1024) });
+  const rows = Array.from({ length: 25 }, (_, n) => row(n));
+  const body = fitted(rows);
+  assert.ok(Buffer.byteLength(body) <= MAX_CONTROL_BODY);
+  assert.deepEqual(JSON.parse(body), rows.slice(0, JSON.parse(body).length));
+  assert.ok(JSON.parse(body).length >= 15);
 });

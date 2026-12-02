@@ -7,25 +7,29 @@ function hex(value: string | null, length: number): Uint8Array | undefined {
   return Uint8Array.from(value.match(/../g) ?? [], (byte) => parseInt(byte, 16));
 }
 
-/** Reads at most `limit` bytes; a longer body is refused, never truncated. */
+/** Reads at most `limit` bytes before `signal` aborts; a longer or late body is refused, never truncated. */
 export async function boundedBody(
-  message: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit = MAX_CONTROL_BODY,
+  message: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit = MAX_CONTROL_BODY, signal?: AbortSignal,
 ): Promise<Uint8Array | undefined> {
   const declared = message.headers.get("content-length");
   if (declared !== null && !(/^\d{1,9}$/.test(declared) && Number(declared) <= limit)) return;
   const body = new Uint8Array(limit);
   let size = 0;
   const reader = message.body?.getReader();
+  const aborted = new Promise<undefined>((resolve) => signal?.addEventListener("abort", () => resolve(undefined), { once: true }));
   try {
     for (;;) {
-      const chunk = await reader?.read();
+      if (signal?.aborted) return;
+      const chunk = reader && await Promise.race([reader.read(), aborted]);
+      if (reader && !chunk) return;
       if (!chunk || chunk.done) return body.slice(0, size);
       if (size + chunk.value.byteLength > limit) return;
       body.set(chunk.value, size);
       size += chunk.value.byteLength;
     }
   } finally {
-    await reader?.cancel().catch(() => {});
+    // Never wait on a stalled producer.
+    reader?.cancel().catch(() => {});
   }
 }
 
