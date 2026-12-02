@@ -245,6 +245,7 @@ pub(crate) async fn privacy_command(
                 Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
                 Ok(_) => "Your leaderboard opt-out is cleared for this server. Analytics privacy settings still apply.",
                 Err(err) => {
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
                     STORE_FAILURE_REPLY
                 }
@@ -265,6 +266,7 @@ pub(crate) async fn privacy_command(
             {
                 Ok(outcome) => finish(executor, interaction, opt_out_reply(&outcome)).await,
                 Err(err) => {
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "privacy opt-out failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -295,6 +297,7 @@ pub(crate) async fn privacy_command(
                 .await;
             }
             Err(err) => {
+                two_bot_core::interaction_scope::record_failure("privacy_store");
                 tracing::warn!(reason = db_class(&err), "privacy opt-in failed");
                 finish(executor, interaction, STORE_FAILURE_REPLY).await;
             }
@@ -323,6 +326,7 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 (Err(err), _) | (_, Err(err)) => {
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "privacy status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -356,6 +360,11 @@ pub(crate) async fn privacy_command(
                     finish(executor, interaction, reply).await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion request failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -390,6 +399,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
@@ -420,6 +434,11 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
+                    // A refusal arrives as InvalidArgument; anything else
+                    // is a store outage the member should be able to cite.
+                    if !matches!(err, sqlx::Error::InvalidArgument(_)) {
+                        two_bot_core::interaction_scope::record_failure("privacy_store");
+                    }
                     tracing::warn!(reason = db_class(&err), "privacy deletion receipt failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }

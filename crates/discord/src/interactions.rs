@@ -779,6 +779,11 @@ impl InteractionRuntime {
             .unwrap_or_else(|_| two_bot_core::lfg_list::UNAVAILABLE.into()),
             Err(reply) => reply.into(),
         };
+        // A read failure or timeout answers UNAVAILABLE: a member-visible
+        // failure. An invalid cursor is a refusal and stays unmarked.
+        if reply == two_bot_core::lfg_list::UNAVAILABLE {
+            two_bot_core::interaction_scope::record_failure("lfg_list_unavailable");
+        }
         self.executor
             .answer_interaction_with_blocked_retry(
                 interaction.id.get(),
@@ -985,11 +990,17 @@ impl InteractionRuntime {
         let reply = match result {
             Ok(reply) => reply,
             Err(LfgError::Invalid(reply)) => reply,
-            Err(busy @ (LfgError::Busy | LfgError::CoolingDown)) => busy.to_string(),
+            // Queue saturation is a bot-side failure; a member cooldown is not.
+            Err(busy @ LfgError::Busy) => {
+                two_bot_core::interaction_scope::record_failure("lfg_busy");
+                busy.to_string()
+            }
+            Err(cooling @ LfgError::CoolingDown) => cooling.to_string(),
             Err(LfgError::Definition(
                 two_bot_core::automation_quota::QuotaWriteError::Capacity(quota),
             )) => quota.to_string(),
             Err(LfgError::Uncertain) => {
+                two_bot_core::interaction_scope::record_failure("lfg_uncertain");
                 "LFG post acceptance is uncertain; saved state retained for nonce recovery.".into()
             }
             // A seat increase rolls back its own transaction on storage
@@ -998,6 +1009,7 @@ impl InteractionRuntime {
             // claiming either outcome; the generic copy mentions saved state
             // and would mislead when nothing was saved.
             Err(LfgError::Database(_)) if seat_edit_request => {
+                two_bot_core::interaction_scope::record_failure("lfg_failure");
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
                     "LFG seat increase failed; details withheld"
@@ -1005,6 +1017,7 @@ impl InteractionRuntime {
                 "LFG seat increase failed; check the current capacity before retrying.".into()
             }
             Err(_) => {
+                two_bot_core::interaction_scope::record_failure("lfg_failure");
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
                     "LFG operation failed; details withheld"

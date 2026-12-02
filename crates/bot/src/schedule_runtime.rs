@@ -165,6 +165,7 @@ pub(crate) async fn schedule_create(
     let existing = match get_scheduled(pool, guild_id, &id).await {
         Ok(existing) => existing,
         Err(err) => {
+            two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = db_class(&err), "schedule read failed");
             audit(
                 pool,
@@ -270,6 +271,7 @@ pub(crate) async fn schedule_create(
             finish(executor, interaction, quota.to_string()).await;
         }
         Err(err) => {
+            two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = quota_write_class(&err), "schedule put failed");
             audit(
                 pool,
@@ -334,6 +336,7 @@ pub(crate) async fn schedule_remove(
     let resolved = match resolve_scheduled_id_store(pool, guild_id, &prefix).await {
         Ok(resolved) => resolved,
         Err(err) => {
+            two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = db_class(&err), "schedule resolve failed");
             audit(
                 pool,
@@ -404,6 +407,7 @@ pub(crate) async fn schedule_remove(
             finish(executor, interaction, no_such_schedule_text(&id)).await;
         }
         Err(err) => {
+            two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = db_class(&err), "schedule delete failed");
             audit(
                 pool,
@@ -574,6 +578,7 @@ pub(crate) async fn schedule_list(
                                 // failed window read must not report them as
                                 // out of range. Mirrors the list-read failure
                                 // path below, including its audit row.
+                                two_bot_core::interaction_scope::record_failure("schedule_store");
                                 tracing::warn!(
                                     reason = db_class(&err),
                                     "schedule list hidden window failed"
@@ -631,6 +636,7 @@ pub(crate) async fn schedule_list(
                             &now_iso,
                         )
                         .await;
+                        two_bot_core::interaction_scope::record_failure("schedule_list_count");
                         finish(executor, interaction, STORE_FAILURE_REPLY).await;
                         return;
                     }
@@ -639,6 +645,7 @@ pub(crate) async fn schedule_list(
             finish(executor, interaction, schedule_list_page(&lines, page)).await;
         }
         Err(err) => {
+            two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = db_class(&err), "schedule list failed");
             // A failed list names no schedule id, so the audit carries an
             // empty target; the success path still audits nothing.

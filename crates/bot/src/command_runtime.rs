@@ -1846,7 +1846,10 @@ impl CommandRuntime {
                         }
                     }
                 },
-                None => ephemeral("The command list is still refreshing. Try /help again shortly."),
+                None => {
+                    two_bot_core::interaction_scope::record_failure("help_unavailable");
+                    ephemeral("The command list is still refreshing. Try /help again shortly.")
+                }
             };
             self.answer(interaction, response).await;
             return;
@@ -1958,6 +1961,7 @@ impl CommandRuntime {
                         self.finish(interaction, reply).await;
                     }
                     Err(two_bot_core::game_activity_store::GameActivityStoreError::Db(err)) => {
+                        two_bot_core::interaction_scope::record_failure("game_mix_store");
                         warn!(
                             msg = "game_mix_aggregate_read_failed",
                             reason = db_class(&err),
@@ -2091,6 +2095,22 @@ impl CommandRuntime {
         let reply = match tickets.execute(interaction, action).await {
             Ok(reply) => reply,
             Err(error) => {
+                // Failures answered with the generic retry copy show a Ref:
+                // (storage, timeout, lane, REST, missing evidence); domain
+                // refusals (already claimed or closing, not open, no
+                // ticket) stay unmarked.
+                use crate::ticket_runtime::Failure;
+                if error.is_storage_failure()
+                    || matches!(
+                        error,
+                        Failure::Timeout
+                            | Failure::LaneBusy
+                            | Failure::Rest(_)
+                            | Failure::InvalidEvidence
+                    )
+                {
+                    two_bot_core::interaction_scope::record_failure("ticket_action");
+                }
                 let action_token = ticket_action_token(action);
                 // Best-effort enrichment: when the failure is itself a SQL
                 // storage failure, skip the decorating lookup instead of
@@ -2420,6 +2440,7 @@ impl CommandRuntime {
                 self.finish(interaction, reply).await;
             }
             Err(err) => {
+                two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky put failed");
                 let existed = store::get_sticky(&self.pool, &guild_id, &channel_id)
                     .await
@@ -2487,6 +2508,7 @@ impl CommandRuntime {
                 self.finish(interaction, sticky_removed_reply(false)).await;
             }
             Err(err) => {
+                two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky delete failed");
                 self.audit(
                     &guild_id,
@@ -2554,6 +2576,7 @@ impl CommandRuntime {
                 }
                 Err(err) => {
                     let class = feed_store_class(&err);
+                    two_bot_core::interaction_scope::record_failure("feed_store");
                     warn!(reason = class, "feed insert failed");
                     self.feed_audit(&inputs, "feed.create", &relay.id, "rejected", Some(class))
                         .await;
@@ -2617,6 +2640,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
+                        two_bot_core::interaction_scope::record_failure("feed_store");
                         warn!(reason = class, "feed remove failed");
                         self.feed_audit(&inputs, "feed.remove", &id, "rejected", Some(class))
                             .await;
@@ -2687,6 +2711,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
+                        two_bot_core::interaction_scope::record_failure("feed_store");
                         warn!(reason = class, "feed pause failed");
                         self.feed_audit(&inputs, "feed.pause", &id, "rejected", Some(class))
                             .await;
@@ -2746,6 +2771,7 @@ impl CommandRuntime {
                     }
                     Err(err) => {
                         let class = feed_store_class(&err);
+                        two_bot_core::interaction_scope::record_failure("feed_store");
                         warn!(reason = class, "feed resume failed");
                         self.feed_audit(&inputs, "feed.resume", &id, "rejected", Some(class))
                             .await;
@@ -2820,6 +2846,7 @@ impl CommandRuntime {
                         .map(|feed| feed.inspect_text())
                         .unwrap_or_else(|| feed_removed_text(false).to_owned()),
                     Err(err) => {
+                        two_bot_core::interaction_scope::record_failure("feed_store");
                         warn!(reason = feed_store_class(&err), "feed inspect failed");
                         FEED_STORE_FAILURE_REPLY.to_owned()
                     }
@@ -2839,6 +2866,7 @@ impl CommandRuntime {
         match list_feeds(&self.pool, guild_id, false).await {
             Ok(feeds) => feed_list_page(&feeds, page),
             Err(err) => {
+                two_bot_core::interaction_scope::record_failure("feed_store");
                 warn!(reason = feed_store_class(&err), "feed list failed");
                 FEED_STORE_FAILURE_REPLY.to_owned()
             }

@@ -170,7 +170,14 @@ impl CommandRuntime {
                     .as_secs();
                 let response = runtime
                     .discovery_response(&interaction, refuse, application, actor.get(), now)
-                    .unwrap_or_else(HelpRecovery::response);
+                    .unwrap_or_else(|recovery| {
+                        // Overload and an unbuildable menu are failures the
+                        // member sees; stale or invalid cursors are not.
+                        if let HelpRecovery::Busy { .. } | HelpRecovery::CannotBuild = recovery {
+                            two_bot_core::interaction_scope::record_failure("help_unavailable");
+                        }
+                        recovery.response()
+                    });
                 if let Err(error) = runtime
                     .executor
                     .answer_interaction_since_receipt(id, &interaction.token, &response, received)
