@@ -87,18 +87,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("excluded module ran", result.stdout)
 
-    def test_short_worker_run_fails_closed(self):
-        log = "Ran 1 test in 0.001s\n\nOK\n"
-        original = subprocess.run
-
-        def short(command, **kwargs):
-            kwargs["stdout"].write(log)
-            return subprocess.CompletedProcess(command, 0)
-        runner.subprocess.run = short
-        self.addCleanup(setattr, runner.subprocess, "run", original)
-        _, code, _, text = runner.run_worker(0, 2, ["worker"], self.temp.name)
-        self.assertEqual(code, 1)
-        self.assertIn("expected 2", text)
+    def test_early_successful_exit_without_receipt_fails_closed(self):
+        # The worker prints a matching summary, then exits 0 before finishing.
+        self.write("test_a", " def test_a(self): pass\n def test_b(self):\n"
+                             "  import os, sys; print('Ran 1 test in 0.001s'); sys.stdout.flush(); os._exit(0)")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no receipt", result.stdout)
 
     def test_load_tests_instances_run_as_discovered(self):
         # A load_tests hook can configure instances that an id reload would lose.

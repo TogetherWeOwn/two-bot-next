@@ -8,8 +8,8 @@ discovery, so ``load_tests`` hooks and parameterized instances survive. It
 checks that its discovered id list matches the parent's, then runs every
 ``jobs``-th test object starting at its index. The run fails when discovery
 reports an import error, when no tests are found, when a worker discovers a
-different suite, when any worker fails, or when a worker runs fewer tests than
-it was dealt.
+different suite, when any worker fails, or when a worker exits without the
+receipt it writes after all of its dealt tests ran and passed.
 """
 
 import argparse
@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,8 @@ import unittest
 
 # Fail rather than hang the lane; the workflow step has its own timeout too.
 WORKER_TIMEOUT_SECONDS = 1500
+# Keep at most this much of each worker's log in memory (its tail).
+LOG_TAIL_BYTES = 8 * 1024 * 1024
 
 
 def flatten(suite):
@@ -65,22 +66,30 @@ def run_worker_tests(args):
     if result.testsRun != len(mine):
         print(f"worker ran {result.testsRun} tests, expected {len(mine)}", flush=True)
         return 1
-    return 0 if result.wasSuccessful() else 1
+    if not result.wasSuccessful():
+        return 1
+    # Written only after the whole share ran and passed: an early exit with
+    # status 0 leaves no receipt, so the parent fails the run.
+    Path(args.receipt).write_text(f"{result.testsRun}\n")
+    return 0
 
 
 def run_worker(index, count, command, scratch):
-    log = Path(scratch, f"worker-{index}.log")
+    log, receipt = Path(scratch, f"worker-{index}.log"), Path(scratch, f"worker-{index}.receipt")
     with log.open("w") as out:
         try:
-            code = subprocess.run(command + ["--worker", str(index)], stdout=out,
-                                  stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS).returncode
+            code = subprocess.run(command + ["--worker", str(index), "--receipt", str(receipt)],
+                                  stdout=out, stderr=subprocess.STDOUT,
+                                  timeout=WORKER_TIMEOUT_SECONDS).returncode
         except subprocess.TimeoutExpired:
             out.write(f"\nworker timed out after {WORKER_TIMEOUT_SECONDS}s\n")
             code = 124
-    text = log.read_text(errors="replace")
-    ran = re.findall(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
-    if code == 0 and ran != [str(count)]:
-        text += f"\nworker ran {ran} tests, expected {count}\n"
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - LOG_TAIL_BYTES))
+        text = stream.read().decode(errors="replace")
+    ran = receipt.read_text() if receipt.exists() else "no receipt"
+    if code == 0 and ran != f"{count}\n":
+        text += f"\nworker receipt {ran.strip()!r}, expected {count} passed tests\n"
         code = 1
     return index, code, count, text
 
@@ -94,6 +103,7 @@ def main(argv=None):
                         help="top-level test module to leave out (repeatable)")
     parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--expect", help=argparse.SUPPRESS)
+    parser.add_argument("--receipt", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
