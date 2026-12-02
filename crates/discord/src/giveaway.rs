@@ -1318,7 +1318,6 @@ mod tests {
     async fn entry_budgets_allow_ten_writes_per_minute_per_member() {
         // A closed lazy pool makes any unexpected SQL fail, without a database.
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy test pool");
         pool.close().await;
