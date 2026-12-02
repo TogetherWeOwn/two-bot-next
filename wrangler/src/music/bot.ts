@@ -7,7 +7,7 @@ const SESSION = "session";
 const FENCE = "fence";
 
 type Session = { guild: string; channel: string; identity: number; epoch: number };
-type Stored = Session & { key: string; phase: "starting" | "running" };
+type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 
 /** The container's 30 s heartbeat: its DO by platform container ID, its launch by the per-launch key. */
 async function heartbeat(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -74,10 +74,16 @@ export class MusicBot extends Container<MusicEnv> {
     await this.ctx.storage.put(SESSION, { ...session, key, phase: "running" });
   }
 
-  /** Destroys the process; only a confirmed exit ends the lease, otherwise it expires and is reaped. */
+  /**
+   * Destroys the process; only a confirmed exit ends the lease. A survivor is
+   * marked retiring: its heartbeats stop it again and never renew, so the
+   * lease expires and is reaped.
+   */
   private async retire(session: Session) {
     await this.destroy().catch(() => {});
-    if (!this.ctx.container?.running) await this.end(session);
+    if (!this.ctx.container?.running) return this.end(session);
+    const current = await this.session();
+    if (current?.epoch === session.epoch) await this.ctx.storage.put(SESSION, { ...current, phase: "retiring" });
   }
 
   private async end(session: Session) {
@@ -90,8 +96,11 @@ export class MusicBot extends Container<MusicEnv> {
     const session = await this.session();
     // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;
-    if (await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
-      this.renewActivityTimeout();
+    // Only a launch that finished starting renews; one still starting waits for that.
+    if (session.phase === "starting") return false;
+    if (session.phase === "running" && await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
+      // A replacement may have launched during the await; its timer is its own.
+      if ((await this.session())?.key === key) this.renewActivityTimeout();
       return true;
     }
     // Only if this launch is still the current one after the await.

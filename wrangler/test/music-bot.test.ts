@@ -48,6 +48,17 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   }) as never;
   assert.equal(await replaced.instance.heartbeat(4, KEY), false);
   assert.equal(replaced.runtime.running, true);
+  // A late successful renewal never extends the replacement's inactivity timer.
+  const late = bot(SESSION);
+  late.instance.env.GUILD_MUSIC.getByName = () => ({
+    renew: async () => (late.values.set("session", { ...SESSION, epoch: 4, key: "a".repeat(32) }), true),
+  }) as never;
+  assert.equal(await late.instance.heartbeat(3, KEY), true);
+  assert.deepEqual(late.calls, []);
+  // A launch still starting neither renews nor is stopped by its own early beat.
+  const starting = bot({ ...SESSION, phase: "starting" });
+  assert.equal(await starting.instance.heartbeat(3, KEY), false);
+  assert.deepEqual([starting.calls, starting.runtime.running], [[], true]);
 
   const handler = MusicBot.outboundByHost![MUSIC_HOST]!;
   const beats: unknown[] = [];
@@ -99,6 +110,10 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   hung.instance.destroy = async () => { hung.calls.push("destroy"); };
   await assert.rejects(hung.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 }), /ports not ready/);
   assert.deepEqual(hung.calls, ["destroy"]);
+  const retiring = hung.values.get("session") as { key: string; phase: string };
+  assert.equal(retiring.phase, "retiring");
+  assert.equal(await hung.instance.heartbeat(5, retiring.key), false); // its beats stop it again, never renew
+  assert.deepEqual(hung.calls, ["destroy", "destroy"]);
   const failed = bot(undefined, false, 4);
   failed.instance.startAndWaitForPorts = async () => { throw Error("start failed"); };
   await assert.rejects(failed.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 }), /start failed/);
@@ -110,7 +125,10 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   racing.instance.startAndWaitForPorts = () => new Promise<void>((resolve) => { started = () => { racing.runtime.running = true; resolve(); }; });
   const launch = racing.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 });
   await new Promise((resolve) => setImmediate(resolve));
-  const stop = racing.instance.stopAndConfirm(5);
+  let confirmed = false;
+  const stop = racing.instance.stopAndConfirm(5).then((value) => (confirmed = true, value));
+  for (let tick = 0; tick < 5; tick++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(confirmed, false); // no confirmation while startup is pending
   started();
   await assert.rejects(launch, /stopped during launch/);
   assert.equal(await stop, true);
