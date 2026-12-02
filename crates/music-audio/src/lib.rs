@@ -1,6 +1,7 @@
 //! Streaming FLAC playback into 48 kHz stereo float PCM.
 
 mod flac;
+mod gain;
 
 use std::io;
 
@@ -8,6 +9,7 @@ use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 
 pub use flac::RangeReader;
+pub use gain::Gain;
 
 const OUTPUT_RATE: usize = 48_000;
 
@@ -46,7 +48,6 @@ impl Playback {
     /// Seek to a zero-based frame at the source rate and clear the filter
     /// history. After a read or seek error, seek successfully before resuming.
     pub fn seek(&mut self, source_frame: u64) -> io::Result<()> {
-        self.track.seek(source_frame)?;
         self.pending.clear();
         self.input_frames = 0;
         self.output_frames = 0;
@@ -54,7 +55,12 @@ impl Playback {
             resample.reset();
             self.delay = resample.output_delay();
         }
-        Ok(())
+        self.track.seek(source_frame)
+    }
+
+    /// Gain controls for source PCM, applied before resampling.
+    pub fn gain(&mut self) -> &mut Gain {
+        &mut self.track.gain
     }
 
     /// Rate used by source-frame offsets passed to [Self::seek].

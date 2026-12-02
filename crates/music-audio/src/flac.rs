@@ -10,6 +10,8 @@ use symphonia::{
     default::{codecs::FlacDecoder, formats::FlacReader},
 };
 
+use crate::Gain;
+
 /// A random-access source for one immutable, currently playing FLAC stream.
 pub trait RangeReader: Send + Sync {
     /// Length in bytes, stable for the lifetime of the reader.
@@ -24,6 +26,62 @@ struct RangeSource<R> {
     reader: R,
     offset: u64,
     length: u64,
+    prefix: Vec<u8>,
+    audio_offset: u64,
+}
+
+impl<R: RangeReader> RangeSource<R> {
+    fn open(reader: R) -> io::Result<Self> {
+        let length = reader.byte_len();
+        let mut source = Self {
+            reader,
+            length,
+            offset: 0,
+            prefix: Vec::new(),
+            audio_offset: 0,
+        };
+        let mut marker = [0; 4];
+        source.read_exact(&mut marker)?;
+        if &marker != b"fLaC" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+
+        // Preserve the two blocks needed for decoding and seeking. Skip
+        // pictures, tags and other metadata without fetching their bodies.
+        // Seek table offsets are relative to the first audio frame.
+        let mut prefix = marker.to_vec();
+        let mut last = None;
+        for _ in 0..256 {
+            let mut header = [0; 4];
+            source.read_exact(&mut header)?;
+            let bytes = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+            if bytes as u64 > source.length - source.offset {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let kind = header[0] & 0x7f;
+            if matches!(kind, 0 | 3) {
+                if prefix.len() + 4 + bytes > 1024 * 1024 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                last = Some(prefix.len());
+                prefix.extend([kind, header[1], header[2], header[3]]);
+                let start = prefix.len();
+                prefix.resize(start + bytes, 0);
+                source.read_exact(&mut prefix[start..])?;
+            } else {
+                source.offset += bytes as u64;
+            }
+            if header[0] & 0x80 != 0 {
+                prefix[last.ok_or(io::ErrorKind::InvalidData)?] |= 0x80;
+                source.audio_offset = source.offset;
+                source.length = length - source.offset + prefix.len() as u64;
+                source.offset = 0;
+                source.prefix = prefix;
+                return Ok(source);
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
 }
 
 impl<R: RangeReader> Read for RangeSource<R> {
@@ -33,7 +91,15 @@ impl<R: RangeReader> Read for RangeSource<R> {
         if limit == 0 {
             return Ok(0);
         }
-        let count = self.reader.read_at(self.offset, &mut buffer[..limit])?;
+        let prefix_len = self.prefix.len() as u64;
+        if self.offset < prefix_len {
+            let mut bytes = &self.prefix[self.offset as usize..];
+            let count = bytes.read(&mut buffer[..limit])?;
+            self.offset += count as u64;
+            return Ok(count);
+        }
+        let offset = self.audio_offset + (self.offset - prefix_len);
+        let count = self.reader.read_at(offset, &mut buffer[..limit])?;
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -72,18 +138,14 @@ pub(crate) struct Track {
     decoder: FlacDecoder,
     pub(crate) rate: u32,
     end: Option<i64>,
-    next: i64,
+    next: Option<i64>,
+    pub(crate) gain: Gain,
     samples: Vec<f32>,
 }
 
 impl Track {
     pub(crate) fn open(reader: impl RangeReader + 'static) -> io::Result<Self> {
-        let length = reader.byte_len();
-        let source = Box::new(RangeSource {
-            reader,
-            offset: 0,
-            length,
-        });
+        let source = Box::new(RangeSource::open(reader)?);
         let stream = MediaSourceStream::new(source, Default::default());
         let reader = FlacReader::try_new(stream, Default::default()).map_err(flac_error)?;
         let track = &reader.tracks()[0];
@@ -104,12 +166,14 @@ impl Track {
             decoder,
             rate,
             end,
-            next: 0,
+            next: Some(0),
+            gain: Gain::new(rate),
             samples: Vec::new(),
         })
     }
 
     pub(crate) fn seek(&mut self, frame: u64) -> io::Result<()> {
+        self.next = None;
         let next = i64::try_from(frame).map_err(|_| io::ErrorKind::InvalidInput)?;
         if self.end.is_some_and(|end| next > end) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -122,23 +186,26 @@ impl Track {
                 .map_err(flac_error)?;
         }
         self.decoder.reset();
-        self.next = next;
+        self.next = Some(next);
         Ok(())
     }
 
     pub(crate) fn append(&mut self, output: &mut Vec<f32>) -> io::Result<bool> {
-        if self.end == Some(self.next) {
+        let next = self.next.take().ok_or(io::ErrorKind::InvalidData)?;
+        if self.end == Some(next) {
+            self.next = Some(next);
             return Ok(false);
         }
         let Some(packet) = self.reader.next_packet().map_err(flac_error)? else {
             return if self.end.is_some() {
                 Err(io::ErrorKind::UnexpectedEof.into())
             } else {
+                self.next = Some(next);
                 Ok(false)
             };
         };
         let start = packet.pts.get();
-        let skip = usize::try_from(self.next - start).map_err(|_| io::ErrorKind::InvalidData)?;
+        let skip = usize::try_from(next - start).map_err(|_| io::ErrorKind::InvalidData)?;
         let audio = self.decoder.decode(&packet).map_err(flac_error)?;
         let channels = audio.spec().channels().count();
         let frames = audio.frames();
@@ -146,10 +213,12 @@ impl Track {
             return Err(io::ErrorKind::InvalidData.into());
         }
         audio.copy_to_vec_interleaved(&mut self.samples);
+        let previous = output.len();
         for frame in self.samples[skip * channels..].chunks_exact(channels) {
             output.extend(stereo(frame));
         }
-        self.next = start + frames as i64;
+        self.gain.apply(&mut output[previous..]);
+        self.next = Some(start + frames as i64);
         Ok(true)
     }
 }
