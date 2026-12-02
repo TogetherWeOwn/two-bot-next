@@ -18,7 +18,8 @@ COPY crates/cutover/Cargo.toml crates/cutover/
 COPY crates/store/Cargo.toml crates/store/
 COPY crates/testsupport/Cargo.toml crates/testsupport/
 COPY crates/voice-probe/Cargo.toml crates/voice-probe/
-RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutover/src crates/store/src crates/testsupport/src crates/voice-probe/src \
+COPY crates/music-audio/Cargo.toml crates/music-audio/
+RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutover/src crates/store/src crates/testsupport/src crates/voice-probe/src crates/music-audio/src \
     && echo '' > src/lib.rs \
     && echo 'fn main(){}' > crates/bot/src/main.rs \
     && echo '' > crates/core/src/lib.rs \
@@ -28,6 +29,7 @@ RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutove
     && echo '' > crates/testsupport/src/lib.rs \
     && echo '' > crates/voice-probe/src/lib.rs \
     && echo 'fn main(){}' > crates/voice-probe/src/main.rs \
+    && echo '' > crates/music-audio/src/lib.rs \
     && cargo fetch --locked
 
 # Real sources; the release profile (opt-level=z, lto, strip) keeps the

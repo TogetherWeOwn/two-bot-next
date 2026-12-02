@@ -1,4 +1,4 @@
-# cargo-deny: every dependency must be permissively licensed and unflagged.
+# cargo-deny: require approved licenses and unflagged dependencies.
 # Run locally with `cargo deny --workspace --all-features check all`; CI runs
 # the same command. Without `--workspace` the graph is only the root package.
 # Allow-list verified against the real Cargo.lock (cargo-deny 0.20):
@@ -31,7 +31,15 @@ allow = [
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# Unmodified FLAC-only Symphonia 0.6.1 graph. Claxon 0.4.3 cannot decode
+# legal frames that inherit sample size from STREAMINFO (RFC 9639 §9.1.5).
+exceptions = [
+  { crate = "symphonia@=0.6.1", allow = ["MPL-2.0"] },
+  { crate = "symphonia-bundle-flac@=0.6.1", allow = ["MPL-2.0"] },
+  { crate = "symphonia-common@=0.6.1", allow = ["MPL-2.0"] },
+  { crate = "symphonia-core@=0.6.1", allow = ["MPL-2.0"] },
+  { crate = "symphonia-metadata@=0.6.1", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
