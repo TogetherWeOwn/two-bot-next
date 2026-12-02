@@ -40,6 +40,7 @@ impl Frame {
 #[derive(Deserialize)]
 pub struct Tape {
     pub track: String,
+    requester: u64,
     pub steps: Vec<(usize, String, String)>,
     pub requests: Vec<Frame>,
 }
@@ -60,7 +61,7 @@ impl Tape {
             recording_mbid: self.track.clone(),
             duration,
         };
-        queue.add(889_902_336_000_000_077, track, false).unwrap();
+        queue.add(self.requester, track, false).unwrap();
         queue
     }
 }
