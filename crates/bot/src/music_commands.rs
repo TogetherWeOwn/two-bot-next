@@ -7,7 +7,7 @@
 use std::{future::Future, pin::Pin, time::Duration};
 
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{body::Bytes, Request, Uri};
+use hyper::{body::Bytes, Request};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
@@ -75,7 +75,7 @@ pub trait MusicControl: Send + Sync {
 
 /// Signed HTTP to the music Worker through the two-bot Worker's outbound route.
 pub struct SignedMusic {
-    origin: Uri,
+    origin: String,
     key: Secret<[u8; 32]>,
     client: Client<HttpConnector, Empty<Bytes>>,
 }
@@ -101,7 +101,7 @@ impl SignedMusic {
             return None;
         }
         Some(Self {
-            origin: format!("http://{host}").parse().ok()?,
+            origin: format!("http://{host}"),
             key: Secret::new(bytes),
             client: Client::builder(TokioExecutor::new())
                 .retry_canceled_requests(false)
