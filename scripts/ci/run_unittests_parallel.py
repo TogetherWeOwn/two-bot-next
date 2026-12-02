@@ -84,6 +84,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
+    # Match `python3 -m unittest discover`, which also puts the current
+    # directory on sys.path: some suites import `scripts.ci.<module>`.
+    sys.path.insert(0, os.getcwd())
     try:
         ids = discover(args.start, args.pattern, set(args.exclude_module))
     except (ImportError, ValueError) as error:

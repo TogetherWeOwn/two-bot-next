@@ -53,6 +53,15 @@ class RunnerTests(unittest.TestCase):
             for i in range(5):
                 self.assertEqual(result.stdout.count(f"test_{i} ({module}.Case.test_{i}) ... ok"), 1)
 
+    def test_suites_can_import_from_the_current_directory(self):
+        # As under `python3 -m unittest discover`: imports resolve from the cwd.
+        (Path(self.temp.name) / "helper_pkg.py").write_text("VALUE = 7\n")
+        (self.suites / "test_a.py").write_text(
+            "import unittest\nimport helper_pkg\nclass Case(unittest.TestCase):\n"
+            " def test_import(self): self.assertEqual(helper_pkg.VALUE, 7)\n")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_one_failing_test_fails_the_run(self):
         self.write("test_a", " def test_ok(self): pass\n def test_bad(self): self.fail('boom')")
         result = self.run_suites()
