@@ -4218,7 +4218,7 @@ test("keepalive writes a private command batch once", async (t) => {
     if (new URL(req.url).pathname !== "/ops/command-analytics") return fetchContainer(input, init);
     acknowledgements.push(req.headers.get("x-two-command-analytics-ack"));
     const series = { command: "help", kind: "slash", outcome: "failed", error_class: "handler_error", latency_bucket: "lt_100" };
-    return Response.json({ id: batchId, rows: [[series, 2]] });
+    return Response.json({ id: batchId, rows: [[{ ...series, command: "Invalid" }, 3], [series, 2]] });
   });
   await h.tick();
   await h.tick();
@@ -4226,6 +4226,7 @@ test("keepalive writes a private command batch once", async (t) => {
   assert.deepEqual(points, [{
     indexes: ["help"], blobs: ["help", "slash", "failed", "handler_error", "lt_100"], doubles: [2],
   }]);
+  assert.ok(h.logs.some((line) => line.includes('"event":"command_analytics_delivery_failed"')));
   assert.equal((await worker.fetch(new Request("https://bot.invalid/ops/command-analytics"), h.bot["env"], {
     waitUntil() {},
   })).status, 404);

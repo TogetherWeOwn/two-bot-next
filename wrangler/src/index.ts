@@ -2650,6 +2650,7 @@ export class TwoBotContainer extends Container<Env> {
       // before handing off so alarm retries cannot count a batch twice.
       await this.ctx.storage.put(COMMAND_ANALYTICS_KEY, batch.id);
       for (const point of batch.points) dataset.writeDataPoint(point);
+      if (batch.rejectedRows) throw new Error("invalid_command_analytics_row");
     } catch {
       console.warn(JSON.stringify({
         event: "command_analytics_delivery_failed",
