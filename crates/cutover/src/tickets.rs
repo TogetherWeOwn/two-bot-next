@@ -13,6 +13,26 @@ use two_bot_core::tickets::{
     decide_open, OpenDecision, Ticket, TicketError, TicketStatus, Transcript, TranscriptSnapshot,
 };
 
+use crate::retention::{pg_cutoff, V12Cutover};
+use time::OffsetDateTime;
+
+/// The member-visible window for a newly captured transcript.
+#[must_use]
+pub fn transcript_retention_label(captured_at: i64) -> &'static str {
+    if ticket_instant(captured_at)
+        .and_then(|at| V12Cutover::from_env().active_at(at))
+        .is_some()
+    {
+        "2 years"
+    } else {
+        "90 days"
+    }
+}
+
+fn ticket_instant(millis: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).ok()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -336,6 +356,22 @@ impl TicketStore {
     }
 
     pub async fn purge_expired(&self, now: i64) -> Result<u64, StoreError> {
+        self.purge_expired_with_cutover(now, V12Cutover::from_env())
+            .await
+    }
+
+    /// Apply an explicit policy timestamp to the normal guild-scoped purge.
+    pub async fn purge_expired_with_cutover(
+        &self,
+        now: i64,
+        cutover: V12Cutover,
+    ) -> Result<u64, StoreError> {
+        let effective = ticket_instant(now)
+            .and_then(|at| cutover.active_at(at))
+            .map(pg_cutoff);
+        let expiry = "CASE WHEN $3::timestamptz IS NULL THEN tt.purge_after::timestamptz <= $2::timestamptz
+            ELSE tt.created_at::timestamptz < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
+                OR (tt.created_at::timestamptz < $3 AND tt.purge_after::timestamptz < $2::timestamptz) END";
         // Native comparisons handle legacy timestamps with different UTC offsets.
         // Retention is a privacy ceiling, even when channel cleanup is pending.
         // Reconcile first, atomically with the body delete: a closing row whose
@@ -344,18 +380,27 @@ impl TicketStore {
         // commit, or a later reopen_interrupted would resurrect a captured
         // close. The ticket row itself is then the capture marker.
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE tickets AS t SET status = 'cleanup_pending', closed_at = tt.created_at \
-             FROM ticket_transcripts AS tt \
-             WHERE tt.guild_id = $1 AND t.guild_id = tt.guild_id AND t.id = tt.ticket_id \
-             AND t.status = 'closing' AND tt.purge_after::timestamptz <= $2::timestamptz",
-        )
+        let now = format_iso_millis(now);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tickets AS t SET status = 'cleanup_pending', closed_at = tt.created_at
+             FROM ticket_transcripts AS tt
+             WHERE tt.guild_id = $1 AND t.guild_id = tt.guild_id AND t.id = tt.ticket_id
+             AND t.status = 'closing' AND {expiry}"
+        )))
         .bind(&self.guild_id)
-        .bind(format_iso_millis(now))
+        .bind(&now)
+        .bind(effective)
         .execute(&mut *tx)
         .await?;
-        let deleted = sqlx::query("DELETE FROM ticket_transcripts WHERE guild_id = $1 AND purge_after::timestamptz <= $2::timestamptz")
-            .bind(&self.guild_id).bind(format_iso_millis(now)).execute(&mut *tx).await?.rows_affected();
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM ticket_transcripts AS tt WHERE tt.guild_id = $1 AND {expiry}"
+        )))
+        .bind(&self.guild_id)
+        .bind(&now)
+        .bind(effective)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(deleted)
     }
