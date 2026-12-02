@@ -29,6 +29,7 @@ rust = [
     '\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b',
     '\b(?:CoreEvent|EventContext)\s*::\s*(?:RtpPacket|RtcpPacket)\b',
     '\b(?:receive|audiopus|libopus|opus|libdavey?|dave)\s*::',
+    '\bdaveDecryptor\w*\b',
     '\bopus_(?:multistream_|projection_)?(?:decode|decoder)(?:_\w+)?\b',
 ]
 
