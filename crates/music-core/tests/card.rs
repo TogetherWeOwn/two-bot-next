@@ -1,0 +1,148 @@
+use music_core::card::*;
+use serde_json::{json, Value};
+#[path = "fixtures/card_data.rs"]
+mod data;
+use data::*;
+
+/// Compare with `fixtures/<name>.json`; `BLESS_CARDS=1` rewrites it.
+fn snapshot(name: &str, body: &Value) {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let actual = serde_json::to_string_pretty(body).unwrap() + "\n";
+    if std::env::var_os("BLESS_CARDS").is_some() {
+        std::fs::write(&path, &actual).unwrap();
+    }
+    assert_eq!(actual, std::fs::read_to_string(&path).unwrap(), "{name}");
+}
+
+/// Discord's Components V2 message limits, checked on every layout.
+fn validate(body: &Value, revision: u64) {
+    assert_eq!(body["flags"], 1 << 15);
+    assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+    assert!(body.get("content").is_none() && body.get("embeds").is_none());
+    let (mut count, mut chars) = (0, 0);
+    let marker = format!("twm:{EPOCH}:{revision}:");
+    walk(body, 0, &mut |node| {
+        count += 1;
+        let text = |key: &str| node[key].as_str().unwrap().to_owned();
+        let children = node["components"].as_array().map_or(0, Vec::len);
+        match node["type"].as_u64().unwrap() {
+            1 => assert!((1..=5).contains(&children)),
+            2 => {
+                assert!(text("label").chars().count() <= 80);
+                let id = text("custom_id");
+                assert!(ACTIONS.contains(&id.strip_prefix(&marker).unwrap()), "{id}");
+            }
+            9 => assert!((1..=3).contains(&children) && node["accessory"]["type"] == 11),
+            10 => {
+                let content = text("content");
+                assert!(!content.trim().is_empty(), "empty Text Display");
+                chars += content.chars().count();
+            }
+            11 | 14 | 17 => {}
+            other => panic!("unexpected component {other}"),
+        }
+    });
+    assert!(count <= 40 && chars <= 4000, "{count} parts, {chars} chars");
+}
+
+fn walk(value: &Value, kind: u64, visit: &mut impl FnMut(&Value)) {
+    for node in value["components"].as_array().into_iter().flatten() {
+        let child = node["type"].as_u64().unwrap();
+        assert!(allowed(kind).contains(&child), "{child} inside {kind}");
+        visit(node);
+        walk(node, child, visit);
+    }
+    if let Some(accessory) = value.get("accessory") {
+        assert!(kind == 9 && accessory["type"] == 11, "accessory on {kind}");
+        visit(accessory);
+    }
+}
+
+fn parts(body: &Value) -> &Vec<Value> {
+    body["components"][0]["components"].as_array().unwrap()
+}
+
+fn toggle(body: &Value) -> &Value {
+    &parts(body).iter().rev().nth(1).unwrap()["components"][1]
+}
+
+#[test]
+fn layouts_match_fixtures_and_discord_limits() {
+    let named = track(Art::Returned(COVER), Source::NamedFavorites(NAME));
+    let placeholder = track(Art::Absent, Source::Favorites);
+    let malformed = track(Art::Returned("http://x"), Source::Queue);
+    let cases = [
+        ("card_playing", Status::Playing, named),
+        ("card_paused_placeholder", Status::Paused, placeholder),
+        ("card_playing_malformed", Status::Playing, malformed),
+        ("card_stopped_idle", Status::Stopped, None),
+    ];
+    for (name, status, track) in cases {
+        let mut card = card(status, track);
+        card.resumable = status != Status::Stopped;
+        if status == Status::Paused {
+            card.emoji = &no_emoji;
+        }
+        let rendered = render(&card);
+        validate(&rendered.body, REVISION);
+        assert_eq!(rendered.art_contract_failure, name.ends_with("malformed"));
+        snapshot(name, &rendered.body);
+        let text = rendered.body.to_string();
+        assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
+    }
+}
+
+#[test]
+fn image_urls_are_used_exactly_as_returned() {
+    let thumbnail = |art| {
+        let mut card = card(Status::Playing, track(art, Source::Queue));
+        card.quality = " "; // An empty line must not become an empty Text Display.
+        let rendered = render(&card);
+        validate(&rendered.body, REVISION);
+        let url = parts(&rendered.body)[1]["accessory"]["media"]["url"].as_str();
+        (url.map(str::to_owned), rendered.art_contract_failure)
+    };
+    assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
+    let port = "https://img.nntune.example:8443/a.png";
+    assert_eq!(thumbnail(Art::Returned(port)), (Some(port.into()), false));
+    let upper = "HTTPS://Img.NNTune.example/A.PNG";
+    assert_eq!(thumbnail(Art::Returned(upper)), (Some(upper.into()), false));
+    assert_eq!(thumbnail(Art::Absent), (Some(PLACEHOLDER.into()), false));
+    for url in MALFORMED {
+        assert_eq!(thumbnail(Art::Returned(url)), (None, true), "{url:?}");
+        assert!(Placeholder::new(url).is_none());
+    }
+}
+
+#[test]
+fn one_edit_swaps_play_pause_status_and_accent() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+    let playing = render(&card).body;
+    card.status = Status::Paused;
+    card.revision += 1;
+    let paused = render(&card).body;
+    validate(&paused, REVISION + 1);
+    assert_eq!(playing["components"][0]["accent_color"], PLAYING_ACCENT);
+    assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
+    let status = |body| parts(body)[0]["content"].clone();
+    assert_eq!(status(&playing), PLAYING_STATUS);
+    assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
+    let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
+    assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));
+    assert_eq!(id(&paused), format!("twm:{EPOCH}:{}:play", REVISION + 1));
+    assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
+    for (shuffle, mode, labels, glyphs) in MODES {
+        (card.shuffle, card.loop_mode) = (shuffle, mode);
+        let body = render(&card).body;
+        validate(&body, REVISION + 1);
+        let row = &parts(&body).last().unwrap()["components"];
+        for i in 0..2 {
+            assert_eq!(row[i]["label"], labels[i]);
+            assert_eq!(row[i]["emoji"]["name"].as_str(), glyphs[i]);
+        }
+    }
+    card.status = Status::Stopped;
+    assert_eq!(toggle(&render(&card).body)["disabled"], false);
+    card.resumable = false;
+    assert_eq!(toggle(&render(&card).body)["disabled"], true);
+}
