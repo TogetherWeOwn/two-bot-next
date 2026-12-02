@@ -13,9 +13,20 @@ pub const ACTIONS: [&str; 9] = [
 pub const PLACEHOLDER: &str = "https://cdn.example.test/music/placeholder.png";
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
 pub const QUALITY: &str = "FLAC 24-bit/96 kHz → Opus 384 kbps";
+/// An opted-in name with Markdown and a bidi override.
+pub const NAME: &str = "Ri_ck*\u{202e}";
+/// Raw text that must never reach a card unescaped.
+pub const UNESCAPED: [&str; 6] = [
+    "<@123>",
+    "<t:1:R>",
+    "Third *Song*",
+    "Ri_ck",
+    "\u{2028}",
+    "\u{202e}",
+];
 pub const UP_NEXT: [&str; 4] = ["Second Song", "Third *Song*", "Fourth Song", "Fifth Song"];
 /// Image values NNTune must never return: each is a contract failure.
-pub const MALFORMED: [&str; 8] = [
+pub const MALFORMED: [&str; 15] = [
     "",
     "http://img.nntune.example/a.png",
     "https://",
@@ -24,6 +35,13 @@ pub const MALFORMED: [&str; 8] = [
     "https://user@img.nntune.example/a.png",
     "https://img.nntune.example/a b.png",
     "attachment://cover.png",
+    "https://img.nntune.example:abc/a.png",
+    "https://img.nntune.example:0/a.png",
+    "https://img.nntune.example:65536/a.png",
+    "https://img.nntune.example\\a.png",
+    "https://localhost/a.png",
+    "https://-img.nntune.example/a.png",
+    "https://img.nntune.example/\u{e9}.png",
 ];
 
 pub fn emoji(name: &str) -> Option<Emoji> {
@@ -53,7 +71,7 @@ pub static PLACEHOLDER_IMAGE: LazyLock<Placeholder> =
 pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static>> {
     Some(Track {
         title: "Night <@123> Drive @everyone <t:1:R>",
-        artists: "The Example & Friend",
+        artists: "The Example\u{2028}& Friend\u{202e}",
         album: Some("Long Roads"),
         year: Some(2024),
         number: Some((3, 11)),

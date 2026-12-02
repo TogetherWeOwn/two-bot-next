@@ -65,18 +65,12 @@ fn toggle(body: &Value) -> &Value {
 
 #[test]
 fn layouts_match_fixtures_and_discord_limits() {
+    let named = track(Art::Returned(COVER), Source::NamedFavorites(NAME));
+    let placeholder = track(Art::Absent, Source::Favorites);
     let malformed = track(Art::Returned("http://x"), Source::Queue);
     let cases = [
-        (
-            "card_playing",
-            Status::Playing,
-            track(Art::Returned(COVER), Source::NamedFavorites("Ri_ck*")),
-        ),
-        (
-            "card_paused_placeholder",
-            Status::Paused,
-            track(Art::Absent, Source::Favorites),
-        ),
+        ("card_playing", Status::Playing, named),
+        ("card_paused_placeholder", Status::Paused, placeholder),
         ("card_playing_malformed", Status::Playing, malformed),
         ("card_stopped_idle", Status::Stopped, None),
     ];
@@ -88,14 +82,11 @@ fn layouts_match_fixtures_and_discord_limits() {
         }
         let rendered = render(&card);
         validate(&rendered.body, REVISION);
-        assert_eq!(
-            rendered.art_contract_failure,
-            name.ends_with("malformed"),
-            "{name}"
-        );
+        let failed = name.ends_with("malformed");
+        assert_eq!(rendered.art_contract_failure, failed, "{name}");
         snapshot(name, &rendered.body);
         let text = rendered.body.to_string();
-        for raw in ["<@123>", "<t:1:R>", "Third *Song*", "Ri_ck"] {
+        for raw in UNESCAPED {
             assert!(!text.contains(raw), "{raw}");
         }
     }
@@ -105,13 +96,12 @@ fn layouts_match_fixtures_and_discord_limits() {
 fn image_urls_are_used_exactly_as_returned() {
     let thumbnail = |art| {
         let rendered = render(&card(Status::Playing, track(art, Source::Queue)));
-        let url = &parts(&rendered.body)[1]["accessory"]["media"]["url"];
-        (
-            url.as_str().map(str::to_owned),
-            rendered.art_contract_failure,
-        )
+        let url = parts(&rendered.body)[1]["accessory"]["media"]["url"].as_str();
+        (url.map(str::to_owned), rendered.art_contract_failure)
     };
     assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
+    let port = "https://img.nntune.example:8443/a.png";
+    assert_eq!(thumbnail(Art::Returned(port)), (Some(port.into()), false));
     let upper = "HTTPS://Img.NNTune.example/A.PNG";
     assert_eq!(thumbnail(Art::Returned(upper)), (Some(upper.into()), false));
     assert_eq!(thumbnail(Art::Absent), (Some(PLACEHOLDER.into()), false));
@@ -132,10 +122,8 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(playing["components"][0]["accent_color"], PLAYING_ACCENT);
     assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
-    assert_eq!(
-        status(&playing),
-        "<a:nt_playing:9001> Playing · ends <t:1800000245:R>"
-    );
+    let ends = "<a:nt_playing:9001> Playing · ends <t:1800000245:R>";
+    assert_eq!(status(&playing), ends);
     assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));

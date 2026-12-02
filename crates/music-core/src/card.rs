@@ -208,12 +208,20 @@ fn text(content: &str) -> Value {
     json!({"type": 10, "content": content})
 }
 
-/// NNTune text is data: one line, bounded, with Markdown, mentions and timestamps escaped.
+/// Bidi controls are dropped so names cannot reorder the fixed text around them.
+const BIDI: [char; 12] = [
+    '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}',
+];
+
+/// NNTune and member text is data: one line, bounded, with Markdown, mentions and timestamps escaped.
 fn clean(value: &str) -> String {
     let mut out = String::new();
     for (i, c) in value.chars().enumerate() {
         match c {
             _ if i == TEXT_CHARS => return out + "…",
+            c if BIDI.contains(&c) => {}
+            '\u{2028}' | '\u{2029}' => out.push(' '),
             c if c.is_control() => out.push(' '),
             c if MARKDOWN.contains(c) => out.extend(['\\', c]),
             c => out.push(c),
@@ -222,18 +230,27 @@ fn clean(value: &str) -> String {
     out
 }
 
-/// An absolute HTTPS URL with a host and no credentials, spaces or controls.
+/// An absolute HTTPS URL: an ASCII DNS host, an optional port, no credentials and only
+/// visible ASCII. The value itself is passed through unchanged.
 fn https(url: &str) -> bool {
-    let scheme = url
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
-    let host = url
-        .get(8..)
-        .unwrap_or_default()
+    let Some(rest) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")) else {
+        return false;
+    };
+    let authority = url[rest.len()..]
         .split(['/', '?', '#'])
-        .next();
-    scheme
-        && host.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        .next()
+        .unwrap_or_default();
+    let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    host.contains('.')
+        && host.split('.').all(label)
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
         && url.len() <= 2048
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
