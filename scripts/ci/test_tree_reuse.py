@@ -141,8 +141,9 @@ class TreeReuseReplayTests(unittest.TestCase):
         head, main_sha = self.merged()
         partial = jobs(attempt=2)
         partial[0]["run_attempt"] = 1
-        twin = [job for job in jobs() if not job["name"].startswith("coverage shard (3")]
-        twin.append(twin[0] | {"name": "coverage shard (2, other legs)"})
+        last = tree_reuse.SHARDS - 1
+        twin = [job for job in jobs() if not job["name"].startswith(f"coverage shard ({last}")]
+        twin.append(twin[0] | {"name": f"coverage shard ({last - 1}, other legs)"})
         cases = {
             "incomplete or partial attempt": ([job for job in jobs() if "SBOM" not in job["name"]], None),
             "lists a job twice": (jobs() + [jobs()[-1]], None),
@@ -150,7 +151,7 @@ class TreeReuseReplayTests(unittest.TestCase):
             "no full-suite marker for PR #7 (other PR)": (jobs(pr=8), None),
             "no full-suite marker for PR #7 (tested on an older base)": (jobs(base="e" * 40), None),
             "source run head is not this repo": (None, {"head_repository": {"full_name": "fork/repo"}}),
-            "shards 0..3 once each": (twin, None),
+            f"shards 0..{tree_reuse.SHARDS - 1} once each": (twin, None),
             "not check.yml": (None, {"path": ".github/workflows/other.yml"}),
             "no full-suite marker (draft or affected-only)": (jobs(marker="skipped"), None),
             "`fuzz compile` concluded 'skipped'": (jobs(**{"fuzz compile": "skipped"}), None),
@@ -193,7 +194,8 @@ class TreeReuseReplayTests(unittest.TestCase):
         names -= tree_reuse.PR_SKIP_ALLOWED | {"coverage shard", "PR SBOM dry-run"}
         names |= {f"PR SBOM dry-run / {job.get('name')}" for job in sbom.values()}
         self.assertEqual(names, tree_reuse.REQUIRED)
-        self.assertIn("--shards 4", jobs["coverage-plan"]["steps"][-1]["run"])
+        self.assertIn("--shards 2 --sweep-partitions 6", jobs["coverage-plan"]["steps"][-1]["run"])
+        self.assertEqual(tree_reuse.SHARDS, 6 + 2)
 
     def test_cli_writes_one_line_outputs_and_never_fails(self):
         out, summary = self.root / "out", self.root / "summary"

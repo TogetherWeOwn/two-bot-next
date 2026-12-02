@@ -34,7 +34,9 @@ REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", 
             "parity docs", "community db", "feeds db check", "moderation db", "fuzz compile",
             "prior revision database compatibility", "PR SBOM dry-run / image scan and SBOM",
             "PR SBOM dry-run / verify SBOM inventories and evidence"}
-SHARD_PREFIX, SHARDS = "coverage shard (", 4
+# A full plan runs 6 sweep-partition shards and 2 dedicated-leg shards
+# (coverage-plan: --shards 2 --sweep-partitions 6).
+SHARD_PREFIX, SHARDS = "coverage shard (", 8
 KEYS = ("reuse", "reason", "source-sha", "source-pr", "source-run-id",
         "source-run-attempt", "main-tree", "source-tree")
 
