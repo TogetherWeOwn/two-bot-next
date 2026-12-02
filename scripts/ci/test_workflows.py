@@ -6816,7 +6816,7 @@ class WorkflowTests(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", "-c", "set -euo pipefail; " + wrapper + sweeps
                          + '\nprintf "tests_failed=%s\\n" "$tests_failed"'],
-                        env=dict(os.environ, COV=str(stub), SHARD_LEGS=legs,
+                        env=dict(os.environ, COV=str(stub), SHARD_LEGS=legs, RUNNER_TEMP=directory,
                                  TWO_TEST_DATABASE_URL=bootstrap,
                                  FAIL_OPS="1" if fail_ops else "0",
                                  FAIL_SWEEP="1" if fail_sweep else "0"),
@@ -6937,11 +6937,12 @@ class WorkflowTests(unittest.TestCase):
                 replays = [(step, line) for step, line in runs if f"--test {suite}" in line]
                 if job_name == "coverage-shard":
                     # The sweep block replays it whenever the planner did not
-                    # select the dedicated leg, so every Rust run executes it.
+                    # select the dedicated leg, so every Rust run executes it once.
+                    planned = f'[[ " ${{PLANNED_LEGS:-}} " == *" store-{suite} "* ]]'
                     fallback = [line for _, line in replays
-                                if line.startswith(f"selected store-{suite} || test_run ")]
+                                if line.startswith(f"selected store-{suite} || {planned} || test_run ")]
                     self.assertEqual(len(fallback), 1)
-                    self.assertEqual(fallback[0].split(" || ", 1)[1],
+                    self.assertEqual(fallback[0].split(" || ", 2)[2],
                                      [line for _, line in replays if line.startswith("test_run ")][0])
                     replays = [item for item in replays if item[1] not in fallback]
                 self.assertEqual(len(replays), 1)

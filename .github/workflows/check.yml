@@ -1153,9 +1153,7 @@ jobs:
           if [[ "$PLAN_FULL" == true ]]; then
             full=(--full)
           fi
-          # Each workspace sweep runs as 6 libtest partitions, one per sweep
-          # shard. The dedicated legs share 2 shards that do not build the
-          # whole workspace (see SWEEP_PARTITIONS in the planner).
+          # 6 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
             --shards 2 --sweep-partitions 6 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
@@ -1168,8 +1166,7 @@ jobs:
           shards = plan["execution"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
           tokens = [token for _, shard in nonempty for token in shard]
-          # Every planned leg runs exactly once; a sweep runs as one complete
-          # set of k/n partitions, each exactly once.
+          # Each leg runs once: whole, or as one complete set of k/n partitions.
           for sweep in ("sweep-nonignored", "sweep-ignored"):
               assert sweep in legs and sweep not in tokens, shards
               parts = [token.split(":", 1)[1] for token in tokens if token.startswith(sweep + ":")]
@@ -1457,15 +1454,10 @@ jobs:
             printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
           fi
 
-      # The instrumented llvm-cov graph never builds in `rust-tests`. Every
-      # sweep shard builds the same whole-workspace graph, so all of them
-      # restore one entry. It keeps the `coverage-shard-0` key that shard 0
-      # wrote for that graph before the sweeps were split. Only the shard
-      # with non-ignored partition 0 saves it, so the entry has one writer.
-      # Dedicated-leg shards keep one entry per shard index. Entries are
-      # saved on main pushes and on the daily run: a main push that reuses a
-      # tree-identical PR result builds nothing, so the daily run keeps the
-      # cache warm.
+      # Sweep shards build one whole-workspace instrumented graph and share
+      # the existing `coverage-shard-0` entry; only non-ignored partition 0
+      # writes it. Dedicated-leg shards keep one entry per index. The daily
+      # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -1565,6 +1557,7 @@ jobs:
         env:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
+          PLANNED_LEGS: ${{ needs.coverage-plan.outputs.legs }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -1665,9 +1658,8 @@ jobs:
           # Cargo runs every test binary through the partition runner. With
           # TWO_COV_PARTITION empty it runs the binary unchanged; with k/n it
           # runs only that libtest partition (scripts/ci/coverage_partition.py).
-          # An existing runner, such as the single-core pin, still wraps the
-          # binary. The job container is a glibc Linux image, so the host
-          # triple is <arch>-unknown-linux-gnu.
+          # An existing runner (the single-core pin) still wraps the binary.
+          # The glibc job container's host triple is <arch>-unknown-linux-gnu.
           runner_var="CARGO_TARGET_$(uname -m | tr 'a-z-' 'A-Z_')_UNKNOWN_LINUX_GNU_RUNNER"
           export TWO_COV_INNER_RUNNER="${!runner_var:-}"
           export "$runner_var=python3 $PWD/scripts/ci/coverage_partition.py"
@@ -1698,7 +1690,11 @@ jobs:
           # process-wide tracing capture, so they run alone below. A
           # partitioned shard runs its share of the sweep; only the base
           # partition runs the serial re-runs after it.
+          # Partitioned sweeps record per-binary test inventories; the merge
+          # requires one inventory per sweep across all of its shards.
+          mkdir -p "${RUNNER_TEMP:?}/coverage-inventory"
           TWO_COV_PARTITION="$(partition_of sweep-nonignored)"
+          export TWO_COV_INVENTORY="$RUNNER_TEMP/coverage-inventory/sweep-nonignored.tsv"
           if selected sweep-nonignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast --no-report -- \
@@ -1727,8 +1723,9 @@ jobs:
             echo "::error::property suite took ${property_elapsed}s (budget <30)" >&2
             tests_failed=1
           }
-          # Invite saturation runs on every Rust run, here or in its own leg.
-          selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
+          # Invite saturation runs on every Rust run, here or in its own leg
+          # (possibly on another shard of this plan).
+          selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           fi
           # The ignored sweep gates the `--ignored` database suites on every
@@ -1766,6 +1763,7 @@ jobs:
           # below after TWO_TEST_DATABASE_URL is pinned to agent_test.
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
+          TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
           if selected sweep-ignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast \
@@ -1925,6 +1923,7 @@ jobs:
           EXPECTED_SHARDS: ${{ needs.coverage-plan.outputs.expected-shards }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           SHARD_LEGS: ${{ matrix.legs }}
+          TWO_COV_INVENTORY_DIR: ${{ runner.temp }}/coverage-inventory
         run: |
           python3 scripts/ci/merge-coverage-shards.py --bind-shard "$SHARD_INDEX" \
             --expected-shards "$EXPECTED_SHARDS"
@@ -1941,8 +1940,7 @@ jobs:
           overwrite: true
           retention-days: 14
 
-      # llvm-cov cannot run doc tests on stable: uninstrumented dev build.
-      # Once per run: the unpartitioned sweep or its partition 0.
+      # llvm-cov cannot run doc tests on stable: uninstrumented dev build (once per run).
       - name: cargo test (docs)
         if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}
         run: cargo test --workspace --doc --features two-bot-core/db --locked

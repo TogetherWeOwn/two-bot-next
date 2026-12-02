@@ -249,7 +249,7 @@ class LegsStepTests(unittest.TestCase):
                   if step.get("id") == "legs"]
         cls.script = step["run"]
 
-    def run_step(self, legs):
+    def run_step(self, legs, planned=""):
         with tempfile.TemporaryDirectory() as temp:
             calls = Path(temp, "calls")
             stubs = {
@@ -266,7 +266,7 @@ class LegsStepTests(unittest.TestCase):
                 Path(temp, name).chmod(0o755)
             env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", COV_STUB=f"{temp}/cov",
                        RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp, SHARD_LEGS=legs, SHARD_INDEX="0",
-                       CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch")
+                       CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch", PLANNED_LEGS=planned)
             env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", None)
             run = subprocess.run(["bash", "-c", self.script], env=env, capture_output=True,
                                  text=True, timeout=60)
@@ -301,6 +301,11 @@ class LegsStepTests(unittest.TestCase):
                   or "ops_overrides_acceptance_tests:: --test-threads=1" in args]
         self.assertEqual(len(extras), 3, calls)
         self.assertTrue(all(part == "" for part, _ in extras), extras)
+        # Invite saturation falls back here only when no shard plans its leg.
+        invite = "--test invite_uses_saturation_acceptance"
+        self.assertEqual(sum(invite in args for _, _, args in calls), 1)
+        _, planned = self.run_step("sweep-nonignored:0/6", "store-invite_uses_saturation_acceptance")
+        self.assertFalse(any(invite in args for _, _, args in planned))
 
     def test_unpartitioned_sweeps_run_whole(self):
         run, calls = self.run_step("sweep-nonignored sweep-ignored")
