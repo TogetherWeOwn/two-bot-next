@@ -231,8 +231,7 @@ not a general Python dependency advisory audit.
 
 To bump the image, pin the new digest and prove parity: compare the old and new
 `(rule, path, line)` triples on `main`, then run the gate in the new image on a
-commit that adds a non-test `panic!` (exit 1) and on its parent (exit 0). The
-1.183.0 pip install and the 1.187.0 image both found 28 hits at `5a063cc9a`.
+commit that adds a non-test `panic!` (exit 1) and on its parent (exit 0).
 
 ## Semgrep backlog (30 `panic!` hits, grandfathered until 2027-01-15)
 

@@ -113,8 +113,7 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertNotIn("run", step)
         self.assertEqual(step["with"], {"entrypoint": "/bin/sh", "args": "scripts/ci/semgrep-gate.sh"})
         self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")
-        for name in ("QUALITY_BASE", "QUALITY_HEAD"):
-            self.assertIn(name, step["env"])
+        self.assertLessEqual({"QUALITY_BASE", "QUALITY_HEAD"}, set(step["env"]))
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("continue-on-error", lane)
         self.assertEqual(step["if"], "needs.job-inputs.outputs.rust != 'false'")
