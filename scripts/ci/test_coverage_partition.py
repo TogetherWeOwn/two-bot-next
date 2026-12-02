@@ -45,7 +45,8 @@ FAKE_LIBTEST = textwrap.dedent('''\
         log.write("x" * int(os.environ.get("FAKE_WRITE", "0")))
     if "--logfile" in flags:
         with open(args[args.index("--logfile") + 1], "w") as results:
-            results.writelines(f"{'ok' if n in ran else 'ignored: needs a db,\\nset by CI'} {n}\\n" for n in names if n in ran or TESTS[n])
+            skipped = "ignored: needs a db,\\nset by CI"  # a two-line ignore reason
+            results.writelines(f"{'ok' if n in ran else skipped} {n}\\n" for n in names if n in ran or TESTS[n])
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 ''')
 
