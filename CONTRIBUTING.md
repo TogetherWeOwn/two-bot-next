@@ -58,7 +58,9 @@ Verification), the advisory title/body remainder and branch names in warn mode
 (`PR_STANDARDS_MODE: "warn"`). The strict title/body subset (tracker id,
 instance UI link, internal host) always fails. On a push to `main` it
 also checks every commit subject. All required checks must be green on the
-exact head commit. Never bypass or weaken a check.
+exact head commit. Never bypass or weaken a check. On a push to `main`, `ci-ok`
+may attest by tree identity; see
+[Tree-identical reuse on main](#tree-identical-reuse-on-main).
 
 ### Independent review
 
@@ -191,6 +193,8 @@ Record the following evidence in that thread before executing the change.
 
 1. Pin the full release SHA and exact artifact identity. Verify required CI on
    that commit or artifact and the applicable tier reviews for every included PR.
+   A `ci-ok` attested by [tree identity](#tree-identical-reuse-on-main) is
+   required CI on that commit.
 2. Run the exact build on staging first. Record passing staging checks and
    smoke results, including the exact-main deployment, e2e and soak evidence
    required above for promotion.
@@ -240,7 +244,7 @@ database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
 integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
 test and coverage verdicts stay separate. The uninstrumented
-`rust tests` and `rust nextest` lanes run weekly and on manual dispatch; `rust nextest`
+`rust tests` and `rust nextest` lanes run in the daily scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
@@ -251,6 +255,33 @@ evaluation, or carry a reviewed `# ci-ok: exempt <reason>` marker with a pin
 in `scripts/ci/test_required_checks.py`. Advisory `container smoke` is exempt
 because the SBOM job gates image security. `ci-evidence` is exempt because
 it publishes links after the aggregate verdict.
+
+#### Tree-identical reuse on main
+
+A commit is identified for CI by its content. A push to `main` attests `ci-ok`
+from a PR run instead of re-running the suite only when the workflow verifies
+all of these itself (`scripts/ci/tree_reuse.py`, run by `job-inputs`):
+
+1. The pushed commit is a squash whose parent is the push's previous tip, and
+   its tree (`git rev-parse <sha>^{tree}`) equals the merged PR's final head
+   tree. That head contains the previous tip, so the PR run's merge ref had
+   the same tree. Workflow files are part of the tree.
+2. The newest `check.yml` run on that head belongs to that PR into `main` and
+   ran the full suite (see [Verification on GitHub Actions](#verification-on-github-actions)):
+   its latest attempt lists every required job and coverage shard exactly once,
+   all passed in that attempt (no partial re-run, no skipped required job), and
+   `ci-ok` ran `Attest full required suite for tree reuse`.
+3. `ci-ok` keeps its name and `needs`, prints and summarizes the source commit,
+   PR, run id and attempt and both trees, and fails on an incomplete record.
+4. Any mismatch, missing run, fork PR or lookup error runs the full suite. A
+   squash whose base moved has a different tree; merge-group runs never reuse.
+
+On a reuse, `check`, the test lanes and the SBOM dry-run skip. `job-inputs`,
+`container-inputs`, `ci-ok` and the advisory `container smoke` of the exact
+`main` build still run. `worker check` passes by its fast path, so its audit,
+typecheck and tests come from the source run. Secret scanning and the
+post-merge staging deploy and smoke are unchanged. A daily scheduled full run
+on `main` catches environment drift.
 
 When an SBOM retry cannot find its own attempt's handoff, use the
 [producer-rooted retry plan](docs/ci-security.md#recover-a-missing-sbom-handoff-on-a-check-retry).

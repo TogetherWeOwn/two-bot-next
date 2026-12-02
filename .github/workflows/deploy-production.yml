@@ -548,12 +548,14 @@ jobs:
               # can still return an old green aggregate during a newer run.
               # Run numbers stay fixed on rerun; run_attempt increments:
               # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+              # Only main's push run is release evidence: the daily schedule
+              # diffs main against itself, so it must never stand in for it.
               runs = collection(
                   f"repos/{repo}/actions/workflows/check.yml/runs", "check.yml runs",
-                  "workflow_runs", head_sha=sha,
+                  "workflow_runs", head_sha=sha, event="push",
               )
               if not runs or any(
-                  run.get("head_sha") != sha or any(
+                  run.get("head_sha") != sha or run.get("event") != "push" or any(
                       type(run.get(key)) is not int or run[key] <= 0
                       for key in ("id", "run_number")
                   ) for run in runs

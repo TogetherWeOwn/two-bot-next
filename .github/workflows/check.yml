@@ -15,13 +15,13 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
-  # Weekly full run (CI standard rule 6, TOG-14881): the supply-chain
-  # SBOM/vulnerability scan runs on dependency-affecting PRs, every push to
-  # main, and here weekly. Non-PR events fail closed to full jobs in the
+  # Daily full run (CI standard rule 6, TOG-14881; tree reuse's drift check):
+  # the SBOM/vulnerability scan runs on selected PRs, main pushes that do
+  # not reuse, and here. Non-PR events fail closed to full jobs in the
   # selectors below, so this run covers the whole matrix. Off the hour to
   # avoid the busiest scheduled-run window (UTC).
   schedule:
-    - cron: '9 4 * * 1'
+    - cron: '9 4 * * *'
   # Manual runs (e.g. single-core flake validation). Releases no longer
   # dispatch it: there is no release PR (docs/releases.md).
   workflow_dispatch:
@@ -44,7 +44,9 @@ permissions: {}
 # scripts/test-supply-chain.py fails if any image here loses its digest.
 
 concurrency:
-  group: check-${{ github.event.pull_request.number || github.sha }}
+  # The daily run gets its own group so a push run on the same SHA never
+  # replaces it while it waits.
+  group: check-${{ github.event.pull_request.number || github.sha }}${{ github.event_name == 'schedule' && '-daily' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -59,7 +61,7 @@ jobs:
     # Gated on the `supply` selector (CI standard rule 6, TOG-14881): the
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
-    # change -- plus every push to main and the weekly schedule. Docs-only
+    # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
     # and worker-UI-only PRs skip it; the `check` and `ci-ok` aggregators
     # only enforce it when selected.
     permissions:
@@ -88,7 +90,9 @@ jobs:
       contents: read
     needs: [job-inputs]
     # Failed, skipped or cancelled dependencies must not make check appear green.
-    if: ${{ always() }}
+    # A tree-identical main push skips lint: the source run linted this exact
+    # tree, and `ci-ok` accepts the skip only with a verified reuse attestation.
+    if: ${{ always() && needs.job-inputs.outputs.reuse != 'true' }}
     # Same-repository PR gates can use the budgeted Blacksmith runner.
     # Fork PRs and non-PR events fall back to GitHub-hosted Ubuntu.
     runs-on: >-
@@ -634,7 +638,7 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Weekly uninstrumented superset audit. Per head, the coverage shard's
+    # Daily uninstrumented superset audit. Per head, the coverage shard's
     # fail-closed sweep legs are the gating test runs.
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # Boat's public-repo allowlist checks both actors. Keep the shared main
@@ -1975,7 +1979,7 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Weekly flake-ledger sample; its lib/bins scope is a subset of the
+    # Daily flake-ledger sample; its lib/bins scope is a subset of the
     # fail-closed coverage sweep-nonignored leg. A PR that changes the lane's
     # own inputs runs it too (job-inputs `nextest`).
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')
@@ -2951,20 +2955,23 @@ jobs:
   # to false: it is informational only and gates nothing), so an undecidable
   # diff, missing SHAs, a classifier error or any non-PR event selects full
   # jobs, and every gated step uses `!= 'false'` so missing outputs run
-  # rather than skip. Push to main, the weekly schedule and dispatch always
+  # rather than skip. Push to main, the daily schedule and dispatch always
   # select everything, so release-candidate and staging validation never
   # lose coverage.
   job-inputs:
     name: job inputs changed
     permissions:
       contents: read
+      actions: read # main-push tree-reuse lookup reads the source PR's check.yml run and jobs
+      pull-requests: read # main-push tree-reuse lookup resolves the PR merged as this commit
     # Runner routing: see the note on the first job above.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 5
+    # Leaves the selector its budget after a slow checkout and lookup.
+    timeout-minutes: 10
     outputs:
       rust: ${{ steps.select.outputs.rust }}
       worker: ${{ steps.select.outputs.worker }}
@@ -2976,30 +2983,50 @@ jobs:
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
-      # Full-suite PR runs: CONTRIBUTING.md "Verification on GitHub Actions".
+      # Tree-identical reuse: CONTRIBUTING.md "Tree-identical reuse on main".
       full-suite: ${{ steps.mode.outputs.full-suite }}
       # The base the full-suite run tested (merge ref's first parent).
       tested-base: ${{ steps.mode.outputs.tested-base }}
+      reuse: ${{ steps.mode.outputs.reuse }}
+      reuse-record: ${{ toJSON(steps.reuse.outputs) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
           fetch-depth: 0
           persist-credentials: false
-      - name: Decide full-suite mode
+      # Exits 0 with reuse=false on any mismatch or lookup error; a crash or
+      # timeout is continue-on-error and REUSE_OK needs success: never a red gate.
+      - name: Tree-identical reuse lookup (main push)
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python3 -I scripts/ci/tree_reuse.py --repo "$REPO" --main-sha "$MAIN_SHA" --before "$BEFORE_SHA"
+      - name: Decide full-suite and reuse mode
         id: mode
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          REUSE_OK: ${{ steps.reuse.outcome == 'success' && steps.reuse.outputs.reuse == 'true' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           # A PR run is full (a reuse source) only when ready and its head
           # tree equals the merge-ref tree, so every job tests one tree.
+          reuse=false
           full_suite=true
           tested_base=
-          if [[ "$EVENT_NAME" == pull_request ]]; then
+          if [[ "$EVENT_NAME" == push && "$REUSE_OK" == true ]]; then
+            reuse=true
+            full_suite=false
+          elif [[ "$EVENT_NAME" == pull_request ]]; then
             full_suite=false
             if [[ "$PR_DRAFT" == false && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] \
               && head_tree=$(git rev-parse --verify --quiet "$HEAD_SHA^{tree}") \
@@ -3010,13 +3037,14 @@ jobs:
               tested_base=$base
             fi
           fi
-          printf 'mode: full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
-            "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
-          printf 'full-suite=%s\ntested-base=%s\n' "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
+          printf 'mode: reuse=%s full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
+            "$reuse" "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
+          printf 'reuse=%s\nfull-suite=%s\ntested-base=%s\n' "$reuse" "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
       - name: Select jobs or run all
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -3045,7 +3073,11 @@ jobs:
           # full-suite PR run (a ready, up-to-date head: main's tree-reuse
           # source). An older policy, missing history, or invalid output
           # defaults the whole plan to full.
-          if [[ "$EVENT_NAME" == pull_request && "$FULL_SUITE" != true && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          if [[ "$EVENT_NAME" == push && "$REUSE" == true ]]; then
+            echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
+            result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
+              db-compat=false migrations=false workflow-fixtures=false nextest=false)
+          elif [[ "$EVENT_NAME" == pull_request && "$FULL_SUITE" != true && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
@@ -3870,8 +3902,11 @@ jobs:
         id: aggregate
         env:
           EVENT_NAME: ${{ github.event_name }}
+          MAIN_SHA: ${{ github.sha }}
           FULL_SUITE: ${{ needs.job-inputs.outputs.full-suite }}
           COVERAGE_WIDENED: ${{ needs.coverage-plan.outputs.widened }}
+          REUSE: ${{ needs.job-inputs.outputs.reuse }}
+          REUSE_RECORD: ${{ needs.job-inputs.outputs.reuse-record }}
           JOB_INPUTS_RESULT: ${{ needs.job-inputs.result }}
           CONTAINER_INPUTS_RESULT: ${{ needs.container-inputs.result }}
           RUST_SELECTED: ${{ needs.job-inputs.outputs.rust }}
@@ -3902,10 +3937,14 @@ jobs:
           WORKFLOW_FIXTURES_SELECTED: ${{ needs.job-inputs.outputs.workflow-fixtures }}
         run: |
           python3 - <<'PY'
+          import json
           import os
+          import re
           import sys
 
           failures = []
+          sha = re.compile(r"[0-9a-f]{40}")
+          reuse = False
           full_attest = False
 
           if os.environ.get("JOB_INPUTS_RESULT") != "success":
@@ -3936,8 +3975,30 @@ jobs:
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
-              if os.environ.get("FULL_SUITE") not in {"true", "false"}:
-                  failures.append("FULL_SUITE: missing or invalid job-inputs output")
+              for var in ("REUSE", "FULL_SUITE"):
+                  if os.environ.get(var) not in {"true", "false"}:
+                      failures.append(f"{var}: missing or invalid job-inputs output")
+              # Tree-identical reuse: only a main push may attest, with a
+              # complete record whose source tree equals this commit's tree.
+              if os.environ.get("REUSE") == "true":
+                  reuse = True
+                  try:
+                      record = json.loads(os.environ.get("REUSE_RECORD") or "{}")
+                  except ValueError:
+                      record = {}
+                  record = {key: str(record.get(key, "")) for key in (
+                      "reuse", "reason", "source-sha", "source-pr", "source-run-id",
+                      "source-run-attempt", "main-tree", "source-tree")}
+                  if os.environ.get("EVENT_NAME") != "push" or record["reuse"] != "true":
+                      failures.append("reuse: only a verified lookup on a main push may attest")
+                  for key in ("source-sha", "main-tree", "source-tree"):
+                      if not sha.fullmatch(record[key]):
+                          failures.append(f"reuse: {key} is not a full hash")
+                  for key in ("source-pr", "source-run-id", "source-run-attempt"):
+                      if not record[key].isdigit():
+                          failures.append(f"reuse: {key} is not a number")
+                  if record["main-tree"] != record["source-tree"]:
+                      failures.append("reuse: main and source trees differ")
               for job, result_var, sel_var in gated:
                   result = os.environ.get(result_var, "")
                   selected = os.environ.get(sel_var)
@@ -3948,8 +4009,9 @@ jobs:
                                ("worker", "WORKER_RESULT"),
                                ("container-inputs", "CONTAINER_INPUTS_RESULT")):
                   result = os.environ.get(var, "")
-                  if result != "success":
-                      failures.append(f"{job}: result={result!r} (always-run gate)")
+                  if result == "success" or (job == "check" and reuse and result == "skipped"):
+                      continue
+                  failures.append(f"{job}: result={result!r} (always-run gate)")
               # A ready PR head that deselected nothing, measured every
               # coverage leg and passed every lane a PR runs is a reuse
               # source; the next step records that for main's lookup.
@@ -3965,6 +4027,14 @@ jobs:
               for failure in failures:
                   print(f"  - {failure}")
               sys.exit(1)
+          if reuse:
+              lines = [f"ci-ok attested by tree identity for {os.environ.get('MAIN_SHA')}:"]
+              lines += [f"- {key}: {value}" for key, value in record.items()]
+              print("\n".join(lines))
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as out:
+                      out.write("\n".join(lines) + "\n")
           output = os.environ.get("GITHUB_OUTPUT")
           if output:
               with open(output, "a", encoding="utf-8") as out:

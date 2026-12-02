@@ -153,9 +153,9 @@ CHECK_IDS = {"ci-ok": 301, "worker check": 302, "check": 303}
 
 
 def workflow_run(run_id=CI_RUN_ID, number=1, attempt=1, suite_id=CI_SUITE_ID,
-                 status="completed", conclusion="success"):
+                 status="completed", conclusion="success", event="push"):
     return {
-        "id": run_id, "run_number": number, "run_attempt": attempt,
+        "id": run_id, "run_number": number, "run_attempt": attempt, "event": event,
         "check_suite_id": suite_id, "head_sha": SHA, "status": status, "conclusion": conclusion,
     }
 
@@ -1083,6 +1083,8 @@ class GuardBehaviourTests(unittest.TestCase):
                 key = query["check_name"]
             elif path == f"repos/{REPO}/actions/workflows/check.yml/runs":
                 self.assertEqual(query["head_sha"], downstream)
+                # Release evidence is main's push run, never the daily schedule.
+                self.assertEqual(query["event"], "push")
                 self.assertNotIn("status", query)
                 self.assertNotIn("branch", query)
                 key = "ci-runs"
@@ -1675,7 +1677,10 @@ class GuardBehaviourTests(unittest.TestCase):
                      {"total_count": 1001, "workflow_runs": [workflow_run()]},
                      {"workflow_runs": [workflow_run()]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "head_sha": "f" * 40}]},
-                     {"total_count": 1, "workflow_runs": [{**workflow_run(), "run_number": None}]}):
+                     {"total_count": 1, "workflow_runs": [{**workflow_run(), "run_number": None}]},
+                     # A green daily schedule never stands in for a red main push.
+                     {"total_count": 2, "workflow_runs": [workflow_run(conclusion="failure"),
+                                                          workflow_run(run_id=102, number=2, event="schedule")]}):
             with self.subTest(runs=runs):
                 self.assertRefused(self.guard(**{"ci-runs": runs}), "check.yml")
         for key, bad in (("id", 102), ("head_sha", "f" * 40), ("run_number", 2),
