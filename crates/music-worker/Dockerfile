@@ -1,7 +1,12 @@
-FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends cmake \
-    libssl-dev=3.5.9-1~deb13u1 nlohmann-json3-dev=3.11.3-2.1
+    libssl-dev=3.0.22-1~deb12u2 nlohmann-json3-dev=3.11.2-2
 WORKDIR /native
+# Install the current Debian security package over the older OpenSSL in distroless.
+RUN apt-get download libssl3=3.0.22-1~deb12u2 \
+    && dpkg-deb --extract libssl3_*.deb /openssl-runtime \
+    && mkdir -p /openssl-runtime/var/lib/dpkg/status.d \
+    && dpkg-query -s libssl3 > /openssl-runtime/var/lib/dpkg/status.d/libssl3
 # Discord libdave v1.3.0/cpp and the MLS++ revision in its OpenSSL 3 overlay.
 ADD --checksum=sha256:7e1e3950e3b87bec716db21a7ded4521674988b97319e8a192045127e4d601a3 https://codeload.github.com/discord/libdave/tar.gz/b5463c443df74db75a713c775b09a847621e6d62 libdave.tar.gz
 ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5 https://codeload.github.com/cisco/mlspp/tar.gz/1cc50a124a3bc4e143a787ec934280dc70c1034d mlspp.tar.gz
@@ -21,8 +26,9 @@ WORKDIR /app
 COPY . .
 RUN CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked -p music-worker
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:e792ab3d241a468a4fd7519ddbbebe66b49b5f365771716ea688ad40b6c6f1c2
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 USER 65532:65532
+COPY --from=builder /openssl-runtime/ /
 COPY --from=builder /opt/dave/lib/libdave.so /opt/dave/lib/libdave.so
 COPY --from=builder /opt/dave/licenses /opt/dave/licenses
 COPY --from=builder /app/target/release/music-worker /music-worker
