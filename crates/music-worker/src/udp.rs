@@ -1,0 +1,73 @@
+use std::{net::SocketAddr, time::Duration};
+
+use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
+use tokio::net::UdpSocket;
+use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_LEN};
+
+use crate::Failure;
+
+pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
+
+pub struct VoiceUdp {
+    socket: UdpSocket,
+    pub ssrc: u32,
+    key: Option<XChaCha20Poly1305>,
+    nonce: u32,
+}
+
+impl VoiceUdp {
+    pub async fn discover(peer: SocketAddr, ssrc: u32) -> Result<(Self, SocketAddr), Failure> {
+        let bind = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(peer).await?;
+        socket.send(&encode_request(ssrc)).await?;
+        let mut reply = [0; DISCOVERY_LEN + 1];
+        let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut reply))
+            .await
+            .map_err(|_| Failure::Socket)??;
+        let address = decode_response(&reply[..size], ssrc)
+            .map_err(|_| Failure::Protocol)?
+            .source;
+        Ok((
+            Self {
+                socket,
+                ssrc,
+                key: None,
+                nonce: 0,
+            },
+            address,
+        ))
+    }
+
+    pub fn install_key(&mut self, key: &[u8; 32]) -> Result<(), Failure> {
+        if self.key.is_some() {
+            return Err(Failure::Protocol);
+        }
+        self.key = Some(XChaCha20Poly1305::new(key.into()));
+        Ok(())
+    }
+
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), Failure> {
+        self.nonce = self.nonce.checked_add(1).ok_or(Failure::Protocol)?;
+        let nonce = self.nonce.to_be_bytes();
+        let mut header = [0x80, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        header[2..4].copy_from_slice(&nonce[2..]);
+        header[4..8].copy_from_slice(&self.nonce.wrapping_mul(960).to_be_bytes());
+        header[8..].copy_from_slice(&self.ssrc.to_be_bytes());
+        let mut body = payload.to_vec();
+        let mut expanded = XNonce::default();
+        expanded[..4].copy_from_slice(&nonce);
+        let key = self.key.as_ref().ok_or(Failure::Protocol)?;
+        let tag = key
+            .encrypt_in_place_detached(&expanded, &header, &mut body)
+            .map_err(|_| Failure::Protocol)?;
+        self.socket
+            .send(&[&header[..], &body, &tag[..], &nonce].concat())
+            .await?;
+        Ok(())
+    }
+}

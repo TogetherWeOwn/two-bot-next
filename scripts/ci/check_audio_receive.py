@@ -98,6 +98,19 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
             # Cargo disambiguates duplicates with a version and possibly a source.
             parents[dependency.split(" ", 1)[0]].append(package)
 
+    # cargo-deny's dated instant ignore is scoped by this locked reverse graph.
+    instant_chain = {"instant": "0.1.13", "parking_lot": "0.11.2", "parking_lot_core": "0.8.6",
+                     "fluvio-wasm-timer": "0.2.5", "openmls": "0.7.2"}
+    if any(p["name"] == "instant" for p in packages):
+        scoped = set(instant_chain.items()) | {(WORKER, approved.get(WORKER)), ("davey", PINS["davey"])}
+        for package in packages:
+            if (package["name"], package["version"]) in scoped:
+                continue
+            for dependency in package.get("dependencies", []):
+                name, *version = dependency.split(" ", 2)
+                if name in instant_chain and (not version or version[0] == instant_chain[name] or name == "instant"):
+                    violations.append(f"Cargo.lock: instant advisory exception does not cover {package['name']!r}")
+
     # Follow the reverse closure, including target-specific, dev and build edges.
     # A main-bot crate must not get a waived dependency through either music crate.
     pending = sorted(exceptions)
@@ -195,9 +208,10 @@ def main() -> int:
     try:
         workspace = workspace_packages(root)
         violations = check(root, workspace)
-        if args.music_worker_binary is not None and WORKER not in workspace:
+        has_binary = any("bin" in target["kind"] for target in workspace.get(WORKER, {}).get("targets", []))
+        if args.music_worker_binary is not None and not has_binary:
             raise ValueError("a music-worker artifact requires the music-worker workspace package")
-        if not violations and WORKER in workspace:
+        if not violations and has_binary:
             binary = args.music_worker_binary
             if args.build_music_worker is not None:
                 binary = build_worker(root, args.build_music_worker)
@@ -211,7 +225,7 @@ def main() -> int:
         print(BLOCKED, *violations, sep="\n", file=sys.stderr)
         return 1
     print("Audio-receive check passed (Cargo manifests, Cargo.lock and workspace Rust files).")
-    status = "passed" if WORKER in workspace else "skipped: workspace package is absent"
+    status = "passed" if has_binary else ("skipped: no worker binary" if WORKER in workspace else "skipped: workspace package is absent")
     print(f"Music worker ELF check {status}.")
     return 0
 
