@@ -2007,6 +2007,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let message = match item {
                             Ok(message) => message,
                             Err(error) if matches!(error.kind(), twilight_gateway::error::ReceiveMessageErrorType::Reconnect) => {
+                                liveness.confirmed.store(false, Ordering::Release);
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
                                 voice_disconnected(voice.as_ref());
@@ -2028,6 +2029,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
+                            // The next socket proves nothing until its own dispatch.
+                            liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &generation_wake).await;
@@ -2040,7 +2043,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
-                        if matches!(header.op, 7 | 9) { disconnect_live(live.as_deref()).await; }
+                        if matches!(header.op, 7 | 9) {
+                            liveness.confirmed.store(false, Ordering::Release);
+                            disconnect_live(live.as_deref()).await;
+                        }
                         if header.op == 10 {
                             // New connection: unconfirmed until its first dispatch.
                             liveness.confirmed.store(false, Ordering::Release);
