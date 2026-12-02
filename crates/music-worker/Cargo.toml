@@ -9,11 +9,11 @@ publish = false
 workspace = true
 [dependencies]
 chacha20poly1305 = "=0.10.1"
-music-worker-dave = { path = "../music-worker-dave" }
+music-worker-dave = { version = "0.4.0", path = "../music-worker-dave" }
 tokio.workspace = true
 twilight-model.workspace = true
-two-bot-voice-probe = { path = "../voice-probe" }
+two-bot-voice-probe = { version = "0.4.0", path = "../voice-probe" }
 
 [dev-dependencies]
 serde_json.workspace = true
-two-bot-music-audio = { path = "../music-audio" }
+two-bot-music-audio = { version = "0.4.0", path = "../music-audio" }
