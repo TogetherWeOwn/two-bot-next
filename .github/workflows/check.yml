@@ -216,30 +216,16 @@ jobs:
         with:
           node-version: 22
 
+      # One process took ~9 minutes of this lane; the runner deals the
+      # discovered test ids to one worker per CPU and fails closed on any
+      # discovery error, worker failure or short run.
       - name: Source-level CI gate regressions
         if: needs.job-inputs.outputs.workflow-fixtures != 'false'
-        run: PYTHONPATH="$RUNNER_TEMP/zizmor" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+        run: PYTHONPATH="$RUNNER_TEMP/zizmor" PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py'
 
       - name: Source-level CI gate regressions (prose changes)
         if: needs.job-inputs.outputs.workflow-fixtures == 'false'
-        run: |
-          export PYTHONPATH="$RUNNER_TEMP/zizmor" PYTHONDONTWRITEBYTECODE=1
-          python3 - <<'PY'
-          import unittest
-
-          class DocsLoader(unittest.TestLoader):
-              def loadTestsFromModule(self, module, *, pattern=None):
-                  if module.__name__ == "test_workflows":
-                      return self.suiteClass()
-                  return super().loadTestsFromModule(module, pattern=pattern)
-
-          loader = DocsLoader()
-          suite = loader.discover("scripts/ci", pattern="test_*.py")
-          if not suite.countTestCases():
-              raise SystemExit("No source-level CI tests discovered")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          raise SystemExit(0 if result.wasSuccessful() and not loader.errors else 1)
-          PY
+        run: PYTHONPATH="$RUNNER_TEMP/zizmor" PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py' --exclude-module test_workflows
 
       - name: Verify review reply examples against the required workflow
         run: |
