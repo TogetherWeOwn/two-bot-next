@@ -139,7 +139,7 @@ impl Turn {
         }
         let track = track.clone();
         let member = read.favorite.member;
-        Ok(move |id, now, show_name| {
+        Ok(move |id, now, show_name: bool| {
             if id != self.id || !(read.now..self.expires).contains(&now) {
                 return None;
             }
