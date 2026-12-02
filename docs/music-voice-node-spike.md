@@ -217,7 +217,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 - **music to two-bot:** `http://two-bot.internal/internal/music/...` goes over
   the music Worker's `TWO_BOT` binding to two-bot's `MusicCallback`
   entrypoint, the fenced `TwoBotContainer` route and the Rust receiver.
-  Callbacks never start the container.
+  One deadline, stamped at the entrypoint, covers admission and forwarding.
+  Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
+  until then the transport must stay dark.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.

@@ -43,21 +43,29 @@ test("music callbacks enter only the fenced Durable Object route", async () => {
   assert.equal(seen.length, 0);
   assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(request())).status, 204);
   assert.notEqual(seen[0]!.headers.get("x-two-bot-deployment-id"), "spoof");
+  assert.ok(Number(seen[0]!.headers.get("x-two-music-deadline")) > Date.now());
 });
 
 test("the fenced callback reaches only an already-running container", async () => {
   const ports: number[] = [];
   const runtime = { running: true, start: () => assert.fail("a callback must never start the container"),
     getTcpPort: (port: number) => (ports.push(port), recorder(() => new Response("ok", { status: 202 }))) };
-  const callback = (flag: string, onFence = () => {}) => (Object.assign(Object.create(TwoBotContainer.prototype), {
-    env: { TWO_MUSIC_ENABLED: flag }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
-    ownership: { require: async () => onFence() }, owned: async (operation: () => Promise<Response>) => operation(),
-  }) as { musicCallback(request: Request): Promise<Response> }).musicCallback(
-    new Request("http://c/internal/music/confirm", { method: "POST", body: "{}", headers: { cookie: "c" } }));
+  const callback = (flag: string, onFence: () => unknown = () => {}, deadline = String(Date.now() + 10_000)) =>
+    (Object.assign(Object.create(TwoBotContainer.prototype), {
+      env: { TWO_MUSIC_ENABLED: flag }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
+      ownership: { require: async () => onFence() }, owned: async (operation: () => Promise<Response>) => operation(),
+    }) as { musicCallback(request: Request): Promise<Response> }).musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { cookie: "c", "x-two-music-deadline": deadline } }));
   assert.equal((await callback("0")).status, 404);
   const relayed = await callback("1");
   assert.deepEqual([relayed.status, await relayed.text(), ports], [202, "ok", [8080]]);
   // The process exits between admission and forwarding: refuse, never restart.
   assert.equal((await callback("1", () => { runtime.running = false; })).status, 503);
+  runtime.running = true;
+  // A missing or spent deadline, or one that expires while queued at the gate, never dispatches.
+  for (const deadline of ["", "x", String(Date.now() - 1)]) assert.equal((await callback("1", () => {}, deadline)).status, 503);
+  const queued = callback("1", () => new Promise((resolve) => setTimeout(resolve, 80)), String(Date.now() + 30));
+  assert.equal((await queued).status, 503);
+  await new Promise((resolve) => setTimeout(resolve, 100));
   assert.deepEqual(ports, [8080]);
 });

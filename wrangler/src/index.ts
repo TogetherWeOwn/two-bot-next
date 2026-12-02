@@ -1716,21 +1716,28 @@ export class TwoBotContainer extends Container<Env> {
   }
 
   /**
-   * MusicCallback's signed calls. The body is read under the deadline before
-   * the ownership gate; only an already-running process is reached. Rust verifies.
+   * MusicCallback's signed calls, under the deadline the entrypoint stamped:
+   * the body is read before the ownership gate, admission is bounded, and only
+   * an already-running process is reached. The Rust receiver verifies; until
+   * it exists (Phase 9a.2) the transport stays dark behind TWO_MUSIC_ENABLED.
    */
   private async musicCallback(request: Request): Promise<Response> {
     if (!musicEnabled(this.env)) return notFound();
-    const signal = AbortSignal.timeout(FORWARD_TIMEOUT_MS);
+    const remaining = Number(request.headers.get(MUSIC_DEADLINE_HEADER)) - Date.now();
+    if (!(remaining > 0)) return new Response(null, { status: 503 });
+    const signal = AbortSignal.timeout(Math.min(remaining, FORWARD_TIMEOUT_MS));
     const forward = await controlRequest(request, "http://c", signal);
     if (!forward) return new Response(null, { status: 400 });
+    const expired = new Promise<Response>((resolve) => {
+      signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true });
+    });
     try {
-      return await this.owned(async () => {
+      return await Promise.race([expired, this.owned(async () => {
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
         const container = this.ctx.container;
-        if (!container?.running) return new Response(null, { status: 503 });
+        if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
         return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
-      });
+      })]);
     } catch (error) {
       refused(error);
       return new Response(null, { status: 503 });
@@ -2788,6 +2795,8 @@ export class TwoBotContainer extends Container<Env> {
   }
 }
 
+const MUSIC_DEADLINE_HEADER = "x-two-music-deadline";
+
 /** The two-bot container's calls to TWO Music, over the MUSIC_CONTROL binding. */
 export function musicOutbound(request: Request, env: Env): Promise<Response> | Response {
   if (!musicEnabled(env)) return new Response(null, { status: 503 });
@@ -2804,6 +2813,8 @@ export class MusicCallback extends WorkerEntrypoint<Env> {
     if (!musicEnabled(this.env) || !new URL(request.url).pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return notFound();
     const forwarded = new Request(request);
     forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(this.env.CF_VERSION_METADATA?.id));
+    // The whole callback, including Durable Object admission, shares one deadline.
+    forwarded.headers.set(MUSIC_DEADLINE_HEADER, String(Date.now() + FORWARD_TIMEOUT_MS));
     try {
       return await this.env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
     } catch (error) { return refused(error); }
