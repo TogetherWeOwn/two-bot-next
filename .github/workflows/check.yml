@@ -72,6 +72,38 @@ jobs:
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+  audio-receive:
+    name: audio receive privacy
+    needs: [job-inputs]
+    if: needs.job-inputs.outputs.reuse != 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Enforce audio-receive privacy policy
+        if: hashFiles('crates/music-worker/Dockerfile') == ''
+        run: python3 scripts/ci/check_audio_receive.py --build-music-worker "$RUNNER_TEMP/music-worker"
+      - name: Verify the shipped worker executable from its container image
+        if: hashFiles('crates/music-worker/Dockerfile') != ''
+        shell: bash
+        run: |
+          docker build --platform linux/amd64 --file crates/music-worker/Dockerfile --tag music-worker-audio-check .
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' music-worker-audio-check)" = '["/music-worker"]'
+          image_env=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' music-worker-audio-check)
+          if grep -Eq '^LD_(PRELOAD|AUDIT|LIBRARY_PATH)=' <<< "$image_env"; then
+            exit 1
+          fi
+          container=$(docker create music-worker-audio-check)
+          trap 'docker container rm -- "$container"' EXIT
+          docker cp -L "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"
+          python3 scripts/ci/check_audio_receive.py --music-worker-binary "$RUNNER_TEMP/music-worker.bin"
+
   # CI lanes. The old single `check` job ran the offline guards, fmt, clippy, every
   # non-ignored test target and ~30 serial `--ignored` database steps in one
   # container (p50 ~16 min). It is now parallel jobs that start together once
@@ -3150,9 +3182,6 @@ jobs:
       - name: Offline job-inputs regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_job_inputs.py' -v
 
-      - name: Enforce audio-receive privacy policy
-        run: python3 scripts/ci/check_audio_receive.py
-
       - name: Check migration numbering and immutability
         if: steps.select.outputs.migrations != 'false'
         env:
@@ -3934,7 +3963,7 @@ jobs:
   # workflow never starts. `always()` ensures a verdict even when a needed
   # job fails or is cancelled. A broken selector cannot turn skips green:
   # `skipped` is accepted only when selection explicitly deselected that job.
-  # Both selectors and lint are always-run gates. Container smoke remains
+  # Both selectors, lint and audio privacy are always-run gates. Container smoke remains
   # independently visible, with its exemption documented on that job.
   # Main's rules require `ci-ok`, `pr-lint` and `gitleaks`; there is no legacy
   # duplicate aggregate or ruleset transition left to perform.
@@ -3942,7 +3971,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -3970,6 +3999,7 @@ jobs:
           SUPPLY_SELECTED: ${{ needs.job-inputs.outputs.supply }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          AUDIO_RECEIVE_RESULT: ${{ needs.audio-receive.result }}
           RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
           COVERAGE_PLAN_RESULT: ${{ needs.coverage-plan.result }}
           COVERAGE_SHARD_RESULT: ${{ needs.coverage-shard.result }}
@@ -4061,10 +4091,11 @@ jobs:
                       continue
                   failures.append(f"{job}: result={result!r} selected={selected!r}")
               for job, var in (("check", "CHECK_RESULT"),
+                               ("audio receive privacy", "AUDIO_RECEIVE_RESULT"),
                                ("worker", "WORKER_RESULT"),
                                ("container-inputs", "CONTAINER_INPUTS_RESULT")):
                   result = os.environ.get(var, "")
-                  if result == "success" or (job == "check" and reuse and result == "skipped"):
+                  if result == "success" or (job in {"check", "audio receive privacy"} and reuse and result == "skipped"):
                       continue
                   failures.append(f"{job}: result={result!r} (always-run gate)")
               # A ready PR head that deselected nothing, measured every

@@ -1,5 +1,6 @@
-"""Exercise the CI guard against disposable lockfiles and Rust source trees."""
+"""Exercise the CI guard against disposable Cargo workspaces and ELF binaries."""
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from pathlib import Path
 
 GUARD = Path(__file__).with_name("check_audio_receive.py").resolve()
+FIXTURE = Path(__file__).with_name("fixtures") / "audio_receive"
 POLICY_MESSAGE = (
     "Blocked: TWO Privacy Policy v12 promises TWO Bot never listens to, records or "
     "stores voice/audio in voice channels. Adding audio-receive code needs a Privacy "
@@ -22,21 +24,33 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.source = self.root / "crates/fixture/src/lib.rs"
         self.source.parent.mkdir(parents=True)
         self.source.write_text("use twilight_model::gateway::payload::incoming::VoiceStateUpdate;\n")
+        (self.root / "Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = ["crates/fixture"]\n')
+        (self.source.parents[1] / "Cargo.toml").write_text(
+            '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
         self.write_lock("fixture", "twilight-model")
 
     def write_lock(self, *names):
         packages = [f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n' for name in names]
         (self.root / "Cargo.lock").write_text("version = 4\n\n" + "\n".join(packages))
 
-    def run_guard(self):
+    def run_guard(self, *args):
         return subprocess.run(
-            [sys.executable, str(GUARD), "--root", str(self.root)],
-            capture_output=True, text=True, timeout=5,
+            [sys.executable, str(GUARD), "--root", str(self.root), *args],
+            capture_output=True, text=True, timeout=30,
         )
 
+    def assert_blocked(self, reason, *args):
+        result = self.run_guard(*args)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(reason, result.stderr)
+
     def test_outbound_voice_state_passes(self):
-        result = self.run_guard()
+        target = self.root / "build"
+        result = self.run_guard("--build-music-worker", str(target))
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("workspace package is absent", result.stdout)
+        self.assertFalse(target.exists())
 
     def test_disallowed_packages_fail(self):
         names = (
@@ -51,10 +65,11 @@ class AudioReceiveGuardTests(unittest.TestCase):
             self.assertIn(f"Cargo.lock: disallowed package {name!r}", result.stderr)
 
     def test_receive_apis_fail_at_source_line(self):
+        self.music_workspace()
         for marker in (
             "VoiceTick", "EventContext::VoicePacket", "CoreEvent::RtpPacket",
             "CoreEvent::RtcpPacket", "songbird::events::context_data::VoiceData",
-            "receive\n::Handler", "opus::{ Decoder }",
+            "receive\n::Handler", "opus::{ Decoder }", "davey::DaveSession", "opusic_c::Encoder",
         ):
             with self.subTest(marker=marker):
                 self.source.write_text(f"\nuse {marker};\n")
@@ -81,3 +96,106 @@ class AudioReceiveGuardTests(unittest.TestCase):
         result = self.run_guard()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("expected packages in Cargo.lock", result.stderr)
+
+    def music_workspace(self):
+        shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
+        return self.root / "crates/music-worker"
+
+    def compile_elf(self, source, *flags):
+        binary = self.root / "music-worker"
+        subprocess.run(["cc", str(FIXTURE / source), "-o", str(binary), *flags], check=True, timeout=15)
+        return str(binary)
+
+    def test_pinned_send_only_worker_passes(self):
+        self.music_workspace()
+        result = self.run_guard("--music-worker-binary", self.compile_elf("encoder.c"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Music worker ELF check passed", result.stdout)
+
+    def test_worker_requires_binary(self):
+        self.assert_blocked("artifact requires the music-worker workspace package",
+                            "--music-worker-binary", self.compile_elf("encoder.c"))
+        self.music_workspace()
+        self.assert_blocked("must have a checked release artifact")
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('"crates/*"', '"crates/fixture", "crates/music-audio"'))
+        self.assert_blocked("music-worker must be a workspace member")
+
+    def test_lock_rejects_other_versions_and_sources(self):
+        self.music_workspace()
+        lock = self.root / "Cargo.lock"
+        original = lock.read_text()
+        wrong_version = original.replace('"0.7.9"', '"0.7.10"')
+        path_source = original.rsplit("source = ", 1)[0]
+        for contents in (wrong_version, path_source):
+            lock.write_text(contents)
+            self.assert_blocked("Cargo.lock: disallowed package 'opusic-sys'")
+
+    def test_manifest_rejects_non_exact_requirements(self):
+        self.music_workspace()
+        workspace = self.root / "Cargo.toml"
+        workspace.write_text(workspace.read_text().replace('"=0.7.9"', '"0.7.9"'))
+        self.assert_blocked("crates/music-audio/Cargo.toml: opusic-sys requires")
+
+    def test_exact_pin_rejects_other_direct_consumers(self):
+        self.music_workspace()
+        manifest = self.source.parents[1] / "Cargo.toml"
+        with manifest.open("a") as file:
+            file.write('[target.\'cfg(windows)\'.dev-dependencies]\n'
+                       'renamed = { package = "davey", version = "=0.1.2" }\n')
+        self.assert_blocked("crates/fixture/Cargo.toml: davey requires")
+
+    def test_lock_rejects_transitive_use_by_main_bot(self):
+        self.music_workspace()
+        lock = self.root / "Cargo.lock"
+        lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["two-bot-music-audio 0.1.0"]'))
+        self.assert_blocked("Cargo.lock: 'fixture' may not depend on 'two-bot-music-audio'")
+
+    def test_music_crates_reject_receive_source(self):
+        source = self.music_workspace() / "src/main.rs"
+        for receive in ("use opusic_c::{Config, Decoder};", "session.decrypt(1, kind, packet);",
+                        "DaveAlias::decrypt(&mut session, 1, kind, packet);",
+                        "use opusic_sys::opus_decode24;", "use songbird::events::VoiceTick;"):
+            with self.subTest(receive=receive):
+                source.write_text(receive)
+                self.assert_blocked("crates/music-worker/src/main.rs:1: disallowed audio-receive marker")
+
+    def test_binary_with_decoder_symbols_fails(self):
+        self.music_workspace()
+        names = ("opus_decode24", "opus_decoder_create", "opus_multistream_decode_float",
+                 "opus_dred_decoder_init", "opus_projection_decode", "opus_custom_decode",
+                 "celt_decode_with_ec", "celt_decoder_init", "silk_Decode")
+        result = self.run_guard("--music-worker-binary", self.compile_elf("decoder.c"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for name in names:
+            self.assertIn(f"music-worker ELF: disallowed symbol {name}", result.stderr)
+
+    def test_binary_with_rust_v0_dave_decrypt_symbol_fails(self):
+        self.music_workspace()
+        self.assert_blocked("DaveSession>::decrypt", "--music-worker-binary", self.compile_elf("dave_decrypt.c"))
+
+    def test_synthetic_dave_peer_requires_compiler_gated_test_module(self):
+        test_module = self.music_workspace() / "src/tests.rs"
+        artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))
+        decrypt = "synthetic_peer.decrypt(1, kind, packet);\n"
+        cfg = "#![cfg(test)]\n"
+        test_module.write_text(cfg + decrypt)
+        result = self.run_guard(*artifact)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        test_module.write_text(decrypt)
+        self.assert_blocked("crates/music-worker/src/tests.rs:1:", *artifact)
+        test_module.write_text(cfg + "use opusic_c::Decoder;\n")
+        self.assert_blocked("crates/music-worker/src/tests.rs:2:", *artifact)
+
+    def test_binary_with_dynamic_opus_or_runtime_loader_fails(self):
+        self.music_workspace()
+        library = self.root / "libopus.so.0"
+        subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-Wl,-soname,libopus.so.0",
+                        "-o", str(library)], check=True, timeout=15)
+        binary = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(library))
+        self.assert_blocked("disallowed dynamic library 'libopus.so.0'", "--music-worker-binary", binary)
+        self.assert_blocked("disallowed symbol dlopen", "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+
+    def test_stripped_binary_fails(self):
+        self.music_workspace()
+        self.assert_blocked("must retain its full symbol table", "--music-worker-binary", self.compile_elf("encoder.c", "-s"))
