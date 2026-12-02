@@ -1,0 +1,398 @@
+//! Request-scoped context for one member-triggered flow (an interaction, or a
+//! gateway message/event with no interaction).
+//!
+//! [`run`] wraps the flow's whole future once where the bot spawns it:
+//! * an `interaction` span (`interaction_id`, or `ref` + `message_id`, plus
+//!   `guild_id`, `command`, `version`) on the flow's lines, including tasks it
+//!   spawns with `Instrument`; the JSON formatter derives `ref` (docs/logging.md);
+//! * a task-local failure slot that error paths (or the WARN/ERROR logging
+//!   hook) fill via [`record_failure`]; once set, the executor shows the
+//!   member the [`Reference`] on every reply it sends for the flow;
+//! * one `interaction_completed` line with `duration_ms`, `outcome` and
+//!   `error_class`, emitted when the flow finishes, panics or is cancelled.
+//!
+//! No `.await`, I/O or locking on the success path; per flow it allocates the
+//! state, the boxed work future and (for guild flows) the guild id string.
+
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+
+use futures_util::FutureExt;
+use tracing::Instrument;
+
+use crate::reference::Reference;
+
+/// What triggered the flow. The label is a bounded static string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    Slash,
+    Component,
+    Modal,
+    /// A gateway message (or other event) with no interaction.
+    Message,
+}
+
+impl FlowKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slash => "slash",
+            Self::Component => "component",
+            Self::Modal => "modal",
+            Self::Message => "message",
+        }
+    }
+}
+
+/// How a flow ended. The label is a bounded static string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Failed,
+    Panicked,
+    /// The future was dropped before completing (timeout, abort, shutdown).
+    Cancelled,
+}
+
+impl Outcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Identity of one flow. `command` holds names only (slash and subcommand
+/// names, or a fixed component label), never option values or free text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowMeta {
+    pub source_id: u64,
+    pub guild_id: Option<u64>,
+    pub kind: FlowKind,
+    pub command: String,
+    /// Bounded metric label: a built-in name (shared by a same-named custom) or component label.
+    pub command_static: Option<&'static str>,
+}
+
+/// Completion record handed to the optional [`set_completion_hook`].
+#[derive(Debug, Clone, Copy)]
+pub struct InteractionSummary<'a> {
+    pub kind: FlowKind,
+    /// Log-only label; use `command_static` for metric dimensions.
+    pub command: &'a str,
+    pub command_static: Option<&'static str>,
+    pub outcome: Outcome,
+    pub error_class: Option<&'static str>,
+    pub duration: Duration,
+}
+
+struct State {
+    meta: FlowMeta,
+    /// First recorded failure class; set once, never poisoned.
+    failure: OnceLock<&'static str>,
+    /// Set only when this flow's own work panicked (not a sibling's unwind).
+    panicked: AtomicBool,
+}
+
+tokio::task_local! {
+    static SCOPE: Arc<State>;
+}
+
+static COMPLETION_HOOK: OnceLock<fn(&InteractionSummary<'_>)> = OnceLock::new();
+
+/// Register one synchronous, non-blocking completion observer (metrics),
+/// called after `interaction_completed`. False if one is already installed.
+pub fn set_completion_hook(hook: fn(&InteractionSummary<'_>)) -> bool {
+    COMPLETION_HOOK.set(hook).is_ok()
+}
+
+/// Run `work` as one flow. See the module docs.
+pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
+    let span = flow_span(&meta);
+    let state = Arc::new(State {
+        meta,
+        failure: OnceLock::new(),
+        panicked: AtomicBool::new(false),
+    });
+    let mut guard = Completion {
+        state: Arc::clone(&state),
+        span: span.clone(),
+        started: Instant::now(),
+        finished: false,
+    };
+    // Guard inside the scoped future: completion sees this flow's task-local
+    // and span even on drop. The catch is at this flow's own poll boundary (a
+    // sibling's panic reads as cancelled). Boxing keeps debug stacks small.
+    let work = Box::pin(work);
+    let flow = async move {
+        let owned = async move {
+            let mut work = work;
+            let output = (&mut work).await;
+            drop(work); // inside the catch: a destructor panic counts as ours
+            output
+        };
+        match AssertUnwindSafe(owned).catch_unwind().await {
+            Ok(output) => {
+                guard.finish();
+                output
+            }
+            Err(payload) => {
+                guard.state.panicked.store(true, Ordering::Relaxed);
+                drop(guard);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    };
+    SCOPE.scope(state, flow).instrument(span).await
+}
+
+/// Bot release version (one workspace version) on every flow line.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn flow_span(meta: &FlowMeta) -> tracing::Span {
+    let guild_id = meta.guild_id.map(|id| id.to_string());
+    match meta.kind {
+        FlowKind::Message => tracing::info_span!(
+            "interaction",
+            message_id = %meta.source_id,
+            "ref" = %Reference::from_snowflake(meta.source_id),
+            guild_id,
+            command = %meta.command,
+            version = VERSION,
+        ),
+        _ => tracing::info_span!(
+            "interaction",
+            interaction_id = %meta.source_id,
+            guild_id,
+            command = %meta.command,
+            version = VERSION,
+        ),
+    }
+}
+
+/// Mark the current flow failed; the first class (the root cause) wins.
+pub fn record_failure(error_class: &'static str) {
+    let _ = SCOPE.try_with(|state| state.failure.set(error_class));
+}
+
+struct Completion {
+    state: Arc<State>,
+    span: tracing::Span,
+    started: Instant,
+    finished: bool,
+}
+
+impl Completion {
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let failure = self.state.failure.get().copied();
+        let outcome = if self.state.panicked.load(Ordering::Relaxed) {
+            Outcome::Panicked
+        } else if !self.finished {
+            Outcome::Cancelled
+        } else if failure.is_some() {
+            Outcome::Failed
+        } else {
+            Outcome::Ok
+        };
+        let error_class = match outcome {
+            Outcome::Panicked => Some(failure.unwrap_or("panic")),
+            _ => failure,
+        };
+        let duration = self.started.elapsed();
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let meta = &self.state.meta;
+        let _entered = self.span.enter();
+        // Every guild message is a flow; only failed ones log (volume tracks commands).
+        let quiet = meta.kind == FlowKind::Message && outcome == Outcome::Ok;
+        if !quiet {
+            tracing::info!(
+                msg = "interaction_completed",
+                kind = meta.kind.as_str(),
+                outcome = outcome.as_str(),
+                error_class,
+                duration_ms,
+            );
+        }
+        if let Some(hook) = COMPLETION_HOOK.get() {
+            notify(
+                *hook,
+                &InteractionSummary {
+                    kind: meta.kind,
+                    command: &meta.command,
+                    command_static: meta.command_static,
+                    outcome,
+                    error_class,
+                    duration,
+                },
+            );
+        }
+    }
+}
+
+/// Contain a panicking observer (no double panic); leak its payload, whose Drop may panic.
+fn notify(hook: fn(&InteractionSummary<'_>), summary: &InteractionSummary<'_>) {
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| hook(summary))) {
+        std::mem::forget(payload);
+        tracing::error!(msg = "interaction_completion_hook_panicked");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(id: u64) -> FlowMeta {
+        FlowMeta {
+            source_id: id,
+            guild_id: Some(7),
+            kind: FlowKind::Slash,
+            command: "rank".into(),
+            command_static: Some("rank"),
+        }
+    }
+
+    /// Outcomes per command label, via the one recording hook core tests install.
+    fn outcomes(command: &str) -> Vec<(Outcome, Option<&'static str>)> {
+        static SEEN: std::sync::Mutex<Vec<(String, Outcome, Option<&'static str>)>> =
+            std::sync::Mutex::new(Vec::new());
+        fn record(summary: &InteractionSummary<'_>) {
+            if let Ok(mut seen) = SEEN.lock() {
+                seen.push((summary.command.into(), summary.outcome, summary.error_class));
+                // Observers see the completing flow's own task-local.
+                if summary.command == "inner"
+                    && SCOPE.try_with(|state| state.meta.source_id) == Ok(2)
+                {
+                    seen.push(("inner-ref".into(), summary.outcome, None));
+                }
+            }
+        }
+        let _ = set_completion_hook(record);
+        assert!(COMPLETION_HOOK.get().is_some());
+        let seen = SEEN.lock().map(|seen| seen.clone()).unwrap_or_default();
+        seen.into_iter()
+            .filter(|(seen, ..)| seen == command)
+            .map(|(_, outcome, class)| (outcome, class))
+            .collect()
+    }
+
+    fn named(command: &str) -> FlowMeta {
+        FlowMeta {
+            command: command.into(),
+            ..meta(9)
+        }
+    }
+
+    #[tokio::test]
+    async fn each_flow_reports_exactly_one_outcome() {
+        outcomes("");
+        run(named("ok"), async {}).await;
+        run(named("failed"), async {
+            record_failure("first");
+            record_failure("second");
+        })
+        .await;
+        let pending = run(named("cancelled"), std::future::pending::<()>());
+        let _ = tokio::time::timeout(Duration::from_millis(1), pending).await;
+        let own = tokio::spawn(run(named("panicked"), async {
+            std::panic::panic_any("bug")
+        }));
+        assert!(own.await.is_err(), "the flow's own panic still propagates");
+        // A sibling panics while this flow is pending inside the same task.
+        let mut sibling = Box::pin(run(named("sibling"), std::future::pending::<()>()));
+        assert!(futures_util::poll!(&mut sibling).is_pending());
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            let _sibling = sibling;
+            std::panic::panic_any("sibling bug");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(outcomes("ok"), [(Outcome::Ok, None)]);
+        assert_eq!(outcomes("failed"), [(Outcome::Failed, Some("first"))]);
+        assert_eq!(outcomes("cancelled"), [(Outcome::Cancelled, None)]);
+        assert_eq!(outcomes("panicked"), [(Outcome::Panicked, Some("panic"))]);
+        assert_eq!(outcomes("sibling"), [(Outcome::Cancelled, None)]);
+        // The work returns Ready from poll; only its destructor panics.
+        struct ReadyThenPanicsOnDrop;
+        impl Future for ReadyThenPanicsOnDrop {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                std::task::Poll::Ready(())
+            }
+        }
+        impl Drop for ReadyThenPanicsOnDrop {
+            fn drop(&mut self) {
+                std::panic::panic_any("cleanup bug");
+            }
+        }
+        let cleanup = tokio::spawn(run(named("cleanup"), ReadyThenPanicsOnDrop)).await;
+        let payload = cleanup.err().map(tokio::task::JoinError::into_panic);
+        let message = payload.as_ref().and_then(|p| p.downcast_ref::<&str>());
+        assert_eq!(
+            message,
+            Some(&"cleanup bug"),
+            "the original panic propagates"
+        );
+        assert_eq!(outcomes("cleanup"), [(Outcome::Panicked, Some("panic"))]);
+        // A nested flow completes under its own task-local, not the outer one.
+        let outer = FlowMeta {
+            source_id: 1,
+            ..named("outer")
+        };
+        run(
+            outer,
+            run(
+                FlowMeta {
+                    source_id: 2,
+                    ..named("inner")
+                },
+                async {},
+            ),
+        )
+        .await;
+        assert_eq!(outcomes("inner-ref"), [(Outcome::Ok, None)]);
+    }
+
+    #[test]
+    fn a_panicking_observer_and_its_payload_are_contained() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                std::panic::panic_any("payload drop");
+            }
+        }
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn hook(_: &InteractionSummary<'_>) {
+            CALLED.store(true, Ordering::Relaxed);
+            std::panic::panic_any(Bomb);
+        }
+        let summary = InteractionSummary {
+            kind: FlowKind::Slash,
+            command: "rank",
+            command_static: Some("rank"),
+            outcome: Outcome::Ok,
+            error_class: None,
+            duration: Duration::ZERO,
+        };
+        notify(hook, &summary);
+        assert!(CALLED.load(Ordering::Relaxed), "the observer actually ran");
+    }
+}

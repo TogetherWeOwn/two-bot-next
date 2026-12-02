@@ -97,6 +97,7 @@ pub mod hotzone;
 pub mod inactivity;
 #[cfg(feature = "db")]
 pub mod inactivity_store;
+pub mod interaction_scope;
 pub mod internal_action_config;
 #[cfg(feature = "db")]
 pub mod internal_action_store;
