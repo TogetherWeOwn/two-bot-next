@@ -96,9 +96,28 @@ class RunnerTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
         runner.subprocess.run = short
         self.addCleanup(setattr, runner.subprocess, "run", original)
-        _, code, _, text = runner.run_worker(0, ["m.C.a", "m.C.b"], ".", self.temp.name)
+        _, code, _, text = runner.run_worker(0, 2, ["worker"], self.temp.name)
         self.assertEqual(code, 1)
         self.assertIn("expected 2", text)
+
+    def test_load_tests_instances_run_as_discovered(self):
+        # A load_tests hook can configure instances that an id reload would lose.
+        (self.suites / "test_hook.py").write_text(
+            "import unittest\nclass Case(unittest.TestCase):\n"
+            " flag = False\n def test_flag(self): self.assertFalse(self.flag, 'configured instance ran')\n"
+            "def load_tests(loader, tests, pattern):\n"
+            " case = Case('test_flag'); case.flag = True\n return unittest.TestSuite([case])\n")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("configured instance ran", result.stdout)
+
+    def test_worker_refuses_a_different_suite(self):
+        self.write("test_a", " def test_ok(self): pass")
+        result = subprocess.run([sys.executable, str(SCRIPT), "-s", "suites", "-j", "1", "--worker", "0",
+                                 "--expect", "0" * 64], cwd=self.temp.name, capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("different suite", result.stdout)
 
 
 if __name__ == "__main__":

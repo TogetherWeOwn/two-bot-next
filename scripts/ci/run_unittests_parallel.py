@@ -3,16 +3,18 @@
 
 The source-level CI gate suite runs in the `check` lane. Run in one process it
 took ~9 minutes, most of it in the single WorkflowTests class. This script
-discovers the suite once and deals individual test ids round-robin to
-``--jobs`` worker processes. Each worker runs ``python3 -m unittest -v <ids>``
-from the current directory, with the start directory on ``PYTHONPATH`` as
-discovery would set it. The run fails when discovery reports an import error,
-when no tests are found, when any worker fails, or when a worker's
-``Ran N tests`` line does not match the number of ids it was given.
+discovers the suite and starts ``--jobs`` workers. Each worker repeats the same
+discovery, so ``load_tests`` hooks and parameterized instances survive. It
+checks that its discovered id list matches the parent's, then runs every
+``jobs``-th test object starting at its index. The run fails when discovery
+reports an import error, when no tests are found, when a worker discovers a
+different suite, when any worker fails, or when a worker runs fewer tests than
+it was dealt.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -25,53 +27,62 @@ import unittest
 WORKER_TIMEOUT_SECONDS = 1500
 
 
-def test_ids(suite):
+def flatten(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
-            yield from test_ids(item)
+            yield from flatten(item)
         else:
-            yield item.id()
+            yield item
 
 
 def discover(start, pattern, exclude):
+    """Return (tests, digest of their ids) in discovery order."""
     loader = unittest.TestLoader()
     suite = loader.discover(start, pattern=pattern, top_level_dir=start)
     if loader.errors:
         raise ValueError("test discovery failed:\n" + "\n".join(loader.errors))
-    ids = [test_id for test_id in test_ids(suite)
-           if test_id.split(".", 1)[0] not in exclude]
+    tests = [test for test in flatten(suite) if test.id().split(".", 1)[0] not in exclude]
     # Import failures surface as synthetic _FailedTest cases; never drop them.
-    if any(test_id.startswith("unittest.loader.") for test_id in ids):
+    if any(test.id().startswith("unittest.loader.") for test in tests):
         raise ValueError("test discovery produced failed imports")
-    if not ids:
+    if not tests:
         raise ValueError("no tests discovered")
-    if len(ids) != len(set(ids)):
-        raise ValueError("duplicate test ids in discovery")
-    return ids
+    digest = hashlib.sha256("\n".join(test.id() for test in tests).encode()).hexdigest()
+    return tests, digest
 
 
-def deal(ids, jobs):
-    return [ids[index::jobs] for index in range(jobs) if ids[index::jobs]]
+def deal(items, jobs):
+    return [items[index::jobs] for index in range(jobs) if items[index::jobs]]
 
 
-def run_worker(index, ids, start, scratch):
+def run_worker_tests(args):
+    """Worker mode: rediscover, verify the suite, run this worker's share."""
+    tests, digest = discover(args.start, args.pattern, set(args.exclude_module))
+    if digest != args.expect:
+        raise ValueError("worker discovered a different suite than the parent")
+    mine = tests[args.worker::args.jobs]
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(unittest.TestSuite(mine))
+    if result.testsRun != len(mine):
+        print(f"worker ran {result.testsRun} tests, expected {len(mine)}", flush=True)
+        return 1
+    return 0 if result.wasSuccessful() else 1
+
+
+def run_worker(index, count, command, scratch):
     log = Path(scratch, f"worker-{index}.log")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(Path(start).resolve())] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     with log.open("w") as out:
         try:
-            code = subprocess.run([sys.executable, "-m", "unittest", "-v", *ids], env=env, stdout=out, stderr=subprocess.STDOUT,
-                                  timeout=WORKER_TIMEOUT_SECONDS).returncode
+            code = subprocess.run(command + ["--worker", str(index)], stdout=out,
+                                  stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS).returncode
         except subprocess.TimeoutExpired:
             out.write(f"\nworker timed out after {WORKER_TIMEOUT_SECONDS}s\n")
             code = 124
     text = log.read_text(errors="replace")
     ran = re.findall(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
-    if code == 0 and ran != [str(len(ids))]:
-        text += f"\nworker ran {ran} tests, expected {len(ids)}\n"
+    if code == 0 and ran != [str(count)]:
+        text += f"\nworker ran {ran} tests, expected {count}\n"
         code = 1
-    return index, code, len(ids), text
+    return index, code, count, text
 
 
 def main(argv=None):
@@ -81,6 +92,8 @@ def main(argv=None):
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--exclude-module", action="append", default=[],
                         help="top-level test module to leave out (repeatable)")
+    parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--expect", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
@@ -88,16 +101,23 @@ def main(argv=None):
     # directory on sys.path: some suites import `scripts.ci.<module>`.
     sys.path.insert(0, os.getcwd())
     try:
-        ids = discover(args.start, args.pattern, set(args.exclude_module))
+        if args.worker is not None:
+            return run_worker_tests(args)
+        tests, digest = discover(args.start, args.pattern, set(args.exclude_module))
     except (ImportError, ValueError) as error:
         print(f"::error::{error}", flush=True)
         return 1
-    groups = deal(ids, args.jobs)
-    print(f"{len(ids)} tests in {len(groups)} workers", flush=True)
+    groups = deal(tests, args.jobs)
+    jobs = len(groups)
+    command = [sys.executable, str(Path(__file__).resolve()), "-s", args.start, "-p", args.pattern,
+               "-j", str(jobs), "--expect", digest]
+    for module in args.exclude_module:
+        command += ["--exclude-module", module]
+    print(f"{len(tests)} tests in {jobs} workers", flush=True)
     failed = []
     with tempfile.TemporaryDirectory(prefix="unittest-workers-") as scratch:
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            results = list(pool.map(lambda item: run_worker(item[0], item[1], args.start, scratch),
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            results = list(pool.map(lambda item: run_worker(item[0], len(item[1]), command, scratch),
                                     enumerate(groups)))
     for index, code, count, text in results:
         print(f"::group::worker {index}: {count} tests, exit {code}", flush=True)
@@ -111,7 +131,7 @@ def main(argv=None):
             print(f"::error::unittest worker {index} failed", flush=True)
             print(results[index][3][-6000:], flush=True)
         return 1
-    print(f"all {len(ids)} tests passed", flush=True)
+    print(f"all {len(tests)} tests passed", flush=True)
     return 0
 
 
