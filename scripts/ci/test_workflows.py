@@ -6150,18 +6150,24 @@ class WorkflowTests(unittest.TestCase):
         # The `check` entry is written by `ignored-db-stores` and restored by the
         # ignored-db lanes, which rebuild the same non-instrumented graph. The
         # coverage shards build a unique instrumented graph under
-        # `target/llvm-cov-target` that no other lane produces, so each shard
-        # owns a separate writable `coverage-shard-N` entry: restore-only
+        # `target/llvm-cov-target` that no other lane produces: restore-only
         # would cold-build the instrumented dependencies on every run after a
-        # cache rotation. Two writers must never share one entry (no
+        # cache rotation. Every sweep shard builds the same whole-workspace
+        # graph and restores `coverage-shard-0`, written only by the shard
+        # with non-ignored partition 0; dedicated-leg shards own their
+        # `coverage-shard-N` entry. Two writers must never share one entry (no
         # concurrent save race on `check`).
         jobs = self.workflows["check.yml"]["jobs"]
         # (shared-key, save-if); BaseLoader keeps scalars as strings.
         expected = {
             "check": ("lint", "${{ github.event_name == 'push' }}"),
             "rust-tests": ("check", "false"),
-            "coverage-shard": ("coverage-shard-${{ matrix.shard_index }}",
-                               "${{ github.event_name == 'push' }}"),
+            "coverage-shard": (
+                "${{ contains(matrix.legs, 'sweep-') && 'coverage-shard-0' "
+                "|| format('coverage-shard-{0}', matrix.shard_index) }}",
+                "${{ (github.event_name == 'push' || github.event_name == 'schedule') "
+                "&& (!contains(matrix.legs, 'sweep-') "
+                "|| contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/')) }}"),
             "ignored-db-stores": ("check", "${{ github.event_name == 'push' }}"),
             "ignored-db-runtime": ("check", "false"),
         }
@@ -6810,7 +6816,7 @@ class WorkflowTests(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", "-c", "set -euo pipefail; " + wrapper + sweeps
                          + '\nprintf "tests_failed=%s\\n" "$tests_failed"'],
-                        env=dict(os.environ, COV=str(stub), SHARD_LEGS=legs,
+                        env=dict(os.environ, COV=str(stub), SHARD_LEGS=legs, RUNNER_TEMP=directory,
                                  TWO_TEST_DATABASE_URL=bootstrap,
                                  FAIL_OPS="1" if fail_ops else "0",
                                  FAIL_SWEEP="1" if fail_sweep else "0"),
@@ -6872,23 +6878,37 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        for shards, code in (([["sweep-nonignored"], ["sweep-ignored"]], 0), ([["sweep-ignored"]], 1),
-                             ([["sweep-nonignored"], ["sweep-nonignored"]], 1), ([["sweep-nonignored"]], 1)):
+        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"]]
+        for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
+                             (paired[:1] + [["core-feeds_store"]], 1),
+                             (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+                             ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
+                               ["sweep-ignored:0/2", "core-feeds_store"]], 1),
+                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1), ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"]], 1)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": sum(shards, []), "shards": shards, "widened": True, "reason": "t"}))
+                    {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
-        sweep_only = {step["name"]: step["run"].strip() for step in steps if step.get("if")
-                      == "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}"}
+        # Once-per-run steps follow the unpartitioned sweep or partition 0;
+        # the generated lifecycle test is prepared on every sweep shard so
+        # every partition lists the same test binaries.
+        once = ("${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
+                "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}")
+        every = ("${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
+                 "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') }}")
+        sweep_only = {step["name"]: (step["if"], step["run"].strip()) for step in steps
+                      if "sweep-nonignored" in step.get("if", "")}
         self.assertEqual(sweep_only, {
             "Generate command reference and verify isolated lifecycle":
-                "python3 scripts/generate_command_reference.py --verify-lifecycle",
-            "prepare gateway lifecycle acceptance": "python3 tests/gateway_lifecycle/prepare.py --prepare",
-            "cargo test (docs)": "cargo test --workspace --doc --features two-bot-core/db --locked",
+                (once, "python3 scripts/generate_command_reference.py --verify-lifecycle"),
+            "prepare gateway lifecycle acceptance":
+                (every, "python3 tests/gateway_lifecycle/prepare.py --prepare"),
+            "cargo test (docs)": (once, "cargo test --workspace --doc --features two-bot-core/db --locked"),
             "Measure metrics RSS (local fixtures only)":
-                "cargo run -p two-bot-core --example metrics_rss --locked"})
+                (once, "cargo run -p two-bot-core --example metrics_rss --locked")})
         self.assertLess(names.index("prepare gateway lifecycle acceptance"), names.index(legs["name"]))
         self.assertNotIn("RSVP_REPLY_CAPTURE_DIR", str(job))
 
@@ -6917,11 +6937,12 @@ class WorkflowTests(unittest.TestCase):
                 replays = [(step, line) for step, line in runs if f"--test {suite}" in line]
                 if job_name == "coverage-shard":
                     # The sweep block replays it whenever the planner did not
-                    # select the dedicated leg, so every Rust run executes it.
+                    # select the dedicated leg, so every Rust run executes it once.
+                    planned = f'[[ " ${{PLANNED_LEGS:-}} " == *" store-{suite} "* ]]'
                     fallback = [line for _, line in replays
-                                if line.startswith(f"selected store-{suite} || test_run ")]
+                                if line.startswith(f"selected store-{suite} || {planned} || test_run ")]
                     self.assertEqual(len(fallback), 1)
-                    self.assertEqual(fallback[0].split(" || ", 1)[1],
+                    self.assertEqual(fallback[0].split(" || ", 2)[2],
                                      [line for _, line in replays if line.startswith("test_run ")][0])
                     replays = [item for item in replays if item[1] not in fallback]
                 self.assertEqual(len(replays), 1)
@@ -7296,7 +7317,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(plain[0]["run"],
                          "cargo test --workspace --doc --features two-bot-core/db --locked")
         self.assertEqual(plain[0]["if"],
-                         "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}")
+                         "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
+                         "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}")
         self.assertEqual(
             next(candidate for candidate in job["steps"]
                  if candidate.get("name") == "Prepare isolated test databases")["id"],
@@ -7796,7 +7818,7 @@ class WorkflowTests(unittest.TestCase):
                          "github.event.before || 'origin/main' }}")
         self.assertEqual(step["env"]["PLAN_HEAD"], "${{ github.sha }}")
         self.assertIn("scripts/ci/plan-coverage-shards.py", step["run"])
-        self.assertIn("--shards 4", step["run"])
+        self.assertIn("--shards 2 --sweep-partitions 6", step["run"])
         self.assertIn("--output plan.json", step["run"])
         self.assertIn('"shard_index"', step["run"])
         self.assertIn('"legs"', step["run"])
