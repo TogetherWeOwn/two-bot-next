@@ -100,7 +100,12 @@ impl DiscoveryPlan {
 
     /// Render page one with an expiry fixed by the original help invocation.
     pub fn first(&self, actor: u64, expires_at: u64) -> Option<InteractionResponse> {
-        self.render(0, actor, expires_at)
+        let mut response = self.render(0, actor, expires_at)?;
+        response.data.as_mut()?.content = Some(
+            "[Terms of Use](<https://togetherweown.com/terms>) · [Privacy Policy](<https://togetherweown.com/privacy>)"
+                .to_owned(),
+        );
+        Some(response)
     }
 
     /// Render a validated absolute target without editing its source message.
