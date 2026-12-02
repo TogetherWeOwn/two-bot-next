@@ -1,4 +1,4 @@
-"""Offline contracts for the coverage partition runner."""
+"""Offline contracts for the coverage partition runner, planner layout and legs step."""
 
 import importlib.util
 import os
@@ -9,6 +9,8 @@ import tempfile
 import textwrap
 import unittest
 import unittest.mock
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,6 +23,8 @@ def load(name, path):
 
 
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
+planner = load("plan_coverage_shards", "scripts/ci/plan-coverage-shards.py")
+merge = load("merge_coverage_shards", "scripts/ci/merge-coverage-shards.py")
 
 # A libtest stand-in: --list (FAKE_SILENT_LIST drops the summary), --exact, --ignored, substring
 # --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
@@ -188,6 +192,130 @@ class RunnerExecutionTests(unittest.TestCase):
         with unittest.mock.patch.object(runner, "listing", lambda command: next(lists)), \
                 self.assertRaisesRegex(ValueError, "different set"):
             runner.plan(["bin"], 1, 2)
+
+
+class PlannerExecutionTests(unittest.TestCase):
+    def test_full_plan_splits_both_sweeps_into_paired_partitions(self):
+        result = planner._full_plan(2, "test")
+        shards = planner.execution_shards(result, 6)
+        self.assertEqual(shards[0], ["sweep-nonignored:0/6", "sweep-ignored:5/6"])
+        self.assertEqual(shards[5], ["sweep-nonignored:5/6", "sweep-ignored:0/6"])
+        dedicated = [leg for shard in shards[6:] for leg in shard]
+        self.assertEqual(len(shards), 8)
+        self.assertEqual(sorted(dedicated),
+                         sorted(leg for leg in result["legs"] if not leg.startswith("sweep-")))
+        merge.check_leg_tokens(" ".join(shard) for shard in shards)
+
+    def test_every_partition_count_covers_each_sweep_exactly_once(self):
+        result = planner._full_plan(4, "test")
+        for count in (1, 2, 3, 6, 9):
+            with self.subTest(count=count):
+                shards = planner.execution_shards(result, count)
+                tokens = [token for shard in shards for token in shard]
+                for sweep in planner.ALWAYS_ON_LEGS:
+                    parts = sorted(t for t in tokens if t.startswith(sweep + ":"))
+                    self.assertEqual(parts, sorted(f"{sweep}:{k}/{count}" for k in range(count)))
+                    self.assertNotIn(sweep, tokens)
+                merge.check_leg_tokens(" ".join(shard) for shard in shards)
+
+    def test_scoped_plan_keeps_only_selected_dedicated_legs(self):
+        result = {"legs": ["sweep-nonignored", "sweep-ignored", "core-feeds_store"],
+                  "shards": [["sweep-nonignored", "core-feeds_store"], ["sweep-ignored"]]}
+        shards = planner.execution_shards(result, 2)
+        self.assertEqual(shards, [["sweep-nonignored:0/2", "sweep-ignored:1/2"],
+                                  ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
+                                  ["core-feeds_store"]])
+
+    def test_cli_writes_the_execution_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp, "plan.json")
+            self.assertEqual(planner.main(["--full", "--shards", "2", "--sweep-partitions", "3",
+                                           "--output", str(out)]), 0)
+            plan = merge.decode_json(out.read_text(), max_depth=4)
+        self.assertEqual(plan["execution"][:3], [
+            ["sweep-nonignored:0/3", "sweep-ignored:2/3"],
+            ["sweep-nonignored:1/3", "sweep-ignored:1/3"],
+            ["sweep-nonignored:2/3", "sweep-ignored:0/3"],
+        ])
+
+
+class LegsStepTests(unittest.TestCase):
+    """Run the real legs step with stubbed tools and record each cov call."""
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/check.yml").read_text())
+        [step] = [step for step in workflow["jobs"]["coverage-shard"]["steps"]
+                  if step.get("id") == "legs"]
+        cls.script = step["run"]
+
+    def run_step(self, legs):
+        with tempfile.TemporaryDirectory() as temp:
+            calls = Path(temp, "calls")
+            stubs = {
+                "rustup": "", "curl": "", "sha256sum": "cat >/dev/null",
+                "tar": 'cp "$COV_STUB" "$RUNNER_TEMP/cargo-llvm-cov"',
+                "uname": "echo x86_64",
+                "cov": ('[[ "$*" == *--output-path* ]] && { echo SF:x > "${@: -1}"; exit 0; }\n'
+                        '[[ "$*" == report* ]] && exit 0\n'
+                        'echo "${TWO_COV_PARTITION-unset}|'
+                        '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"'),
+            }
+            for name, body in stubs.items():
+                Path(temp, name).write_text(f"#!/bin/bash\n{body}\n")
+                Path(temp, name).chmod(0o755)
+            env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", COV_STUB=f"{temp}/cov",
+                       RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp, SHARD_LEGS=legs, SHARD_INDEX="0",
+                       CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch")
+            env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", None)
+            run = subprocess.run(["bash", "-c", self.script], env=env, capture_output=True,
+                                 text=True, timeout=60)
+            lines = calls.read_text().splitlines() if calls.exists() else []
+        return run, [line.split("|", 2) for line in lines]
+
+    def sweeps(self, calls):
+        return {("ignored" if "-- --ignored" in args else "nonignored"): (part, runner)
+                for part, runner, args in calls
+                if args.startswith("llvm-cov --workspace --lib --bins --tests")
+                and "-- property_" not in args}
+
+    def test_partitioned_shard_runs_only_its_sweep_partitions(self):
+        run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        sweeps = self.sweeps(calls)
+        self.assertEqual({k: v[0] for k, v in sweeps.items()},
+                         {"nonignored": "1/6", "ignored": "4/6"})
+        for _, runner_cmd in sweeps.values():
+            self.assertTrue(runner_cmd.endswith("/scripts/ci/coverage_partition.py"), runner_cmd)
+        # Serial re-runs and the starboard replay belong to the base partitions.
+        joined = "\n".join(args for _, _, args in calls)
+        self.assertNotIn("-- property_", joined)
+        self.assertNotIn("ops_overrides_acceptance_tests:: --test-threads=1", joined)
+        self.assertNotIn("starboard_store", joined)
+
+    def test_base_partitions_run_the_extra_steps_unpartitioned(self):
+        run, calls = self.run_step("sweep-nonignored:0/6 sweep-ignored:0/6")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        extras = [(part, args) for part, _, args in calls
+                  if "-- property_" in args or "starboard_store" in args
+                  or "ops_overrides_acceptance_tests:: --test-threads=1" in args]
+        self.assertEqual(len(extras), 3, calls)
+        self.assertTrue(all(part == "" for part, _ in extras), extras)
+
+    def test_unpartitioned_sweeps_run_whole(self):
+        run, calls = self.run_step("sweep-nonignored sweep-ignored")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual({k: v[0] for k, v in self.sweeps(calls).items()},
+                         {"nonignored": "", "ignored": ""})
+
+    def test_malformed_or_duplicate_tokens_fail_before_any_run(self):
+        for legs in ("sweep-ignored:6/6", "sweep-ignored:1", "core-feeds_store:0/2",
+                     "sweep-ignored:0/2 sweep-ignored:1/2", "sweep-ignored sweep-ignored:0/1",
+                     "sweep-ignored:01/2"):
+            with self.subTest(legs=legs):
+                run, calls = self.run_step(legs)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

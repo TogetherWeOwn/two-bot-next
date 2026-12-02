@@ -262,6 +262,15 @@ FULL_LEGS = [
 # changes select no dedicated legs (acceptance contract).
 ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 
+# Test execution, not the ~7.5-minute instrumented build, is the long part of
+# the two sweeps (about 21 and 24 minutes on one runner). Each sweep therefore
+# runs as SWEEP_PARTITIONS libtest partitions ("<leg>:<k>/<n>" tokens, run by
+# scripts/ci/coverage_partition.py). Each sweep shard builds once and runs one
+# partition of each sweep. It pairs non-ignored partition k with ignored
+# partition n-1-k, so the two partition-0 shards, which also run each sweep's
+# extra steps, are different shards.
+SWEEP_PARTITIONS = 6
+
 _CRATE_DIRS = {
     "core": "two-bot-core",
     "discord": "two-bot-discord",
@@ -426,6 +435,37 @@ def _partition(legs, shard_count):
     return shards
 
 
+def partition_token(leg_id, index, count):
+    return f"{leg_id}:{index}/{count}"
+
+
+def execution_shards(result, partitions=SWEEP_PARTITIONS):
+    """Runner layout: sweep partition shards first, then dedicated-leg shards.
+
+    ``result["shards"]`` keeps the per-leg plan. Here each selected sweep is
+    replaced by ``partitions`` partition tokens, one per sweep shard. The
+    dedicated legs keep their planned shards and run without a sweep.
+    """
+    count = int(partitions)
+    if count < 1:
+        raise ValueError("sweep partitions must be at least 1")
+    sweeps = [leg for leg in ALWAYS_ON_LEGS if leg in result["legs"]]
+    shards = []
+    for index in range(count):
+        shard = []
+        for position, sweep in enumerate(sweeps):
+            # Pair partition k of the first sweep with n-1-k of the second.
+            part = index if position % 2 == 0 else count - 1 - index
+            shard.append(partition_token(sweep, part, count))
+        if shard:
+            shards.append(shard)
+    for planned in result["shards"]:
+        dedicated = [leg for leg in planned if leg not in sweeps]
+        if dedicated:
+            shards.append(dedicated)
+    return shards
+
+
 def plan(changed_files, shard_count, *, event_name, ref, metadata):
     """Plan coverage legs/shards. Never raises; errors widen to full set."""
     try:
@@ -541,7 +581,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--head-ref", default="HEAD")
-    parser.add_argument("--shards", type=int, default=4)
+    parser.add_argument("--shards", type=int, default=4,
+                        help="shards for the per-leg plan; dedicated legs keep this layout")
+    parser.add_argument("--sweep-partitions", type=int, default=SWEEP_PARTITIONS,
+                        help="libtest partitions per workspace sweep (one sweep shard each)")
     parser.add_argument("--event", default="pull_request")
     parser.add_argument("--ref", default="refs/pull/1/merge")
     parser.add_argument("--output")
@@ -550,22 +593,28 @@ def main(argv=None):
     parser.add_argument("--full", action="store_true",
                         help="run every leg (a ready PR head or another full-suite run)")
     args = parser.parse_args(argv)
+    if args.sweep_partitions < 1:
+        parser.error("--sweep-partitions must be at least 1")
+    result = _plan_from_args(args)
+    result["execution"] = execution_shards(result, args.sweep_partitions)
+    return _write_output(args.output, result)
+
+
+def _plan_from_args(args):
     if args.full:
-        return _write_output(args.output, _full_plan(args.shards, "full-suite run (ready PR head) runs the full set"))
+        return _full_plan(args.shards, "full-suite run (ready PR head) runs the full set")
     try:
         changed = _changed_from_diff(args.base_ref, args.head_ref)
     except Exception:
-        result = _full_plan(args.shards, "unreadable diff fails closed to full set")
-        return _write_output(args.output, result)
+        return _full_plan(args.shards, "unreadable diff fails closed to full set")
     metadata = _metadata_from_cargo()
-    result = plan(
+    return plan(
         changed,
         args.shards,
         event_name=args.event,
         ref=args.ref,
         metadata=metadata,
     )
-    return _write_output(args.output, result)
 
 
 def _write_output(output, result):
