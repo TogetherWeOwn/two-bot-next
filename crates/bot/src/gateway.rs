@@ -868,6 +868,9 @@ struct CheckpointLiveness {
     in_flight: std::sync::atomic::AtomicBool,
     /// Last completed refresh (the saved stamp at boot); failures leave it.
     last_touch_ms: std::sync::atomic::AtomicI64,
+    /// Reception passed a dispatch whose checkpoint the ordered writer skips
+    /// (presence updates), so the durable sequence trails the shard's.
+    trailing: std::sync::atomic::AtomicBool,
 }
 
 impl CheckpointLiveness {
@@ -879,6 +882,7 @@ impl CheckpointLiveness {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
             last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+            trailing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -928,6 +932,9 @@ enum ReceivedWork {
         Vec<ActivityRow>,
     ),
     Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
+    /// Commit only the cursor, past dispatches the writer applied without a
+    /// commit. Queued behind them, so it never skips unapplied work.
+    Advance(std::time::Duration, GatewaySession),
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
@@ -2050,6 +2057,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
                             let live = session_snapshot(&shard);
+                            // Discord refused every production cold RESUME on
+                            // 2026-12-01/02 (op 9) whose committed sequence had
+                            // trailed the session for minutes; staging restarts
+                            // with a fresh sequence resumed. Once per heartbeat,
+                            // commit the cursor past skipped presence updates
+                            // through the ordered writer. Pending activity rows
+                            // carry the cursor on their own flush.
+                            if activity.is_empty() {
+                                if let Some(saved) = received.as_ref().filter(|saved| {
+                                    live.as_ref().is_some_and(|live| live.id() == saved.session_id)
+                                }) {
+                                    if liveness.trailing.swap(false, Ordering::AcqRel) {
+                                        return Ok(Some(ReceivedWork::Advance(deadline, GatewaySession { updated_at_ms: now_ms, ..saved.clone() })));
+                                    }
+                                }
+                            }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
                                     && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
@@ -2302,6 +2325,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
+                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
+                            liveness.trailing.store(true, Ordering::Release);
+                        }
                         return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)
@@ -2391,6 +2417,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         store.commit_activity(&cursor, activity),
                     ))
                 }
+                ReceivedWork::Advance(deadline, cursor) => handle
+                    .block_on(checkpoint_io(
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        deadline,
+                        store.commit_dispatch(
+                            &cursor,
+                            two_bot_core::gateway_funnel::FunnelBatch::default(),
+                        ),
+                    ))
+                    .map(|_| ()),
                 ReceivedWork::Clear(deadline, cursor, activity) => {
                     let cleared = handle.block_on(checkpoint_io(
                         &worker_state,
