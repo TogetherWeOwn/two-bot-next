@@ -171,13 +171,14 @@ mod tests {
         counters.record(ok);
         counters.record(ok);
 
-        let first = counters.scrape(None).unwrap();
+        let first = counters.scrape(None).expect("first batch");
         assert_eq!(first.rows.len(), 1);
         assert_eq!(first.rows[0].1, 2);
         counters.record(failed);
-        assert_eq!(counters.scrape(Some("wrong")).unwrap().id, first.id);
+        let pending = counters.scrape(Some("wrong")).expect("pending batch");
+        assert_eq!(pending.id, first.id);
 
-        let next = counters.scrape(Some(&first.id)).unwrap();
+        let next = counters.scrape(Some(&first.id)).expect("next batch");
         assert_ne!(next.id, first.id);
         assert_eq!(next.rows.len(), 1);
         assert_eq!(next.rows[0].1, 1);
