@@ -231,6 +231,17 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace("[env.staging.vars]", f"[env.staging.vars]\nTWO_MUSIC = {value}", 1)
                 self.assertTrue(any('must be exactly "1"' in e for e in self.check_config(config)))
 
+    def test_music_control_ships_dark(self):
+        for section in ["env.staging.vars", "env.production.vars"]:
+            dark = BASE.replace(f"[{section}]", f'[{section}]\nTWO_MUSIC_ENABLED = "0"', 1)
+            self.assertEqual(self.check_config(dark), [])
+            for value in ['"1"', '"true"', '""', "1"]:
+                with self.subTest(section=section, value=value):
+                    config = BASE.replace(f"[{section}]", f"[{section}]\nTWO_MUSIC_ENABLED = {value}", 1)
+                    self.assertTrue(any('TWO_MUSIC_ENABLED must be exactly "0"' in e for e in self.check_config(config)))
+        config = BASE.replace("[env.staging.vars]", '[env.staging.vars]\nMUSIC_CONTROL_HMAC = "00"', 1)
+        self.assertTrue(any("MUSIC_CONTROL_HMAC must be an optional Worker secret" in e for e in self.check_config(config)))
+
     def test_music_manifest_commits_no_secrets(self):
         music = tomllib.loads((Path(__file__).parent.parent / "music.wrangler.toml").read_text())
         tables = [music.get("vars", {})] + [env.get("vars", {}) for env in music.get("env", {}).values()]
