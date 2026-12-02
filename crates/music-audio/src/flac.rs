@@ -17,8 +17,7 @@ pub trait RangeReader: Send + Sync {
     /// Length in bytes, stable for the lifetime of the reader.
     fn byte_len(&self) -> u64;
 
-    /// Read at most `buffer.len()` bytes from this track. A short read is
-    /// allowed, but a zero-length read before the advertised end is an error.
+    /// Read at most `buffer.len()` bytes. A zero-byte read before EOF is an error.
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize>;
 }
 
@@ -137,7 +136,7 @@ impl<R: RangeReader> MediaSource for RangeSource<R> {
 }
 
 pub(crate) struct Track {
-    reader: FlacReader<'static>,
+    reader: Option<Box<FlacReader<'static>>>,
     decoder: FlacDecoder,
     pub(crate) rate: u32,
     end: Option<i64>,
@@ -161,11 +160,10 @@ impl Track {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let decoder = FlacDecoder::try_new(params, &Default::default()).map_err(flac_error)?;
-        let end = track
-            .num_frames
-            .and_then(|frames| i64::try_from(frames).ok());
+        // FLAC's STREAMINFO frame count is an unsigned 36-bit field.
+        let end = track.num_frames.map(|frames| frames as i64);
         Ok(Self {
-            reader,
+            reader: Some(Box::new(reader)),
             decoder,
             rate,
             end,
@@ -184,9 +182,18 @@ impl Track {
         if self.end != Some(next) {
             let ts = Timestamp::new(next);
             let position = SeekTo::Timestamp { ts, track_id: 0 };
-            self.reader
-                .seek(SeekMode::Accurate, position)
-                .map_err(flac_error)?;
+            // Symphonia can retain the old packet sequence on a frame-aligned seek.
+            let mut stream = self
+                .reader
+                .take()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .into_inner();
+            stream.rewind()?;
+            let mut reader =
+                Box::new(FlacReader::try_new(stream, Default::default()).map_err(flac_error)?);
+            let result = reader.seek(SeekMode::Accurate, position);
+            self.reader = Some(reader);
+            result.map_err(flac_error)?;
         }
         self.decoder.reset();
         self.next = Some(next);
@@ -199,7 +206,8 @@ impl Track {
             self.next = Some(next);
             return Ok(false);
         }
-        let Some(packet) = self.reader.next_packet().map_err(flac_error)? else {
+        let reader = self.reader.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let Some(packet) = reader.next_packet().map_err(flac_error)? else {
             return if self.end.is_some() {
                 Err(io::ErrorKind::UnexpectedEof.into())
             } else {
@@ -238,8 +246,7 @@ fn stereo(frame: &[f32]) -> [f32; 2] {
     let [left, right, rest @ ..] = frame else {
         return [frame.first().copied().unwrap_or_default(); 2];
     };
-    // FLAC's channel order is defined by channel count. Exclude LFE and
-    // normalize the surround contribution to retain headroom.
+    // Follow FLAC channel order, excluding LFE and normalizing surround gain.
     let (left_extra, right_extra, weight) = match *rest {
         [] => (0.0, 0.0, 0.0),
         [center] => (center, center, MIX),

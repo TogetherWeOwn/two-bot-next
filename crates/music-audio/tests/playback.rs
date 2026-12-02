@@ -62,11 +62,7 @@ fn streaminfo_depth_and_seek() {
     assert_eq!(chunk, [-0.25; 500]);
 }
 
-#[test]
-fn fft_flush_and_reset() {
-    let source =
-        Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]).with_unreadable_picture();
-    let mut track = Playback::open(source).unwrap();
+fn assert_resampled_reset(track: &mut Playback, source_frames: usize) {
     let mut chunk = Vec::new();
     assert!(track.read(&mut chunk).unwrap());
     let first = chunk.clone();
@@ -81,10 +77,23 @@ fn fft_flush_and_reset() {
         assert!(stereo.iter().all(|pair| (pair[0] - pair[1]).abs() < 1e-6));
         frames += chunk.len() / 2;
     }
-    assert_eq!(frames, (48_137 * 48_000_usize).div_ceil(44_100));
+    assert_eq!(frames, (source_frames * 48_000).div_ceil(44_100));
+}
+
+#[test]
+fn fft_flush_and_reset() {
+    let source = Bytes::from(&include_bytes!("fixtures/tone-short-44100.flac")[..]);
+    let mut track = Playback::open(source).unwrap();
+    assert_resampled_reset(&mut track, 2057);
+
+    let source =
+        Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]).with_unreadable_picture();
+    let mut track = Playback::open(source).unwrap();
+    assert_resampled_reset(&mut track, 48_137);
 
     track.seek(43_137).unwrap();
-    frames = 0;
+    let mut frames = 0;
+    let mut chunk = Vec::new();
     while track.read(&mut chunk).unwrap() {
         frames += chunk.len() / 2;
     }
