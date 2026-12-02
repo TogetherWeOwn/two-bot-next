@@ -2,7 +2,7 @@ use std::{future::Future, io, time::Duration};
 
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
-use music_worker::{gateway, Failure};
+use music_worker::{gateway, Failure, LOG_FILTER};
 use tokio::time::timeout;
 use two_bot_core::Secret;
 use two_bot_music_audio::{OpusEncoder, Playback, RangeReader, FRAME_SAMPLES, MAX_PACKET_BYTES};
@@ -27,7 +27,7 @@ impl RangeReader for Fixture {
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
-        .with_env_filter("off,music_worker=info")
+        .with_env_filter(LOG_FILTER)
         .json()
         .init();
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
