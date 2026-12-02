@@ -54,7 +54,9 @@ def discover(start, pattern, exclude):
         raise ValueError("test discovery produced failed imports")
     if not tests:
         raise ValueError("no tests discovered")
-    digest = hashlib.sha256("\n".join(test.id() for test in tests).encode()).hexdigest()
+    # The digest also binds whether a custom suite exists, so a worker whose
+    # discovery differs in that way refuses to run.
+    digest = hashlib.sha256("\n".join([f"custom={bool(custom)}", *(test.id() for test in tests)]).encode()).hexdigest()
     return kept, tests, digest, bool(custom)
 
 

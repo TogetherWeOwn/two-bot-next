@@ -119,6 +119,17 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("running in one worker", result.stdout)
         self.assertIn("suite check", result.stdout)
 
+    def test_worker_refuses_a_suite_that_turned_custom(self):
+        # Same ids in parent and worker, but only the worker gets a custom suite.
+        (self.suites / "test_flip.py").write_text(
+            "import os, unittest\nclass Case(unittest.TestCase):\n def test_a(self): pass\n def test_b(self): pass\n"
+            "class Strict(unittest.TestSuite):\n pass\n"
+            "def load_tests(loader, tests, pattern):\n"
+            " return Strict(tests) if '--worker' in __import__('sys').argv else tests\n")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("different suite", result.stdout)
+
     def test_worker_refuses_a_different_suite(self):
         self.write("test_a", " def test_ok(self): pass")
         result = subprocess.run([sys.executable, str(SCRIPT), "-s", "suites", "-j", "1", "--worker", "0",
