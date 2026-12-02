@@ -22,7 +22,9 @@ use two_bot_core::{
     game_activity_store,
     voice_heat_store::{self, VoiceHeatStoreError},
 };
-use two_bot_cutover::retention::{run_retention, RetentionMode, RETENTION_CADENCE_SECONDS};
+use two_bot_cutover::retention::{
+    run_retention_with_cutover, RetentionMode, V12Cutover, RETENTION_CADENCE_SECONDS,
+};
 
 use crate::backfill_retention_chains::render_retention_failure;
 use crate::db_log::db_class;
@@ -165,6 +167,10 @@ pub(crate) fn pool_from_url(url: &str) -> Result<PgPool, ErrorClass> {
 /// [`ErrorClass::Database`], and retried next cadence.
 #[must_use]
 pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
+    job_with_cutover(pool, mode, V12Cutover::from_env())
+}
+
+pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cutover) -> Job {
     let cadence = CADENCE;
     Job {
         name: NAME,
@@ -175,20 +181,25 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
         action: Arc::new(move || {
             let pool = pool.clone();
             Box::pin(async move {
-                let report = run_retention(&pool, mode).await.map_err(|err| {
-                    let step = err.step();
-                    let failure =
-                        render_retention_failure(FailureClass::StoreUnavailable, step, err.cause());
-                    tracing::warn!(
-                        message = "retention_run_failed",
-                        mode = ?mode,
-                        class = FailureClass::StoreUnavailable.as_str(),
-                        step = step.as_str(),
-                        failure = %failure,
-                        "retention run aborted on a database error, retryable",
-                    );
-                    ErrorClass::Database
-                })?;
+                let report = run_retention_with_cutover(&pool, mode, cutover)
+                    .await
+                    .map_err(|err| {
+                        let step = err.step();
+                        let failure = render_retention_failure(
+                            FailureClass::StoreUnavailable,
+                            step,
+                            err.cause(),
+                        );
+                        tracing::warn!(
+                            message = "retention_run_failed",
+                            mode = ?mode,
+                            class = FailureClass::StoreUnavailable.as_str(),
+                            step = step.as_str(),
+                            failure = %failure,
+                            "retention run aborted on a database error, retryable",
+                        );
+                        ErrorClass::Database
+                    })?;
                 // Stale per-guild game-activity aggregates expire on this same
                 // cadence, never on the hourly flush/send path: quiet guilds
                 // stop accumulating rows while active guilds keep every fresh
@@ -244,7 +255,7 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
                         voice_heat_expiry_failed = heat_expiry.is_err(),
                         "{failure}",
                     );
-                    expire_moderation(&pool, mode).await;
+                    expire_moderation(&pool, mode, cutover).await;
                     return game_expiry.and(heat_expiry);
                 }
                 let partial = report.guild_purges_failed > 0
@@ -301,25 +312,26 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
                         "retention run completed",
                     );
                 }
-                expire_moderation(&pool, mode).await;
+                expire_moderation(&pool, mode, cutover).await;
                 Ok(())
             })
         }),
     }
 }
 
-async fn expire_moderation(pool: &PgPool, mode: RetentionMode) {
+async fn expire_moderation(pool: &PgPool, mode: RetentionMode, cutover: V12Cutover) {
     use two_bot_cutover::retention::run_moderation_retention;
     const BUDGET: Duration = Duration::from_secs(10);
-    let cause = match tokio::time::timeout(BUDGET, run_moderation_retention(pool, mode)).await {
-        Ok(Ok(0)) => return,
-        Ok(Ok(rows)) => {
-            tracing::info!(message = "moderation_retention", mode = ?mode, rows);
-            return;
-        }
-        Ok(Err(err)) => db_class(&err),
-        Err(_) => "timeout",
-    };
+    let cause =
+        match tokio::time::timeout(BUDGET, run_moderation_retention(pool, mode, cutover)).await {
+            Ok(Ok(0)) => return,
+            Ok(Ok(rows)) => {
+                tracing::info!(message = "moderation_retention", mode = ?mode, rows);
+                return;
+            }
+            Ok(Err(err)) => db_class(&err),
+            Err(_) => "timeout",
+        };
     tracing::warn!(message = "moderation_retention_failed", mode = ?mode, cause);
 }
 

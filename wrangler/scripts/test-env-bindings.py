@@ -36,8 +36,14 @@ class ReleaseBindingTests(unittest.TestCase):
         production = environments["production"]["vars"]
         self.assertEqual(staging["TWO_VOICE_LOBBY_BEACON_P0"], "1")
         self.assertEqual(staging["TWO_RETENTION_MODE"], "execute")
-        self.assertNotIn("TWO_VOICE_LOBBY_BEACON_P0", production)
-        self.assertNotIn("V12_EFFECTIVE_AT", production)
+        for flag in (
+            "TWO_VOICE_LOBBY_BEACON_P0",
+            "TWO_EVENT_STORE_CAPTURE",
+            "TWO_EVENT_STORE_LIFECYCLE",
+            "TWO_VOICE_PRESENCE_CAPTURE",
+            "V12_EFFECTIVE_AT",
+        ):
+            self.assertNotIn(flag, production)
         self.assertEqual(production.get("TWO_RETENTION_MODE"), "execute")
 
 

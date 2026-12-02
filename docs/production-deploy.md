@@ -410,7 +410,8 @@ Execute in a separate protected release after the baseline is live.
 Before the retention-only release, check the production Worker's live binding
 names, including secrets, and record that `TWO_VOICE_LOBBY_BEACON_P0` is absent.
 While the live policy predates Version 12, confirm `V12_EFFECTIVE_AT` is also
-absent from the production bindings and release config. Review a dry-run
+absent from the production bindings and release config. The three-year
+moderation sweep begins only when that policy takes effect. Review a dry-run
 `retention_run` from the serving revision for the expected expiry backlog.
 If guild purges are pending, confirm they target departed guilds before
 enabling Execute. Worker and image rollback cannot restore deleted rows.
