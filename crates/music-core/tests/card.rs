@@ -125,17 +125,17 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(playing["components"][0]["accent_color"], PLAYING_ACCENT);
     assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
-    let ends = "<a:nt_playing:9001> Playing · ends <t:1800000245:R>";
-    assert_eq!(status(&playing), ends);
+    assert_eq!(status(&playing), PLAYING_STATUS);
     assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{EPOCH}:{}:play", REVISION + 1));
     assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
-    let second_row = |body: &Value| parts(body).last().unwrap()["components"].clone();
     for (shuffle, mode, labels, glyphs) in MODES {
         (card.shuffle, card.loop_mode) = (shuffle, mode);
-        let row = second_row(&render(&card).body);
+        let body = render(&card).body;
+        validate(&body, REVISION + 1);
+        let row = &parts(&body).last().unwrap()["components"];
         for i in 0..2 {
             assert_eq!(row[i]["label"], labels[i]);
             assert_eq!(row[i]["emoji"]["name"].as_str(), glyphs[i]);
