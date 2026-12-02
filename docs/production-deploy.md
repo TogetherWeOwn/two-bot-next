@@ -397,13 +397,20 @@ code alone does not flip the live setting.
 ### Voice Seeding activation
 
 Before enabling Lobby Starter, Rooms Sparked, or automated `#voice-lobby`
-cards in production, verify that Privacy Policy Version 9 is live at
+cards in production, verify that the live Privacy Policy includes the Version 9
+Voice Seeding disclosure at
 [togetherweown.com/privacy](https://togetherweown.com/privacy) and
 [`/privacy.md`](https://togetherweown.com/privacy.md). Confirm that the serving
 production revisions include all five bot slices and both web slices. Confirm
-the bot runs with `TWO_RETENTION_MODE=execute`. Verify the effective mode with a successful
-production Workers Logs `retention_run` event showing `mode=Execute` for that
-same revision.
+the bot runs with `TWO_RETENTION_MODE=execute`. Verify the effective mode with
+a successful production Workers Logs `retention_run` event showing
+`mode=Execute` for the serving revision before setting
+`TWO_VOICE_LOBBY_BEACON_P0=1` through the protected workflow. Verify the mode
+again on the activated revision. Check the first Spark writes using only a
+row count and the earliest and latest `recorded_at` timestamps in
+`voice_spark_events`.
+To switch off capture while keeping expiry active, use the protected rollback
+to the previously verified retention-only Worker version and container image.
 The approved rollout uses the published policy without a Discord
 `#announcements` post.
 

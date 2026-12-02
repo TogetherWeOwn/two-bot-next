@@ -113,6 +113,16 @@ test("reserved member notification and attendance gates are never forwarded", ()
   }
 });
 
+test("Voice Seeding activation and retention reach the container only as configured", () => {
+  const activation = "TWO_VOICE_LOBBY_BEACON_P0";
+  const retention = { TWO_RETENTION_MODE: "execute" };
+  assert.equal(containerEnv(retention)[activation], undefined);
+  assert.equal(containerEnv({})["TWO_RETENTION_MODE"], undefined);
+  const vars = containerEnv({ ...retention, [activation]: "1" });
+  assert.equal(vars[activation], "1");
+  assert.equal(vars["TWO_RETENTION_MODE"], "execute");
+});
+
 test("Steam reader credential is forwarded only on exact enablement", () => {
   const secret = "synthetic-steam-source-binding";
   const binding = { TWO_BOT_STEAM_SOURCE_DATABASE_URL: secret };

@@ -186,6 +186,9 @@ TWO_VOICE = "1"
 # (docs/voice-presence.md). The staging app's Presence Intent is on
 # (GATEWAY_PRESENCE_LIMITED, 2026-10-10). Rollback: delete the line, redeploy.
 TWO_VOICE_PRESENCE = "1"
+# Qualify the Voice Seeding gate with live expiry in the staging guild.
+TWO_VOICE_LOBBY_BEACON_P0 = "1"
+TWO_RETENTION_MODE = "execute"
 
 [env.production]
 # Production keeps workers.dev enabled (TOG-22861): it has no custom domain
@@ -231,6 +234,8 @@ OPS_ALERT_FORWARDING = "off"
 BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
+# Prove retention on the serving revision before setting the Voice Seeding gate.
+TWO_RETENTION_MODE = "execute"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 
