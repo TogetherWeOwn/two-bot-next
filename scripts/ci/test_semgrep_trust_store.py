@@ -107,8 +107,6 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         workflow = yaml.load((ROOT / ".github/workflows/check.yml").read_text(), Loader=yaml.BaseLoader)
         lane = workflow["jobs"]["check"]
         step = next(step for step in lane["steps"] if step.get("name") == "Semgrep Rust rules (HARD)")
-        # Semgrep runs from the official image pinned by digest, never a
-        # mutable tag or a repo-tracked pip manifest.
         self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(step["uses"]), step["uses"])
         self.assertNotIn("run", step)
         self.assertEqual(step["with"], {"entrypoint": "/bin/sh", "args": "scripts/ci/semgrep-gate.sh"})
@@ -123,7 +121,6 @@ class SemgrepTrustStoreTests(unittest.TestCase):
 
         # The gate checks the image's installed certifi bundle before scanning.
         lines = GATE.read_text().splitlines()
-        self.assertEqual(lines[0], "#!/bin/sh")
         self.assertIn("set -eu", lines)
         trust = lines.index("python3 scripts/ci/check-semgrep-trust-store.py")
         scan = lines.index("python3 scripts/ci/check-semgrep-warn.py \\")

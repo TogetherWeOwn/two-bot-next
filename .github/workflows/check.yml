@@ -643,7 +643,6 @@ jobs:
           QUALITY_HEAD: ${{ github.sha }}
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
-          # The checkout belongs to the job container's user; trust it here.
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: safe.directory
           GIT_CONFIG_VALUE_0: "*"

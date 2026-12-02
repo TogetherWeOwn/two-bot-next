@@ -30,10 +30,11 @@ selector = load("release-sbom-target")
 SHA = "a" * 40
 
 
-def workflow_uses(text):
-    """Every `uses:` value, including quoted keys and flow mappings; comments skipped."""
-    text = re.sub(r"(?m)(^|\s)#.*$", "", text)
-    return re.findall(r"""(?<![\w-])["']?uses["']?[ \t]*:\s*["']?([^\s"',}]+)""", text)
+def workflow_uses(node):
+    """Every `uses` value anywhere in a parsed workflow, whatever its YAML form."""
+    if isinstance(node, dict):
+        return [v for k, v in node.items() if k == "uses"] + workflow_uses(list(node.values()))
+    return [u for item in node for u in workflow_uses(item)] if isinstance(node, list) else []
 
 
 class SupplyChainTests(unittest.TestCase):
@@ -276,13 +277,15 @@ class SupplyChainTests(unittest.TestCase):
                     validator.read_bom(self.directory / "rust-workspace.cdx.json")
                 self.assertEqual(str(ctx.exception), "SBOM components exceed the nesting bound")
 
-    def test_uses_scan_sees_quoted_keys_and_flow_mappings(self):
-        text = '- "uses": docker://x:1 # uses: a@b\n- {uses: a/b@v1}\n- \'uses\' : "c/d@v2"\n- uses:\n    e/f@v3\n- uses: >-\n    g\n'
-        self.assertEqual(workflow_uses(text), ["docker://x:1", "a/b@v1", "c/d@v2", "e/f@v3", ">-"])
+    def test_uses_scan_sees_every_yaml_form(self):
+        text = ('a: [{"uses": docker://x:1}, {uses: a/b@v1}, {? uses : c/d@v2}]\n'
+                'b:\n  - uses: >-\n      e/f@v3\n  - uses:\n      g/h@v4 # uses: i@j\n')
+        self.assertEqual(sorted(workflow_uses(yaml.load(text, Loader=yaml.BaseLoader))),
+                         ["a/b@v1", "c/d@v2", "docker://x:1", "e/f@v3", "g/h@v4"])
 
     def test_all_remote_workflow_actions_are_sha_pinned(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            for action in workflow_uses(path.read_text()):
+            for action in workflow_uses(yaml.load(path.read_text(), Loader=yaml.BaseLoader)):
                 if action.startswith("docker://"):
                     # Container actions pin an OCI image digest, not a commit.
                     self.assertRegex(action, r"\Adocker://[^@\s]+@sha256:[0-9a-f]{64}\Z",
