@@ -33,7 +33,7 @@ SHA = "a" * 40
 def workflow_uses(text):
     """Every `uses:` value, including quoted keys and flow mappings; comments skipped."""
     text = re.sub(r"(?m)(^|\s)#.*$", "", text)
-    return re.findall(r"""(?<![\w-])["']?uses["']?[ \t]*:[ \t]*["']?([^\s"',}]+)""", text)
+    return re.findall(r"""(?<![\w-])["']?uses["']?[ \t]*:\s*["']?([^\s"',}]+)""", text)
 
 
 class SupplyChainTests(unittest.TestCase):
@@ -277,8 +277,8 @@ class SupplyChainTests(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), "SBOM components exceed the nesting bound")
 
     def test_uses_scan_sees_quoted_keys_and_flow_mappings(self):
-        text = '- "uses": docker://x:1 # uses: a@b\n- {uses: a/b@v1}\n- \'uses\' : "c/d@v2"\n'
-        self.assertEqual(workflow_uses(text), ["docker://x:1", "a/b@v1", "c/d@v2"])
+        text = '- "uses": docker://x:1 # uses: a@b\n- {uses: a/b@v1}\n- \'uses\' : "c/d@v2"\n- uses:\n    e/f@v3\n- uses: >-\n    g\n'
+        self.assertEqual(workflow_uses(text), ["docker://x:1", "a/b@v1", "c/d@v2", "e/f@v3", ">-"])
 
     def test_all_remote_workflow_actions_are_sha_pinned(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
