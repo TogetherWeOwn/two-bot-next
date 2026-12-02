@@ -740,7 +740,7 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
     errors = []
     inputs = (((workflow.get("on") or {}).get("workflow_dispatch") or {}).get("inputs") or {})
     if set(inputs) != {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
-                       "release_plan_run_id", "release_pins", "release_recovery_run_id"}:
+                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social"}:
         errors.append(f"{name}: production inputs must contain only the reviewed deploy/restore controls")
     jobs = workflow.get("jobs", {}) or {}
     steps = ((jobs.get("production") or {}).get("steps") or [])

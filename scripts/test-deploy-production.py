@@ -347,7 +347,11 @@ class StaticGuardTests(unittest.TestCase):
         self.assertEqual(value(unstaged["default"]), "false")
         # Unknown inputs are rejected by GitHub before a production run.
         self.assertEqual(set(inputs), {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
-                                       "release_plan_run_id", "release_pins", "release_recovery_run_id"})
+                                       "release_plan_run_id", "release_pins", "release_recovery_run_id",
+                                       "enable_event_social"})
+        enable_event_social = children(inputs["enable_event_social"][1:], 8)
+        self.assertEqual(value(enable_event_social["type"]), "boolean")
+        self.assertEqual(value(enable_event_social["default"]), "false")
         self.assertNotIn("inject_error_rate_spike", "\n".join(LINES))
         self.assertNotIn("INJECT_ERROR_RATE_SPIKE", "\n".join(LINES))
         self.assertNotIn("inject_gateway_failure", "\n".join(LINES))
@@ -493,13 +497,14 @@ class StaticGuardTests(unittest.TestCase):
     def test_production_deploys_only_validated_guard_outputs(self):
         # Raw inputs reach only the guard step's env; everything downstream
         # reads the guard's validated outputs.
-        ordinary = {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold"}
+        ordinary = {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold", "enable_event_social"}
         input_lines = [line.strip() for line in LINES if ordinary.intersection(re.findall(r"inputs\.(\w+)", line))]
         self.assertEqual(input_lines, ["SHA: ${{ inputs.sha }}", "ROLLBACK: ${{ inputs.rollback }}",
                                        "IMAGE: ${{ inputs.image }}",
                                        "ALLOW_UNSTAGED: ${{ inputs.allow_unstaged }}",
                                        "TAKEOVER: ${{ inputs.takeover }}",
-                                       "CUTOVER_HOLD: ${{ inputs.cutover_hold }}"])
+                                       "CUTOVER_HOLD: ${{ inputs.cutover_hold }}",
+                                       "ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}"])
         production = "\n".join(JOBS["production"])
         # Only the protected producer's plan ID and manifest pins can reach the production job.
         self.assertEqual(set(re.findall(r"inputs\.(\w+)", production)), {"release_plan_run_id", "release_pins"})
@@ -524,6 +529,42 @@ class StaticGuardTests(unittest.TestCase):
         }
         self.assertEqual(conditions["      - name: Deploy to production"], ["if: env.MODE == 'deploy'"])
         self.assertEqual(conditions[f"      - name: {ROLLBACK_STEP}"], ["if: env.MODE == 'rollback'"])
+
+    def test_event_social_secrets_are_paired_and_private(self):
+        production = steps(JOBS["production"])
+        prepare_name = "Prepare the paired event-social secret upload"
+        remove_name = "Remove the paired event-social upload file"
+        prepare = next(step for step in production if step[0].endswith(prepare_name))
+        upload = next(step for step in production if step[0].endswith("Deploy to production"))
+        remove = next(step for step in production if step[0].endswith(remove_name))
+        self.assertIn("        if: env.ENABLE_EVENT_SOCIAL == 'true'", prepare)
+        self.assertIn("env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json'",
+                      "\n".join(upload))
+        self.assertIn("        if: always() && env.ENABLE_EVENT_SOCIAL == 'true'", remove)
+        self.assertLess(production.index(prepare), production.index(upload))
+        self.assertLess(production.index(upload), production.index(remove))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "production-event-social.json"
+            secrets = {"TWO_EVENT_SOCIAL_WEBHOOK_URL": "https://receiver.example.test/webhook",
+                       "TWO_EVENT_SOCIAL_WEBHOOK_SECRET": "example-" * 12}
+            env = {"RUNNER_TEMP": tmp, **secrets}
+            for name in secrets:
+                with self.subTest(missing=name):
+                    incomplete = {**env, name: ""}
+                    result = subprocess.run([sys.executable, "-c", inline_script(prepare_name)], env=incomplete,
+                                            capture_output=True, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(path.exists())
+                    for secret in secrets.values():
+                        self.assertNotIn(secret.encode(), result.stdout + result.stderr)
+            result = subprocess.run([sys.executable, "-c", inline_script(prepare_name)], env=env,
+                                    capture_output=True, check=True)
+            self.assertEqual(result.stdout + result.stderr, b"")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_text()), secrets)
+            subprocess.run([sys.executable, "-c", inline_script(remove_name)],
+                           env={"RUNNER_TEMP": tmp}, check=True)
+            self.assertFalse(path.exists())
 
     def test_snapshot_and_auto_rollback_share_the_reviewed_script(self):
         snapshot = inline_script(SNAPSHOT_STEP)
@@ -1033,7 +1074,8 @@ class GuardBehaviourTests(unittest.TestCase):
               ref="refs/heads/main", auto="", resolved_sha=None, event="workflow_dispatch",
               run_sha="", run_conclusion="", run_updated="", hold="", auto_disabled="", spike="",
               run_path="", run_event="", cutover_hold="", release_plan="", release_pins="",
-              repository_id="1396224242", ref_protected="true", run_attempt="1", **responses):
+              repository_id="1396224242", ref_protected="true", run_attempt="1", enable_event_social="false",
+              **responses):
         if image is None:
             image = IMAGE if rollback else ""
         api = {**green(), "staging-latest": {"total_count": 1, "workflow_runs": [staging_run()]},
@@ -1165,6 +1207,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 "AUTO_DISABLED": auto_disabled,
                 "WORKFLOW_RUN_PATH": run_path, "WORKFLOW_RUN_EVENT": run_event,
                 "INJECT_ERROR_RATE_SPIKE": spike, "CUTOVER_HOLD": cutover_hold,
+                "ENABLE_EVENT_SOCIAL": enable_event_social,
                 "PRODUCTION_WORKER_URL": "https://production.example.test",
                 "AUTO_APPROVE": auto,
                 "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
@@ -1189,6 +1232,20 @@ class GuardBehaviourTests(unittest.TestCase):
         self.assertEqual(outputs, {})
         self.assertIn("::error::Refusing production", stdout)
         self.assertIn(reason, stdout)
+
+    def test_event_social_requires_staged_pinned_manual_deploy(self):
+        valid = dict(enable_event_social="true", auto_disabled="true", takeover="true", cutover_hold="false")
+        code, outputs, _, _, _ = self.guard(**valid)
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["enable_event_social"], "true")
+        self.assertNotIn("enable_event_social", self.guard()[1])
+        for overridden in (dict(sha=""), dict(sha=SHA[:7]), dict(rollback="a" * 36), dict(allow_unstaged="true"),
+                           dict(cutover_hold="true"), dict(auto_disabled="false"), dict(run_attempt="2"),
+                           dict(ref_protected="false"), dict(event="schedule"), dict(release_plan="10")):
+            with self.subTest(overridden=overridden):
+                result = self.guard(**{**valid, **overridden})
+                self.assertRefused(result, "event-social requires a fresh protected, staged, exact-SHA deploy")
+                self.assertEqual(result[3], [])
 
     def recheck(self, sha=SHA, hold="", auto_disabled="", **responses):
         api = {"production-readyz": {"status": 200, "build_revision": "f" * 40},
@@ -2742,10 +2799,12 @@ class ShellStepTests(unittest.TestCase):
                     result.stdout + result.stderr)
 
     def gate(self, routes, mode="deploy", sha=SHA, run_id="700", attempt="1",
-               deploy_id=DEPLOY_ID):
+               deploy_id=DEPLOY_ID, enable_event_social=False):
         # deploy_id=None leaves the variable unset, like a caller from before
         # the compute step existed; the gate then judges the legacy shape.
         extra = {} if deploy_id is None else {"DEPLOY_ID": deploy_id}
+        if enable_event_social:
+            extra["ENABLE_EVENT_SOCIAL"] = "true"
         with ScriptedWorker(routes) as worker:
             code, summary, _ = self.bash(GATE, cwd=WRANGLER_DIR, PRODUCTION_URL=worker.url,
                                          MODE=mode, SHA=sha,
@@ -2765,6 +2824,15 @@ class ShellStepTests(unittest.TestCase):
         self.assertEqual(worker.count("/readyz"), 1 + 18)
         self.assertEqual(worker.count("/health"), 1 + 18)
         self.assertEqual({agent for _, agent in worker.hits}, {AGENT})
+
+    def test_event_social_activation_requires_an_unparked_job(self):
+        for jobs, expected in (({}, 1), ({"event_social": {"parked": True}}, 1),
+                               ({"event_social": {"parked": False}}, 0)):
+            with self.subTest(jobs=jobs):
+                readyz = json.dumps({**json.loads(report()), "jobs": jobs})
+                code, summary, _ = self.gate({"/health": [(200, "{}")], "/readyz": [(200, readyz)]},
+                                             enable_event_social=True)
+                self.assertEqual(code, expected, summary)
 
     def test_production_receipt_captures_only_the_first_passing_deploy_probe(self):
         gh = textwrap.dedent('''\
