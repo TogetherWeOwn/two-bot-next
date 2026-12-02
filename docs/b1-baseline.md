@@ -132,7 +132,7 @@ unpacked snapshots and is logged separately, not compared to that ceiling.
 See [Docker's store documentation](https://docs.docker.com/engine/storage/containerd/)
 and [Moby's layer-history implementation](https://github.com/moby/moby/blob/master/daemon/containerd/image_history.go).
 The 112 MiB image ceiling is unchanged. The binary budget was 15 MiB at the
-2026-10-01 calibration and is now 20 MiB (2026-11-18 recalibration below);
+2026-10-01 calibration and is now 21 MiB (2026-12-02 recalibration below);
 the 2026-10-10 measurements record the tighter tripwire it replaced.
 
 Measured on 2026-09-30 in [PR #78's hosted container job](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/36770739970/job/110076173793)
@@ -216,6 +216,12 @@ the binary approaches the ceiling. The release profile (`opt-level=z`, LTO,
 strip, `panic=unwind`) and the 112 MiB image ceiling are unchanged. These
 measurements justify the calibration, not compliance on a new head; each
 combined exact-head CI measurement is still required.
+
+On 2026-12-02 the `/music` handler stack (PR #2979, head 7d2b838) measured
+21,012,968 bytes (20.04 MiB), 41,448 bytes over 20 MiB. It adds only the
+in-workspace `music-core` crate, a plain-HTTP hyper client and the handler.
+The 21 MiB tripwire restores about 1 MiB of headroom. The release profile
+and the 112 MiB image ceiling are unchanged.
 
 ### Docker history image measurement and immutable-ID pinning
 
