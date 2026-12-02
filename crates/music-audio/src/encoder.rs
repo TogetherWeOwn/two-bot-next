@@ -1,7 +1,6 @@
+pub use opusic_c::ErrorCode as EncodeError;
 use opusic_c::{Application, Bandwidth, Bitrate, Channels, Encoder, InbandFec, SampleRate, Signal};
 use opusic_sys as _; // Pin the bundled native implementation.
-
-pub use opusic_c::ErrorCode as EncodeError;
 
 /// Interleaved float samples in 20 ms of 48 kHz stereo.
 pub const FRAME_SAMPLES: usize = 960 * 2;

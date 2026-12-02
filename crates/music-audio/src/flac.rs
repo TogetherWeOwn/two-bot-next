@@ -1,5 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
+use crate::Gain;
 use symphonia::{
     core::{
         codecs::audio::AudioDecoder,
@@ -9,8 +10,6 @@ use symphonia::{
     },
     default::{codecs::FlacDecoder, formats::FlacReader},
 };
-
-use crate::Gain;
 
 /// A random-access source for one immutable, currently playing FLAC stream.
 pub trait RangeReader: Send + Sync {
@@ -45,9 +44,8 @@ impl<R: RangeReader> RangeSource<R> {
             return Err(io::ErrorKind::InvalidData.into());
         }
 
-        // Preserve the two blocks needed for decoding and seeking. Skip
-        // pictures, tags and other metadata without fetching their bodies.
-        // Seek table offsets are relative to the first audio frame.
+        // Keep only decode and seek metadata. Seek table offsets stay valid
+        // because they start at the first audio frame.
         let mut prefix = marker.to_vec();
         let mut last = None;
         for block in 0..256 {

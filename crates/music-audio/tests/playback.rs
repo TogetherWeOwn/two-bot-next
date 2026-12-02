@@ -1,7 +1,5 @@
-use std::{
-    io::{self, Read},
-    ops::Range,
-};
+use std::io::{self, Read};
+use std::ops::Range;
 
 use two_bot_music_audio::{Playback, RangeReader};
 
@@ -85,7 +83,6 @@ fn fft_flush_and_reset() {
     let source = Bytes::from(&include_bytes!("fixtures/tone-short-44100.flac")[..]);
     let mut track = Playback::open(source).unwrap();
     assert_resampled_reset(&mut track, 2057);
-
     let source =
         Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]).with_unreadable_picture();
     let mut track = Playback::open(source).unwrap();
