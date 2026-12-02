@@ -60,8 +60,31 @@ def discover(start, pattern, exclude):
     return kept, tests, digest, bool(custom)
 
 
-def deal(items, jobs):
-    return [items[index::jobs] for index in range(jobs) if items[index::jobs]]
+def unit_key(position, test):
+    """Tests that share fixtures stay together: a module with module-level
+    fixtures, else a class with class-level setup or teardown."""
+    cls = type(test)
+    module = sys.modules.get(cls.__module__)
+    if hasattr(module, "setUpModule") or hasattr(module, "tearDownModule"):
+        return ("module", cls.__module__)
+    if any(getattr(cls, name).__func__ is not getattr(unittest.TestCase, name).__func__
+           for name in ("setUpClass", "tearDownClass")):
+        return ("class", cls.__module__, cls.__qualname__)
+    return ("test", position)
+
+
+def deal(tests, jobs):
+    """Deterministic bins of whole fixture units, each unit to the lightest bin.
+
+    Returns min(jobs, units) non-empty bins in discovery order, so a worker
+    that recomputes it with the parent's bin count gets the same bins."""
+    units = {}
+    for position, test in enumerate(tests):
+        units.setdefault(unit_key(position, test), []).append(position)
+    bins = [[] for _ in range(min(jobs, len(units)))]
+    for positions in units.values():
+        min(bins, key=len).extend(positions)
+    return [[tests[position] for position in sorted(group)] for group in bins]
 
 
 def run_worker_tests(args):
@@ -71,7 +94,7 @@ def run_worker_tests(args):
         raise ValueError("worker discovered a different suite than the parent")
     # A single worker runs the discovered suites as they are, so a custom
     # TestSuite.run() (from load_tests) keeps its behavior.
-    mine = tests if args.jobs == 1 else tests[args.worker::args.jobs]
+    mine = tests if args.jobs == 1 else deal(tests, args.jobs)[args.worker]
     suite = kept if args.jobs == 1 else unittest.TestSuite(mine)
     result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
     if result.testsRun != len(mine):

@@ -18,14 +18,16 @@ CASE = "import unittest\nclass Case(unittest.TestCase):\n{}\n"
 
 
 class DealTests(unittest.TestCase):
-    def test_every_id_goes_to_exactly_one_worker(self):
-        ids = [f"m.C.t{i}" for i in range(23)]
+    def test_every_test_goes_to_exactly_one_worker(self):
+        tests = [unittest.FunctionTestCase(lambda: None) for _ in range(23)]
         for jobs in (1, 4, 23, 40):
             with self.subTest(jobs=jobs):
-                groups = runner.deal(ids, jobs)
-                self.assertEqual(sorted(sum(groups, [])), sorted(ids))
+                groups = runner.deal(tests, jobs)
+                self.assertEqual(sorted(map(id, sum(groups, []))), sorted(map(id, tests)))
                 self.assertTrue(all(groups))
-                self.assertEqual(len(groups), min(jobs, len(ids)))
+                self.assertEqual(len(groups), min(jobs, len(tests)))
+                self.assertLessEqual(max(map(len, groups)) - min(map(len, groups)), 1)
+                self.assertEqual(groups, runner.deal(tests, len(groups)))
 
 
 class RunnerTests(unittest.TestCase):
@@ -129,6 +131,15 @@ class RunnerTests(unittest.TestCase):
         result = self.run_suites()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("different suite", result.stdout)
+
+    def test_class_and_module_fixtures_stay_in_one_worker(self):
+        # tearDownClass checks state that both methods build together.
+        (self.suites / "test_fixture.py").write_text(
+            "import unittest\nclass Case(unittest.TestCase):\n seen = []\n"
+            " def test_a(self): self.seen.append('a')\n def test_b(self): self.seen.append('b')\n"
+            " @classmethod\n def tearDownClass(cls): assert cls.seen == ['a', 'b'], 'class fixture split'\n")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_worker_refuses_a_different_suite(self):
         self.write("test_a", " def test_ok(self): pass")
