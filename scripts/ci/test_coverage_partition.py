@@ -45,7 +45,7 @@ FAKE_LIBTEST = textwrap.dedent('''\
         log.write("x" * int(os.environ.get("FAKE_WRITE", "0")))
     if "--logfile" in flags:
         with open(args[args.index("--logfile") + 1], "w") as results:
-            results.writelines(f"{'ok' if n in ran else 'ignored: needs a db'} {n}\\n" for n in names if n in ran or TESTS[n])
+            results.writelines(f"{'ok' if n in ran else 'ignored: needs a db,\\nset by CI'} {n}\\n" for n in names if n in ran or TESTS[n])
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 ''')
 
@@ -58,9 +58,10 @@ class RunnerUnitTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.parse_partition(bad)
 
-    def test_result_log_accepts_only_passed_or_ignored_records(self):
-        self.assertEqual(runner.completed("ok b\nignored a\nignored: needs a db c\n"), ["a", "b", "c"])
-        for bad in ("failed a\n", "failed: boom a\n", "ok\n", "ok a <0.1s>\n"):
+    def test_result_log_counts_only_passed_records_and_rejects_failures(self):
+        log = "ok b\nignored a\nignored: needs a db\nand a second line c\nok d\n"
+        self.assertEqual(runner.completed(log), ["b", "d"])
+        for bad in ("failed a\n", "ok b\nfailed: boom a\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.completed(bad)
 
@@ -176,8 +177,9 @@ class RunnerExecutionTests(unittest.TestCase):
         wrapper.chmod(0o755)
         result = self.run_runner("0/2", inner=f"{wrapper}")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Listing, the exact re-listing and the run all go through the wrapper.
-        self.assertEqual(trace.read_text().split(), ["wrapped"] * 3)
+        # Listing, the exact re-listing, the ignored listing and the run all
+        # go through the wrapper.
+        self.assertEqual(trace.read_text().split(), ["wrapped"] * 4)
         self.assertTrue(self.ran())
 
     def test_selection_mismatch_fails_closed(self):

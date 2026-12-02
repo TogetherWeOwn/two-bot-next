@@ -84,17 +84,23 @@ def listing(command):
 
 
 def completed(results):
-    """Names libtest's --logfile records as passed or ignored; nothing else.
+    """Names libtest's --logfile records as passed (``ok <name>``).
 
-    libtest writes ``ok <name>``, ``ignored <name>`` or, for an ignore
-    reason, ``ignored: <reason> <name>``. Test names contain no spaces.
+    Ignored tests are recorded as ``ignored [: <reason>] <name>``, and a reason
+    may span lines, so only ``ok`` records count. Any ``failed`` record fails.
     """
     lines = results.splitlines()
-    names = [re.fullmatch(r"(?:ok|ignored|ignored: .*) (\S+)", line) for line in lines]
-    if not all(names):
-        bad = next(line for line, name in zip(lines, names) if not name)
-        raise ValueError(f"libtest result log has a record that did not pass: {bad[:200]!r}")
-    return sorted(match[1] for match in names)
+    if any(line.startswith("failed") for line in lines):
+        raise ValueError("libtest result log records a failed test")
+    return sorted({match[1] for line in lines if (match := re.fullmatch(r"ok (\S+)", line))})
+
+
+def runnable(final, chosen, args):
+    """The selected tests libtest runs: without --ignored/--include-ignored,
+    the selection minus its ignored tests."""
+    if "--ignored" in args or "--include-ignored" in args:
+        return chosen
+    return sorted(set(chosen) - set(listing(final + ["--ignored"])))
 
 
 def plan(command, index, count):
@@ -127,6 +133,7 @@ def main(argv=None):
         if not inventory:
             raise ValueError(f"{INVENTORY_ENV} must name the inventory file")
         final, names, chosen = plan(command, index, count)
+        expected = runnable(final, chosen, argv[1:]) if final else []
         digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
         with open(inventory, "a", encoding="utf-8") as record:
             record.write(f"{label}\t{len(names)}\t{digest}\n")
@@ -148,7 +155,7 @@ def main(argv=None):
         try:
             with open(results, encoding="utf-8") as log:
                 records = log.read(OUTPUT_CAP_BYTES + 1)
-            if len(records) > OUTPUT_CAP_BYTES or completed(records) != chosen:
+            if len(records) > OUTPUT_CAP_BYTES or completed(records) != expected:
                 raise ValueError("libtest did not complete every selected test")
         except (OSError, ValueError) as error:
             print(f"::error::coverage partition {raw}: {label}: {error}", file=sys.stderr)
