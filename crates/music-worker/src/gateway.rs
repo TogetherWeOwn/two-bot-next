@@ -1,0 +1,129 @@
+use std::time::Duration;
+
+use tokio::time::timeout;
+use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt};
+use twilight_model::id::Id;
+use two_bot_core::Secret;
+
+use crate::{voice, voice::Join, voice_state, Failure};
+
+/// Play a finite sequence of already encoded 20 ms frames in one voice channel.
+pub async fn play(
+    guild: u64,
+    channel: u64,
+    application: u64,
+    token: &Secret<String>,
+    opus: &[Vec<u8>],
+) -> Result<usize, Failure> {
+    if guild == 0 || channel == 0 || application == 0 || opus.is_empty() {
+        return Err(Failure::Config);
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut shard = Shard::new(
+        ShardId::ONE,
+        token.expose().clone(),
+        Intents::GUILD_VOICE_STATES,
+    );
+    let events = EventTypeFlags::RESUMED
+        | EventTypeFlags::READY
+        | EventTypeFlags::VOICE_STATE_UPDATE
+        | EventTypeFlags::VOICE_SERVER_UPDATE;
+    let mut user = None;
+    let mut state = None;
+    let mut server = None;
+    let mut retries = 0;
+    loop {
+        let event = shard
+            .next_event(events)
+            .await
+            .ok_or(Failure::Gateway)?
+            .map_err(|_| Failure::Gateway)?;
+        match event {
+            Event::Ready(ready) => {
+                if ready.application.id.get() != application {
+                    return Err(Failure::Config);
+                }
+                user = Some(ready.user.id);
+                state = None;
+                server = None;
+                shard.command(&voice_state(guild, Some(channel)));
+            }
+            Event::Resumed => shard.command(&voice_state(guild, Some(channel))),
+            Event::VoiceStateUpdate(update)
+                if Some(update.user_id) == user && update.guild_id == Some(Id::new(guild)) =>
+            {
+                if update.channel_id == Some(Id::new(channel)) && update.self_deaf {
+                    state = Some(Secret::new(update.0.session_id));
+                } else if update.channel_id.is_none() && retries == 1 {
+                    shard.command(&voice_state(guild, Some(channel)));
+                } else {
+                    return Err(Failure::Gateway);
+                }
+            }
+            Event::VoiceServerUpdate(update) if update.guild_id == Id::new(guild) => {
+                server = update
+                    .endpoint
+                    .map(|endpoint| (endpoint, Secret::new(update.token)));
+            }
+            Event::GatewayClose(_) => return Err(Failure::Gateway),
+            _ => {}
+        }
+        if let (Some(user), Some(_), Some(_)) = (user, &state, &server) {
+            let session = state.take().ok_or(Failure::Gateway)?;
+            let (endpoint, token) = server.take().ok_or(Failure::Gateway)?;
+            let join = Join {
+                server: guild,
+                user: user.get(),
+                channel,
+                endpoint,
+                session,
+                token,
+            };
+            let sender = shard.sender();
+            let play = voice::play(&join, opus, || {
+                sender
+                    .command(&voice_state(guild, Some(channel)))
+                    .map_err(|_| Failure::Gateway)
+            });
+            tokio::pin!(play);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    event = shard.next_event(events) => match event {
+                        Some(Ok(Event::VoiceStateUpdate(update))) if update.user_id == user
+                            && update.guild_id == Some(Id::new(guild))
+                            && (update.channel_id != Some(Id::new(channel)) || !update.self_deaf) => break Err(Failure::Gateway),
+                        Some(Ok(Event::VoiceServerUpdate(update))) if update.guild_id == Id::new(guild) => break Err(Failure::Gateway),
+                        Some(Ok(Event::Resumed)) => shard.command(&voice_state(guild, Some(channel))),
+                        Some(Ok(Event::GatewayClose(_)) | Err(_)) | None => break Err(Failure::Gateway),
+                        _ => {}
+                    },
+                    result = &mut play => break result,
+                }
+            };
+            shard.command(&voice_state(guild, None));
+            if matches!(
+                result,
+                Err(Failure::Socket | Failure::Dave | Failure::Timeout)
+            ) && retries == 0
+            {
+                retries += 1;
+                continue;
+            }
+            // Poll the shard so the leave command is written before releasing the gateway.
+            let _ = timeout(Duration::from_secs(2), async {
+                while let Some(Ok(event)) =
+                    shard.next_event(EventTypeFlags::VOICE_STATE_UPDATE).await
+                {
+                    if matches!(event, Event::VoiceStateUpdate(update) if update.user_id == user
+                        && update.guild_id == Some(Id::new(guild)) && update.channel_id.is_none())
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+            return result;
+        }
+    }
+}

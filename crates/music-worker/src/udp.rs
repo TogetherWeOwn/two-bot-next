@@ -51,6 +51,11 @@ impl VoiceUdp {
         Ok(())
     }
 
+    pub async fn keepalive(&self) -> Result<(), Failure> {
+        self.socket.send(&self.ssrc.to_be_bytes()).await?;
+        Ok(())
+    }
+
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), Failure> {
         self.nonce = self.nonce.checked_add(1).ok_or(Failure::Protocol)?;
         let nonce = self.nonce.to_be_bytes();

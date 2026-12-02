@@ -1,7 +1,9 @@
 //! Outbound DAVE and UDP transport for the music worker.
 
 pub mod e2ee;
+pub mod gateway;
 pub mod udp;
+mod voice;
 
 use std::io;
 
@@ -13,6 +15,10 @@ pub const LOG_FILTER: &str = "off,music_worker=info";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
+    Audio,
+    Config,
+    Gateway,
+    Timeout,
     Socket,
     Protocol,
     Dave,
