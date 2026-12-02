@@ -7,6 +7,13 @@ use music_core::queue::LoopMode;
 
 pub const EPOCH: u64 = 7;
 pub const REVISION: u64 = 41;
+#[allow(dead_code)] // Only the card_message tests use it.
+pub const SESSION: music_core::lease::Session = music_core::lease::Session {
+    guild: 10,
+    identity: 20,
+    channel: 30,
+    epoch: EPOCH,
+};
 pub const ACTIONS: [&str; 9] = [
     "previous", "play", "pause", "skip", "stop", "queue", "shuffle", "loop", "favorite",
 ];
