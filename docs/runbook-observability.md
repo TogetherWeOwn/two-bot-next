@@ -40,6 +40,19 @@ No Gatus or third-party monitor is used.
   revision. The Worker version ID is distinct from the Git SHA. Production
   release tags are created by the successful promotion flow, not by hand.
 
+## Command counts
+
+Query `two_bot_command_production` or `two_bot_command_staging`. Blobs 1–5
+carry command, kind, outcome, error class and latency bucket. Count with
+`SUM(double1 * _sample_interval)`. Custom names use `other`; batches can group
+excess series into an `overflow` row. The tracked cadence and 96-row cap allow
+up to 8.6M writes in a 31-day cycle across both environments.
+[Analytics Engine pricing](https://developers.cloudflare.com/analytics/analytics-engine/pricing/)
+
+The DO records a batch receipt before writing points to avoid duplicate counts.
+A crash can lose in-memory or partly written batches. Use the structured log
+reference to find an individual interaction.
+
 ## Log retention for postmortems
 
 Postmortems query Workers Logs directly; no separate log export exists.

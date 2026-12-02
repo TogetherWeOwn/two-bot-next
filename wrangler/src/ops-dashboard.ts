@@ -5,7 +5,7 @@
  * - Human auth is Cloudflare Access service tokens on the summary: every
  *   request to `GET /ops/summary` must carry both `CF-Access-Client-Id` and
  *   `CF-Access-Client-Secret` headers. The page itself is static and ungated
- *   so a browser can open it; it holds no data and only fetches the summary.
+ *   so a browser can open it. Its application fetches only the summary.
  *   The edge Access app (Service Auth rule, strict mode) validates the
  *   summary first; the Worker re-validates against its own
  *   `OPS_DASHBOARD_CLIENT_ID` / `OPS_DASHBOARD_CLIENT_SECRET` Worker secrets
@@ -109,7 +109,7 @@ export async function dashboardRefusal(
   return null;
 }
 
-/** The static dashboard page: no external resources, only `GET` fetches. */
+/** The dashboard markup shared by both environments. */
 export const DASHBOARD_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -339,26 +339,39 @@ document.getElementById("disconnect").addEventListener("click", () => {
 </html>
 `;
 
+// Pin the Cloudflare release and its integrity hash because the dashboard
+// also accepts operator credentials in the browser.
+const RUM_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092";
+const RUM_INTEGRITY = "sha384-DSBfgE0somecFTMgit0M4sNXN8O0JQ/LGM3DGGPVvgXIPZvW+H1zSYjc6O83LLBv";
+const RUM_ENDPOINT = "https://cloudflareinsights.com/cdn-cgi/rum";
+
 // Hash the exact inline block bytes, including their surrounding newlines.
 // The dashboard test checks these pins whenever the static page changes.
-const DASHBOARD_CSP = [
+const DASHBOARD_CSP = (rum: boolean) => [
   "default-src 'none'",
-  "connect-src 'self'",
+  `connect-src 'self'${rum ? ` ${RUM_ENDPOINT}` : ""}`,
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
-  "script-src 'sha256-D3Mj7MW5UP9M3/Y0JBDkauGJcAjNdmVv3UbplE0tXLY='",
+  `script-src 'sha256-D3Mj7MW5UP9M3/Y0JBDkauGJcAjNdmVv3UbplE0tXLY='${rum ? ` '${RUM_INTEGRITY}'` : ""}`,
   "style-src 'sha256-XfBF+coe4Stt3RC6YIku87CPj/YAhk41yequAyR3nkA='",
 ].join("; ");
 
 /** Serve the static page: exact path, `GET` only, never cached. */
-export function dashboardPageResponse(): Response {
-  return new Response(DASHBOARD_HTML, {
+export function dashboardPageResponse(siteTag?: string): Response {
+  // The tag is Cloudflare's public site identifier. Restrict its alphabet
+  // before interpolating it into an HTML attribute.
+  const rum = siteTag?.length === 32 && /^[a-f0-9]{32}$/.test(siteTag);
+  const html = rum ? DASHBOARD_HTML.replace("</body>", [
+    `<script defer fetchpriority="low" src="${RUM_SCRIPT}" integrity="${RUM_INTEGRITY}" crossorigin="anonymous" data-cf-beacon='{"token":"${siteTag}"}'></script>`,
+    "</body>",
+  ].join("\n")) : DASHBOARD_HTML;
+  return new Response(html, {
     status: 200,
     headers: withSecurityHeaders({
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
-      "content-security-policy": DASHBOARD_CSP,
+      "content-security-policy": DASHBOARD_CSP(rum),
     }),
   });
 }

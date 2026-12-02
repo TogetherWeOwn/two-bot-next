@@ -182,13 +182,13 @@ DISCORD_APPLICATION_ID = "1469137636663758888"
 # Never top-level and never production: scripts/check-env-bindings.py fails
 # either. Rollback: delete the line, redeploy.
 TWO_VOICE = "1"
-# Staging-only: request GUILD_PRESENCES so room names show games and streams
-# (docs/voice-presence.md). The staging app's Presence Intent is on
-# (GATEWAY_PRESENCE_LIMITED, 2026-10-10). Rollback: delete the line, redeploy.
+# Staging-only Presence Intent adds games and streams to room names.
+# Rollback: unset, redeploy (docs/voice-presence.md).
 TWO_VOICE_PRESENCE = "1"
 # Qualify the Voice Seeding gate with live expiry in the staging guild.
 TWO_VOICE_LOBBY_BEACON_P0 = "1"
 TWO_RETENTION_MODE = "execute"
+WEB_ANALYTICS_SITE_TAG = "5f6529ac500a49afa79e310b425b104b"
 
 [env.production]
 # Production keeps workers.dev enabled (TOG-22861): it has no custom domain
@@ -236,6 +236,7 @@ KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
 # Verify the production retention pass before enabling Voice Seeding capture.
 TWO_RETENTION_MODE = "execute"
+WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 
@@ -263,3 +264,13 @@ invocation_logs = true
 [env.staging.observability.traces]
 enabled = true
 head_sampling_rate = 1
+
+
+# Keep staging samples out of the production command dataset.
+[[env.staging.analytics_engine_datasets]]
+binding = "COMMAND_ANALYTICS"
+dataset = "two_bot_command_staging"
+
+[[env.production.analytics_engine_datasets]]
+binding = "COMMAND_ANALYTICS"
+dataset = "two_bot_command_production"

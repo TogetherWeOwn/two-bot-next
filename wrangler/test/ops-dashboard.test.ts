@@ -210,6 +210,27 @@ test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the unchanged page's inline blo
   }, "all existing page headers stay unchanged");
 });
 
+test("the dashboard serves the pinned full Cloudflare Web Analytics beacon", async () => {
+  const { env, calls } = configured();
+  const tag = "a".repeat(32);
+  const response = await get({ ...env, WEB_ANALYTICS_SITE_TAG: tag }, OPS_DASHBOARD_PATH);
+  const html = await response.text();
+  const script = html.match(/<script defer fetchpriority="low" src="(https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\/v[a-f0-9]+)" integrity="(sha384-[A-Za-z0-9+/]+)" crossorigin="anonymous" data-cf-beacon='([^']+)'><\/script>/);
+  assert.ok(script);
+  assert.deepEqual(JSON.parse(script[3]!), { token: tag });
+  const csp = response.headers.get("content-security-policy")!;
+  assert.match(csp, /connect-src 'self' https:\/\/cloudflareinsights\.com\/cdn-cgi\/rum;/);
+  assert.ok(csp.includes(`'${script[2]}'`));
+  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|static\.cloudflareinsights\.com/);
+  assert.equal(calls.length, 0);
+
+  for (const [siteTag, headers] of [["'><script>unexpected</script>", {}], [tag, { "sec-gpc": "1" }]] as const) {
+    const withheld = await get({ ...env, WEB_ANALYTICS_SITE_TAG: siteTag }, OPS_DASHBOARD_PATH, { headers });
+    assert.doesNotMatch(await withheld.text(), /data-cf-beacon|unexpected/);
+    assert.doesNotMatch(withheld.headers.get("content-security-policy")!, /cloudflareinsights/);
+  }
+});
+
 function extractPageScript(html: string): string {
   const match = html.match(/<script>([\s\S]*?)<\/script>/i);
   assert.ok(match, "page must contain one inline script");

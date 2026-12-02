@@ -44,6 +44,10 @@ import {
   STAGING_AUTOMOD_PLAN, automodRecoverAllowed, automodReservationAllowed, automodStartAllowed, type StagingAutomodPlan,
 } from "./staging-automod-plan.ts";
 import { parseUniqueJson } from "./unique-json.ts";
+import {
+  COMMAND_ANALYTICS_ACK, COMMAND_ANALYTICS_KEY, COMMAND_ANALYTICS_MAX_BYTES, COMMAND_ANALYTICS_PATH,
+  isCommandAnalyticsBatchId, parseCommandAnalyticsBatch,
+} from "./command-analytics.ts";
 import { stagingDatabaseEvidence } from "./staging-database-fingerprint.ts";
 import { PREVIEW_HEADER, parseRegistryJson, previewRefusal, readPreview, readPreviewAbsent } from "./staging-preview.ts";
 import {
@@ -230,6 +234,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
    */
   OPS_DASHBOARD_CLIENT_ID?: string;
   OPS_DASHBOARD_CLIENT_SECRET?: string;
+  WEB_ANALYTICS_SITE_TAG?: string;
+  COMMAND_ANALYTICS?: AnalyticsEngineDataset;
   /** Dedicated least-privilege bearer for the admin control surface
    * (GET /ops/config, /ops/kill-switch, /ops/audit). Absent/short → dark. */
   OPS_CONTROL_TOKEN?: string;
@@ -2351,6 +2357,7 @@ export class TwoBotContainer extends Container<Env> {
         // Persistence, primary logs, remediation and the successor are complete
         // before optional transport starts. Stay inside the same ownership gate.
         await this.forwardNotifications(notifications, turnStartedAt);
+        await this.exportCommandAnalytics(turnStartedAt);
       });
     } catch (error) {
       if (error instanceof OwnershipRefused) refused(error);
@@ -2614,6 +2621,42 @@ export class TwoBotContainer extends Container<Env> {
       }
     } catch {
       console.warn("two-bot metrics scrape failed");
+    }
+  }
+
+  /** Pull only from the private container port, after existing keepalive work. */
+  private async exportCommandAnalytics(turnStartedAt: number): Promise<void> {
+    const dataset = this.env.COMMAND_ANALYTICS;
+    const allowance = Math.min(3000, KEEPALIVE_FORWARDING_CUTOFF_MS - (Date.now() - turnStartedAt));
+    if (!dataset || allowance <= 0) return;
+    const signal = AbortSignal.timeout(allowance);
+    try {
+      const stored = await abortable(this.ctx.storage.get<unknown>(COMMAND_ANALYTICS_KEY), signal);
+      const ack = isCommandAnalyticsBatchId(stored) ? stored : undefined;
+      const response = await deadlineFetch(this.containerFetch(`http://c${COMMAND_ANALYTICS_PATH}`, {
+        headers: ack ? { [COMMAND_ANALYTICS_ACK]: ack } : {},
+        signal,
+      }), signal);
+      if (!response.ok) {
+        releaseBody(response);
+        throw new Error("command_analytics_scrape_failed");
+      }
+      const body = await readBoundedText(response, COMMAND_ANALYTICS_MAX_BYTES, signal, true);
+      if (body === null || signal.aborted) throw new Error("command_analytics_body_invalid");
+      const batch = parseCommandAnalyticsBatch(body);
+      if (!batch || batch.id === ack) return;
+
+      // Analytics Engine has no acknowledgement or idempotency key. Persist
+      // before handing off so alarm retries cannot count a batch twice.
+      await this.ctx.storage.put(COMMAND_ANALYTICS_KEY, batch.id);
+      for (const point of batch.points) dataset.writeDataPoint(point);
+      if (batch.rejectedRows) throw new Error("invalid_command_analytics_row");
+    } catch {
+      console.warn(JSON.stringify({
+        event: "command_analytics_delivery_failed",
+        error_class: "command_analytics_delivery_failed",
+        version: releaseTag(this.lastRelease),
+      }));
     }
   }
 
@@ -3006,7 +3049,7 @@ export default {
       if (request.method !== "GET") {
         return new Response("not found", { status: 404, headers: withSecurityHeaders() });
       }
-      return dashboardPageResponse();
+      return dashboardPageResponse(request.headers.get("sec-gpc") === "1" ? undefined : env.WEB_ANALYTICS_SITE_TAG);
     }
     // Read-only ops summary (TOG-22860 + TOG-22861, dual-gate budget
     // TOG-29408): the roll-up serves two operator audiences, so either
