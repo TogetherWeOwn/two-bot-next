@@ -1009,17 +1009,17 @@ impl InteractionRuntime {
             // claiming either outcome; the generic copy mentions saved state
             // and would mislead when nothing was saved.
             Err(LfgError::Database(_)) if seat_edit_request => {
+                two_bot_core::interaction_scope::record_failure("lfg_failure");
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
-                    failure = true,
                     "LFG seat increase failed; details withheld"
                 );
                 "LFG seat increase failed; check the current capacity before retrying.".into()
             }
             Err(_) => {
+                two_bot_core::interaction_scope::record_failure("lfg_failure");
                 tracing::warn!(
                     interaction_id = interaction.id.get().to_string(),
-                    failure = true,
                     "LFG operation failed; details withheld"
                 );
                 "LFG operation failed; check the saved state before retrying.".into()

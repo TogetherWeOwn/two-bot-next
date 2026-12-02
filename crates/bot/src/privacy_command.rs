@@ -245,7 +245,8 @@ pub(crate) async fn privacy_command(
                 Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
                 Ok(_) => "Your leaderboard opt-out is cleared for this server. Analytics privacy settings still apply.",
                 Err(err) => {
-                    tracing::warn!(failure = true, reason = db_class(&err), "leaderboard privacy update failed");
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
+                    tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
                     STORE_FAILURE_REPLY
                 }
             };
@@ -265,11 +266,8 @@ pub(crate) async fn privacy_command(
             {
                 Ok(outcome) => finish(executor, interaction, opt_out_reply(&outcome)).await,
                 Err(err) => {
-                    tracing::warn!(
-                        failure = true,
-                        reason = db_class(&err),
-                        "privacy opt-out failed"
-                    );
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
+                    tracing::warn!(reason = db_class(&err), "privacy opt-out failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
@@ -299,11 +297,8 @@ pub(crate) async fn privacy_command(
                 .await;
             }
             Err(err) => {
-                tracing::warn!(
-                    failure = true,
-                    reason = db_class(&err),
-                    "privacy opt-in failed"
-                );
+                two_bot_core::interaction_scope::record_failure("privacy_store");
+                tracing::warn!(reason = db_class(&err), "privacy opt-in failed");
                 finish(executor, interaction, STORE_FAILURE_REPLY).await;
             }
         },
@@ -331,11 +326,8 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 (Err(err), _) | (_, Err(err)) => {
-                    tracing::warn!(
-                        failure = true,
-                        reason = db_class(&err),
-                        "privacy status failed"
-                    );
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
+                    tracing::warn!(reason = db_class(&err), "privacy status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
                 }
             }
