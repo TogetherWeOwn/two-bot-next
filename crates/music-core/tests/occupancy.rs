@@ -3,13 +3,11 @@ use Event::*;
 use Presence::{Empty, Occupied, Unverifiable};
 
 const EPOCH: u64 = 7;
-const IDLE: u64 = 45_000;
 const NONE: Option<Action> = None;
 const HOLD: Option<Action> = Some(Action::Hold);
 const RELEASE: Option<Action> = Some(Action::Release);
 const EMPTY: Option<Action> = Some(Action::End(End::Empty));
 const UNVERIFIED: Option<Action> = Some(Action::End(End::Unverified));
-const IDLE_END: Option<Action> = Some(Action::End(End::Idle));
 
 fn req(number: u64) -> Request {
     Request {
@@ -27,18 +25,16 @@ enum Event {
     Tick(u64),
     Signal(u64),
     Answer(u64, Request, Presence),
-    Idle(u64, bool),
     Wake(Option<u64>),
 }
 
 fn run(steps: &[(Event, Option<Action>)]) {
-    let mut occupancy = Occupancy::start(EPOCH, 0, IDLE);
+    let mut occupancy = Occupancy::start(EPOCH, 0);
     for (step, (event, expected)) in steps.iter().enumerate() {
         let actual = match *event {
             Tick(now) => occupancy.tick(now),
             Signal(now) => occupancy.signal_empty(now),
             Answer(now, request, presence) => occupancy.answer(now, request, presence),
-            Idle(now, idle) => occupancy.set_idle(now, idle),
             Wake(at) => {
                 assert_eq!(occupancy.next_wake(), at, "step {step}");
                 continue;
@@ -66,17 +62,44 @@ fn a_lost_signal_is_caught_by_reconciliation() {
 }
 
 #[test]
-fn the_grace_keeps_the_reconcile_cadence_and_ends_on_an_unverifiable_final_check() {
-    run(&[
+fn the_grace_keeps_the_reconcile_cadence_and_only_a_final_sample_releases() {
+    let held = [
         (Signal(5_000), check(1)),
         (Answer(25_000, req(1), Empty), HOLD),
         (Wake(Some(30_000)), NONE),
         (Tick(30_000), check(2)),
-        (Signal(40_000), NONE),
-        (Answer(41_000, req(2), Empty), NONE),
-        (Wake(Some(55_000)), NONE),
-        (Tick(55_000), check(3)),
-        (Answer(56_000, req(3), Unverifiable), UNVERIFIED),
+    ];
+    let endings: [&[_]; 3] = [
+        &[
+            (Signal(40_000), NONE),
+            (Answer(41_000, req(2), Empty), NONE),
+            (Wake(Some(55_000)), NONE),
+            (Tick(55_000), check(3)),
+            (Answer(56_000, req(3), Occupied), RELEASE),
+            (Wake(Some(60_000)), NONE),
+        ],
+        &[
+            (Answer(55_000, req(2), Occupied), NONE),
+            (Tick(55_000), check(3)),
+        ],
+        &[
+            (Tick(55_000), check(3)),
+            (Answer(55_000, req(2), Occupied), NONE),
+        ],
+    ];
+    for ending in endings {
+        run(&[&held[..], ending].concat());
+    }
+}
+
+#[test]
+fn a_final_check_started_by_a_signal_serves_the_reconcile() {
+    run(&[
+        (Signal(0), check(1)),
+        (Answer(0, req(1), Empty), HOLD),
+        (Signal(30_000), check(2)),
+        (Tick(30_000), NONE),
+        (Answer(30_500, req(2), Empty), EMPTY),
     ]);
 }
 
@@ -97,7 +120,7 @@ fn an_occupied_sample_older_than_a_signal_is_checked_again() {
         (Signal(0), check(1)),
         (Answer(0, req(1), Empty), HOLD),
         (Tick(30_000), check(2)),
-        (Signal(31_000), NONE),
+        (Signal(30_000), NONE),
         (Answer(32_000, req(2), Occupied), check(3)),
         (Answer(33_000, req(3), Empty), EMPTY),
     ]);
@@ -178,22 +201,5 @@ fn every_answer_in_every_state() {
         let (prefix, number) = if hold { (&held[..], 2) } else { (&[][..], 1) };
         let answer = Answer(30_000, req(number), presence);
         run(&[prefix, &[(Tick(30_000), check(number)), (answer, expected)]].concat());
-    }
-}
-
-#[test]
-fn an_idle_queue_leaves_after_the_timeout_in_any_order() {
-    let idle = [
-        (Idle(10_000, true), NONE),
-        (Idle(20_000, true), NONE),
-        (Tick(30_000), check(1)),
-        (Answer(30_000, req(1), Occupied), NONE),
-        (Wake(Some(55_000)), NONE),
-        (Idle(50_000, false), NONE),
-        (Idle(52_000, true), NONE),
-        (Tick(96_999), check(2)),
-    ];
-    for last in [(Tick(97_000), IDLE_END), (Idle(97_000, false), IDLE_END)] {
-        run(&[&idle[..], &[last]].concat());
     }
 }
