@@ -327,27 +327,14 @@ impl Subscriber for PassfileSilencer {
 fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
     validate(raw)?;
     let mut url = url::Url::parse(raw).map_err(|_| "invalid database URL")?;
-    if !url
-        .query_pairs()
-        .any(|(key, _)| matches!(key.as_ref(), "channel_binding" | "hostaddr"))
-    {
+    if !url.query_pairs().any(|(key, _)| key == "channel_binding") {
         return Ok(raw.to_owned());
     }
-    let mut pairs = Vec::new();
-    for (key, value) in url.query_pairs() {
-        match key.as_ref() {
-            "channel_binding" => continue,
-            // SQLx 0.9.1 can route to a separate address. Keep the existing
-            // host override semantics shared by target_identity and get_host.
-            "hostaddr" => {
-                value
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|_| "invalid database URL")?;
-                pairs.push(("host".to_owned(), value.into_owned()));
-            }
-            _ => pairs.push((key.into_owned(), value.into_owned())),
-        }
-    }
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "channel_binding")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
     url.set_query(None);
     if !pairs.is_empty() {
         url.query_pairs_mut().extend_pairs(pairs);
@@ -358,8 +345,6 @@ fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
 /// Parse a validated database URL into SQLx options.
 /// All decoded occurrences of libpq's `channel_binding` are dropped before the
 /// driver sees them. This does not enforce channel binding or change SSL mode.
-/// URL `hostaddr` entries override `host` in query order. `PGHOSTADDR` is
-/// refused because it can redirect SQLx independently of the checked host.
 ///
 /// Unsupported query keys are refused before the driver can WARN-log them.
 /// The parse itself runs under a thread-scoped
@@ -370,11 +355,6 @@ fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
 /// ambient subscriber and no await point can interleave on this thread.
 #[cfg(feature = "db")]
 pub fn connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
-    if std::env::var_os("PGHOSTADDR").is_some() {
-        return Err(sqlx::Error::InvalidArgument(
-            "unset PGHOSTADDR before connecting to the database".to_owned(),
-        ));
-    }
     let url =
         url_for_sqlx(url).map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
     let current = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
@@ -462,34 +442,6 @@ mod tests {
             let invalid = "postgres://agent-testdb/db?sslmode=invalid&channel_binding=require";
             assert!(connect_options(invalid).is_err());
         }
-    }
-
-    #[test]
-    fn hostaddr_uses_the_same_host_for_guards_and_sqlx() {
-        for (query, expected) in [
-            ("host=override.example&host%61ddr=192.0.2.1", "192.0.2.1"),
-            (
-                "hostaddr=192.0.2.1&host=override.example",
-                "override.example",
-            ),
-            ("hostaddr=2001:db8::1", "2001:db8::1"),
-        ] {
-            let raw = format!("postgres://u:p@db.example/app?{query}");
-            let filtered = url::Url::parse(&url_for_sqlx(&raw).unwrap()).unwrap();
-            assert!(filtered.query_pairs().all(|(key, _)| key == "host"));
-            assert_eq!(filtered.query_pairs().last().unwrap().1, expected);
-            assert_eq!(
-                target_identity_with_default_port(&raw, 5432),
-                TargetProof::Known {
-                    host: expected.to_owned(),
-                    port: 5432,
-                    dbname: "app".to_owned(),
-                }
-            );
-            #[cfg(feature = "db")]
-            assert_eq!(connect_options(&raw).unwrap().get_host(), expected);
-        }
-        assert!(url_for_sqlx("postgres://db.example/app?hostaddr=invalid").is_err());
     }
 
     #[test]

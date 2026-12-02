@@ -68,7 +68,7 @@ pub const MIGRATOR_ROLE: &str = "two_bot_migrator";
 /// `crates/core/tests/database_roles.rs`).
 pub const READ_ONLY_ROLE: &str = "two_bot_migrator_ro";
 /// SQLx library version this runner is pinned to (asserted against Cargo.lock).
-pub const SQLX_VERSION: &str = "0.9.1";
+pub const SQLX_VERSION: &str = "0.9.0";
 pub const RUNNER_VERSION: u32 = 1;
 /// Target pool shape: max 2 connections with a 10 s acquire timeout, so a dead
 /// host fails the run instead of hanging pool checkout. Unlike application
@@ -1950,6 +1950,22 @@ mod tests {
                 .filter_map(|entry| entry.strip_prefix(&name)?.lines().next())
                 .collect();
             assert_eq!(versions, [expected.as_str()], "{package}");
+        }
+    }
+
+    #[test]
+    fn cargo_lockfiles_only_resolve_the_postgres_sqlx_driver() {
+        for lock in [
+            include_str!("../../../Cargo.lock"),
+            include_str!("../../../fuzz/Cargo.lock"),
+        ] {
+            for package in ["sqlx-mysql", "sqlx-sqlite", "libsqlite3-sys"] {
+                let entry = format!("name = \"{package}\"");
+                assert!(
+                    !lock.lines().any(|line| line == entry),
+                    "unused database dependency in lockfile {package}"
+                );
+            }
         }
     }
 

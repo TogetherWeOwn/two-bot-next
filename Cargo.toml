@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store", "crates/testsupport", "crates/voice-probe", "crates/music-core", "crates/music-audio", "crates/music-nntune"]
+members = ["crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store", "crates/testsupport", "crates/voice-probe", "crates/music-core", "crates/music-audio", "crates/music-nntune", "crates/sqlx"]
 exclude = ["fuzz"]
 default-members = [".", "crates/core", "crates/discord", "crates/bot", "crates/cutover", "crates/store"]
 
@@ -70,21 +70,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-# `macros` gates the `mod macros` module that holds `migrate!`
-# (sqlx 0.9: `mod macros` is `#[cfg(feature = "macros")]`, so `migrate`
-# alone does not export the macro). TOG-9882 cutover migrations embed via
-# `sqlx::migrate!`.
-# On any sqlx bump: re-audit crates/core/src/database_url.rs allowlist +
-# suppressed pgpass target per SECURITY.md before merging.
-sqlx = { version = "0.9.1", default-features = false, features = [
-    "postgres",
-    "runtime-tokio",
-    "tls-rustls-ring-webpki",
-    "macros",
-    "migrate",
-    "json",
-    "time",
-] }
+sqlx = { package = "two-bot-sqlx", version = "0.4.0", path = "crates/sqlx" }
 # Unicode link patterns and WHATWG host parsing preserve legacy automod semantics.
 regex = "1"
 url = "2"

@@ -69,9 +69,6 @@ The check counts every host the driver could use: the URL authority and each
 `host`/`hostaddr` query value. SQLx lets a query value override the authority,
 so every one of them must pass. A URL with no host is refused, because SQLx
 would fall back to `PGHOST` or a local default.
-The connection parser treats URL `hostaddr` as a `host` override in query
-order and refuses an inherited `PGHOSTADDR`. This keeps the address checked
-by the application guards aligned with the address used by the driver.
 
 | Class | Examples | `Required` | `LocalOnly` |
 | --- | --- | --- | --- |
@@ -102,7 +99,7 @@ Every `sslmode`/`ssl-mode` occurrence counts, case-insensitively, as in SQLx.
 Decision for F6: under `Required`, the effective mode is `verify-full`,
 whatever the URL spells (`database_tls::apply`).
 
-- The lockfile pins `sqlx-postgres 0.9.1` with `tls-rustls-ring-webpki`. In
+- The lockfile pins `sqlx-postgres 0.9.0` with `tls-rustls-ring-webpki`. In
   `src/connection/tls.rs`, `require` sets `accept_invalid_certs` and
   `verify-ca` sets `accept_invalid_hostnames`. With rustls, `require` installs
   a verifier that accepts any certificate. That is encryption without server

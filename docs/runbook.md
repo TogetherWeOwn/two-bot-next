@@ -2516,7 +2516,7 @@ previously healthy version from your deployment record; never silently choose
 
 `.github/workflows/staging-migrate.yml` (manual, staging-only, no production
 path) runs `staging-migrate --plan|--apply` from `crates/cutover/src/bin/staging_migrate.rs`.
-It embeds two migration chains through the SQLx **0.9.1 library** (no
+It embeds two migration chains through the SQLx **0.9.0 library** (no
 `sqlx-cli`; the pin is asserted against `Cargo.lock`): this crate's
 migrations (ledger `public._sqlx_migrations`) and the store migrations from
 `two-bot-store` (ledger `public._two_bot_migrations`, the chain the DML-only
@@ -2756,7 +2756,7 @@ and credential boundaries; do not bypass the gate or retry with another binding.
 exact mirror of the staging runner for post-cutover releases that carry a new
 migration. It runs the same `staging-migrate` binary with
 `--target production` from `crates/cutover/src/bin/staging_migrate.rs`, embeds
-the same crate migrations through SQLx **0.9.1**, keeps the same ledger and
+the same crate migrations through SQLx **0.9.0**, keeps the same ledger and
 `SET ROLE` behavior, and keeps every staging refusal (pooler, `SET ROLE`
 membership, `expected_pending`, manifest hash, `plan_run_id` provenance).
 Invocation (secret-free; each URL comes only from its existing binding):
