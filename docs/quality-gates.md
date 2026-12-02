@@ -205,8 +205,16 @@ The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api` and
 [#12018](https://github.com/semgrep/semgrep/issues/12018),
 [#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs a
 one-shot `semgrep scan` over vendored rules with metrics off. It never starts
-the MCP client or server or an OpenTelemetry exporter, and it runs in a
-throwaway container that holds no secrets.
+the MCP client or server or an OpenTelemetry exporter. The image is a trusted
+CI tool, not a sandbox: like any Docker container action, the runner gives it
+the job-scoped `ACTIONS_RUNTIME_TOKEN` and the host Docker socket. The `check`
+job holds only `contents: read` and no repository secrets, and the digest pin
+fixes the image's contents.
+
+GitHub pulls container actions while it sets up the job, before step `if:`
+conditions run, so a `rust=false` PR still pulls the image. The job's own
+`rust:1.100-bookworm` container comes from Docker Hub too, so this adds one
+more pull from the same registry, not a new availability dependency.
 
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
 the 1.187.0 image ships certifi 2026.11.20.
