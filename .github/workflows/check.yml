@@ -3735,6 +3735,9 @@ jobs:
         if: needs.job-inputs.outputs.worker != 'false'
       - run: npm test
         if: needs.job-inputs.outputs.worker != 'false'
+      - name: Dry-run the TWO Music staging Worker
+        if: needs.job-inputs.outputs.worker != 'false'
+        run: npx --no-install wrangler deploy --dry-run --containers-rollout=none --config music.wrangler.toml --env staging
       # TOG-9907: named envs do not inherit bindings; fail if any [env.*]
       # omits the Container/DO/exports/vars wiring (staging HTTP 1101).
       # Both [env.staging] and [env.production] must be present; a missing

@@ -1,0 +1,84 @@
+name: deploy-music-staging
+run-name: Deploy TWO Music staging from ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      identity:
+        type: choice
+        options: [s1, s2]
+        required: true
+      channel_id:
+        description: Staging voice channel ID for synthetic playback
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-music-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wrangler/package-lock.json
+      - run: npm ci
+      - name: Deploy and play the synthetic FLAC
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_STAGING_S1_TOKEN: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
+          MUSIC_STAGING_S2_TOKEN: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          MUSIC_STAGING_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          MUSIC_STAGING_CHANNEL_ID: ${{ inputs.channel_id }}
+          MUSIC_STAGING_IDENTITY: ${{ inputs.identity }}
+          MUSIC_STAGING_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
+        run: |
+          set -euo pipefail
+          [[ "$MUSIC_STAGING_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ ]]
+          [[ "$MUSIC_STAGING_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]
+          [[ "$MUSIC_STAGING_IDENTITY" == s1 || "$MUSIC_STAGING_IDENTITY" == s2 ]]
+          case "$MUSIC_STAGING_IDENTITY" in
+            s1) MUSIC_STAGING_DISCORD_TOKEN=$MUSIC_STAGING_S1_TOKEN
+                MUSIC_STAGING_APPLICATION_ID=1087892796129685564 ;;
+            s2) MUSIC_STAGING_DISCORD_TOKEN=$MUSIC_STAGING_S2_TOKEN
+                MUSIC_STAGING_APPLICATION_ID=1088180504634863616 ;;
+          esac
+          export MUSIC_STAGING_DISCORD_TOKEN
+          unset MUSIC_STAGING_S1_TOKEN MUSIC_STAGING_S2_TOKEN
+          test -n "$MUSIC_STAGING_DISCORD_TOKEN"
+          umask 077
+          deploy_secrets=$(mktemp)
+          trap 'rm -- "$deploy_secrets"' EXIT
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          export MUSIC_SMOKE_AUTH
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_STAGING_DISCORD_TOKEN}' > "$deploy_secrets"
+          unset MUSIC_STAGING_DISCORD_TOKEN
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
+            --secrets-file "$deploy_secrets" --var "MUSIC_STAGING_GUILD_ID:$MUSIC_STAGING_GUILD_ID" \
+            --var "MUSIC_STAGING_CHANNEL_ID:$MUSIC_STAGING_CHANNEL_ID" --var "MUSIC_STAGING_IDENTITY:$MUSIC_STAGING_IDENTITY" \
+            --var "MUSIC_STAGING_APPLICATION_ID:$MUSIC_STAGING_APPLICATION_ID" --var "MUSIC_STAGING_RUN_ID:$MUSIC_STAGING_RUN_ID"
+          worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
+          [[ "$worker" =~ ^(https://)?two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
+          printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
+            curl --config - --fail-with-body --silent --show-error --max-time 120 \
+              --request POST "https://${worker#https://}/smoke" | \
+            jq -e 'select(.self_deaf == true and (.opus_frames_sent | type == "number" and . > 0))'
