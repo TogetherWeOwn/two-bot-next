@@ -24,6 +24,8 @@ const MINUTE = 60_000;
 // A stop claim older than this was abandoned by a reset and is retried. A failed
 // stop backdates its claim so the next attempt, from any caller, waits a minute.
 const STOP_CLAIM_MS = 2 * MINUTE;
+// An unanswered stop is a failed stop.
+const STOP_TIMEOUT_MS = 30_000;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
 export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
 
@@ -81,20 +83,31 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // expired or stopping holder is reaped and reused, never joined by a spare.
     const same = slots.find((slot) => slot.channel === channel);
     if (same && same.expires! > now && same.stopping === 0) return { identity: same.identity, epoch: same.epoch };
-    const free = same ?? slots.find((slot) => slot.expires === null && slot.stopping === 0)
-      ?? slots.find((slot) => slot.expires! <= now && slot.stopping <= now - STOP_CLAIM_MS);
-    if (!free || (free.expires !== null && !await this.reap(free))) return this.busy(now);
-    // Another request may have placed this channel while the stop was confirmed.
-    const [placed] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND identity <= ?", channel, Date.now(), pool);
-    if (placed) return { identity: placed.identity, epoch: placed.epoch };
-    // Conditional on the slot still being vacant after any await above.
-    const [taken] = this.rows<Slot>(
-      "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
-      channel, Date.now() + LEASE_MS, free.identity, free.epoch,
-    );
-    if (!taken) return this.busy(Date.now());
-    await this.arm();
-    return { identity: taken.identity, epoch: taken.epoch };
+    const candidates = same ? [same] : [
+      ...slots.filter((slot) => slot.expires === null && slot.stopping === 0),
+      ...slots.filter((slot) => slot.expires !== null && slot.expires <= now && slot.stopping <= now - STOP_CLAIM_MS),
+    ];
+    for (const slot of candidates) {
+      if (slot.expires !== null && !await this.reap(slot)) continue;
+      // Another request may have placed this channel while a stop was confirmed.
+      const placed = this.placed(channel, pool);
+      if (placed) return placed;
+      // Conditional on the slot still being vacant after any await above.
+      const [taken] = this.rows<Slot>(
+        "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
+        channel, Date.now() + LEASE_MS, slot.identity, slot.epoch,
+      );
+      if (taken) {
+        await this.arm();
+        return { identity: taken.identity, epoch: taken.epoch };
+      }
+    }
+    return this.placed(channel, pool) ?? this.busy(Date.now());
+  }
+
+  private placed(channel: string, pool: number) {
+    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND stopping = 0 AND identity <= ?", channel, Date.now(), pool);
+    return slot && { identity: slot.identity, epoch: slot.epoch };
   }
 
   /** Heartbeat renewal. False means the caller is stale and must exit. */
@@ -123,7 +136,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (this.rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND expires <= ? AND stopping <= ? RETURNING identity",
       now, slot.identity, slot.epoch, now, now - STOP_CLAIM_MS).length !== 1) return false;
     let stopped = false;
-    try { stopped = await this.bot(slot.identity).stopAndConfirm(slot.epoch); } catch { /* retried after a minute */ }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      stopped = await Promise.race([this.bot(slot.identity).stopAndConfirm(slot.epoch),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), STOP_TIMEOUT_MS); })]);
+    } catch { /* retried after a minute */ } finally { clearTimeout(timer); }
     if (stopped) this.ended(slot.identity, slot.epoch);
     else this.sql.exec("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND stopping = ?",
       Date.now() - STOP_CLAIM_MS + MINUTE, slot.identity, slot.epoch, now);
@@ -147,9 +164,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   override async alarm() {
     const now = Date.now();
-    for (const slot of this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)) {
-      await this.reap(slot);
-    }
+    // Each reap claims its slot synchronously; arm the fallback retry before awaiting any stop.
+    const stops = this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)
+      .map((slot) => this.reap(slot));
+    await this.arm();
+    await Promise.all(stops);
     await this.arm();
   }
 }

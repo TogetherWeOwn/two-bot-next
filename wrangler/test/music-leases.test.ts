@@ -108,14 +108,32 @@ test("concurrent leases share neither a pending identity nor split one channel",
 test("a stop claim abandoned by a reset is retried", async (t) => {
   const time = clock(t);
   const db = new DatabaseSync(":memory:");
-  const lost = guild(t, "1", () => new Promise(() => {}), db);
+  let answer!: (stopped: boolean) => void;
+  const lost = guild(t, "1", () => new Promise((resolve) => { answer = resolve; }), db);
   await lost.music.lease(GUILD, A);
   time.now += LEASE_MS;
-  void lost.music.lease(GUILD, B); // the object resets while awaiting the stop
+  const abandoned = lost.music.lease(GUILD, B); // the object resets while awaiting the stop
   const restarted = guild(t, "1", async () => true, db);
   await restarted.fire();
-  assert.deepEqual(restarted.stops, []);
-  time.now += 2 * 60_000 + 1;
+  assert.deepEqual([restarted.stops, restarted.state.alarm], [[], time.now + 2 * 60_000]); // armed while pending
+  time.now += 2 * 60_000;
   await restarted.fire();
   assert.deepEqual([restarted.stops, await restarted.music.lease(GUILD, B)], [[101], { identity: 1, epoch: 2 }]);
+  answer(false); // the lost call settles late and must not clear the newer state
+  assert.deepEqual(await abandoned, { identity: 1, epoch: 2 });
+});
+
+test("a failed stop tries the next expired identity", async (t) => {
+  const time = clock(t);
+  const stuck = new Set([1]);
+  const { music, stops } = guild(t, "2", async (epoch) => !stuck.has(epoch));
+  await music.lease(GUILD, A); // identity 1, epoch 1
+  await music.release(1, 1);
+  await music.lease(GUILD, A); // identity 1, epoch 2
+  await music.lease(GUILD, B); // identity 2, epoch 1
+  time.now += LEASE_MS;
+  stuck.add(2);
+  stuck.delete(1);
+  assert.deepEqual(await music.lease(GUILD, C), { identity: 2, epoch: 2 }); // identity 1 stays held, identity 2 exits
+  assert.deepEqual(stops, [102, 201]);
 });
