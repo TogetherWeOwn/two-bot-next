@@ -11,8 +11,9 @@ unchanged. When it is ``k/n``, the runner:
 2. keeps every n-th name of the sorted listing, starting at k;
 3. adds those names as ``--exact`` filters and lists again, failing closed
    unless libtest selects exactly those names;
-4. records the binary's listing digest in ``TWO_COV_INVENTORY``, then execs
-   that run so the libtest exit status reaches Cargo.
+4. records the binary's listing digest in ``TWO_COV_INVENTORY``, runs it with
+   ``--logfile`` and fails unless libtest's result log names exactly those
+   tests as passed or ignored. Otherwise the libtest exit status reaches Cargo.
 
 Partitions 0..n-1 are disjoint and cover the whole sweep when every shard lists
 the same tests; the merge checks every k has a shard and that a sweep's shards
@@ -22,9 +23,11 @@ recorded one inventory. ``TWO_COV_INNER_RUNNER`` keeps an existing runner.
 import hashlib
 import os
 import re
+import resource
 import shlex
 import subprocess
 import sys
+import tempfile
 
 PARTITION_ENV = "TWO_COV_PARTITION"
 INVENTORY_ENV = "TWO_COV_INVENTORY"
@@ -32,6 +35,8 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 # Linux caps argv+envp near 2 MiB; stay well below it.
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
+# A listing or result log larger than this fails (SIGXFSZ) instead of filling memory.
+OUTPUT_CAP_BYTES = 64 * 1024 * 1024
 
 
 def parse_partition(value):
@@ -62,14 +67,27 @@ def select(names, index, count):
     return sorted(names)[index::count]
 
 
+def cap_file_size():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_CAP_BYTES, OUTPUT_CAP_BYTES))
+
+
 def listing(command):
     # Listing runs no test. Discard its coverage profile so the report does
     # not merge two extra empty profiles per binary.
     env = dict(os.environ, LLVM_PROFILE_FILE=os.devnull)
-    result = subprocess.run(command + ["--list", "--format=terse"], env=env,
-                            stdout=subprocess.PIPE, text=True, check=True,
-                            timeout=LIST_TIMEOUT_SECONDS)
-    return parse_list(result.stdout)
+    with tempfile.TemporaryFile("w+") as out:
+        subprocess.run(command + ["--list", "--format=terse"], env=env, stdout=out, check=True,
+                       timeout=LIST_TIMEOUT_SECONDS, preexec_fn=cap_file_size)
+        out.seek(0)
+        return parse_list(out.read())
+
+
+def completed(results):
+    """Names libtest's --logfile records as passed or ignored; nothing else."""
+    names = [re.fullmatch(r"(?:ok|ignored) (.+)", line) for line in results.splitlines()]
+    if not all(names):
+        raise ValueError("libtest result log has a record that did not pass")
+    return sorted(match[1] for match in names)
 
 
 def plan(command, index, count):
@@ -112,8 +130,20 @@ def main(argv=None):
           f"{len(names)} listed tests", file=sys.stderr, flush=True)
     if final is None:
         return 0
-    os.execvp(final[0], final)
-    return 1  # unreachable: execvp replaces this process or raises
+    with tempfile.TemporaryDirectory(prefix="coverage-partition-") as scratch:
+        results = os.path.join(scratch, "results.log")
+        # The result log is the run's receipt: a binary that exits 0 before
+        # finishing its selection fails here.
+        code = subprocess.run(final + ["--logfile", results], preexec_fn=cap_file_size).returncode
+        if code:
+            return code if code > 0 else 1
+        try:
+            if completed(open(results, encoding="utf-8").read()) != chosen:
+                raise ValueError("libtest did not complete every selected test")
+        except (OSError, ValueError) as error:
+            print(f"::error::coverage partition {raw}: {label}: {error}", file=sys.stderr)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

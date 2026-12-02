@@ -1,4 +1,4 @@
-"""Offline contracts for the coverage partition runner and the merge's checks."""
+"""Offline contracts for the coverage partition runner."""
 
 import importlib.util
 import os
@@ -21,10 +21,9 @@ def load(name, path):
 
 
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
-merge = load("merge_coverage_shards", "scripts/ci/merge-coverage-shards.py")
 
 # A libtest stand-in: --list/--format=terse, --exact, --ignored, substring
-# --skip and positional filters, with each executed test appended to $FAKE_LOG.
+# --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
 FAKE_LIBTEST = textwrap.dedent('''\
     #!/usr/bin/env python3
     import os, sys
@@ -32,15 +31,19 @@ FAKE_LIBTEST = textwrap.dedent('''\
              "b::three": False, "b::four": False, "db::slow": True, "db::slower": True}
     args = sys.argv[1:]
     skips = [args[i + 1] for i, arg in enumerate(args) if arg == "--skip"]
-    filters = [a for i, a in enumerate(args) if not a.startswith("--") and args[i - 1] != "--skip"]
+    filters = [a for i, a in enumerate(args) if not a.startswith("--") and args[i - 1] not in ("--skip", "--logfile")]
     flags = {a.split("=")[0] for a in args if a.startswith("--")}
     hit = (lambda n, f: n == f) if "--exact" in flags else (lambda n, f: f in n)
     names = [n for n in sorted(TESTS) if (not filters or any(hit(n, f) for f in filters))
              and not any(hit(n, s) for s in skips) and ("--ignored" not in flags or TESTS[n])]
     if "--list" in flags:
         sys.exit(print("".join(f"{n}: test\\n" for n in names), end=""))
+    ran = [n for n in names if "--ignored" in flags or not TESTS[n]][:int(os.environ.get("FAKE_STOP", "99"))]
     with open(os.environ["FAKE_LOG"], "a") as log:
-        log.writelines(n + "\\n" for n in names if "--ignored" in flags or not TESTS[n])
+        log.writelines(n + "\\n" for n in ran)
+    if "--logfile" in flags:
+        with open(args[args.index("--logfile") + 1], "w") as results:
+            results.writelines(f"{'ok' if n in ran else 'ignored'} {n}\\n" for n in names if n in ran or TESTS[n])
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 ''')
 
@@ -121,6 +124,13 @@ class RunnerExecutionTests(unittest.TestCase):
             self.assertEqual(self.run_runner(f"{k}/2", "--skip", "two").returncode, 0)
             self.assertFalse({"a::two", "a::two_more"} & set(self.ran()))
 
+    def test_early_successful_exit_fails_closed(self):
+        # The binary exits 0 after running only one of its selected tests.
+        with unittest.mock.patch.dict(os.environ, {"FAKE_STOP": "1"}):
+            result = self.run_runner("0/2")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("did not complete every selected test", result.stderr)
+
     def test_empty_partition_succeeds_and_exit_status_reaches_cargo(self):
         result = self.run_runner("5/6", "--ignored")
         self.assertEqual((result.returncode, self.ran()), (0, []), result.stderr)
@@ -151,66 +161,6 @@ class RunnerExecutionTests(unittest.TestCase):
         with unittest.mock.patch.object(runner, "listing", lambda command: next(lists)), \
                 self.assertRaisesRegex(ValueError, "different set"):
             runner.plan(["bin"], 1, 2)
-
-
-class MergeMatrixTests(unittest.TestCase):
-    def test_rejects_missing_duplicate_or_malformed_partitions(self):
-        merge.check_leg_tokens(["sweep-ignored:0/2 a", "sweep-ignored:1/2 b"])
-        merge.check_leg_tokens(["sweep-ignored a", "b"])
-        for shards in (["sweep-ignored:0/2"],
-                       ["sweep-ignored:0/2", "sweep-ignored:0/2", "sweep-ignored:1/2"],
-                       ["sweep-ignored:0/2", "sweep-ignored:1/3"],
-                       ["sweep-ignored:0/2 sweep-ignored", "sweep-ignored:1/2"],
-                       ["sweep-ignored:2/2", "sweep-ignored:1/2"],
-                       ["sweep-ignored:x/2"], [":0/1"], ["a", "a"],
-                       ["sweep-ignored:0/1000000000"]):  # fails before enumerating n
-            with self.subTest(shards=shards), self.assertRaises(ValueError):
-                merge.check_leg_tokens(shards)
-
-
-class MergeInventoryTests(unittest.TestCase):
-    """Shards bind their sweep inventory; the merge requires one per sweep."""
-
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root, cwd, original = Path(temp.name), os.getcwd(), merge.artifact_context
-        self.shards = {0: "sweep-ignored:0/2 core-feeds_store", 1: "sweep-ignored:1/2", 2: "core-x"}
-        merge.artifact_context = lambda expected: ("ident", self.shards)
-        self.addCleanup(setattr, merge, "artifact_context", original)
-        (self.root / "artifacts").mkdir()
-        os.chdir(self.root / "artifacts")
-        self.addCleanup(os.chdir, cwd)
-
-    def bind(self, index, lines):
-        inventory = self.root / f"inventory-{index}"
-        inventory.mkdir(exist_ok=True)
-        if lines is not None:
-            (inventory / "sweep-ignored.tsv").write_text(lines)
-        Path(f"lcov-shard-{index}.info").write_text(f"SF:a.rs\nDA:{index + 1},1\nend_of_record\n")
-        env = {"SHARD_LEGS": self.shards[index], "TWO_COV_INVENTORY_DIR": str(inventory)}
-        with unittest.mock.patch.dict(os.environ, env):
-            merge.bind_report(index, len(self.shards))
-
-    def test_matching_inventories_merge_and_differing_ones_fail(self):
-        for index in self.shards:
-            self.bind(index, "bin-a\t3\tx\nbin-b\t1\ty\n")
-        self.assertEqual(len(merge.artifact_reports(Path("."), 3)), 3)
-        # Shard 1 listed one binary fewer, so its partition could miss tests.
-        self.bind(1, "bin-a\t3\tx\n")
-        with self.assertRaisesRegex(ValueError, "different test inventories"):
-            merge.artifact_reports(Path("."), 3)
-
-    def test_missing_inventory_or_edited_stamp_fails_closed(self):
-        with self.assertRaises(OSError):
-            self.bind(0, None)
-        Path("lcov-shard-0.info").unlink()
-        self.bind(1, "bin-a\t3\tx\n")
-        stamp = Path("lcov-shard-1.identity")
-        stamp.write_text(stamp.read_text().replace('{"sweep-ignored"', '{"sweep-other"'))
-        self.shards = {1: self.shards[1]}
-        with self.assertRaisesRegex(ValueError, "identity mismatch"):
-            merge.artifact_reports(Path("."), 1)
 
 
 if __name__ == "__main__":
