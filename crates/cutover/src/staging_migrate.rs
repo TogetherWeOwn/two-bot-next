@@ -68,7 +68,7 @@ pub const MIGRATOR_ROLE: &str = "two_bot_migrator";
 /// `crates/core/tests/database_roles.rs`).
 pub const READ_ONLY_ROLE: &str = "two_bot_migrator_ro";
 /// SQLx library version this runner is pinned to (asserted against Cargo.lock).
-pub const SQLX_VERSION: &str = "0.9.0";
+pub const SQLX_VERSION: &str = "0.9.1";
 pub const RUNNER_VERSION: u32 = 1;
 /// Target pool shape: max 2 connections with a 10 s acquire timeout, so a dead
 /// host fails the run instead of hanging pool checkout. Unlike application

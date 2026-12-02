@@ -18,7 +18,8 @@ use two_bot_core::feeds_store::*;
 /// to `agent_test` with an isolated schema keeps the sweep green instead of
 /// emitting guard panics that flake detection misattributes as test flakes.
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
-    let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
+    let options =
+        two_bot_core::database_url::connect_options(url).map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
         return Err("refusing non-test host");
     }

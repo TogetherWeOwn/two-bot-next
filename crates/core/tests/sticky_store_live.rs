@@ -47,7 +47,8 @@ const DDL_UNCERTAINTY: &str =
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     // sqlx applies query-string overrides (host, hostaddr, user, dbname,
     // port) while parsing. Validate the effective options, not URL substrings.
-    let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
+    let options =
+        two_bot_core::database_url::connect_options(url).map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
         return Err("refusing non-test host");
     }
