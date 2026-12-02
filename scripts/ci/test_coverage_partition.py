@@ -44,7 +44,7 @@ FAKE_LIBTEST = textwrap.dedent('''\
         log.writelines(n + "\\n" for n in ran)
     if "--logfile" in flags:
         with open(args[args.index("--logfile") + 1], "w") as results:
-            results.writelines(f"{'ok' if n in ran else 'ignored'} {n}\\n" for n in names if n in ran or TESTS[n])
+            results.writelines(f"{'ok' if n in ran else 'ignored: needs a db'} {n}\\n" for n in names if n in ran or TESTS[n])
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 ''')
 
@@ -56,6 +56,12 @@ class RunnerUnitTests(unittest.TestCase):
         for bad in ("6/6", "1/0", "-1/2", "01/2", "1/02", "1", "a/b", " 1/2", "1/2 "):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.parse_partition(bad)
+
+    def test_result_log_accepts_only_passed_or_ignored_records(self):
+        self.assertEqual(runner.completed("ok b\nignored a\nignored: needs a db c\n"), ["a", "b", "c"])
+        for bad in ("failed a\n", "failed: boom a\n", "ok\n", "ok a <0.1s>\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runner.completed(bad)
 
     def test_parse_list_requires_a_matching_summary(self):
         self.assertEqual(runner.parse_list("b: test\na: test\nc: benchmark\n\n2 tests, 1 benchmark\n"), ["a", "b", "c"])

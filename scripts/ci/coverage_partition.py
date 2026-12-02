@@ -83,10 +83,16 @@ def listing(command):
 
 
 def completed(results):
-    """Names libtest's --logfile records as passed or ignored; nothing else."""
-    names = [re.fullmatch(r"(?:ok|ignored) (.+)", line) for line in results.splitlines()]
+    """Names libtest's --logfile records as passed or ignored; nothing else.
+
+    libtest writes ``ok <name>``, ``ignored <name>`` or, for an ignore
+    reason, ``ignored: <reason> <name>``. Test names contain no spaces.
+    """
+    lines = results.splitlines()
+    names = [re.fullmatch(r"(?:ok|ignored|ignored: .*) (\S+)", line) for line in lines]
     if not all(names):
-        raise ValueError("libtest result log has a record that did not pass")
+        bad = next(line for line, name in zip(lines, names) if not name)
+        raise ValueError(f"libtest result log has a record that did not pass: {bad[:200]!r}")
     return sorted(match[1] for match in names)
 
 
