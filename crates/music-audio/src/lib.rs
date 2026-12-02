@@ -46,7 +46,8 @@ impl Playback {
     }
 
     /// Seek to a zero-based frame at the source rate and clear the filter
-    /// history. After a read or seek error, seek successfully before resuming.
+    /// history while keeping the gain and duck envelope. After a read or seek
+    /// error, seek successfully before resuming.
     pub fn seek(&mut self, source_frame: u64) -> io::Result<()> {
         self.pending.clear();
         self.input_frames = 0;

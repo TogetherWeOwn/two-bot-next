@@ -37,9 +37,9 @@ impl Gain {
         Ok(())
     }
 
-    /// Set the track's ReplayGain adjustment between -60 and +60 dB.
+    /// Set the track's ReplayGain adjustment between -60 and +20 dB.
     pub fn set_replay_gain_db(&mut self, db: f32) -> io::Result<()> {
-        if !(-60.0..=60.0).contains(&db) {
+        if !(-60.0..=20.0).contains(&db) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.replay = 10.0_f32.powf(db / 20.0);

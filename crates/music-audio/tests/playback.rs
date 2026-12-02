@@ -19,6 +19,17 @@ impl From<&[u8]> for Bytes {
     }
 }
 
+impl Bytes {
+    fn with_unreadable_picture(mut self) -> Self {
+        // The synthetic fixtures have STREAMINFO first, then more metadata.
+        let mut picture = [0; 132];
+        picture[..4].copy_from_slice(&[6, 0, 0, 128]);
+        self.data.splice(42..42, picture);
+        self.unreadable = 46..174;
+        self
+    }
+}
+
 impl RangeReader for Bytes {
     fn byte_len(&self) -> u64 {
         self.data.len() as u64
@@ -26,9 +37,11 @@ impl RangeReader for Bytes {
 
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let limit = buffer.len().min(73);
-        self.0[offset as usize..]
-            .as_ref()
-            .read(&mut buffer[..limit])
+        let offset = offset as usize;
+        if offset < self.unreadable.end && offset + limit > self.unreadable.start {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        (&self.data[offset..]).read(&mut buffer[..limit])
     }
 }
 
@@ -51,7 +64,8 @@ fn streaminfo_depth_and_seek() {
 
 #[test]
 fn fft_flush_and_reset() {
-    let source = Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]);
+    let source =
+        Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]).with_unreadable_picture();
     let mut track = Playback::open(source).unwrap();
     let mut chunk = Vec::new();
     assert!(track.read(&mut chunk).unwrap());
@@ -86,14 +100,7 @@ fn filters_metadata_and_recovers_after_failed_seek() {
     require_send::<Playback>();
 
     let original = include_bytes!("fixtures/streaminfo-depth.flac");
-    let mut source = Bytes::from(&original[..]);
-    let length = 128;
-    let mut picture = vec![6, 0, 0, length as u8];
-    picture.resize(4 + length, 0);
-    // Append after STREAMINFO and before the original last metadata block.
-    source.data.splice(42..42, picture);
-    source.unreadable = 46..46 + length;
-
+    let source = Bytes::from(&original[..]).with_unreadable_picture();
     let mut track = Playback::open(source).unwrap();
     let mut chunk = Vec::new();
     assert!(track.read(&mut chunk).unwrap());
@@ -117,6 +124,7 @@ fn applies_validated_volume_and_replay_gain() {
     track.gain().set_replay_gain_db(-6.020_6).unwrap();
     assert!(track.gain().set_volume(f32::NAN).is_err());
     assert!(track.gain().set_replay_gain_db(f32::INFINITY).is_err());
+    assert!(track.gain().set_replay_gain_db(60.0).is_err());
     let mut chunk = Vec::new();
     assert!(track.read(&mut chunk).unwrap());
     assert!(chunk.iter().all(|sample| (*sample - 0.03125).abs() < 1e-6));

@@ -51,7 +51,7 @@ impl<R: RangeReader> RangeSource<R> {
         // Seek table offsets are relative to the first audio frame.
         let mut prefix = marker.to_vec();
         let mut last = None;
-        for _ in 0..256 {
+        for block in 0..256 {
             let mut header = [0; 4];
             source.read_exact(&mut header)?;
             let bytes = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
@@ -59,6 +59,9 @@ impl<R: RangeReader> RangeSource<R> {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             let kind = header[0] & 0x7f;
+            if kind == 127 || (block == 0) != (kind == 0) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             if matches!(kind, 0 | 3) {
                 if prefix.len() + 4 + bytes > 1024 * 1024 {
                     return Err(io::ErrorKind::InvalidData.into());
