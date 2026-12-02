@@ -234,8 +234,6 @@ OPS_ALERT_FORWARDING = "off"
 BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
-# Verify the production retention pass before enabling Voice Seeding capture.
-TWO_RETENTION_MODE = "execute"
 WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
