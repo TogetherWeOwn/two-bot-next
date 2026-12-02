@@ -132,9 +132,9 @@ matrix `docs/interaction-replies.md:42-48`). Source of truth:
   announcements-disabled; `lfg` → Manage-Events-required; `ban` → "You need
   the Ban Members permission to use /ban. …".
 - Generic handler failure keeps the `ref` correlation id and adds a retry
-  hint: `Something went wrong (ref {8 hex digits}). Please try again — if it
+  hint: `Something went wrong (ref {13-character interaction ref}). Please try again — if it
   keeps happening, share this reference with a server admin.`
-  (`crates/core/src/router/replies.rs:326-328`).
+  (`crates/core/src/router/replies.rs:336-338`).
 
 ## 5. T0 smoke checklist
 

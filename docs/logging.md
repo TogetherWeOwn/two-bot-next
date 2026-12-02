@@ -41,14 +41,20 @@ Docker explicitly sets `LOG_FORMAT=json`; native runs also default to JSON.
 | `run_id` | Process invocation correlation: boot Unix nanoseconds + PID; not a durable job/session ID |
 | `request_id` | End-to-end correlation id, promoted from spans like the other ids. Present on every request-scoped line; absent on boot/shutdown lines with no request context |
 | `build_sha`, `release` | Image build identity on every line: the built/released git SHA (`BOT_BUILD_REVISION`), `"unknown"` for local builds. Reserved envelope keys, never spoofable by application fields |
+| `version` | Bot release version (workspace semver), promoted from the flow span onto every flow line; `build_sha` identifies the exact image on every line |
+| `ref` | Member-facing reference: the line's `interaction_id` (or a message flow's message id) as 13 Crockford base-32 characters. 1:1 and reversible; see [Member-visible references](#member-visible-references) |
+| `command` | Flow label, names only: slash name plus subcommand names (`lfg create`), `component:<label>` / `modal:<label>` from a fixed table of the bot's own `custom_id` prefixes, or `message`. Never option values or free text |
+| `kind`, `outcome`, `error_class`, `duration_ms` | On `interaction_completed`: `slash`/`component`/`modal`/`message`; `ok`/`failed`/`panicked`/`cancelled`; a static class (`handler_error`, `handler_panic`, `dispatch_busy`, or the emitting `two_bot*` module); elapsed milliseconds |
 | `spans` | Root-to-leaf list of named spans and typed fields; omitted when no span applies |
 | `code`, `count`, `hot_keys`, `revision` | Numeric bounded status/counters/revisions |
 | `signal`, `missing`, `reason`, `message_type` | Short bounded classifications/binding names, not raw provider data |
 
-Event fields are flattened into the root. Correlation fields from spans are also
+Event fields are flattened into the root. Correlation fields (`interaction_id`,
+`ref`, `command`, `version`, `guild_id`, `run_id`, `request_id`) from spans are also
 promoted to the root: inner span wins over outer; explicit event field wins over
-spans. `ts`, `level`, `msg`, `target`, `spans`, `build_sha`, and `release` are
-reserved envelope keys.
+spans. A line with an `interaction_id` and no explicit `ref` gets the derived
+`ref`. `ts`, `level`, `msg`, `target`, `spans`, `build_sha`, and `release`
+are reserved envelope keys.
 The server future is instrumented with a run span; the spawned gateway task adds
 a guild span. The synchronous interaction route adapter adds interaction/guild
 spans. Futures use `Instrument`, not an entered guard held over an `.await`.
@@ -96,6 +102,53 @@ Example (field ordering is not a contract):
 {"ts":"2026-09-30T12:00:00.000000Z","level":"info","msg":"ready","target":"two_bot::gateway","guild_id":"1545644954272137297","run_id":"1790769600000000000-1","spans":[{"name":"run","run_id":"1790769600000000000-1"},{"name":"gateway","guild_id":"1545644954272137297"}]}
 ```
 
+## Member-visible references
+
+Every member flow runs inside `two_bot_core::interaction_scope::run`, applied
+once where the bot spawns the flow's work (`two_bot_discord::flow`): shared
+command lanes (including custom commands), ticket components, busy replies,
+help and guild messages. The ordered gateway surfaces (RSVP, onboarding
+acknowledgement and jobs, voice rooms) are not yet scoped: their lines still
+carry `interaction_id`, and so the derived `ref`, wherever they log one. The
+scope is a task-local plus an `interaction` span, so the handler, store calls,
+follow-ups and work queued with `Instrument` all log the same `ref`,
+`interaction_id` and `command` without passing ids through call signatures.
+It adds no `.await` or I/O to the dispatch path.
+
+- `ref` is `Reference::from_snowflake(interaction_id)` (`crates/core/src/reference.rs`):
+  13 uppercase Crockford base-32 characters. `Reference::parse` accepts what a
+  member types (lowercase, hyphens/spaces, `I`/`L` for 1, `O` for 0, a
+  leading `Ref:`) and a decimal snowflake, so either form finds the flow.
+- A flow is failed when its handler errors or panics, it is shed as busy,
+  help or a store read cannot answer, or workspace code (`two_bot*` targets,
+  never dependencies) logs an ERROR inside it. A WARN counts only when it
+  opts in with a `failure` field (`tracing::warn!(failure = true, ...)`), so
+  diagnostic warnings on successful paths (such as rate-limit clock notes)
+  never mark a flow. The first failure's class is kept as `error_class`.
+- After a failure, every reply the executor sends for that flow (a new
+  callback message, an edit of the original, or a followup) ends with the Discord subtext line `-# Ref: <ref>`. Updates of
+  an existing component message and deferrals are never decorated, and the
+  generic handler-failure copy already names the ref inline. Message flows
+  (no interaction) log with a `ref` but never post one into a channel.
+- Each flow ends with one `interaction_completed` INFO line carrying `kind`,
+  `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
+  flows stay silent, so volume tracks commands rather than chat. A dropped
+  flow (timeout, abort, shutdown) reports `cancelled`.
+- `set_completion_hook` lets one in-process observer count completions. Its
+  `command_static` is a bounded label for metric dimensions: a built-in slash
+  name or a fixed component label, never a custom command name.
+- Only names are logged: no tokens, option values, message content or
+  `custom_id` text.
+
+To trace a member report, query Workers Logs for the `ref` the member quoted
+(or `t3-trace <ref>`), for example `ref = "1A2B3C4D5E6F7"`. Every logged line
+of that flow, including its `interaction_completed` summary, has that field.
+The summary is INFO, so a lookup needs `LOG_LEVEL=info` (the default): at
+`warn`, a flow whose only failure was a successful busy or refusal callback can
+leave no line. Interaction flows also carry `interaction_id`; message flows
+carry `message_id` and the message-derived `ref` instead. To recover the
+snowflake from a member's text, run `Reference::parse`.
+
 ## Lifecycle event catalog
 
 Names below are stable. Add names rather than renaming existing ones. `ready`
@@ -133,6 +186,7 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `shutdown_failed` | Service/supervisor failed; process exits nonzero |
 | `internal_action_unknown_state_persist_failed` | Receiver's best-effort unknown-state write refused or failed after the claim was committed; `action`, `persist_class` (`storage_unavailable` or `transition_refused`; `invalid_input` cannot occur from this write today). The claim is never released or resent |
 | `internal_action_terminal_persist_failed` | Receiver's terminal (`finish`), proven-not-sent (`release`) or event-key (`event_key`) write refused or failed after the claim was committed, including the `Malformed` finishes in `execute_member` and a failed `finish` whose follow-up `mark_unknown` then succeeds; `action`, `persist_op` (`finish`, `release` or `event_key`), `persist_class` (`storage_unavailable` or `transition_refused`; `invalid_input` cannot occur from these writes today). The claim is never released or resent; the wire response is unchanged |
+| `interaction_completed` | One member flow finished; `ref`, `interaction_id` (or message flow `ref`), `command`, `kind`, `outcome`, optional `error_class`, `duration_ms`. Successful message flows are silent |
 | `tracing_event` | Uncataloged/free-form tracing diagnostic; inspect `target`/`message` |
 
 ### Reserved job names

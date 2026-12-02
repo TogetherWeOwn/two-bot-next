@@ -1716,12 +1716,10 @@ async fn automod_preview_dispatch_uses_ingress_clocks_even_when_busy() {
         .collect();
     assert!(!runtime.dispatch_received(&event(53, manage, "synthetic"), false, now(), observed));
     wait_for(|| mock.requests().len() == 4, "live busy callback").await;
-    let busy = callback_json(&mock.requests()[3]);
+    let request = &mock.requests()[3];
+    let busy = callback_json(request);
     assert_eq!(busy["data"]["flags"], 64);
-    assert_eq!(
-        busy["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&request.path, &busy["data"]["content"]);
     mock.shutdown().await;
 }
 
@@ -3974,10 +3972,7 @@ async fn refused_open_command_gets_one_ephemeral_busy_reply() {
     let reply = callback_json(&busy[0]);
     assert_eq!(reply["type"], 4);
     assert_eq!(reply["data"]["flags"], 64, "ephemeral");
-    assert_eq!(
-        reply["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    crate::interaction_admission::assert_busy_reply(&busy[0].path, &reply["data"]["content"]);
     mock.shutdown().await;
 }
 
@@ -4039,17 +4034,13 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
         "busy callback",
     )
     .await;
-    let reply = callback_json(
-        &mock
-            .requests()
-            .into_iter()
-            .find(|r| r.path.contains("/token-901/"))
-            .expect("callback"),
-    );
-    assert_eq!(
-        reply["data"]["content"],
-        crate::interaction_admission::BUSY_REPLY
-    );
+    let request = mock
+        .requests()
+        .into_iter()
+        .find(|r| r.path.contains("/token-901/"))
+        .expect("callback");
+    let reply = callback_json(&request);
+    crate::interaction_admission::assert_busy_reply(&request.path, &reply["data"]["content"]);
     mock.shutdown().await;
 }
 

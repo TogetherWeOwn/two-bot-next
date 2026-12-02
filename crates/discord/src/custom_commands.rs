@@ -195,7 +195,8 @@ impl CustomCommandRuntime {
                 {
                     // The picker IS synchronized; a surviving marker only
                     // costs one redundant republish at the next opportunity.
-                    tracing::error!(
+                    // A diagnostic WARN, so the member's flow stays `ok`.
+                    tracing::warn!(
                         "custom-command registry published but pending resync marker was not cleared"
                     );
                 }

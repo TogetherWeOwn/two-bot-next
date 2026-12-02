@@ -31,6 +31,22 @@ pub(crate) const PER_USER_IN_FLIGHT: usize = 3;
 /// Ephemeral reply for an interaction that could not be admitted.
 pub(crate) const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
 
+/// A busy callback is a member-visible failure: [`BUSY_REPLY`] followed by
+/// the interaction's `Ref:` line (`two_bot_core::interaction_scope`).
+/// `path` is the callback route; its interaction id fixes the exact reference.
+#[cfg(test)]
+pub(crate) fn assert_busy_reply(path: &str, content: &serde_json::Value) {
+    let id = path
+        .split('/')
+        .skip_while(|segment| *segment != "interactions")
+        .nth(1)
+        .and_then(|id| id.parse::<u64>().ok());
+    assert!(id.is_some(), "callback path names the interaction: {path}");
+    let reference = two_bot_core::reference::Reference::from_snowflake(id.unwrap_or_default());
+    let expected = format!("{BUSY_REPLY}\n-# Ref: {reference}");
+    assert_eq!(content.as_str(), Some(expected.as_str()));
+}
+
 /// Per-member count of admitted interactions.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UserSlots(Arc<Mutex<HashMap<u64, usize>>>);

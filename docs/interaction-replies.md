@@ -56,9 +56,15 @@ message with error content.
 
 Every handler `Err` and unwind panic (both future construction and polling)
 logs `reference` and the internal error at ERROR level. The only error text
-sent to Discord is `Something went wrong (ref XXXXXXXX). Please try again — if
-it keeps happening, share this reference with a server admin.`; the eight hex
-digits are random and contain no interaction token or user data. Transport failures
+sent to Discord is `Something went wrong (ref XXXXXXXXXXXXX). Please try again — if
+it keeps happening, share this reference with a server admin.`. Inside an
+interaction flow the reference is the flow's 13-character `ref`, the
+interaction id in Crockford base-32 (`crates/core/src/reference.rs`), and the
+same value is the `ref` field on every log line of the flow
+(`docs/logging.md`). Outside a flow it falls back to eight random hex digits.
+Neither form contains an interaction token or user data. Once a flow records a
+failure, any later reply, edit or followup the executor sends for it ends with
+a `-# Ref: <ref>` line (see "Member-visible references" in `docs/logging.md`). Transport failures
 are returned to the caller, not falsely reported as successful replies.
 Failed/uncertain callbacks are not retried: Discord may already have received
 the ACK. Failed progress edits preserve that known ACK and any replacement

@@ -270,6 +270,7 @@ impl Drop for CommandDispatchGuard {
 struct BusyTarget {
     interaction_id: u64,
     token: String,
+    flow: Option<two_bot_core::interaction_scope::FlowMeta>,
 }
 
 /// The shared command runtime: one router + one REST executor + the sqlx
@@ -903,6 +904,7 @@ impl CommandRuntime {
             &[LANE_INTERACTIONS]
         };
         let runtime = Arc::clone(self);
+        let flow = two_bot_discord::flow::interaction_meta(&interaction);
         let work = async move {
             let _slot = slot;
             let handled = match runtime.gateway_commands.get() {
@@ -916,7 +918,10 @@ impl CommandRuntime {
                     .await;
             }
         };
-        let admitted = self.spawn_first(lanes, InteractionAck::track(ack, work));
+        let admitted = self.spawn_first(
+            lanes,
+            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
+        );
         if !admitted {
             self.reply_busy(busy, deadline, ack);
         }
@@ -946,6 +951,7 @@ impl CommandRuntime {
         Some(BusyTarget {
             interaction_id: interaction.id.get(),
             token: interaction.token.clone(),
+            flow: two_bot_discord::flow::interaction_meta(interaction),
         })
     }
 
@@ -961,7 +967,11 @@ impl CommandRuntime {
             return;
         };
         let runtime = Arc::clone(self);
+        let flow = target.flow.clone();
         let work = async move {
+            // Shedding load is a member-visible failure: the busy reply
+            // carries the flow's reference like any other error.
+            two_bot_core::interaction_scope::record_failure("dispatch_busy");
             if let Some(deadline) = deadline {
                 runtime
                     .answer_preview(
@@ -985,7 +995,10 @@ impl CommandRuntime {
                 );
             }
         };
-        self.spawn(LANE_BUSY, InteractionAck::track(ack, work));
+        self.spawn(
+            LANE_BUSY,
+            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
+        );
     }
 
     /// Shares this runtime's pool, executor/pacing and onboarding gates with
@@ -1161,10 +1174,13 @@ impl CommandRuntime {
                 let runtime = Arc::clone(self);
                 let message = Message::clone(Deref::deref(message.as_ref()));
                 self.spawn(LANE_MESSAGES, async move {
-                    if let Some(custom) = runtime.gateway_commands.get() {
-                        custom.handle_message(&message, verdict).await;
-                    }
-                    runtime.on_message(&message).await;
+                    two_bot_discord::flow::in_message_flow(&message, async {
+                        if let Some(custom) = runtime.gateway_commands.get() {
+                            custom.handle_message(&message, verdict).await;
+                        }
+                        runtime.on_message(&message).await;
+                    })
+                    .await;
                 })
             }
             Event::InteractionCreate(interaction) => {
@@ -1215,11 +1231,15 @@ impl CommandRuntime {
                     let busy = self.busy_target(&interaction);
                     let interaction_id = interaction.id.get();
                     let user = interaction.author_id().map(|id| id.get());
+                    let flow = two_bot_discord::flow::interaction_meta(&interaction);
                     let admitted = tickets.try_spawn_component(user, |permit| {
-                        InteractionAck::track(ack, async move {
-                            let _permit = permit;
-                            runtime.on_interaction(&interaction).await;
-                        })
+                        InteractionAck::track(
+                            ack,
+                            two_bot_discord::flow::in_flow(flow, async move {
+                                let _permit = permit;
+                                runtime.on_interaction(&interaction).await;
+                            }),
+                        )
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);

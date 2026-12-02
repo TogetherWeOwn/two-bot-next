@@ -159,7 +159,8 @@ impl CommandRuntime {
         let _ = tasks.spawn_help(actor.get(), id, |refuse| {
             let runtime = Arc::clone(self);
             let interaction = interaction.clone();
-            InteractionAck::track(ack, async move {
+            let flow = two_bot_discord::flow::interaction_meta(&interaction);
+            let work = InteractionAck::track(ack, async move {
                 if Instant::now() >= deadline {
                     return;
                 }
@@ -181,7 +182,8 @@ impl CommandRuntime {
                         "help callback failed"
                     );
                 }
-            })
+            });
+            two_bot_discord::flow::in_flow(flow, work)
         });
         true
     }

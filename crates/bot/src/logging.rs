@@ -193,12 +193,14 @@ where
         .with_ansi(false)
         .log_internal_errors(false)
         .with_writer(writer);
+    let failures = FlowFailures.with_filter(filter_fn(FlowFailures::marks));
     match format {
         LogFormat::Json => Box::new(
             tracing_subscriber::registry()
+                .with(failures)
                 .with(layer.json().event_format(JsonEvent).with_filter(filter)),
         ),
-        LogFormat::Pretty => Box::new(tracing_subscriber::registry().with(
+        LogFormat::Pretty => Box::new(tracing_subscriber::registry().with(failures).with(
             layer.pretty().with_filter(filter.and(filter_fn(|metadata| {
                 // Pretty can attach the current span even to a root event.
                 metadata.name() != GATEWAY_ENDPOINT_REFUSAL_EVENT
@@ -215,6 +217,31 @@ const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
     Some(revision) => revision,
     None => "unknown",
 };
+
+/// Marks the current member flow failed (see `two_bot_core::interaction_scope`):
+/// its outcome becomes `failed` with the emitting module as `error_class`, and
+/// later replies show the flow's `Ref:`. Only workspace (`two_bot*`) ERROR
+/// events, or WARN events that opt in with a `failure` field, count. A
+/// diagnostic WARN on a successful path (a rate-limit clock note) never does.
+/// Its static per-callsite filter excludes every other callsite from this
+/// layer only; the formatter still follows its own `EnvFilter`.
+struct FlowFailures;
+
+impl FlowFailures {
+    fn marks(metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target().starts_with("two_bot")
+            && (*metadata.level() == tracing::Level::ERROR
+                || (*metadata.level() == tracing::Level::WARN
+                    && metadata.fields().field("failure").is_some()))
+    }
+}
+
+impl<S: Subscriber> Layer<S> for FlowFailures {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        two_bot_core::interaction_scope::record_failure(event.metadata().target());
+    }
+}
 
 /// Span carrying the end-to-end correlation id (see
 /// `two_bot_core::internal_actions::REQUEST_ID_HEADER`). Receivers enter one
@@ -253,6 +280,7 @@ impl<S: Subscriber> Filter<S> for CorrelationSpans {
             && (metadata.fields().field("run_id").is_some()
                 || metadata.fields().field("guild_id").is_some()
                 || metadata.fields().field("interaction_id").is_some()
+                || metadata.fields().field("ref").is_some()
                 || metadata.fields().field("request_id").is_some()
                 // server.rs's redacted request span: tower-http parents its
                 // request/failure events on it, so it must exist even when
@@ -314,7 +342,15 @@ where
         }
         let mut correlation = Map::new();
         for span in &spans {
-            for key in ["interaction_id", "guild_id", "run_id", "request_id"] {
+            for key in [
+                "interaction_id",
+                "ref",
+                "command",
+                "version",
+                "guild_id",
+                "run_id",
+                "request_id",
+            ] {
                 if let Some(value) = span.get(key) {
                     correlation.insert(key.to_owned(), value.clone());
                 }
@@ -333,6 +369,19 @@ where
                 if let Some(value) = fields.remove(key) {
                     fields.insert(key.into(), value.to_string().into());
                 }
+            }
+        }
+        // `ref` (docs/logging.md): the member-facing reference for the
+        // interaction this line belongs to, derived 1:1 from its id so a
+        // member's "Ref: …" finds every line without a lookup table.
+        if !fields.contains_key("ref") {
+            if let Some(reference) = fields
+                .get("interaction_id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<u64>().ok())
+                .map(two_bot_core::reference::Reference::from_snowflake)
+            {
+                fields.insert("ref".into(), reference.to_string().into());
             }
         }
         if !spans.is_empty() {
@@ -606,6 +655,92 @@ mod tests {
         assert_eq!(lines[0]["spans"][0]["name"], "run");
         assert_eq!(lines[0]["spans"][1]["guild_id"], "456");
         assert_eq!(lines[1]["guild_id"], "explicit");
+    }
+
+    #[tokio::test]
+    async fn interaction_flow_lines_carry_ref_command_version_and_completion() {
+        use two_bot_core::{
+            interaction_scope::{failed_reference, run, FlowKind, FlowMeta},
+            reference::Reference,
+        };
+        let capture = Capture::default();
+        let _default = tracing::subscriber::set_default(subscriber(
+            LogFormat::Json,
+            filter(None, None),
+            capture.clone(),
+        ));
+        let id: u64 = 1_445_123_456_789_012_345;
+        let reference = Reference::from_snowflake(id).to_string();
+        let meta = FlowMeta {
+            source_id: id,
+            guild_id: Some(456),
+            kind: FlowKind::Slash,
+            command: "lfg create".into(),
+            command_static: Some("lfg"),
+        };
+        run(meta, async {
+            tracing::info!(msg = "job_started");
+            // A diagnostic WARN on a successful path (the rate-limit guard's
+            // clock note) and dependency errors never mark the flow failed.
+            tracing::warn!(msg = "bucket_reset_in_past");
+            tracing::error!(target: "sqlx::query", "pool timed out");
+            assert_eq!(failed_reference(), None, "diagnostics never mark");
+            tracing::warn!(msg = "lfg_save_failed", reason = "database", failure = true);
+            assert_eq!(failed_reference(), Some(Reference::from_snowflake(id)));
+        })
+        .await;
+        // Outside the flow, an explicit interaction_id still derives `ref`.
+        tracing::warn!(msg = "busy_reply_failed", interaction_id = id.to_string());
+        let lines = capture.lines();
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        for line in &lines {
+            assert_eq!(line["ref"], reference.as_str());
+            assert_eq!(line["interaction_id"], id.to_string());
+            assert!(line["build_sha"].is_string());
+        }
+        for line in &lines[..5] {
+            assert_eq!(line["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(line["command"], "lfg create");
+            assert_eq!(line["guild_id"], "456");
+        }
+        assert_eq!(lines[3]["msg"], "lfg_save_failed");
+        let completed = &lines[4];
+        assert_eq!(completed["msg"], "interaction_completed");
+        assert_eq!(completed["kind"], "slash");
+        assert_eq!(completed["outcome"], "failed");
+        assert_eq!(completed["error_class"], "two_bot::logging::tests");
+        assert!(completed["duration_ms"].is_u64());
+        // Never the interaction token or option values: the flow has none.
+        assert!(!capture.text().contains("token"));
+    }
+
+    #[tokio::test]
+    async fn successful_and_cancelled_flows_report_their_outcome() {
+        use two_bot_core::interaction_scope::{run, FlowKind, FlowMeta};
+        let capture = Capture::default();
+        let _default = tracing::subscriber::set_default(subscriber(
+            LogFormat::Json,
+            filter(None, None),
+            capture.clone(),
+        ));
+        let meta = |kind| FlowMeta {
+            source_id: 42,
+            guild_id: None,
+            kind,
+            command: "component:two:lfg".into(),
+            command_static: Some("two:lfg"),
+        };
+        run(meta(FlowKind::Component), async {}).await;
+        // A quiet successful message flow emits nothing.
+        run(meta(FlowKind::Message), async {}).await;
+        let pending = run(meta(FlowKind::Modal), std::future::pending::<()>());
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1), pending).await;
+        let lines = capture.lines();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert_eq!(lines[0]["outcome"], "ok");
+        assert!(lines[0].get("error_class").is_none());
+        assert_eq!(lines[1]["kind"], "modal");
+        assert_eq!(lines[1]["outcome"], "cancelled");
     }
 
     #[test]

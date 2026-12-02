@@ -58,9 +58,10 @@ refusals included, as an ephemeral deferred reply completed by an edit
   configured guild.` (`crates/core/src/router.rs:104`). All other families
   answer foreign or missing guilds with silence (`Ignore`), not a reply.
 - Handler error or panic on the shared error-reply path: `Something went
-  wrong (ref XXXXXXXX). Please try again — if it keeps happening, share this
-  reference with a server admin.` The eight hex digits are random per
-  failure; see the reply and error contract in `docs/interaction-replies.md`.
+  wrong (ref XXXXXXXXXXXXX). Please try again — if it keeps happening, share this
+  reference with a server admin.` The 13-character reference is the
+  interaction's `ref` (its id in Crockford base-32), the `ref` field of every
+  log line of that interaction; see the reply and error contract in `docs/interaction-replies.md`.
   This copy does not apply to acknowledged `/rank` or `/leaderboard` store
   failures: their runtime owns the fixed unavailable edit above, while the
   caller only logs the error.
