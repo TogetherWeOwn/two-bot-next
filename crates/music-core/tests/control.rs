@@ -38,10 +38,11 @@ fn turns_require_current_lease_and_reservation() {
 
 #[test]
 fn controls_require_authentication_and_membership() {
-    let tag = REQUEST.sign(&KEY, control::Direction::ToMusic);
+    let key = rand::random();
+    let tag = REQUEST.sign(&key, control::Direction::ToMusic);
     for (req, direction, now, fresh, expected) in MAC_CASES {
         assert_eq!(
-            req.verify(&KEY, direction, now, &tag, |_, until| fresh && until == 160),
+            req.verify(&key, direction, now, &tag, |_, until| fresh && until == 160),
             expected
         );
     }

@@ -154,7 +154,6 @@ pub const LISTS: &[&[Favorite<'static>]] = &[
         ..FAVORITE
     }],
 ];
-pub const KEY: [u8; 32] = [7; 32];
 pub const REQUEST: Envelope<'static> = Envelope {
     method: "POST",
     target: "/music",
