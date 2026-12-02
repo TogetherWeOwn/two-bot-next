@@ -196,7 +196,9 @@ and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992
 [#12018](https://github.com/semgrep/semgrep/issues/12018),
 [#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs
 `semgrep scan` with vendored rules and never starts an MCP client or server or
-an OpenTelemetry exporter. Like any container action, the image gets the
+an OpenTelemetry exporter. It does call `wcmatch` glob matching on checkout
+paths ([GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf));
+the worst case is a stalled scan that fails closed at the 600-second timeout. Like any container action, the image gets the
 job-scoped `ACTIONS_RUNTIME_TOKEN` and the Docker socket; the `check` job has
 `contents: read` and no repository secrets. GitHub pulls the image at job setup,
 even when the `rust` selector skips the step.

@@ -30,6 +30,12 @@ selector = load("release-sbom-target")
 SHA = "a" * 40
 
 
+def workflow_uses(text):
+    """Every `uses:` value, including quoted keys and flow mappings; comments skipped."""
+    text = re.sub(r"(?m)(^|\s)#.*$", "", text)
+    return re.findall(r"""(?<![\w-])["']?uses["']?[ \t]*:[ \t]*["']?([^\s"',}]+)""", text)
+
+
 class SupplyChainTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get("RUNNER_TEMP"))
@@ -270,9 +276,13 @@ class SupplyChainTests(unittest.TestCase):
                     validator.read_bom(self.directory / "rust-workspace.cdx.json")
                 self.assertEqual(str(ctx.exception), "SBOM components exceed the nesting bound")
 
+    def test_uses_scan_sees_quoted_keys_and_flow_mappings(self):
+        text = '- "uses": docker://x:1 # uses: a@b\n- {uses: a/b@v1}\n- \'uses\' : "c/d@v2"\n'
+        self.assertEqual(workflow_uses(text), ["docker://x:1", "a/b@v1", "c/d@v2"])
+
     def test_all_remote_workflow_actions_are_sha_pinned(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            for action in re.findall(r"^\s*-?\s*uses:\s*(\S+)", path.read_text(), re.MULTILINE):
+            for action in workflow_uses(path.read_text()):
                 if action.startswith("docker://"):
                     # Container actions pin an OCI image digest, not a commit.
                     self.assertRegex(action, r"\Adocker://[^@\s]+@sha256:[0-9a-f]{64}\Z",
