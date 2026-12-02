@@ -25,7 +25,7 @@ test("the two-bot container reaches music only through the gated outbound host",
   assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search?q=a");
 });
 
-test("music callbacks enter only the fenced Durable Object route", async () => {
+test("music callbacks enter only the fenced Durable Object route", async (t) => {
   const seen: Request[] = [];
   const env = (flag?: string) => ({
     TWO_MUSIC_ENABLED: flag, CF_VERSION_METADATA: { id: "version-1" },
@@ -44,6 +44,12 @@ test("music callbacks enter only the fenced Durable Object route", async () => {
   assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(request())).status, 204);
   assert.notEqual(seen[0]!.headers.get("x-two-bot-deployment-id"), "spoof");
   assert.ok(Number(seen[0]!.headers.get("x-two-music-deadline")) > Date.now());
+  // A callback queued behind the Durable Object's input gate answers 503 at the deadline.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const queued = { ...env("1"), TWO_BOT: { getByName: () => ({ fetch: () => new Promise<Response>(() => {}) }) } };
+  const pending = new MusicCallback({} as ExecutionContext, queued as never).fetch(request());
+  t.mock.timers.tick(10_000);
+  assert.equal((await pending).status, 503);
 });
 
 test("the fenced callback reaches only an already-running container", async () => {

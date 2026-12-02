@@ -2815,9 +2815,12 @@ export class MusicCallback extends WorkerEntrypoint<Env> {
     forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(this.env.CF_VERSION_METADATA?.id));
     // The whole callback, including Durable Object admission, shares one deadline.
     forwarded.headers.set(MUSIC_DEADLINE_HEADER, String(Date.now() + FORWARD_TIMEOUT_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await this.env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-    } catch (error) { return refused(error); }
+      return await Promise.race([this.env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded), new Promise<Response>((resolve) => {
+        timer = setTimeout(() => resolve(new Response(null, { status: 503 })), FORWARD_TIMEOUT_MS);
+      })]);
+    } catch (error) { return refused(error); } finally { clearTimeout(timer); }
   }
 }
 
