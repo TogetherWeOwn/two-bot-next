@@ -70,13 +70,20 @@ test("forwarding keeps only the signed headers, target and bounded body", async 
   }
 });
 
+// Node unrefs AbortSignal.timeout; a ref'd timer keeps the stalled cases observable.
+function deadline(ms: number) {
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 test("a stalled body or upstream misses the deadline and error text never crosses", async () => {
   const stalled = new Request("http://m/internal/x", { method: "POST", body: new ReadableStream({ pull: () => new Promise(() => {}) }), duplex: "half" } as RequestInit);
-  assert.equal(await controlRequest(stalled, "https://m", AbortSignal.timeout(20)), undefined);
+  assert.equal(await controlRequest(stalled, "https://m", deadline(20)), undefined);
   const forward = new Request("https://m/internal/x");
-  const late = await relayControl(() => new Promise(() => {}), forward, AbortSignal.timeout(20));
+  const late = await relayControl(() => new Promise(() => {}), forward, deadline(20));
   assert.equal(late.status, 503);
-  const failed = await relayControl(async () => new Response("TypeError: secret stack", { status: 500 }), forward, AbortSignal.timeout(1000));
+  const failed = await relayControl(async () => new Response("TypeError: secret stack", { status: 500 }), forward, deadline(20));
   assert.deepEqual([failed.status, await failed.text()], [503, ""]);
 });
 
