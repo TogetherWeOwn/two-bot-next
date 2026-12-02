@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ pub struct Track {
 
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// Simultaneous requests by a member, including their playing track.
+    /// Admission cap including the playing track. Previous may restore one entry.
     pub per_member: usize,
     pub max_track_length: Duration,
     pub fair: bool,
@@ -37,12 +37,12 @@ pub enum AddError {
 struct Entry {
     track: Arc<Track>,
     requester: Option<u64>,
-    priority: bool,
 }
 
-/// Session-local state. Public views expose tracks without their requesters.
+/// Public views expose tracks without their requesters. Drop or stop on session teardown.
 pub struct Queue {
-    pub loop_mode: LoopMode,
+    loop_mode: LoopMode,
+    revision: u64,
     limits: Limits,
     upcoming: VecDeque<Entry>,
     current: Option<Entry>,
@@ -61,18 +61,12 @@ impl Queue {
             recent: VecDeque::new(),
             position: Duration::ZERO,
             loop_mode: LoopMode::Off,
+            revision: 0,
         }
     }
 
-    pub fn add(&mut self, requester: u64, track: Track) -> Result<(), AddError> {
-        self.enqueue(requester, track, false)
-    }
-
-    pub fn play_next(&mut self, requester: u64, track: Track) -> Result<(), AddError> {
-        self.enqueue(requester, track, true)
-    }
-
-    fn enqueue(&mut self, requester: u64, track: Track, priority: bool) -> Result<(), AddError> {
+    /// Place the track in the next slot when `play_next` is set.
+    pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
         self.check_length(&track)?;
         let requester = Some(requester);
         let count = self
@@ -87,13 +81,13 @@ impl Queue {
         let entry = Entry {
             track: Arc::new(track),
             requester,
-            priority,
         };
-        if priority {
+        if play_next {
             self.upcoming.push_front(entry);
         } else {
             self.push(entry);
         }
+        self.bump();
         Ok(())
     }
 
@@ -104,36 +98,32 @@ impl Queue {
     }
 
     fn push(&mut self, entry: Entry) {
-        let mut index = self.upcoming.len();
-        if self.limits.fair {
-            // Count each requester's turns so a new request joins its round.
-            // Preserve explicit play-next requests and the order already shown.
-            let mut turns = HashMap::new();
-            if let Some(current) = self.current.as_ref().filter(|entry| !entry.priority) {
-                turns.insert(current.requester, 1);
-            }
-            let mut insert_after = 0;
-            let mut round = turns.get(&entry.requester).copied().unwrap_or(0);
-            for (index, queued) in self.upcoming.iter().enumerate() {
-                let own = queued.requester == entry.requester;
-                round += usize::from(own && !queued.priority);
-                if queued.priority || own {
-                    insert_after = index + 1;
-                }
-            }
-            for (position, queued) in self.upcoming.iter().enumerate() {
-                if queued.priority {
-                    continue;
-                }
-                let turn = turns.entry(queued.requester).or_insert(0);
-                if position >= insert_after && *turn > round {
-                    index = position;
-                    break;
-                }
-                *turn += 1;
+        if !self.limits.fair {
+            self.upcoming.push_back(entry);
+            return;
+        }
+        // After the requester's last turn, give each other requester one turn.
+        let first = self
+            .upcoming
+            .iter()
+            .rposition(|queued| queued.requester == entry.requester)
+            .map_or(0, |index| index + 1);
+        let mut served = HashSet::new();
+        if first == 0 {
+            if let Some(current) = &self.current {
+                served.insert(current.requester);
             }
         }
-        self.upcoming.insert(index, entry);
+        let index = self
+            .upcoming
+            .iter()
+            .enumerate()
+            .skip(first)
+            .find_map(|(index, queued)| (!served.insert(queued.requester)).then_some(index))
+            .unwrap_or(self.upcoming.len());
+        // Keep the visible next slot, including an explicit play-next.
+        self.upcoming
+            .insert(index.max(1.min(self.upcoming.len())), entry);
     }
 
     pub fn upcoming(&self) -> impl ExactSizeIterator<Item = &Track> {
@@ -146,45 +136,49 @@ impl Queue {
 
     /// Queue positions are zero-based, excluding the playing track.
     pub fn remove(&mut self, index: usize) -> Option<Track> {
-        self.upcoming
-            .remove(index)
-            .map(|entry| Arc::unwrap_or_clone(entry.track))
+        let entry = self.upcoming.remove(index)?;
+        self.bump();
+        Some(Arc::unwrap_or_clone(entry.track))
     }
 
-    pub fn move_track(&mut self, from: usize, to: usize) -> bool {
-        if to < self.upcoming.len() {
-            if let Some(entry) = self.upcoming.remove(from) {
-                self.upcoming.insert(to, entry);
-                return true;
-            }
+    pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
+        if to >= self.upcoming.len() {
+            return None;
         }
-        false
+        let entry = self.upcoming.remove(from)?;
+        self.upcoming.insert(to, entry);
+        self.bump();
+        Some(())
     }
 
     pub fn shuffle(&mut self, rng: &mut impl rand::Rng) {
         self.upcoming.make_contiguous().shuffle(rng);
-        for entry in &mut self.upcoming {
-            entry.priority = false;
-        }
+        self.bump();
     }
 
     pub fn clear(&mut self) {
         self.upcoming.clear();
+        self.bump();
     }
 
     pub fn stop(&mut self) {
-        *self = Self::new(self.limits);
+        *self = Self {
+            revision: self.revision.wrapping_add(1),
+            ..Self::new(self.limits)
+        };
+    }
+
+    pub fn set_loop(&mut self, mode: LoopMode) {
+        self.loop_mode = mode;
+        self.bump();
     }
 
     pub fn seek(&mut self, position: Duration) -> bool {
-        if self
-            .current()
-            .is_some_and(|track| position <= track.duration)
-        {
-            self.position = position;
-            return true;
+        if self.current().is_none_or(|track| position > track.duration) {
+            return false;
         }
-        false
+        self.position = position;
+        true
     }
 
     pub fn position(&self) -> Option<Duration> {
@@ -195,32 +189,30 @@ impl Queue {
         if self.current.is_some() {
             return None;
         }
-        let entry = self.upcoming.pop_front()?;
-        Some(self.start(entry))
+        self.upcoming.pop_front().map(|entry| self.start(entry))
     }
 
+    /// The caller must fence audio completions to the playback that emitted them.
     pub fn finish(&mut self) -> Option<&Track> {
         self.advance(self.loop_mode)
     }
 
-    /// An explicit skip drops the playing entry even in a loop.
     pub fn skip(&mut self) -> Option<&Track> {
         self.advance(LoopMode::Off)
     }
 
     fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
-        if let Some(mut finished) = self.current.take() {
-            match loop_mode {
-                LoopMode::Track if finished.requester.is_some() || self.upcoming.is_empty() => {
-                    return Some(self.start(finished));
-                }
-                LoopMode::Queue if finished.requester.is_some() => {
-                    finished.priority = false;
-                    self.push(finished.clone());
-                }
-                _ => {}
+        if let Some(finished) = self.current.take() {
+            if loop_mode == LoopMode::Track
+                && (finished.requester.is_some() || self.upcoming.is_empty())
+            {
+                return Some(self.start(finished));
+            }
+            if loop_mode == LoopMode::Queue && finished.requester.is_some() {
+                self.push(finished.clone());
             }
             self.previous = Some(finished);
+            self.bump();
         }
         self.start_next()
     }
@@ -231,36 +223,44 @@ impl Queue {
         // A queue loop may already have put this exact entry back in rotation.
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
-        if let Some(mut interrupted) = self.current.take() {
-            interrupted.priority = true;
+        if let Some(interrupted) = self.current.take() {
             self.upcoming.push_front(interrupted);
         }
         Some(self.start(entry))
     }
 
-    pub fn can_autoplay(&self, recording_mbid: &str) -> bool {
-        self.current.is_none()
-            && self.upcoming.is_empty()
-            && !self.recent.iter().any(|id| id == recording_mbid)
+    pub fn autoplay_revision(&self) -> Option<u64> {
+        (self.current.is_none() && self.upcoming.is_empty()).then_some(self.revision)
     }
 
-    pub fn start_autoplay(&mut self, track: Track) -> Option<&Track> {
-        if !self.can_autoplay(&track.recording_mbid) || self.check_length(&track).is_err() {
+    pub fn recently_played(&self, recording_mbid: &str) -> bool {
+        self.recent.iter().any(|id| id == recording_mbid)
+    }
+
+    pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
+        if self.autoplay_revision() != Some(revision)
+            || self.recently_played(&track.recording_mbid)
+            || self.check_length(&track).is_err()
+        {
             return None;
         }
         Some(self.start(Entry {
             track: Arc::new(track),
             requester: None,
-            priority: false,
         }))
     }
 
     fn start(&mut self, entry: Entry) -> &Track {
-        if self.recent.len() == RECENT_TRACKS {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(entry.track.recording_mbid.clone());
+        self.bump();
+        let id = &entry.track.recording_mbid;
+        self.recent.retain(|recent| recent != id);
+        self.recent.truncate(RECENT_TRACKS - 1);
+        self.recent.push_front(id.clone());
         self.position = Duration::ZERO;
         self.current.insert(entry).track.as_ref()
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 }

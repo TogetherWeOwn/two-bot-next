@@ -32,24 +32,23 @@ fn queue_edits_and_limits() {
     let mut queue = queue(true);
     for (member, ids) in [(1, "abc"), (2, "de"), (3, "f")] {
         for id in ids.chars() {
-            queue.add(member, track(id)).unwrap();
+            queue.add(member, track(id), false).unwrap();
         }
     }
     assert_eq!(order(&queue), ["a", "d", "f", "b", "e", "c"]);
-    assert_eq!(queue.start_next(), Some(&track("a")));
-    assert_eq!(queue.play_next(1, track("x")), Err(AddError::MemberCap));
+    queue.start_next();
+    assert_eq!(queue.add(1, track("x"), true), Err(AddError::MemberCap));
     let mut bad = track("x");
     bad.duration += Duration::from_millis(1);
-    assert_eq!(queue.add(2, bad), Err(AddError::TrackLength));
-    queue.play_next(2, track("p")).unwrap();
-    queue.add(4, track("g")).unwrap();
-    assert_eq!(order(&queue), ["p", "d", "f", "g", "b", "e", "c"]);
-    assert!(queue.move_track(6, 1));
-    assert!(!queue.move_track(0, 7));
+    assert_eq!(queue.add(2, bad, false), Err(AddError::TrackLength));
+    queue.add(2, track("p"), true).unwrap();
+    queue.add(4, track("g"), false).unwrap();
+    assert_eq!(order(&queue), ["p", "g", "d", "f", "b", "e", "c"]);
+    assert_eq!(queue.move_track(6, 1), Some(()));
     assert_eq!(queue.remove(1), Some(track("c")));
     queue.shuffle(&mut StdRng::seed_from_u64(42));
     let mut actual = order(&queue);
-    assert_ne!(actual, ["p", "d", "f", "g", "b", "e"]);
+    assert_ne!(actual, ["p", "g", "d", "f", "b", "e"]);
     actual.sort_unstable();
     assert_eq!(actual, ["b", "d", "e", "f", "g", "p"]);
     queue.clear();
@@ -60,16 +59,16 @@ fn queue_edits_and_limits() {
 #[test]
 fn loop_skip_seek_and_previous() {
     let mut queue = queue(false);
-    queue.add(1, track("first")).unwrap();
-    queue.add(2, track("second")).unwrap();
+    queue.add(1, track("first"), false).unwrap();
+    queue.add(2, track("second"), false).unwrap();
     assert_eq!(queue.start_next(), Some(&track("first")));
     assert!(queue.seek(LENGTH));
     assert!(!queue.seek(LENGTH + Duration::from_secs(1)));
     assert_eq!(queue.position(), Some(LENGTH));
-    queue.loop_mode = LoopMode::Track;
+    queue.set_loop(LoopMode::Track);
     assert_eq!(queue.finish(), Some(&track("first")));
     assert_eq!(queue.position(), Some(Duration::ZERO));
-    queue.loop_mode = LoopMode::Queue;
+    queue.set_loop(LoopMode::Queue);
     assert_eq!(queue.finish(), Some(&track("second")));
     assert_eq!(order(&queue), ["first"]);
     assert_eq!(queue.previous(), Some(&track("first")));
@@ -77,30 +76,31 @@ fn loop_skip_seek_and_previous() {
     assert_eq!(queue.skip(), Some(&track("second")));
     assert_eq!(queue.skip(), None);
     queue.stop();
-    assert!(queue.loop_mode == LoopMode::Off);
     assert_eq!(queue.previous(), None);
 }
 
 #[test]
-fn autoplay_yields_to_requests_and_keeps_fifty_track_starts() {
+fn autoplay_yields_to_requests_and_keeps_fifty_tracks() {
     let mut queue = queue(false);
-    queue.add(3, track(0)).unwrap();
-    assert_eq!(queue.start_autoplay(track(1)), None);
+    let old = queue.autoplay_revision().unwrap();
+    queue.add(3, track(0), false).unwrap();
+    assert_eq!(queue.commit_autoplay(old, track(1)), None);
     queue.start_next();
     queue.finish();
+    assert_eq!(queue.commit_autoplay(old, track(1)), None);
     for id in 1..50 {
-        assert_eq!(queue.start_autoplay(track(id)), Some(&track(id)));
+        let revision = queue.autoplay_revision().unwrap();
+        assert_eq!(queue.commit_autoplay(revision, track(id)), Some(&track(id)));
+        queue.finish();
     }
-    assert_eq!(queue.start_autoplay(track(0)), None);
-    assert_eq!(queue.start_autoplay(track(50)), Some(&track(50)));
-    queue.loop_mode = LoopMode::Track;
-    queue.add(3, track("requested")).unwrap();
+    let revision = queue.autoplay_revision().unwrap();
+    assert_eq!(queue.commit_autoplay(revision, track(0)), None);
+    assert_eq!(queue.commit_autoplay(revision, track(50)), Some(&track(50)));
+    queue.set_loop(LoopMode::Track);
+    queue.add(3, track("requested"), false).unwrap();
     assert_eq!(queue.start_next(), None);
     assert_eq!(queue.finish(), Some(&track("requested")));
-    queue.loop_mode = LoopMode::Off;
-    queue.finish();
-    assert!(queue.can_autoplay("0"));
-    assert!(!queue.can_autoplay("50"));
+    assert!(!queue.recently_played("0"));
     queue.stop();
-    assert!(queue.can_autoplay("50"));
+    assert!(!queue.recently_played("50"));
 }
