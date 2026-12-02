@@ -17,9 +17,13 @@ preview_urls = false
 name = "CATALOGUE"
 class_name = "Catalogue"
 
+[[env.staging.durable_objects.bindings]]
+name = "GUILD_MUSIC"
+class_name = "GuildMusic"
+
 [[env.staging.migrations]]
 tag = "v1"
-new_sqlite_classes = ["Catalogue"]
+new_sqlite_classes = ["Catalogue", "GuildMusic"]
 
 # Music-to-bot calls enter only two-bot's MusicCallback entrypoint.
 [[env.staging.services]]
