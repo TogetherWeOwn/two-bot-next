@@ -3087,6 +3087,11 @@ jobs:
       reuse-record: ${{ toJSON(steps.reuse.outputs) }}
       trusted-cache: ${{ steps.cache_scope.outputs.trusted-cache }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The base/head SHAs must resolve locally for the diff below.
+          fetch-depth: 0
+          persist-credentials: false
       # Cache-restore policy for every Rust lane (#2955): 'true' only for a PR
       # into main or a run on main. Compared in the shell because expression
       # `==` ignores case, so a branch named `Main` would otherwise pass.
@@ -3106,11 +3111,6 @@ jobs:
             trusted=true
           fi
           printf 'trusted-cache=%s\n' "$trusted" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The base/head SHAs must resolve locally for the diff below.
-          fetch-depth: 0
-          persist-credentials: false
       # Exits 0 with reuse=false on any mismatch or lookup error; a crash or
       # timeout is continue-on-error and REUSE_OK needs success: never a red gate.
       - name: Tree-identical reuse lookup (main push)
