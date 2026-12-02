@@ -7,6 +7,11 @@ are outside this implementation's scope.
 
 ## What is stored
 
+- Music favorites (`music_favorites`): guild/member IDs, MusicBrainz recording
+  IDs and an internal row ID for ordering. The only member music preference
+  (`music_member_settings`) is whether to show the member's name when their
+  favorite is picked. It defaults to off. Both tables are covered by
+  guild-scoped member erasure.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -384,9 +389,11 @@ member to status rather than claiming a new pending queue. Requests persist to
 the same deletion-request ledger the scheduler drains — never the narrower opt-out
 purge. Status and completion-receipt reads use the same authenticated pair plus
 the request id, without the interaction token. Receipts name the erasable rows
-in the member erasure plan, disclose the retained `retention_deletion_requests`
-request/receipt ledger and `privacy_opt_out_audit (member_id, actor)`, and do not
-claim the guild-purge queue. When the database is behind the binary (an unapplied migration or grant),
+in the member erasure plan, including any saved music favorites and naming
+preference. They disclose the retained `retention_deletion_requests`
+request/receipt ledger, `privacy_opt_out_audit (member_id, actor)`, and any
+guild-scoped music digest and cutoff separately. The guild-purge queue has its
+own lifecycle. When the database is behind the binary (an unapplied migration or grant),
 the gateway acks dispatches whose queue write hits the schema gap instead of
 crash-looping, with one exception: a missing grant (`42501`) on an available
 rejoin holds the cursor (the gateway fails the dispatch and replays it) until
@@ -461,6 +468,7 @@ The manifest explicitly retains these control-plane records:
 | `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. |
 | `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. |
 | `steam_member_erasure_fences` (guild, digest, cutoff) | The bot retains a guild-scoped digest and cutoff to prevent an erased Steam link and its games from returning from an old web snapshot. The digest remains identifiable given the member ID. A newly linked, opted-in account can return after the cutoff. |
+| `music_member_erasure_fences` (guild, digest, cutoff) | The fence prevents delayed writes or stale picks from using erased music data. The digest remains identifiable given the member ID. Keep it while the guild's music data can be written or restored. Purge it on permanent music decommission for the guild after retiring its replay and restore paths. |
 | `guild_analytics_settings` | Per-guild ingestion switches (presence/activity/voice). Guild configuration, not member activity; no member IDs stored. |
 | `event_social_deliveries` | Public website event key, retry timestamp and pending public promotion copy. No member fields or Discord IDs. The bot clears the copy on delivery and retains the key for deduplication. |
 | `moderation_idempotency` rows with `done` / `operator_released` | Indefinite replay fence for an uncertain Discord mutation. It retains the guild-scoped caller key, which may itself be a member snowflake and therefore remains as identity-bearing data, plus action, fixed `claim_token` and `request_hash` markers, generic result and timestamps. The obsolete ownership token and actor-derived request hash are replaced, and the original hash is redacted from inspection/audit snapshots. |
@@ -532,6 +540,13 @@ through a restore: re-apply separately authorized erasure requests before openin
 restored data to users. The erasure receipt deliberately does not retain a subject
 list. Backup destruction/rotation or a new retention policy is not authorized by
 this CLI.
+
+Logical bot archives exclude favorites and naming preferences. A logical
+restore clears those tables and merges the music fences, keeping the latest
+cutoff for each guild/member digest. Before reopening a restored database to
+music, verify its cutoffs include erasures after the recovery point and retire
+in-flight picks from the old database. Provider snapshots can include the
+music rows and require the same erasure reconciliation before use.
 
 ## Procedure
 

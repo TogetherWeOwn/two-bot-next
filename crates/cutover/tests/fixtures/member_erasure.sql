@@ -18,6 +18,10 @@ BEGIN
     FOR u IN SELECT unnest(ARRAY['123456789012345678', '123456789012345679']) LOOP
       k := g || ':' || u;
       INSERT INTO members (guild_id, member_id) VALUES (g, u);
+      INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
+        VALUES (g, u, '5acdcf55-7a17-4ade-af91-5c0ef50511a2');
+      INSERT INTO music_member_settings (guild_id, member_user_id, show_name)
+        VALUES (g, u, u = '123456789012345679');
       INSERT INTO steam_member_links (guild_id, discord_user_id, steam_id64, linked_at)
         VALUES (g, u, '76561198000000001', now());
       INSERT INTO steam_member_games (guild_id, discord_user_id, app_id, playtime_forever_min)
