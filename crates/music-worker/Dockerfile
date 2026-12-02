@@ -1,0 +1,31 @@
+FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS native-builder
+WORKDIR /native
+# Keep the signed package indexes at the snapshot that contains these versions.
+RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/archive/\1/20261202T000000Z@' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends cmake=3.25.1-1 libssl-dev=3.0.22-1~deb12u2 nlohmann-json3-dev=3.11.2-2 \
+    && apt-get download libssl3=3.0.22-1~deb12u2 \
+    && dpkg-deb --extract libssl3_*.deb /openssl-runtime \
+    && mkdir -p /openssl-runtime/var/lib/dpkg/status.d \
+    && dpkg-query -s libssl3 > /openssl-runtime/var/lib/dpkg/status.d/libssl3
+# Discord libdave v1.3.0/cpp and the MLS++ revision in its OpenSSL 3 overlay.
+ADD --checksum=sha256:7e1e3950e3b87bec716db21a7ded4521674988b97319e8a192045127e4d601a3 https://codeload.github.com/discord/libdave/tar.gz/b5463c443df74db75a713c775b09a847621e6d62 libdave.tar.gz
+ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5 https://codeload.github.com/cisco/mlspp/tar.gz/1cc50a124a3bc4e143a787ec934280dc70c1034d mlspp.tar.gz
+RUN mkdir mlspp libdave \
+    && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
+    && tar -xf libdave.tar.gz --strip-components=1 -C libdave \
+    && sed -i '/^add_subdirectory(mls_\(ds\|vectors\))$/d' mlspp/lib/CMakeLists.txt \
+    && cmake -S mlspp -B mls-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/dave \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp \
+    && cmake --build mls-build --parallel 2 && cmake --install mls-build \
+    && cmake -S libdave/cpp -B dave-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/dave \
+        -DCMAKE_PREFIX_PATH=/opt/dave -DBUILD_SHARED_LIBS=ON -DPERSISTENT_KEYS=OFF \
+    && cmake --build dave-build --parallel 2 && cmake --install dave-build \
+    && cp mlspp/LICENSE /opt/dave/licenses/mlspp \
+    && cp /usr/share/doc/nlohmann-json3-dev/copyright /opt/dave/licenses/nlohmann-json
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS native-runtime
+USER 65532:65532
+COPY --from=native-builder /openssl-runtime/ /
+COPY --from=native-builder /opt/dave/lib/libdave.so /opt/dave/lib/libdave.so
+COPY --from=native-builder /opt/dave/licenses /opt/dave/licenses

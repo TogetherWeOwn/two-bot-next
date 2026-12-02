@@ -24,8 +24,10 @@ BLOCKED = (
     "& Legal review first."
 )
 WORKER = "music-worker"
+DAVE_BINDINGS = "music-worker-dave"
 MUSIC_MANIFESTS = {
     WORKER: "crates/music-worker/Cargo.toml",
+    DAVE_BINDINGS: "crates/music-worker-dave/Cargo.toml",
     "two-bot-music-audio": "crates/music-audio/Cargo.toml",
 }
 PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1", "davey": "0.1.2"}
@@ -92,6 +94,8 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
         name = package["name"]
         if name in PINS and package["version"] == PINS[name] and package.get("source") == CRATES_IO:
             exceptions.add(name)
+        elif name == DAVE_BINDINGS and approved.get(name) == package["version"] and "source" not in package:
+            exceptions.add(name)
         elif package_pattern.fullmatch(name.lower().replace("_", "-")):
             violations.append(f"Cargo.lock: disallowed package {name!r}")
         for dependency in package.get("dependencies", []):
@@ -106,7 +110,8 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
             name = package["name"]
             if name == "opusic-c" and name in exceptions and dependency == "opusic-sys":
                 continue  # The pinned upstream binding depends on the pinned sys crate.
-            if package.get("source") is not None or approved.get(name) != package["version"]:
+            if (package.get("source") is not None or approved.get(name) != package["version"]
+                    or (dependency == DAVE_BINDINGS and name != WORKER)):
                 violations.append(f"Cargo.lock: {name!r} may not depend on {dependency!r}")
             elif name not in pending:
                 pending.append(name)

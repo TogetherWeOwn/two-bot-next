@@ -239,3 +239,5 @@ edits require a fresh justification against the PR base, not just a new checksum
 ## License
 
 Business Source License 1.1, converting to MIT three years after each release. See [LICENSE](LICENSE).
+
+Music worker third-party licenses include [libdave](https://github.com/discord/libdave/tree/b5463c443df74db75a713c775b09a847621e6d62) (MIT), [MLS++](https://github.com/cisco/mlspp/tree/1cc50a124a3bc4e143a787ec934280dc70c1034d) (BSD-2-Clause), [JSON for Modern C++](https://github.com/nlohmann/json/tree/v3.11.2) (MIT), [OpenSSL 3](https://www.openssl.org/source/license.html) (Apache-2.0), and [libloading](https://crates.io/crates/libloading/0.8.9) (ISC).

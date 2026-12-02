@@ -1,0 +1,17 @@
+[package]
+name = "music-worker-dave"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# The C ABI adapter needs explicit unsafe blocks. Keep the workspace's console lints.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+[lints.clippy]
+print_stdout = "deny"
+dbg_macro = "deny"
+
+[dependencies]
+libloading = "=0.8.9"
