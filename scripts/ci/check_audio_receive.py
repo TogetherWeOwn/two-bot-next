@@ -43,7 +43,7 @@ FORBIDDEN_SYMBOL = re.compile(
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
 )
 OPUS_LIBRARY = re.compile(r"(?:lib)?opus[\w.-]*\.so(?:\..*)?", re.IGNORECASE)
-SYMBOL_ROW = re.compile(r"^[ \t]*\d+:[ \t]+(?:\S+[ \t]+){6}(.+)$", re.MULTILINE)
+SYMBOL_ROW = re.compile(r"^[ \t]*\d+:[ \t]+(?:\S+[ \t]+){2}(\S+)[ \t]+(?:\S+[ \t]+){3}(.+)$", re.MULTILINE)
 BUILD_TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -164,8 +164,8 @@ def check_binary(binary: Path) -> list[str]:
         raise ValueError("music-worker ELF must retain its full symbol table")
 
     violations = set()
-    for symbol in SYMBOL_ROW.findall(elf.stdout):
-        match = FORBIDDEN_SYMBOL.search(symbol)
+    for kind, symbol in SYMBOL_ROW.findall(elf.stdout):
+        match = FORBIDDEN_SYMBOL.search(symbol) if kind != "FILE" else None
         if match:
             violations.add(f"music-worker ELF: disallowed symbol {match[0]}")
     for library in re.findall(r"\((?:NEEDED|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\).*?\[([^\]]+)\]", elf.stdout):
