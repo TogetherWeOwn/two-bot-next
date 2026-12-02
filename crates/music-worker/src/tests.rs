@@ -97,6 +97,10 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
         dave.control(13, &json!({"user_id": "x"})),
         Err(Failure::Protocol)
     ));
+    assert!(matches!(
+        dave.control(11, &json!({"user_ids": ["0"]})),
+        Err(Failure::Protocol)
+    ));
     assert!(matches!(dave.control(21, &Value::Null), Err(Failure::Dave)));
     assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
 }

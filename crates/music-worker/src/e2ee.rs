@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU64};
 
 use music_worker_dave::Session;
 use serde_json::{json, Value};
@@ -10,14 +10,16 @@ use crate::{json_message, Failure};
 pub struct Dave {
     session: Option<Session>,
     transition: Option<u16>,
-    members: HashSet<u64>,
+    members: HashSet<NonZeroU64>,
 }
 
 impl Dave {
     pub fn start(&mut self, user: u64, channel: u64, ssrc: u32) -> Result<Message, Failure> {
         let mut session = Session::new(user, channel, ssrc).map_err(|_| Failure::Dave)?;
         for &member in &self.members {
-            session.recognize(member, true).map_err(|_| Failure::Dave)?;
+            session
+                .recognize(member.get(), true)
+                .map_err(|_| Failure::Dave)?;
         }
         let package = session.package().map_err(|_| Failure::Dave)?;
         self.session = Some(session);
@@ -26,7 +28,7 @@ impl Dave {
     }
 
     fn recognize(&mut self, user: &str, present: bool) -> Result<(), Failure> {
-        let user = user.parse().map_err(|_| Failure::Protocol)?;
+        let user: NonZeroU64 = user.parse().map_err(|_| Failure::Protocol)?;
         if present {
             self.members.insert(user);
         } else {
@@ -34,7 +36,7 @@ impl Dave {
         }
         if let Some(session) = self.session.as_mut() {
             session
-                .recognize(user, present)
+                .recognize(user.get(), present)
                 .map_err(|_| Failure::Dave)?;
         }
         Ok(())
