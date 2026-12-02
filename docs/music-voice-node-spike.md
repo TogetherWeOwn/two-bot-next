@@ -208,7 +208,7 @@ Run log: link the staging run record here when the Operator card completes.
 ## TWO Music control path (Phase 5a)
 
 Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
-`wrangler.toml` may commit only `"0"` (`scripts/check-env-bindings.py`).
+`wrangler.toml` may commit only `"0"` (`wrangler/scripts/check-env-bindings.py`).
 
 - **two-bot to music:** the container calls `http://music.internal/internal/...`.
   two-bot's `outboundByHost` handler, registered only while enabled so a dark
