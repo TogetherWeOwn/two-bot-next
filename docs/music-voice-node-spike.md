@@ -227,8 +227,10 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   32-byte `MUSIC_CONTROL_HMAC` over direction, method, exact target, body
   SHA-256, timestamp and nonce. Receivers allow 60 s of skew and claim each
   nonce once for 120 s in Durable Object SQLite (`claimNonce`).
-- **Config:** `MUSIC_CONTROL_HMAC` is an optional Worker secret on both sides;
-  two-bot passes it to its container only while enabled.
+- **Config:** `MUSIC_CONTROL_HMAC` is an optional Worker secret on both sides.
+  Both routes stay dark unless it is 64 lowercase hex alongside the flag.
+  two-bot passes it to its container only then, at container start: enabling
+  or rotating it takes effect after the next container restart.
   `wrangler/music.wrangler.toml` binds `TWO_BOT` to `two-bot-next-staging`.
   two-bot's reverse binding lands once `two-music-staging` exists, because
   Cloudflare refuses a binding to a missing Worker; until then the handler
