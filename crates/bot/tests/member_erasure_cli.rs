@@ -139,7 +139,15 @@ async fn real_erasure_cli_dry_execute_and_second_execute_counts() {
         );
     }
     let execute = cli(&execute_args, Some(&url), Some("fixture-privacy-operator")).await;
-    assert_eq!(table_lines(&execute, "ERASURE COMMITTED"), dry_lines);
+    let receipt = table_lines(&execute, "ERASURE COMMITTED");
+    assert_eq!(receipt, dry_lines);
+    assert!(receipt.iter().any(|line| line == "music_favorites\t1"));
+    assert!(receipt
+        .iter()
+        .any(|line| line == "music_member_settings\t1"));
+    assert!(!receipt
+        .iter()
+        .any(|line| line.starts_with("music_member_erasure_fences\t")));
     let second = cli(&execute_args, Some(&url), Some("fixture-privacy-operator")).await;
     let second_lines = table_lines(&second, "ERASURE COMMITTED");
     assert!(second_lines.iter().all(|line| line.ends_with("\t0")));
