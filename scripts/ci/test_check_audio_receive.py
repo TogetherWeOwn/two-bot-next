@@ -149,6 +149,12 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("must have a checked release artifact", result.stderr)
 
+    def test_artifact_requires_worker_package(self):
+        binary = self.compile_elf("int main(void) { return 0; }")
+        result = self.run_guard("--music-worker-binary", binary)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("artifact requires the music-worker workspace package", result.stderr)
+
     def test_worker_cannot_skip_by_leaving_workspace(self):
         self.music_workspace()
         manifest = self.root / "Cargo.toml"
@@ -215,7 +221,8 @@ class AudioReceiveGuardTests(unittest.TestCase):
     def test_binary_with_decoder_symbols_fails(self):
         self.music_workspace()
         names = ("opus_decode24", "opus_decoder_create", "opus_multistream_decode_float",
-                 "opus_dred_decoder_init", "opus_projection_decode", "opus_custom_decode")
+                 "opus_dred_decoder_init", "opus_projection_decode", "opus_custom_decode",
+                 "celt_decode_with_ec", "celt_decoder_init", "silk_Decode")
         # Keep the decoder symbols local so a dynsym-only scan misses them.
         binary = self.compile_elf("\n".join(f"static int {name}(void) {{ return 1; }}" for name in names)
                                   + "\nint main(void) { return " + " + ".join(f"{name}()" for name in names) + "; }")
@@ -223,6 +230,35 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         for name in names:
             self.assertIn(f"music-worker ELF: disallowed symbol {name}", result.stderr)
+
+    def test_binary_with_rust_v0_dave_decrypt_symbol_fails(self):
+        self.music_workspace()
+        # A v0 inherent method symbol, including the crate disambiguator.
+        binary = self.compile_elf(
+            'int decrypt(void) __asm__("_RNvMNtCs0_5davey7sessionNtNtCs0_5davey7session11DaveSession7decrypt");\n'
+            'int decrypt(void) { return 1; } int main(void) { return decrypt(); }'
+        )
+        result = self.run_guard("--music-worker-binary", binary)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("DaveSession>::decrypt", result.stderr)
+
+    def test_synthetic_dave_peer_requires_compiler_gated_test_module(self):
+        worker, _ = self.music_workspace()
+        binary = self.compile_elf("int main(void) { return 0; }")
+        test_module = worker / "src/tests.rs"
+        decrypt = "synthetic_peer.decrypt(1, kind, packet);\n"
+        cfg = "#![cfg(test)]\n"
+        test_module.write_text(cfg + decrypt)
+        result = self.run_guard("--music-worker-binary", binary)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        test_module.write_text(decrypt)
+        result = self.run_guard("--music-worker-binary", binary)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("crates/music-worker/src/tests.rs:1:", result.stderr)
+        test_module.write_text(cfg + "use opusic_c::Decoder;\n")
+        result = self.run_guard("--music-worker-binary", binary)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("crates/music-worker/src/tests.rs:2:", result.stderr)
 
     def test_binary_with_dynamic_opus_or_runtime_loader_fails(self):
         self.music_workspace()

@@ -30,15 +30,20 @@ MUSIC_MANIFESTS = {
 }
 PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1", "davey": "0.1.2"}
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-DECODER = r"\bopus_(?:(?:custom|dred|multistream|projection)_)?decod\w*\b"
+DECODER = (
+    r"\b(?:opus_(?:(?:custom|dred|multistream|projection)_)?decod\w*"
+    r"|celt_decod\w*|silk_Decode\w*|silk_InitDecoder|silk_Get_Decoder_Size)\b"
+)
 MUSIC_RECEIVE = (
     DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
-    r"|(?:\.|::)\s*decrypt\b"
 )
+DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
+SYNTHETIC_TEST_MODULE = Path("crates/music-worker/src/tests.rs")
 FORBIDDEN_SYMBOL = re.compile(
     DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
-    r"|\bdavey::[\w:]*DaveSession::decrypt\b"
+    # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
+    r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
 )
 OPUS_LIBRARY = re.compile(r"(?:lib)?opus[\w.-]*\.so(?:\..*)?", re.IGNORECASE)
 SYMBOL_ROW = re.compile(r"^[ \t]*\d+:[ \t]+(?:\S+[ \t]+){6}(.+)$", re.MULTILINE)
@@ -129,12 +134,18 @@ def check(root: Path, workspace: dict) -> list[str]:
     violations.extend(check_lock(packages, re.compile("|".join(denylist["packages"])), approved))
     music_dirs = tuple(root / Path(MUSIC_MANIFESTS[name]).parent for name in approved)
     main_pattern = re.compile("|".join(denylist["rust"] + denylist["main_bot_rust"]))
-    music_pattern = re.compile("|".join(denylist["rust"] + [MUSIC_RECEIVE]))
+    test_pattern = "|".join(denylist["rust"] + [MUSIC_RECEIVE])
+    music_pattern = re.compile(f"{test_pattern}|{DECRYPT_CALL}")
+    synthetic_test_pattern = re.compile(test_pattern)
 
     for path in sorted(sources):
         filename = path.relative_to(root).as_posix().encode("unicode_escape").decode("ascii")
         source = path.read_text(encoding="utf-8")
         pattern = music_pattern if any(path.is_relative_to(path_root) for path_root in music_dirs) else main_pattern
+        if (WORKER in approved and path == root / SYNTHETIC_TEST_MODULE
+                and source.startswith("#![cfg(test)]\n")):
+            # The compiler excludes this entire module from the release, even if a caller imports it.
+            pattern = synthetic_test_pattern
         match = pattern.search(source)
         if match:
             line = source.count("\n", 0, match.start()) + 1
@@ -173,7 +184,7 @@ def build_worker(root: Path, target_dir: Path) -> Path:
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "--package", WORKER, "--bin", WORKER,
          "--target", BUILD_TARGET, "--target-dir", str(target_dir)],
-        cwd=root, check=True, timeout=1200, env={**os.environ, "CARGO_PROFILE_RELEASE_STRIP": "none"},
+        cwd=root, check=True, timeout=1800, env={**os.environ, "CARGO_PROFILE_RELEASE_STRIP": "none"},
     )
     return target_dir / BUILD_TARGET / "release" / WORKER
 
@@ -189,7 +200,9 @@ def main() -> int:
     try:
         workspace = workspace_packages(root)
         violations = check(root, workspace)
-        if not violations and (WORKER in workspace or args.music_worker_binary is not None):
+        if args.music_worker_binary is not None and WORKER not in workspace:
+            raise ValueError("a music-worker artifact requires the music-worker workspace package")
+        if not violations and WORKER in workspace:
             binary = args.music_worker_binary
             if args.build_music_worker is not None:
                 binary = build_worker(root, args.build_music_worker)
@@ -203,7 +216,7 @@ def main() -> int:
         print(BLOCKED, *violations, sep="\n", file=sys.stderr)
         return 1
     print("Audio-receive check passed (Cargo manifests, Cargo.lock and workspace Rust files).")
-    if WORKER in workspace or args.music_worker_binary is not None:
+    if WORKER in workspace:
         print("Music worker ELF passed (symbols and dynamic libraries).")
     else:
         print("Music worker ELF check skipped: workspace package is absent.")

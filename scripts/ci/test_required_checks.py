@@ -404,7 +404,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
         "ignored-db-runtime", "self-role-store", "community-db", "feeds-db", "tickets-postgres",
         "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
-        "db-compatibility", "check")}
+        "db-compatibility", "check", "audio-receive")}
 
     def test_reuse_attests_only_a_main_push_with_a_complete_tree_record(self):
         # The happy path: every lane and lint skipped, the record names the
@@ -552,6 +552,20 @@ class RequiredChecksReportTests(unittest.TestCase):
                         self.run_aggregator("ci-ok", {"container-inputs": result}, selected=selected), 1
                     )
 
+    def test_audio_receive_checks_the_packaged_entrypoint_when_the_dockerfile_exists(self):
+        job = self.workflows["check.yml"]["jobs"]["audio-receive"]
+        self.assertEqual(job["if"], "needs.job-inputs.outputs.reuse != 'true'")
+        source, image = job["steps"][-2:]
+        dockerfile = "hashFiles('crates/music-worker/Dockerfile')"
+        self.assertEqual(source["if"], f"{dockerfile} == ''")
+        self.assertEqual(image["if"], f"{dockerfile} != ''")
+        self.assertIn("--build-music-worker", source["run"])
+        self.assertIn("--file crates/music-worker/Dockerfile", image["run"])
+        self.assertIn("docker image inspect", image["run"])
+        self.assertIn('test "$entrypoint" = \'["/music-worker"]\'', image["run"])
+        self.assertIn('docker cp "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"', image["run"])
+        self.assertIn('--music-worker-binary "$RUNNER_TEMP/music-worker.bin"', image["run"])
+
     def test_aggregators_accept_a_skip_only_when_the_selector_deselected_the_job(self):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and
         # lint still pass. Docs changes continue to select the worker lane.
@@ -563,7 +577,7 @@ class RequiredChecksReportTests(unittest.TestCase):
             with self.subTest(aggregator=name):
                 skipped = {job: "skipped" for job in gated}
                 self.assertEqual(self.run_aggregator(name, skipped, selected="false"), 0)
-                for always_run in ("check", "worker", "container-inputs"):
+                for always_run in ("check", "audio-receive", "worker", "container-inputs"):
                     self.assertEqual(
                         self.run_aggregator(name, {**skipped, always_run: "skipped"}, selected="false"), 1,
                         f"{always_run} is an always-run gate and may never skip",
