@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -26,6 +27,17 @@ def fixture_base(content):
 
 
 BASE = fixture_base(Path(__file__).parents[1].joinpath("wrangler.toml").read_text())
+
+
+class ReleaseBindingTests(unittest.TestCase):
+    def test_voice_seeding_qualification_is_staging_only(self):
+        environments = tomllib.loads(BASE)["env"]
+        staging = environments["staging"]["vars"]
+        production = environments["production"]["vars"]
+        self.assertEqual(staging["TWO_VOICE_LOBBY_BEACON_P0"], "1")
+        self.assertEqual(staging["TWO_RETENTION_MODE"], "execute")
+        self.assertFalse("TWO_VOICE_LOBBY_BEACON_P0" in production)
+        self.assertFalse("TWO_RETENTION_MODE" in production)
 
 
 class AlertBindingTests(unittest.TestCase):
