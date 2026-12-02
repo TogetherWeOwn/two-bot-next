@@ -162,6 +162,29 @@ edit procedure in force.
 [merge-api]: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#merge-a-pull-request
 [draft-prs]: https://docs.github.com/en/pull-requests/reference/pull-requests#draft-pull-requests
 
+## Audio-receive policy
+
+The required `check` job enforces the audio-receive package and source denylist.
+Only `crates/music-audio` and the `music-worker` package at `crates/music-worker`
+may use the crates.io versions `opusic-sys = "=0.7.9"`, `opusic-c = "=1.6.1"`,
+and `davey = "=0.1.2"`. This includes the pinned `opusic-c` dependency on
+`opusic-sys`. Cargo manifest requirements and the workspace lockfile enforce
+the exception across target, build and dev dependencies. Songbird and its
+receive feature remain blocked throughout the workspace.
+
+Once the worker joins the workspace, the job builds its locked x86-64 Linux
+release executable with the symbol table intact. The verifier rejects Opus
+decoder symbols, audio-receive markers, dynamic Opus dependencies and runtime
+library loader imports. Builds that use Opus must link the bundled library
+statically and retain only the encoder. Release packaging must run
+`python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH` on the
+actual executable with symbols intact, and package those same bytes. With no
+worker package yet, the dependency and source checks still run.
+
+Staging qualification for public launch requires two people speaking with zero
+incoming audio frames received or decoded. The product promise remains
+"never listens to, receives, records or transcribes anyone's voice".
+
 ## Recover a missing SBOM handoff on a Check retry
 
 GitHub can retain the image job's earlier success while retrying the verifier.

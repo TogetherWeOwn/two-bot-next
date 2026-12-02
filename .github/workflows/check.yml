@@ -207,6 +207,15 @@ jobs:
             sleep $((attempt * 15))
           done
 
+      - name: Install bundled Opus build prerequisite
+        if: hashFiles('crates/music-worker/Cargo.toml') != ''
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends cmake
+
+      - name: Enforce audio-receive privacy policy
+        run: python3 scripts/ci/check_audio_receive.py --build-music-worker "$RUNNER_TEMP/music-worker"
+
       - name: Install pinned static audit tools
         run: |
           python3 -m pip --isolated --disable-pip-version-check --no-cache-dir install --only-binary=:all: --no-deps --target "$RUNNER_TEMP/zizmor" 'zizmor==1.30.1' 'PyYAML==6.0.3'
@@ -3149,9 +3158,6 @@ jobs:
 
       - name: Offline job-inputs regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_job_inputs.py' -v
-
-      - name: Enforce audio-receive privacy policy
-        run: python3 scripts/ci/check_audio_receive.py
 
       - name: Check migration numbering and immutability
         if: steps.select.outputs.migrations != 'false'
