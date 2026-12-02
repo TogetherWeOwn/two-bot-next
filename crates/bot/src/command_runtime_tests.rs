@@ -11853,8 +11853,7 @@ async fn store_failure_replies_on_a_dead_pool_carry_the_flow_reference() {
         let completed = capture
             .lines()
             .into_iter()
-            .filter(|line| line["msg"] == "interaction_completed")
-            .last()
+            .rfind(|line| line["msg"] == "interaction_completed")
             .map(|line| line["outcome"].clone());
         assert_eq!(completed, Some("failed".into()), "{name}");
     }
