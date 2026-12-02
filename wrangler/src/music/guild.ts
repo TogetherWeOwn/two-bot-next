@@ -1,14 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-
-/** The per-identity container owner; MusicBot implements it. */
-export interface BotStopper {
-  /** True only once the identity's container exit is confirmed. */
-  stopAndConfirm(epoch: number): Promise<boolean>;
-}
+import type { MusicBot } from "./bot.ts";
 
 export interface MusicEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
-  MUSIC_BOT: { getByName(name: string): BotStopper };
+  MUSIC_BOT: DurableObjectNamespace<MusicBot>;
   /** Active identities 1..K (K <= 3); anything else is an empty pool. */
   MUSIC_POOL_SIZE?: string;
   /** The one guild this deployment serves; the pool's credentials never span guilds. */

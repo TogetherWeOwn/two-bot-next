@@ -255,3 +255,13 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   object named for that guild. Change
   `MUSIC_GUILD_ID` only after draining: set `MUSIC_POOL_SIZE` to 0 and confirm
   every music container has exited, because a new guild opens a fresh allocator.
+- `MusicBot` (one per guild and identity) starts the container with only that
+  identity's token and epoch, and fences every epoch it launched or stopped.
+  Heartbeats reach `music.internal/heartbeat`, attributed by the platform
+  container ID and a per-launch key; a beat from an older epoch never stops
+  the current process. Without beats the 5 min
+  inactivity timeout stops the container, and only the running process's exit
+  ends its lease.
+- Remaining staging proof: a long session, missed heartbeats, cooldown and
+  verified exit, plus the DO billable-duration measurement, once the staging
+  worker image and Container config land.
