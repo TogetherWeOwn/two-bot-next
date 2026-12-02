@@ -1,6 +1,7 @@
-use std::{io, time::Duration};
+use std::{future::Future, io, time::Duration};
 
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode};
+use futures_util::FutureExt;
 use music_worker::{gateway, Failure};
 use tokio::time::timeout;
 use two_bot_core::Secret;
@@ -31,58 +32,45 @@ async fn main() -> Result<(), Failure> {
         .init();
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     let run = std::env::var("MUSIC_STAGING_RUN_ID").map_err(|_| Failure::Config)?;
-    let run = axum::http::HeaderValue::try_from(run).map_err(|_| Failure::Config)?;
-    let (publish, receipt) = tokio::sync::watch::channel(None);
-    tokio::spawn(async move {
-        let result = play_fixture().await;
-        match result {
-            Ok(frames) => tracing::info!(
-                opus_frames_sent = frames,
-                "synthetic staging playback sent self-deafened"
-            ),
-            Err(reason) => tracing::error!(?reason, "music staging playback aborted"),
-        }
-        publish.send_replace(Some(result));
-    });
-    let app = axum::Router::new().route(
-        "/receipt",
-        axum::routing::get(move || async move {
-            let mut receipt = receipt;
-            match receipt
-                .wait_for(Option::is_some)
-                .await
-                .ok()
-                .and_then(|seen| *seen)
-            {
-                Some(Ok(frames)) => (
-                    [("x-music-run-id", run)],
-                    axum::Json(serde_json::json!({"self_deaf": true, "opus_frames_sent": frames})),
-                )
-                    .into_response(),
-                _ => (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    [("x-music-run-id", run)],
-                )
-                    .into_response(),
-            }
-        }),
-    );
-    axum::serve(listener, app).await?;
+    let run = HeaderValue::try_from(run).map_err(|_| Failure::Config)?;
+    let playback = play_fixture(|key| std::env::var(key).ok());
+    axum::serve(listener, receipt_app(run, playback)).await?;
     Ok(())
 }
 
-async fn play_fixture() -> Result<usize, Failure> {
+fn receipt_app(
+    run: HeaderValue,
+    playback: impl Future<Output = Result<usize, Failure>> + Send + 'static,
+) -> axum::Router {
+    let playback =
+        playback.inspect(|result| tracing::info!(?result, "music staging playback finished"));
+    let playback = tokio::spawn(playback)
+        .map(|result| result.unwrap_or(Err(Failure::Gateway)))
+        .shared();
+    axum::Router::new().route(
+        "/receipt",
+        axum::routing::get(move || async move {
+            let response = playback
+                .await
+                .map(|frames| {
+                    axum::Json(serde_json::json!({"self_deaf": true, "opus_frames_sent": frames}))
+                })
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+            ([("x-music-run-id", run)], response)
+        }),
+    )
+}
+
+async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Result<usize, Failure> {
     let snowflake = |key| {
-        std::env::var(key)
-            .ok()
+        env(key)
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or(Failure::Config)
     };
     let guild = snowflake("MUSIC_STAGING_GUILD_ID")?;
     let channel = snowflake("MUSIC_STAGING_CHANNEL_ID")?;
     let application = snowflake("MUSIC_STAGING_APPLICATION_ID")?;
-    let token =
-        Secret::new(std::env::var("MUSIC_STAGING_DISCORD_TOKEN").map_err(|_| Failure::Config)?);
+    let token = Secret::new(env("MUSIC_STAGING_DISCORD_TOKEN").ok_or(Failure::Config)?);
     let opus = synthetic_opus()?;
     timeout(
         Duration::from_secs(75),
@@ -111,15 +99,41 @@ fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
             .map_err(|_| Failure::Audio)?;
         opus.push(packet[..len].to_vec());
     }
-    if opus.is_empty() {
-        return Err(Failure::Audio);
-    }
     Ok(opus)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn receipt_reports_success_and_refuses_invalid_playback() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        let run = HeaderValue::from_static("attempt-1");
+        let invalid = play_fixture(|_| Some("0".into())).await;
+        let cases = [
+            (Ok(55), StatusCode::OK),
+            (invalid, StatusCode::SERVICE_UNAVAILABLE),
+        ];
+        for (result, status) in cases {
+            let request = Request::get("/receipt").body(Body::empty()).unwrap();
+            let app = receipt_app(run.clone(), async move { result });
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["x-music-run-id"], run);
+            if status.is_success() {
+                let body = to_bytes(response.into_body(), 256).await.unwrap();
+                let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(receipt["self_deaf"], true);
+                assert_eq!(receipt["opus_frames_sent"], 55);
+            }
+        }
+    }
 
     #[test]
     fn synthetic_flac_yields_bounded_opus_frames() {

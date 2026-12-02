@@ -28,6 +28,7 @@ two-bot-music-audio = { path = "../music-audio" }
 two-bot-voice-probe = { path = "../voice-probe" }
 
 [dev-dependencies]
+tower.workspace = true
 openmls = "=0.7.2"
 openmls_basic_credential = "=0.4.1"
 openmls_rust_crypto = "=0.4.1"

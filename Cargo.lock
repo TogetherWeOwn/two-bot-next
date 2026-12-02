@@ -1860,6 +1860,7 @@ dependencies = [
  "tls_codec",
  "tokio",
  "tokio-websockets",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "twilight-gateway",
