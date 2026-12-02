@@ -204,3 +204,34 @@ fails or the footprint does not fit `basic`. The numbers below decide.
 | GB/hour out | — | — |
 
 Run log: link the staging run record here when the Operator card completes.
+
+## TWO Music control path (Phase 5a)
+
+Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
+`wrangler.toml` may commit only `"0"` (`wrangler/scripts/check-env-bindings.py`).
+
+- **two-bot to music:** the container calls `http://music.internal/internal/...`.
+  two-bot's `outboundByHost` handler, registered only while enabled so a dark
+  container starts exactly as before, forwards it over the `MUSIC_CONTROL`
+  service binding to two-music's `MusicControl` entrypoint.
+- **music to two-bot:** `http://two-bot.internal/internal/music/...` goes over
+  the music Worker's `TWO_BOT` binding to two-bot's `MusicCallback`
+  entrypoint, the fenced `TwoBotContainer` route and the Rust receiver.
+  One deadline, stamped at the entrypoint, covers admission and forwarding.
+  Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
+  until then the transport must stay dark.
+- Neither Worker serves these routes publicly. Each hop forwards only
+  `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
+  `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
+- **Envelope** (`crates/music-core/src/control.rs`): HMAC-SHA256 with the
+  32-byte `MUSIC_CONTROL_HMAC` over direction, method, exact target, body
+  SHA-256, timestamp and nonce. Receivers allow 60 s of skew and claim each
+  nonce once for 120 s in Durable Object SQLite (`claimNonce`).
+- **Config:** `MUSIC_CONTROL_HMAC` is an optional Worker secret on both sides.
+  Both routes stay dark unless it is 64 lowercase hex alongside the flag.
+  two-bot passes it to its container only then, at container start: enabling
+  or rotating it takes effect after the next container restart.
+  `wrangler/music.wrangler.toml` binds `TWO_BOT` to `two-bot-next-staging`.
+  two-bot's reverse binding lands once `two-music-staging` exists, because
+  Cloudflare refuses a binding to a missing Worker; until then the handler
+  answers 503.
