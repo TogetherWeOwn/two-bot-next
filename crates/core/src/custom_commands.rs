@@ -358,11 +358,6 @@ pub fn reserved_command_names() -> HashSet<String> {
             .map(|def| def.name),
     );
     names.extend(
-        super::commands::MUSIC_COMMANDS
-            .iter()
-            .map(ToString::to_string),
-    );
-    names.extend(
         super::router::DARK_RESERVED_NAMES
             .iter()
             .map(|name| (*name).to_owned()),
@@ -1854,13 +1849,12 @@ mod tests {
         let published: HashSet<_> = definitions.iter().map(|def| def.name.clone()).collect();
         // `templateassistant`, `lockdown-preview`, and `automod-preview` are
         // unpublished until their slices land, but the names stay squatted:
-        // reservations cover the publish set plus those three held names and
-        // `music`. Capacity math counts only the publishable set, so unused
+        // reservations cover the publish set plus exactly those three held
+        // names. Capacity math counts only the publishable set, so unused
         // slots keep accepting custom commands; the held names rejoin the
         // budget when published.
         assert!(published.is_subset(&reserved));
-        assert_eq!(reserved.len(), published.len() + 4);
-        assert!(reserved.contains("music") && !published.contains("music"));
+        assert_eq!(reserved.len(), published.len() + 3);
         assert!(reserved.contains("templateassistant"));
         assert!(reserved.contains("lockdown-preview"));
         assert!(reserved.contains("automod-preview"));
