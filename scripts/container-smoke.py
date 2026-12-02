@@ -105,7 +105,7 @@ BINARY_MAX_BYTES = 21 * MIB
 # outside 1..cap are unusable — a non-positive budget can never pass and a
 # gigantic one silently disables the budget — so main() refuses them with a
 # fixed message before any Docker call. The caps sit far above any sane
-# override (defaults are 112 MiB/20 MiB) and far below budget-disabling
+# override (defaults are 112 MiB/21 MiB) and far below budget-disabling
 # magnitudes; sane values pass through byte-identically.
 IMAGE_BUDGET_CAP_BYTES = 1024 * MIB
 BINARY_BUDGET_CAP_BYTES = 256 * MIB
