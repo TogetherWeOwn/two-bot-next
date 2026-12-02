@@ -80,6 +80,8 @@ function deadline(ms: number) {
 test("a stalled body or upstream misses the deadline and error text never crosses", async () => {
   const stalled = new Request("http://m/internal/x", { method: "POST", body: new ReadableStream({ pull: () => new Promise(() => {}) }), duplex: "half" } as RequestInit);
   assert.equal(await controlRequest(stalled, "https://m", deadline(20)), undefined);
+  const broken = new Request("http://m/internal/x", { method: "POST", body: new ReadableStream({ pull: (c) => c.error(Error("reset")) }), duplex: "half" } as RequestInit);
+  assert.equal(await controlRequest(broken, "https://m", deadline(20)), undefined);
   const forward = new Request("https://m/internal/x");
   const late = await relayControl(() => new Promise(() => {}), forward, deadline(20));
   assert.equal(late.status, 503);

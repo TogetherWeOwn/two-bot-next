@@ -27,6 +27,8 @@ export async function boundedBody(
       body.set(chunk.value, size);
       size += chunk.value.byteLength;
     }
+  } catch {
+    return; // A failed stream is refused like an oversized one.
   } finally {
     // Never wait on a stalled producer.
     reader?.cancel().catch(() => {});
