@@ -67,6 +67,13 @@ class MergeInventoryTests(unittest.TestCase):
             self.bind(0, None)
         with self.assertRaisesRegex(ValueError, "malformed test inventory"):
             self.bind(0, "bin-a\t3\tnot-a-digest\n")
+        # Rows fill the cap exactly; the newline after them is byte cap + 1, and
+        # another binary follows. The overflow must fail, not be split away.
+        row = f"bin-a\t3\t{X}\n"
+        rows = row * (merge.IDENTITY_CAP // len(row) - 1)
+        last = f"bin-{'x' * (merge.IDENTITY_CAP - len(rows) - (len(row) - 2))}\t3\t{X}"
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            self.bind(0, rows + last + f"\nbin-z\t1\t{Y}\n")
         Path("lcov-shard-0.info").unlink()
         self.bind(1, f"bin-a\t3\t{X}\n")
         stamp, self.shards = Path("lcov-shard-1.identity"), {1: self.shards[1]}

@@ -91,9 +91,11 @@ def shard_inventory(legs):
     merge requires one digest per sweep across all of its shards."""
     inventory = {}
     for leg in partitioned_legs(legs):
-        with Path(os.environ.get("TWO_COV_INVENTORY_DIR", ""), f"{leg}.tsv").open() as rows:
-            lines = rows.read(IDENTITY_CAP + 1).splitlines()
-        if not lines or len("\n".join(lines)) > IDENTITY_CAP or not all(
+        with Path(os.environ.get("TWO_COV_INVENTORY_DIR", ""), f"{leg}.tsv").open("rb") as rows:
+            raw = rows.read(IDENTITY_CAP + 1)
+        # Reject overflow on the raw bytes, before splitting can drop any.
+        lines = raw.decode("utf-8").splitlines() if len(raw) <= IDENTITY_CAP else []
+        if not lines or not all(
                 re.fullmatch(r"[^\t]+\t[0-9]+\t[0-9a-f]{64}", line) for line in lines):
             raise ValueError(f"missing, oversized or malformed test inventory for {leg}")
         inventory[leg] = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
