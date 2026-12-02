@@ -244,10 +244,9 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
                         voice_heat_expiry_failed = heat_expiry.is_err(),
                         "{failure}",
                     );
+                    expire_moderation(&pool, mode).await;
+                    return game_expiry.and(heat_expiry);
                 }
-                // Independent sweeps: a game-aggregate failure never skips the
-                // heat expiry; the first failure is returned once both ran.
-                game_expiry.and(heat_expiry)?;
                 let partial = report.guild_purges_failed > 0
                     || report.guild_purges_deferred > 0
                     || report.deletions_deferred > 0
@@ -302,10 +301,26 @@ pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
                         "retention run completed",
                     );
                 }
+                expire_moderation(&pool, mode).await;
                 Ok(())
             })
         }),
     }
+}
+
+async fn expire_moderation(pool: &PgPool, mode: RetentionMode) {
+    use two_bot_cutover::retention::run_moderation_retention;
+    const BUDGET: Duration = Duration::from_secs(10);
+    let cause = match tokio::time::timeout(BUDGET, run_moderation_retention(pool, mode)).await {
+        Ok(Ok(0)) => return,
+        Ok(Ok(rows)) => {
+            tracing::info!(message = "moderation_retention", mode = ?mode, rows);
+            return;
+        }
+        Ok(Err(err)) => db_class(&err),
+        Err(_) => "timeout",
+    };
+    tracing::warn!(message = "moderation_retention_failed", mode = ?mode, cause);
 }
 
 /// Delete (execute) or preview (any drier mode) stale per-guild

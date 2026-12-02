@@ -1,0 +1,124 @@
+use sqlx::PgPool;
+
+use super::windows::{utc_month_bound, SAFETY_MONTHS};
+use super::RetentionMode;
+
+const BATCH_PER_TABLE: u32 = 500;
+
+struct SafetyExpiry {
+    table: &'static str,
+    time: &'static str,
+    settled: &'static str,
+}
+
+// These are historical records. An unresolved sanction, incident, or
+// scheduled unban still owns an active enforcement/recovery fence.
+const EXPIRIES: &[SafetyExpiry] = &[
+    SafetyExpiry { table: "join_risk_flags", time: "joined_at::timestamptz", settled: "TRUE" },
+    SafetyExpiry {
+        table: "containment_incidents", time: "started_at::timestamptz",
+        settled: "state NOT IN ('containing', 'uncertain')
+            AND (cooldown_until IS NULL OR cooldown_until::timestamptz <= now())",
+    },
+    SafetyExpiry {
+        table: "containment_events", time: "occurred_at::timestamptz",
+        settled: "NOT EXISTS (SELECT 1 FROM containment_incidents
+            WHERE trigger_audit_entry_id = r.audit_entry_id)",
+    },
+    SafetyExpiry {
+        table: "moderation_audit", time: "created_at",
+        settled: "NOT EXISTS (SELECT 1 FROM moderation_idempotency AS claim
+            WHERE claim.guild_id = r.guild_id AND claim.idempotency_key = r.idempotency_key
+              AND claim.state <> 'done')",
+    },
+    SafetyExpiry { table: "moderation_warnings", time: "created_at", settled: "TRUE" },
+    SafetyExpiry {
+        table: "moderation_scheduled_unbans", time: "created_at",
+        settled: "state IN ('done', 'cancelled', 'superseded') AND NOT dispatch_uncertain",
+    },
+    SafetyExpiry {
+        table: "moderation_member_bans", time: "created_at",
+        settled: "state IN ('accepted', 'rejected')
+            AND NOT EXISTS (SELECT 1 FROM moderation_scheduled_unbans AS job
+                WHERE job.guild_id = r.guild_id AND job.user_id = r.user_id
+                  AND (job.state NOT IN ('done', 'cancelled', 'superseded') OR job.dispatch_uncertain))
+            AND NOT EXISTS (SELECT 1 FROM moderation_member_bans AS intent
+                WHERE intent.guild_id = r.guild_id AND intent.user_id = r.user_id AND intent.state = 'prepared')",
+    },
+    SafetyExpiry {
+        table: "automod_delivery_claims", time: "claimed_at", settled: "result_json IS NOT NULL",
+    },
+    SafetyExpiry {
+        table: "automod_processed_messages", time: "processed_at::timestamptz",
+        settled: "NOT EXISTS (SELECT 1 FROM automod_delivery_claims AS claim
+            WHERE claim.guild_id = r.guild_id AND claim.message_id = r.message_id AND claim.result_json IS NULL)",
+    },
+    SafetyExpiry {
+        table: "automod_violations", time: "updated_at::timestamptz",
+        settled: "NOT EXISTS (SELECT 1 FROM automod_delivery_claims AS claim
+            WHERE claim.guild_id = r.guild_id AND claim.matched_author_id = r.user_id AND claim.result_json IS NULL)",
+    },
+    SafetyExpiry { table: "voice_vote_kick_audit", time: "occurred_at", settled: "TRUE" },
+];
+
+/// A separate transaction keeps a safety backlog from rolling back privacy
+/// receipts or raw expiry. The dry run reports the current bounded selection.
+pub async fn sweep(pool: &PgPool, mode: RetentionMode) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if mode == RetentionMode::DryRun {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("SET LOCAL statement_timeout = '4s'")
+        .execute(&mut *tx)
+        .await?;
+    if mode == RetentionMode::Execute {
+        sqlx::query("SET LOCAL lock_timeout = '2s'")
+            .execute(&mut *tx)
+            .await?;
+        // Cross-table fences are inspected after simultaneous writers finish.
+        // Match the sorted lock order of member erasure and guild purge.
+        let mut locks: Vec<_> = EXPIRIES.iter().map(|expiry| expiry.table).collect();
+        locks.push("moderation_idempotency");
+        locks.sort_unstable();
+        let lock = format!(
+            "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+            locks.join(", ")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let mut total = 0;
+    let bound = utc_month_bound(SAFETY_MONTHS);
+    for expiry in EXPIRIES {
+        let SafetyExpiry {
+            table,
+            time,
+            settled,
+        } = expiry;
+        let candidates = format!(
+            "SELECT r.ctid FROM {table} AS r WHERE r.{time} < {bound} AND ({settled})
+             ORDER BY r.{time}, r.ctid LIMIT {BATCH_PER_TABLE}"
+        );
+        total += match mode {
+            RetentionMode::DryRun => {
+                let sql = format!("SELECT count(*) FROM ({candidates}) AS candidates");
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                    .fetch_one(&mut *tx)
+                    .await? as u64
+            }
+            RetentionMode::Execute => {
+                let sql = format!("DELETE FROM {table} WHERE ctid IN ({candidates})");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+            }
+        };
+    }
+    tx.commit().await?;
+    Ok(total)
+}

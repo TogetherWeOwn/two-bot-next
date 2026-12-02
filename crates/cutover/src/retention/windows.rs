@@ -81,6 +81,8 @@ pub(super) const DETAIL: Window = Window {
     new_months: 25,
 };
 
+pub(super) const SAFETY_MONTHS: i32 = 36;
+
 pub(super) fn utc_month_bound(months: i32) -> String {
     format!("((now() AT TIME ZONE 'UTC' - make_interval(months => {months})) AT TIME ZONE 'UTC')")
 }
