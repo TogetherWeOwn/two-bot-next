@@ -1,0 +1,311 @@
+//! NNTune playback for one assigned voice channel per container.
+
+use std::time::{Duration, Instant};
+
+use music_core::queue::Track;
+use reqwest::{header, RequestBuilder, Response, StatusCode, Url};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+
+const RANGE: u64 = 4 * 1024 * 1024;
+const TIMEOUT: u64 = 10;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Busy,
+    Closed,
+    Contract,
+    Transport,
+    Status(StatusCode),
+}
+
+fn now() -> u64 {
+    time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64
+}
+
+pub struct Client {
+    api: Url,
+    key: String,
+    http: reqwest::Client,
+    #[cfg(test)]
+    capture: Option<tests::Capture>,
+}
+
+impl Client {
+    pub fn new(base: &str, key: &str) -> Result<Self, Error> {
+        let api = endpoint(base, "/")?;
+        if !key.starts_with("ntk_") {
+            return Err(Error::Contract);
+        }
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(TIMEOUT))
+            .build()
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            api,
+            key: key.to_owned(),
+            http,
+            #[cfg(test)]
+            capture: None,
+        })
+    }
+
+    pub async fn track(&self, track: &Track) -> Result<Value, Error> {
+        self.api(&format!("/v1/tracks/{}", recording_id(track)?), None)
+            .await
+    }
+
+    async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
+        let mut url = self.api.clone();
+        url.set_path(path);
+        let request = match body {
+            Some(body) => self.http.post(url).json(&body),
+            None => self.http.get(url),
+        };
+        let response = self.send(request.bearer_auth(&self.key)).await?;
+        let body = match (response.status(), path.ends_with("/end")) {
+            (StatusCode::OK, false) => bounded(response, 64 * 1024).await?,
+            (StatusCode::NO_CONTENT, true) => b"null".to_vec(),
+            (StatusCode::TOO_MANY_REQUESTS, false) => return Err(Error::Busy),
+            (status, _) => return Err(Error::Status(status)),
+        };
+        serde_json::from_slice(&body).map_err(|_| Error::Contract)
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, Error> {
+        let request = request.build().map_err(|_| Error::Contract)?;
+        #[cfg(test)]
+        if let Some(capture) = &self.capture {
+            return Ok(capture(request));
+        }
+        let response = self.http.execute(request).await;
+        response.map_err(|_| Error::Transport)
+    }
+}
+
+async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>, Error> {
+    let mut buffer = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        if chunk.len() > max - buffer.len() {
+            return Err(Error::Contract);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer)
+}
+
+fn endpoint(raw: &str, path: &str) -> Result<Url, Error> {
+    let url = Url::parse(raw).map_err(|_| Error::Contract)?;
+    // Pin NNTune's registrable domain instead of guessing it from the last labels.
+    let host = url.domain().ok_or(Error::Contract)?;
+    if host != "nntune.com" && !host.ends_with(".nntune.com") {
+        return Err(Error::Contract);
+    }
+    (url.as_str() == format!("https://{host}{path}"))
+        .then_some(url)
+        .ok_or(Error::Contract)
+}
+
+fn recording_id(track: &Track) -> Result<&str, Error> {
+    let id = &track.recording_mbid;
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    valid.then_some(id.as_str()).ok_or(Error::Contract)
+}
+
+#[derive(Deserialize)]
+struct Play {
+    grant: String,
+    stream_url: String,
+    play_id: String,
+    lease_epoch: u64,
+    expires_at: u64,
+    lease_expires_at: u64,
+    heartbeat_interval_secs: u64,
+    #[serde(skip)]
+    session: String,
+    #[serde(skip)]
+    track: String,
+    #[serde(skip)]
+    heartbeat_at: u64,
+}
+
+impl Play {
+    fn receipt(&self) -> Value {
+        json!({"session_id": self.session, "play_id": self.play_id, "lease_epoch": self.lease_epoch})
+    }
+}
+
+/// One instance per channel assignment. Drive `maintain` at `wake_at`, including
+/// while paused. Await `stop` before releasing the assignment to another channel.
+pub struct Playback<'a> {
+    client: &'a Client,
+    play: Option<Play>,
+    uncertain: Option<(Instant, Option<Value>)>,
+    closed: bool,
+}
+
+impl<'a> Playback<'a> {
+    pub fn new(client: &'a Client) -> Self {
+        Self {
+            client,
+            play: None,
+            uncertain: None,
+            closed: false,
+        }
+    }
+
+    pub fn wake_at(&self) -> Option<u64> {
+        self.play.as_ref().map(|p| {
+            let renew_at = p.expires_at.saturating_sub(TIMEOUT + 1);
+            renew_at.min(p.heartbeat_at).min(p.lease_expires_at)
+        })
+    }
+
+    pub async fn advance(&mut self, track: &Track) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let id = recording_id(track)?;
+        self.end().await?;
+        self.issue(id, None).await
+    }
+
+    async fn issue(&mut self, track: &str, previous: Option<Play>) -> Result<(), Error> {
+        let session = previous.as_ref().map_or_else(
+            || format!("{:032x}", rand::random::<u128>()),
+            |p| p.session.clone(),
+        );
+        let mut payload = json!({"track_id": track, "session_id": session});
+        if let Some(play) = &previous {
+            payload["play_id"] = json!(play.play_id);
+        }
+        self.fence(previous.as_ref().map(Play::receipt));
+        let result = self.client.api("/v1/plays", Some(payload)).await;
+        if matches!(result, Err(Error::Busy)) && previous.is_none() {
+            self.uncertain = None;
+        }
+        let mut play: Play = result?;
+        let id = &play.play_id;
+        let exact = previous.is_none_or(|p| p.play_id == *id && p.lease_epoch == play.lease_epoch);
+        if !exact
+            || !(1..=128).contains(&id.len())
+            || id.contains(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+        {
+            self.fence(None);
+            return Err(Error::Contract);
+        }
+        play.session = session;
+        self.fence(Some(play.receipt()));
+        let time = now();
+        play.stream_url = endpoint(&play.stream_url, &format!("/play/{track}"))?.into();
+        if play.expires_at <= time + TIMEOUT + 1
+            || play.lease_expires_at <= time
+            || !(1..=15).contains(&play.heartbeat_interval_secs)
+        {
+            return Err(Error::Contract);
+        }
+        play.track = track.into();
+        play.heartbeat_at = time + play.heartbeat_interval_secs;
+        self.play = Some(play);
+        self.uncertain = None;
+        Ok(())
+    }
+
+    pub async fn maintain(&mut self) -> Result<(), Error> {
+        let time = now();
+        if time < self.wake_at().ok_or(Error::Closed)? {
+            return Ok(());
+        }
+        let mut play = self.play.take().ok_or(Error::Closed)?;
+        self.fence(Some(play.receipt()));
+        if time >= play.lease_expires_at {
+            self.end().await?;
+            return self.issue(&play.track, None).await;
+        }
+        if time + TIMEOUT + 1 >= play.expires_at {
+            return self.issue(&play.track.clone(), Some(play)).await;
+        }
+        let client = self.client;
+        let ack: Value = client
+            .json("/v1/plays/heartbeat", Some(play.receipt()))
+            .await?;
+        let expiry = ack["lease_expires_at"].as_u64().unwrap_or_default();
+        if ack["lease"] != "active" || ack["lease_epoch"] != play.lease_epoch || expiry <= now() {
+            return Err(Error::Contract);
+        }
+        play.lease_expires_at = expiry;
+        play.heartbeat_at = time + play.heartbeat_interval_secs;
+        self.play = Some(play);
+        self.uncertain = None;
+        Ok(())
+    }
+
+    fn fence(&mut self, receipt: Option<Value>) {
+        self.uncertain = Some((Instant::now() + Duration::from_secs(TIMEOUT + 45), receipt));
+    }
+
+    async fn end(&mut self) -> Result<(), Error> {
+        if let Some(play) = self.play.take() {
+            self.fence(Some(play.receipt()));
+        }
+        let pending = self.uncertain.as_ref();
+        if let Some((_, receipt)) = pending.filter(|(until, _)| Instant::now() < *until) {
+            let receipt = receipt.clone().ok_or(Error::Busy)?;
+            let id = receipt["play_id"].as_str().ok_or(Error::Contract)?;
+            let path = format!("/v1/plays/{id}/end");
+            self.client.api::<()>(&path, Some(receipt)).await?;
+        }
+        self.uncertain = None;
+        Ok(())
+    }
+
+    pub async fn stop(&mut self) -> Result<(), Error> {
+        self.closed = true;
+        self.end().await
+    }
+
+    /// Read up to 4 MiB at a byte offset. Empty bytes indicate verified EOF.
+    pub async fn read(&mut self, offset: u64) -> Result<Vec<u8>, Error> {
+        self.maintain().await?;
+        let play = self.play.as_ref().ok_or(Error::Closed)?;
+        let end = offset.saturating_add(RANGE - 1);
+        let client = self.client;
+        let request = client
+            .http
+            .get(&play.stream_url)
+            .bearer_auth(&play.grant)
+            .header(header::RANGE, format!("bytes={offset}-{end}"));
+        let response = client.send(request).await?;
+        let range = response.headers().get(header::CONTENT_RANGE);
+        let (bounds, total) = range
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("bytes ")?.split_once('/'))
+            .ok_or(Error::Contract)?;
+        let total: u64 = total.parse().map_err(|_| Error::Contract)?;
+        let status = response.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && bounds == "*" && offset >= total {
+            return Ok(Vec::new());
+        }
+        let end = end.min(total.saturating_sub(1));
+        if status != StatusCode::PARTIAL_CONTENT
+            || total <= offset
+            || bounds != format!("{offset}-{end}")
+        {
+            return Err(Error::Contract);
+        }
+        let size = (end - offset + 1) as usize;
+        let body = bounded(response, size).await?;
+        (body.len() == size).then_some(body).ok_or(Error::Contract)
+    }
+}
+
+#[cfg(test)]
+mod tests;
