@@ -1,0 +1,278 @@
+//! Send-only bindings to the worker image's pinned libdave C API.
+
+use std::{
+    cell::Cell,
+    ffi::{c_char, c_int, c_uint, c_void, CString},
+    path::Path,
+    ptr::{self, NonNull},
+    slice,
+    sync::OnceLock,
+};
+
+use libloading::Library;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Error;
+
+const LIBDAVE: &str = "/opt/dave/lib/libdave.so";
+const AUDIO: c_uint = 0;
+const OPUS: c_uint = 1;
+type Raw = *mut c_void;
+type Destroy = unsafe extern "C" fn(Raw);
+type Failed = extern "C" fn(*const c_char, *const c_char, Raw);
+type Log = extern "C" fn(c_uint, *const c_char, c_int, *const c_char);
+
+macro_rules! api {
+    ($($name:ident: ($signature:ty) => $symbol:literal),+ $(,)?) => {
+        struct Api { _library: Library, $( $name: $signature ),+ }
+
+        impl Api {
+            unsafe fn load(path: &Path) -> Result<Self, Error> {
+                // SAFETY: the caller supplies the pinned library or a trusted
+                // test fixture with the same ABI. The library stays loaded.
+                unsafe {
+                    let library = Library::new(path).map_err(|_| Error)?;
+                    $(let $name = *library.get::<$signature>($symbol).map_err(|_| Error)?;)+
+                    Ok(Self { _library: library, $($name),+ })
+                }
+            }
+        }
+    };
+}
+
+api! {
+    log_sink: (unsafe extern "C" fn(Log)) => b"daveSetLogSinkCallback",
+    session_new: (unsafe extern "C" fn(Raw, *const c_char, Failed, Raw) -> Raw) => b"daveSessionCreate",
+    session_free: (Destroy) => b"daveSessionDestroy",
+    init: (unsafe extern "C" fn(Raw, u16, u64, *const c_char)) => b"daveSessionInit",
+    sender: (unsafe extern "C" fn(Raw, *const u8, usize)) => b"daveSessionSetExternalSender",
+    package: (unsafe extern "C" fn(Raw, *mut *mut u8, *mut usize)) => b"daveSessionGetMarshalledKeyPackage",
+    commit: (unsafe extern "C" fn(Raw, *const u8, usize) -> Raw) => b"daveSessionProcessCommit",
+    commit_failed: (unsafe extern "C" fn(Raw) -> bool) => b"daveCommitResultIsFailed",
+    commit_ignored: (unsafe extern "C" fn(Raw) -> bool) => b"daveCommitResultIsIgnored",
+    commit_free: (Destroy) => b"daveCommitResultDestroy",
+    welcome: (unsafe extern "C" fn(Raw, *const u8, usize) -> Raw) => b"daveSessionProcessWelcome",
+    welcome_free: (Destroy) => b"daveWelcomeResultDestroy",
+    ratchet: (unsafe extern "C" fn(Raw, *const c_char) -> Raw) => b"daveSessionGetKeyRatchet",
+    ratchet_free: (Destroy) => b"daveKeyRatchetDestroy",
+    encryptor_new: (unsafe extern "C" fn() -> Raw) => b"daveEncryptorCreate",
+    encryptor_free: (Destroy) => b"daveEncryptorDestroy",
+    set_ratchet: (unsafe extern "C" fn(Raw, Raw)) => b"daveEncryptorSetKeyRatchet",
+    set_passthrough: (unsafe extern "C" fn(Raw, bool)) => b"daveEncryptorSetPassthroughMode",
+    assign: (unsafe extern "C" fn(Raw, u32, c_uint)) => b"daveEncryptorAssignSsrcToCodec",
+    capacity: (unsafe extern "C" fn(Raw, c_uint, usize) -> usize) => b"daveEncryptorGetMaxCiphertextByteSize",
+    encrypt: (unsafe extern "C" fn(Raw, c_uint, u32, *const u8, usize, *mut u8, usize, *mut usize) -> c_uint) => b"daveEncryptorEncrypt",
+    free: (Destroy) => b"daveFree",
+}
+
+extern "C" fn discard_log(_: c_uint, _: *const c_char, _: c_int, _: *const c_char) {}
+
+extern "C" fn mark_failed(_: *const c_char, _: *const c_char, context: Raw) {
+    // SAFETY: libdave calls this synchronously on the session's thread with the
+    // boxed Cell the session owns. The callback never reads the diagnostic text.
+    unsafe { (*context.cast::<Cell<bool>>()).set(true) };
+}
+
+struct Owned(NonNull<c_void>, Destroy);
+
+impl Owned {
+    fn new(raw: Raw, free: Destroy) -> Result<Self, Error> {
+        Ok(Self(NonNull::new(raw).ok_or(Error)?, free))
+    }
+
+    fn ptr(&self) -> Raw {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the unique handle is paired with its C destructor at creation.
+        unsafe { (self.1)(self.ptr()) };
+    }
+}
+
+struct Output(*mut u8, usize, Destroy);
+
+impl Output {
+    fn copy(&self) -> Result<Vec<u8>, Error> {
+        if self.1 == 0 {
+            return Ok(Vec::new());
+        }
+        if self.0.is_null() || self.1 > isize::MAX as usize {
+            return Err(Error);
+        }
+        // SAFETY: libdave allocated and initialized exactly this many bytes.
+        Ok(unsafe { slice::from_raw_parts(self.0, self.1) }.to_vec())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // SAFETY: daveFree accepts null and otherwise frees the library's output.
+        unsafe { (self.2)(self.0.cast()) };
+    }
+}
+
+/// The session and its callbacks stay on their creating thread.
+/// The session handle drops before its failure callback context.
+pub struct Session {
+    session: Owned,
+    encryptor: Owned,
+    failed: Box<Cell<bool>>,
+    api: &'static Api,
+    user: CString,
+    ssrc: u32,
+    keyed: bool,
+}
+
+impl Session {
+    pub fn new(user: u64, channel: u64, ssrc: u32) -> Result<Self, Error> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        let api = API
+            .get_or_init(|| {
+                // SAFETY: only the pinned image build installs this absolute path.
+                let api = unsafe { Api::load(Path::new(LIBDAVE)) }.ok()?;
+                // SAFETY: the process-wide sink is installed once, before sessions.
+                unsafe { (api.log_sink)(discard_log) };
+                Some(api)
+            })
+            .as_ref()
+            .ok_or(Error)?;
+        Self::with_api(api, user, channel, ssrc)
+    }
+
+    fn with_api(api: &'static Api, user: u64, channel: u64, ssrc: u32) -> Result<Self, Error> {
+        let mut failed = Box::new(Cell::new(false));
+        let user = CString::new(user.to_string()).map_err(|_| Error)?;
+        // SAFETY: the callback context is stable until session destruction. The
+        // user ID is a C string and libdave copies it synchronously.
+        let (session, encryptor) = unsafe {
+            let session = Owned::new(
+                (api.session_new)(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    mark_failed,
+                    (&mut *failed as *mut Cell<bool>).cast(),
+                ),
+                api.session_free,
+            )?;
+            (api.init)(session.ptr(), 1, channel, user.as_ptr());
+            let encryptor = Owned::new((api.encryptor_new)(), api.encryptor_free)?;
+            (api.assign)(encryptor.ptr(), ssrc, OPUS);
+            (api.set_passthrough)(encryptor.ptr(), false);
+            (session, encryptor)
+        };
+        let result = Self {
+            session,
+            encryptor,
+            failed,
+            api,
+            user,
+            ssrc,
+            keyed: false,
+        };
+        result.check()?;
+        Ok(result)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.failed.replace(false) {
+            Err(Error)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn external_sender(&mut self, contents: &[u8]) -> Result<(), Error> {
+        // SAFETY: the live session reads exactly the supplied slice during the call.
+        unsafe { (self.api.sender)(self.session.ptr(), contents.as_ptr(), contents.len()) };
+        self.check()
+    }
+
+    pub fn package(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out = Output(ptr::null_mut(), 0, self.api.free);
+        // SAFETY: the session is live and both output slots are writable.
+        unsafe { (self.api.package)(self.session.ptr(), &mut out.0, &mut out.1) };
+        self.check()?;
+        let bytes = out.copy()?;
+        if bytes.is_empty() {
+            Err(Error)
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    pub fn advance(&mut self, welcome: bool, contents: &[u8]) -> Result<(), Error> {
+        let api = self.api;
+        // SAFETY: the input lives through the call, result handles are paired
+        // with their matching destructor, and the encryptor copies the ratchet.
+        unsafe {
+            let (process, destroy) = if welcome {
+                (api.welcome, api.welcome_free)
+            } else {
+                (api.commit, api.commit_free)
+            };
+            let result = Owned::new(
+                process(self.session.ptr(), contents.as_ptr(), contents.len()),
+                destroy,
+            )?;
+            self.check()?;
+            if !welcome && (api.commit_failed)(result.ptr()) {
+                return Err(Error);
+            }
+            if !welcome && (api.commit_ignored)(result.ptr()) {
+                return if self.keyed { Ok(()) } else { Err(Error) };
+            }
+            let ratchet = Owned::new(
+                (api.ratchet)(self.session.ptr(), self.user.as_ptr()),
+                api.ratchet_free,
+            )?;
+            (api.set_ratchet)(self.encryptor.ptr(), ratchet.ptr());
+        }
+        self.check()?;
+        self.keyed = true;
+        Ok(())
+    }
+
+    pub fn ready(&self) -> bool {
+        self.keyed
+    }
+
+    pub fn protect(&mut self, opus: &[u8]) -> Result<Vec<u8>, Error> {
+        if !self.keyed || opus.is_empty() || opus.len() > 1275 {
+            return Err(Error);
+        }
+        // SAFETY: the live encryptor reads the slice and writes only within the
+        // initialized output slice and its length slot.
+        unsafe {
+            let handle = self.encryptor.ptr();
+            let capacity = (self.api.capacity)(handle, AUDIO, opus.len());
+            if capacity <= opus.len() || capacity > 2048 {
+                return Err(Error);
+            }
+            let mut out = vec![0; capacity];
+            let mut written = 0;
+            if (self.api.encrypt)(
+                handle,
+                AUDIO,
+                self.ssrc,
+                opus.as_ptr(),
+                opus.len(),
+                out.as_mut_ptr(),
+                capacity,
+                &mut written,
+            ) != 0
+                || written <= opus.len()
+                || written > capacity
+            {
+                return Err(Error);
+            }
+            out.truncate(written);
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
