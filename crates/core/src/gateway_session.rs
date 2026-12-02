@@ -20,6 +20,19 @@ pub fn checkpoint_touch_due(last_touch_ms: i64, now_ms: i64) -> bool {
         .is_some_and(|age| age >= CHECKPOINT_TOUCH_AFTER_MS)
 }
 
+/// Minimum wall time between cursor-only advances past skipped presence
+/// updates. Below Discord's ~41 s heartbeat, so every real heartbeat ACK can
+/// advance; a peer's unsolicited ACKs cannot queue more writes than this.
+pub const CHECKPOINT_ADVANCE_AFTER_MS: i64 = 30 * 1000;
+
+/// Whether an ACK may queue another cursor advance. A clock step backwards waits.
+#[must_use]
+pub fn checkpoint_advance_due(last_advance_ms: i64, now_ms: i64) -> bool {
+    now_ms
+        .checked_sub(last_advance_ms)
+        .is_some_and(|age| age >= CHECKPOINT_ADVANCE_AFTER_MS)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct GatewaySession {
     pub session_id: String,
@@ -223,6 +236,22 @@ mod tests {
             resume_url: "wss://gateway.discord.gg".into(),
             updated_at_ms: 1000,
         }
+    }
+
+    #[test]
+    fn checkpoint_advance_is_due_only_after_the_advance_interval() {
+        let stamped = 1_000_000;
+        assert!(checkpoint_advance_due(0, stamped));
+        assert!(!checkpoint_advance_due(stamped, stamped));
+        assert!(!checkpoint_advance_due(
+            stamped,
+            stamped + CHECKPOINT_ADVANCE_AFTER_MS - 1
+        ));
+        assert!(checkpoint_advance_due(
+            stamped,
+            stamped + CHECKPOINT_ADVANCE_AFTER_MS
+        ));
+        assert!(!checkpoint_advance_due(stamped, stamped - 1));
     }
 
     #[test]

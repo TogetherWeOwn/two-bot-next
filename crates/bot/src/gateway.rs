@@ -871,6 +871,8 @@ struct CheckpointLiveness {
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
+    /// Wall-clock stamp of the last queued cursor advance (0 before any).
+    last_advance_ms: std::sync::atomic::AtomicI64,
 }
 
 impl CheckpointLiveness {
@@ -883,6 +885,7 @@ impl CheckpointLiveness {
             in_flight: std::sync::atomic::AtomicBool::new(false),
             last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
             trailing: std::sync::atomic::AtomicBool::new(false),
+            last_advance_ms: std::sync::atomic::AtomicI64::new(0),
         })
     }
 
@@ -2060,15 +2063,21 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // Discord refused every production cold RESUME on
                             // 2026-12-01/02 (op 9) whose committed sequence had
                             // trailed the session for minutes; staging restarts
-                            // with a fresh sequence resumed. Once per heartbeat,
-                            // commit the cursor past skipped presence updates
-                            // through the ordered writer. Pending activity rows
-                            // carry the cursor on their own flush.
+                            // with a fresh sequence resumed. At most once per
+                            // CHECKPOINT_ADVANCE_AFTER_MS, an ACK commits the
+                            // cursor past skipped presence updates through the
+                            // ordered writer. Pending activity rows carry the
+                            // cursor on their own flush.
                             if activity.is_empty() {
                                 if let Some(saved) = received.as_ref().filter(|saved| {
                                     live.as_ref().is_some_and(|live| live.id() == saved.session_id)
                                 }) {
-                                    if liveness.trailing.swap(false, Ordering::AcqRel) {
+                                    // A peer's unsolicited ACKs cannot buy more than
+                                    // one queued write per interval.
+                                    if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), now_ms)
+                                        && liveness.trailing.swap(false, Ordering::AcqRel)
+                                    {
+                                        liveness.last_advance_ms.store(now_ms, Ordering::Release);
                                         return Ok(Some(ReceivedWork::Advance(deadline, GatewaySession { updated_at_ms: now_ms, ..saved.clone() })));
                                     }
                                 }
@@ -2417,18 +2426,19 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         store.commit_activity(&cursor, activity),
                     ))
                 }
-                ReceivedWork::Advance(deadline, cursor) => handle
-                    .block_on(checkpoint_io(
+                ReceivedWork::Advance(deadline, cursor) => {
+                    let advanced = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
                         &checkpoint_failures,
                         deadline,
-                        store.commit_dispatch(
-                            &cursor,
-                            two_bot_core::gateway_funnel::FunnelBatch::default(),
-                        ),
-                    ))
-                    .map(|_| ()),
+                        store.advance(&cursor),
+                    ));
+                    if advanced.is_err() {
+                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    }
+                    advanced.map(|_| ())
+                }
                 ReceivedWork::Clear(deadline, cursor, activity) => {
                     let cleared = handle.block_on(checkpoint_io(
                         &worker_state,

@@ -238,7 +238,16 @@ fn presence(sequence: u64) -> Value {
 async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
-    let (url, mut auth, mock) = quiet_gateway(wait, vec![presence(43), presence(44)]).await;
+    let (url, mut auth, mock) = quiet_gateway(
+        wait,
+        vec![
+            presence(43),
+            presence(44),
+            serde_json::from_str(ACK).expect("ack"),
+            presence(45),
+        ],
+    )
+    .await;
     db.store
         .commit_dispatch(
             &aged(QUIET_SESSION, 42, &url, 60_000),
@@ -265,7 +274,7 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
             if row.sequence == 44 {
                 break row;
             }
-            assert_eq!(row.sequence, 42, "only the ACK may move the cursor");
+            assert_eq!(row.sequence, 42, "only an ACK may move the cursor");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -277,9 +286,67 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
         advanced.updated_at_ms >= acked_from,
         "the advance stamps the ACK"
     );
+    // The mock's second ACK follows at once: one advance per interval, so a
+    // peer's unsolicited ACKs cannot queue a write per presence update.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = db.store.load().await.unwrap().expect("checkpoint kept");
+    assert_eq!(
+        held.sequence, 44,
+        "a second ACK within the interval must wait"
+    );
 
     runner.abort();
     let _ = runner.await;
     mock.abort();
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn advance_moves_only_the_same_session_forward_and_keeps_its_endpoint() {
+    let db = TestDb::new().await;
+    let saved = aged(QUIET_SESSION, 42, RESUME_URL, 60_000);
+    db.store
+        .commit_dispatch(&saved, FunnelBatch::default())
+        .await
+        .expect("seed");
+    let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
+    let now = two_bot_core::funnel::now_millis_for_test();
+    let variant = |session_id: &str, sequence| GatewaySession {
+        session_id: session_id.into(),
+        sequence,
+        resume_url: String::new(),
+        updated_at_ms: now,
+    };
+    for (label, refused) in [
+        ("other session", variant("other", 50)),
+        ("same sequence", variant(QUIET_SESSION, 42)),
+        ("older sequence", variant(QUIET_SESSION, 41)),
+    ] {
+        assert!(!db.store.advance(&refused).await.expect(label), "{label}");
+        let row = db.store.load().await.unwrap().unwrap();
+        assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
+    }
+
+    // An empty or different URL on the cursor never replaces the saved one.
+    assert!(db
+        .store
+        .advance(&variant(QUIET_SESSION, 44))
+        .await
+        .expect("advance"));
+    let row = db.store.load().await.unwrap().unwrap();
+    assert_eq!(row.session_id, QUIET_SESSION);
+    assert_eq!(row.sequence, 44);
+    assert_eq!(row.resume_url, RESUME_URL);
+    assert_eq!(row.updated_at_ms, now);
+
+    // A cleared checkpoint stays cleared.
+    db.store.clear().await.expect("clear");
+    assert!(!db
+        .store
+        .advance(&variant(QUIET_SESSION, 45))
+        .await
+        .expect("after clear"));
+    assert!(db.store.load().await.unwrap().is_none());
     db.close().await;
 }
