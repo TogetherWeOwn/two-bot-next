@@ -634,9 +634,7 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # Runs in the official Semgrep image pinned by digest (1.187.0), as a
-      # sibling container with this workspace mounted. The repo keeps no
-      # Python scanner manifest; docs/quality-gates.md has the bump procedure.
+      # Official Semgrep 1.187.0 image; see docs/quality-gates.md.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
         uses: docker://semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062

@@ -188,40 +188,23 @@ HARD exit codes is one part of that evidence.
 
 ## Scanner dependency triage
 
-The HARD Semgrep step runs from the official `semgrep/semgrep` image, pinned by
-digest in `.github/workflows/check.yml` (1.187.0,
-`sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062`).
-GitHub runs it as a sibling container of the `check` job with the workspace
-mounted, and the image calls `scripts/ci/semgrep-gate.sh`. The image supplies
-Semgrep, `git`, Python and certifi. The repo tracks no Python manifest for the
-scanner, so the scanner's own dependencies no longer raise Dependabot alerts
-against this repo. The old hash-pinned `scripts/ci/semgrep-requirements.txt` is
-gone; `test_semgrep_trust_store.py` fails if it returns or if the step loses its
-digest pin. The step keeps its name, its `rust` selector and the vendored
-`.semgrep/rust-warn.yml` rules.
-
-The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api` and
-`wcmatch` (upstream: [semgrep/semgrep#11992](https://github.com/semgrep/semgrep/issues/11992),
+The HARD Semgrep step runs the official `semgrep/semgrep` 1.187.0 image, pinned
+by digest in `.github/workflows/check.yml`, as a container action that calls
+`scripts/ci/semgrep-gate.sh`. The repo tracks no Python manifest for the
+scanner. The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api`
+and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992),
 [#12018](https://github.com/semgrep/semgrep/issues/12018),
-[#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs a
-one-shot `semgrep scan` over vendored rules with metrics off. It never starts
-the MCP client or server or an OpenTelemetry exporter. The image is a trusted
-CI tool, not a sandbox: like any Docker container action, the runner gives it
-the job-scoped `ACTIONS_RUNTIME_TOKEN` and the host Docker socket. The `check`
-job holds only `contents: read` and no repository secrets, and the digest pin
-fixes the image's contents.
-
-GitHub pulls container actions while it sets up the job, before step `if:`
-conditions run, so a `rust=false` PR still pulls the image. The job's own
-`rust:1.100-bookworm` container comes from Docker Hub too, so this adds one
-more pull from the same registry, not a new availability dependency.
-
+[#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs
+`semgrep scan` with vendored rules and never starts an MCP client or server or
+an OpenTelemetry exporter. Like any container action, the image gets the
+job-scoped `ACTIONS_RUNTIME_TOKEN` and the Docker socket; the `check` job has
+`contents: read` and no repository secrets. GitHub pulls the image at job setup,
+even when the `rust` selector skips the step.
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
-the 1.187.0 image ships certifi 2026.11.20.
-
-Before scanning, the HARD Semgrep step runs
+the 1.187.0 image ships 2026.11.20.
+Before scanning, the gate runs
 `python3 scripts/ci/check-semgrep-trust-store.py` against that installed
-`certifi.where()` bundle inside the image. It rejects the compromised emSign ECC
+`certifi.where()` bundle. It rejects the compromised emSign ECC
 Root CA - G3 by its DER SHA-256, not its name, version or PEM formatting. Missing,
 invalid or empty bundles fail closed. The command is offline/read-only and emits
 JSON (`semgrep-trust-store.v1`): exit 0 is clean, 1 is a compromised anchor, and 2
@@ -240,26 +223,14 @@ They contain no private keys. The old G3 anchor is the negative case; ISRG Root 
 is the unaffected positive control. Tests pin both certificate identities and
 run the actual checker against both, separately and as a mixed bundle. Use
 `python3 scripts/ci/check-semgrep-trust-store.py --bundle PATH` to replay a bundle;
-CI always uses the image's installed bundle, so an image whose certifi still
-ships G3 fails the required lane. This is a targeted trust-anchor regression,
+CI always uses the image's bundle, so an image whose certifi ships G3
+fails the required lane. This is a targeted trust-anchor regression,
 not a general Python dependency advisory audit.
 
-Bumping the image:
-
-```sh
-docker pull semgrep/semgrep:<version>
-docker inspect --format '{{json .RepoDigests}}' semgrep/semgrep:<version>
-docker run --rm --entrypoint sh semgrep/semgrep@sha256:<digest> -c \
-  'semgrep --version; python3 -c "import certifi; print(certifi.__version__)"'
-```
-
-Pin the new digest in `check.yml` and in this section. Then prove findings
-parity before merging: scan the tree with the old and new digests and compare
-the `(rule, path, line)` triples, and run `scripts/ci/semgrep-gate.sh` in the
-new image on a commit that adds a `panic!` to non-test code (exit 1, one new
-finding) and on its clean parent (exit 0). The 1.183.0 pip environment and the
-1.187.0 image both reported the same 28 findings on `main` at `5a063cc9a`, and
-both flagged the same added `panic!` line.
+To bump the image, pin the new digest and prove parity: compare the old and new
+`(rule, path, line)` triples on `main`, then run the gate in the new image on a
+commit that adds a non-test `panic!` (exit 1) and on its parent (exit 0). The
+1.183.0 pip install and the 1.187.0 image both found 28 hits at `5a063cc9a`.
 
 ## Semgrep backlog (30 `panic!` hits, grandfathered until 2027-01-15)
 
