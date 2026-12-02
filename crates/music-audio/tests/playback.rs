@@ -1,25 +1,51 @@
 use std::io::{self, Read};
+use std::ops::Range;
 
 use two_bot_music_audio::{Playback, RangeReader};
 
-struct Bytes(&'static [u8]);
+struct Bytes {
+    data: Vec<u8>,
+    unreadable: Range<usize>,
+}
+
+impl From<&[u8]> for Bytes {
+    fn from(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+            unreadable: 0..0,
+        }
+    }
+}
+
+impl Bytes {
+    fn with_unreadable_picture(mut self) -> Self {
+        // The synthetic fixtures have STREAMINFO first, then more metadata.
+        let mut picture = [0; 132];
+        picture[..4].copy_from_slice(&[6, 0, 0, 128]);
+        self.data.splice(42..42, picture);
+        self.unreadable = 46..174;
+        self
+    }
+}
 
 impl RangeReader for Bytes {
     fn byte_len(&self) -> u64 {
-        self.0.len() as u64
+        self.data.len() as u64
     }
 
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let limit = buffer.len().min(73);
-        self.0[offset as usize..]
-            .as_ref()
-            .read(&mut buffer[..limit])
+        let offset = offset as usize;
+        if offset < self.unreadable.end && offset + limit > self.unreadable.start {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        (&self.data[offset..]).read(&mut buffer[..limit])
     }
 }
 
 #[test]
 fn streaminfo_depth_and_seek() {
-    let source = Bytes(include_bytes!("fixtures/streaminfo-depth.flac"));
+    let source = Bytes::from(&include_bytes!("fixtures/streaminfo-depth.flac")[..]);
     let mut track = Playback::open(source).unwrap();
     let mut chunk = Vec::new();
     assert_eq!(track.source_rate(), 48_000);
@@ -34,10 +60,7 @@ fn streaminfo_depth_and_seek() {
     assert_eq!(chunk, [-0.25; 500]);
 }
 
-#[test]
-fn fft_flush_and_reset() {
-    let source = Bytes(include_bytes!("fixtures/tone-44100.flac"));
-    let mut track = Playback::open(source).unwrap();
+fn assert_resampled_reset(track: &mut Playback, source_frames: usize) {
     let mut chunk = Vec::new();
     assert!(track.read(&mut chunk).unwrap());
     let first = chunk.clone();
@@ -52,5 +75,63 @@ fn fft_flush_and_reset() {
         assert!(stereo.iter().all(|pair| (pair[0] - pair[1]).abs() < 1e-6));
         frames += chunk.len() / 2;
     }
-    assert_eq!(frames, (2057 * 48_000_usize).div_ceil(44_100));
+    assert_eq!(frames, (source_frames * 48_000).div_ceil(44_100));
+}
+
+#[test]
+fn fft_flush_and_reset() {
+    let source = Bytes::from(&include_bytes!("fixtures/tone-short-44100.flac")[..]);
+    let mut track = Playback::open(source).unwrap();
+    assert_resampled_reset(&mut track, 2057);
+    let source =
+        Bytes::from(&include_bytes!("fixtures/tone-44100.flac")[..]).with_unreadable_picture();
+    let mut track = Playback::open(source).unwrap();
+    assert_resampled_reset(&mut track, 48_137);
+
+    track.seek(43_137).unwrap();
+    let mut frames = 0;
+    let mut chunk = Vec::new();
+    while track.read(&mut chunk).unwrap() {
+        frames += chunk.len() / 2;
+    }
+    assert_eq!(frames, (5000 * 48_000_usize).div_ceil(44_100));
+
+    track.seek(48_137).unwrap();
+    assert!(!track.read(&mut chunk).unwrap());
+}
+
+#[test]
+fn filters_metadata_and_recovers_after_failed_seek() {
+    fn require_send<T: Send>() {}
+    require_send::<Playback>();
+
+    let original = include_bytes!("fixtures/streaminfo-depth.flac");
+    let source = Bytes::from(&original[..]).with_unreadable_picture();
+    let mut track = Playback::open(source).unwrap();
+    let mut chunk = Vec::new();
+    assert!(track.read(&mut chunk).unwrap());
+    assert_eq!(chunk, [0.125; 512]);
+    assert!(track.seek(2058).is_err());
+    assert!(track.read(&mut chunk).is_err());
+    track.seek(2056).unwrap();
+    assert!(track.read(&mut chunk).unwrap());
+    assert_eq!(chunk, [-0.25; 2]);
+
+    let mut truncated = Bytes::from(&original[..]);
+    truncated.data.truncate(12);
+    assert!(Playback::open(truncated).is_err());
+}
+
+#[test]
+fn applies_validated_volume_and_replay_gain() {
+    let source = Bytes::from(&include_bytes!("fixtures/streaminfo-depth.flac")[..]);
+    let mut track = Playback::open(source).unwrap();
+    track.gain().set_volume(0.5).unwrap();
+    track.gain().set_replay_gain_db(-6.020_6).unwrap();
+    assert!(track.gain().set_volume(f32::NAN).is_err());
+    assert!(track.gain().set_replay_gain_db(f32::INFINITY).is_err());
+    assert!(track.gain().set_replay_gain_db(60.0).is_err());
+    let mut chunk = Vec::new();
+    assert!(track.read(&mut chunk).unwrap());
+    assert!(chunk.iter().all(|sample| (*sample - 0.03125).abs() < 1e-6));
 }

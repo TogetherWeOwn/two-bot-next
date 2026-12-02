@@ -11,5 +11,7 @@ workspace = true
 
 [dependencies]
 audioadapter-buffers = "5.2"
+opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled"] }
+opusic-sys = { version = "=0.7.9", default-features = false }
 rubato = "=5.1.0"
 symphonia = { version = "=0.6.1", default-features = false, features = ["flac"] }
