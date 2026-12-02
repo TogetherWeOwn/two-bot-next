@@ -140,7 +140,15 @@ jobs:
           music_image="two-music:scan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker image rm "$music_image"' EXIT
           docker build --platform linux/amd64 --tag "$music_image" --file source/crates/music-worker/Dockerfile source
-          trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --format cyclonedx --output sbom/music-worker.cdx.json "$music_image"
+          trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --format cyclonedx --output "$RUNNER_TEMP/music-worker.cdx.json" "$music_image"
+          # Source builds and compiled headers have no runtime package records.
+          jq -e --rawfile recipe source/crates/music-worker/Dockerfile '
+            ([.[].name] | sort) == ["libdave", "mlspp", "nlohmann-json"] and
+            all(.[]; .version as $version | ($version | length) > 0 and ($recipe | contains($version)))
+          ' source/crates/music-worker/native-components.json >/dev/null
+          jq --slurpfile native source/crates/music-worker/native-components.json '
+            .components += ($native[0] | map(. + {"bom-ref": .purl}))
+          ' "$RUNNER_TEMP/music-worker.cdx.json" > sbom/music-worker.cdx.json
           trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed=false --exit-code 1 "$music_image"
       - name: Save image for the verification job
         if: ${{ !cancelled() }}
