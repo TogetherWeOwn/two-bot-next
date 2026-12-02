@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-#[path = "../fixtures/replay.rs"]
+#[path = "fixtures/replay.rs"]
 mod replay;
 
 pub(super) type Capture = Box<dyn Fn(reqwest::Request) -> Result<Response, Error> + Send + Sync>;
