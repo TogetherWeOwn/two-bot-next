@@ -9,24 +9,14 @@ pub const GRACE: u64 = 30_000;
 /// End the session when no authoritative answer has arrived for this long.
 pub const UNVERIFIED_LIMIT: u64 = 120_000;
 
-/// The three-state `humans-present` answer. A failed request counts as `Unverifiable`.
+/// The three-state `humans-present` answer. two-bot answers `Unverifiable` unless its voice
+/// snapshot is complete and its event stream unbroken, and counts a bot-only channel as
+/// `Empty`. A failed request counts as `Unverifiable`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Presence {
     Occupied,
     Empty,
     Unverifiable,
-}
-
-/// Classify one channel from two-bot's voice cache. Only a complete snapshot with an
-/// unbroken event stream is authoritative, and bots never count as listeners.
-pub fn classify(complete: bool, continuous: bool, bots: &[bool]) -> Presence {
-    if !(complete && continuous) {
-        Presence::Unverifiable
-    } else if bots.contains(&false) {
-        Presence::Occupied
-    } else {
-        Presence::Empty
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +45,8 @@ pub enum Action {
     End(End),
 }
 
+/// Every time is one monotonic millisecond clock for the lease, and every event, including
+/// a `next_wake` timer, passes its current reading.
 pub struct Occupancy {
     epoch: u64,
     verified_at: u64,
@@ -64,6 +56,8 @@ pub struct Occupancy {
     requests: u64,
     // The final check's time while paused for the grace.
     grace: Option<u64>,
+    // The last `channel-empty` signal. An earlier `Occupied` sample is checked again.
+    signal_at: u64,
     idle_timeout: u64,
     idle_since: Option<u64>,
     ended: bool,
@@ -79,42 +73,42 @@ impl Occupancy {
             pending: None,
             requests: 0,
             grace: None,
+            signal_at: 0,
             idle_timeout,
             idle_since: None,
             ended: false,
         }
     }
 
-    /// two-bot saw the last human leave. A lost signal is caught by the next reconcile, and
-    /// a signal while a check is in flight waits for that check.
+    /// two-bot saw the last human leave. A lost signal is caught by the next reconcile. A
+    /// check in flight absorbs the signal, and the signed transport rejects replays.
     pub fn signal_empty(&mut self, now: u64) -> Option<Action> {
-        if self.ended || self.grace.is_some() || self.pending.is_some() {
-            None
-        } else if self.expired(now) {
-            self.end(End::Unverified)
-        } else {
-            self.check(now)
+        if let Some(end) = self.overdue(now) {
+            return end;
         }
+        self.signal_at = self.signal_at.max(now);
+        (self.pending.is_none() && self.grace.is_none_or(|deadline| now >= deadline))
+            .then(|| self.check(now))
+            .flatten()
     }
 
     pub fn answer(&mut self, now: u64, request: Request, presence: Presence) -> Option<Action> {
+        if let Some(end) = self.overdue(now) {
+            return end;
+        }
         let (_, sent) = self.pending.filter(|(pending, _)| *pending == request)?;
         self.pending = None;
-        if self.expired(now) {
-            return self.end(End::Unverified);
-        }
         if presence != Presence::Unverifiable {
             self.verified_at = self.verified_at.max(sent);
         }
         match (presence, self.grace) {
+            (Presence::Occupied, _) if sent < self.signal_at => self.check(now),
             (Presence::Occupied, grace) => {
                 self.grace = None;
                 grace.map(|_| Action::Release)
             }
             (Presence::Empty, None) => {
-                let deadline = now.saturating_add(GRACE);
-                self.grace = Some(deadline);
-                self.next_check = deadline;
+                self.grace = Some(now.saturating_add(GRACE));
                 Some(Action::Hold)
             }
             (Presence::Empty, Some(deadline)) if sent >= deadline => self.end(End::Empty),
@@ -126,30 +120,45 @@ impl Occupancy {
     }
 
     /// Whether the queue has nothing left to play.
-    pub fn set_idle(&mut self, now: u64, idle: bool) {
+    pub fn set_idle(&mut self, now: u64, idle: bool) -> Option<Action> {
+        if let Some(end) = self.overdue(now) {
+            return end;
+        }
         self.idle_since = idle.then(|| self.idle_since.unwrap_or(now));
+        None
     }
 
     pub fn tick(&mut self, now: u64) -> Option<Action> {
-        if self.ended {
-            None
-        } else if self.expired(now) {
-            self.end(End::Unverified)
-        } else if self.idle_deadline().is_some_and(|deadline| now >= deadline) {
-            self.end(End::Idle)
-        } else if now >= self.next_check {
-            self.next_check = now.saturating_add(RECONCILE);
-            self.check(now)
-        } else {
-            None
+        if let Some(end) = self.overdue(now) {
+            return end;
         }
+        if now < self.next_wake()? {
+            return None;
+        }
+        // An unanswered request counts as unverifiable before the next one replaces it.
+        if let Some(end) = self
+            .pending
+            .and_then(|(request, _)| self.answer(now, request, Presence::Unverifiable))
+        {
+            return Some(end);
+        }
+        self.next_check = now.saturating_add(RECONCILE);
+        self.check(now)
     }
 
-    /// When `tick` next has work to do.
+    /// When `tick` next has work to do: a reconcile, the grace's final check, or a limit.
     pub fn next_wake(&self) -> Option<u64> {
         let limit = self.verified_at.saturating_add(UNVERIFIED_LIMIT);
-        let wake = self.next_check.min(limit);
-        (!self.ended).then(|| self.idle_deadline().map_or(wake, |idle| wake.min(idle)))
+        let final_check = self
+            .grace
+            .filter(|deadline| !self.pending.is_some_and(|(_, sent)| sent >= *deadline));
+        let wake = [
+            Some(self.next_check),
+            Some(limit),
+            final_check,
+            self.idle_deadline(),
+        ];
+        wake.into_iter().flatten().min().filter(|_| !self.ended)
     }
 
     fn idle_deadline(&self) -> Option<u64> {
@@ -157,8 +166,17 @@ impl Occupancy {
             .map(|since| since.saturating_add(self.idle_timeout))
     }
 
-    fn expired(&self, now: u64) -> bool {
-        now >= self.verified_at.saturating_add(UNVERIFIED_LIMIT)
+    // `Some(None)` once ended, so a caller returns without acting.
+    fn overdue(&mut self, now: u64) -> Option<Option<Action>> {
+        if self.ended {
+            Some(None)
+        } else if now >= self.verified_at.saturating_add(UNVERIFIED_LIMIT) {
+            Some(self.end(End::Unverified))
+        } else if self.idle_deadline().is_some_and(|deadline| now >= deadline) {
+            Some(self.end(End::Idle))
+        } else {
+            None
+        }
     }
 
     fn check(&mut self, now: u64) -> Option<Action> {
