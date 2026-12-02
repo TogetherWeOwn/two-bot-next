@@ -1,0 +1,148 @@
+use music_core::card::*;
+use serde_json::{json, Value};
+#[path = "fixtures/card_data.rs"]
+mod data;
+use data::*;
+
+/// Compare with `fixtures/<name>.json`; `BLESS_CARDS=1` rewrites it.
+fn snapshot(name: &str, body: &Value) {
+    let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let actual = serde_json::to_string_pretty(body).unwrap() + "\n";
+    if std::env::var_os("BLESS_CARDS").is_some() {
+        std::fs::write(&path, &actual).unwrap();
+    }
+    assert_eq!(actual, std::fs::read_to_string(&path).unwrap(), "{name}");
+}
+
+/// Discord's Components V2 message limits, checked on every layout.
+fn validate(body: &Value, revision: u64) {
+    assert_eq!(body["flags"], 1 << 15);
+    assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+    assert!(body.get("content").is_none() && body.get("embeds").is_none());
+    let (mut count, mut chars) = (0, 0);
+    let marker = format!("twm:{EPOCH}:{revision}:");
+    walk(body, &mut |node| {
+        count += 1;
+        let text = |key: &str| node[key].as_str().unwrap().to_owned();
+        let children = node["components"].as_array().map_or(0, Vec::len);
+        match node["type"].as_u64().unwrap() {
+            1 => assert!((1..=5).contains(&children)),
+            2 => {
+                assert!(text("label").chars().count() <= 80);
+                let id = text("custom_id");
+                assert!(ACTIONS.contains(&id.strip_prefix(&marker).unwrap()), "{id}");
+            }
+            9 => assert!((1..=3).contains(&children) && node["accessory"]["type"] == 11),
+            10 => chars += text("content").chars().count(),
+            11 => assert!(node["media"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://")),
+            14 | 17 => {}
+            other => panic!("unexpected component {other}"),
+        }
+    });
+    assert!(count <= 40 && chars <= 4000, "{count} parts, {chars} chars");
+}
+
+fn walk(value: &Value, visit: &mut impl FnMut(&Value)) {
+    for node in value["components"].as_array().into_iter().flatten() {
+        visit(node);
+        walk(node, visit);
+        if node["accessory"].is_object() {
+            visit(&node["accessory"]);
+        }
+    }
+}
+
+fn parts(body: &Value) -> &Vec<Value> {
+    body["components"][0]["components"].as_array().unwrap()
+}
+
+fn toggle(body: &Value) -> &Value {
+    &parts(body).iter().rev().nth(1).unwrap()["components"][1]
+}
+
+#[test]
+fn layouts_match_fixtures_and_discord_limits() {
+    let malformed = track(Art::Returned("http://x"), Source::Queue);
+    let cases = [
+        (
+            "card_playing",
+            Status::Playing,
+            track(Art::Returned(COVER), Source::NamedFavorites("Ri_ck*")),
+        ),
+        (
+            "card_paused_placeholder",
+            Status::Paused,
+            track(Art::Absent, Source::Favorites),
+        ),
+        ("card_playing_malformed", Status::Playing, malformed),
+        ("card_stopped_idle", Status::Stopped, None),
+    ];
+    for (name, status, track) in cases {
+        let mut card = card(status, track);
+        card.resumable = status != Status::Stopped;
+        if status == Status::Paused {
+            card.emoji = &no_emoji;
+        }
+        let rendered = render(&card);
+        validate(&rendered.body, REVISION);
+        assert_eq!(
+            rendered.art_contract_failure,
+            name.ends_with("malformed"),
+            "{name}"
+        );
+        snapshot(name, &rendered.body);
+        let text = rendered.body.to_string();
+        for raw in ["<@123>", "<t:1:R>", "Third *Song*", "Ri_ck"] {
+            assert!(!text.contains(raw), "{raw}");
+        }
+    }
+}
+
+#[test]
+fn image_urls_are_used_exactly_as_returned() {
+    let thumbnail = |art| {
+        let rendered = render(&card(Status::Playing, track(art, Source::Queue)));
+        let url = &parts(&rendered.body)[1]["accessory"]["media"]["url"];
+        (
+            url.as_str().map(str::to_owned),
+            rendered.art_contract_failure,
+        )
+    };
+    assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
+    let upper = "HTTPS://Img.NNTune.example/A.PNG";
+    assert_eq!(thumbnail(Art::Returned(upper)), (Some(upper.into()), false));
+    assert_eq!(thumbnail(Art::Absent), (Some(PLACEHOLDER.into()), false));
+    for url in MALFORMED {
+        assert_eq!(thumbnail(Art::Returned(url)), (None, true), "{url:?}");
+        assert!(Placeholder::new(url).is_none());
+    }
+}
+
+#[test]
+fn one_edit_swaps_play_pause_status_and_accent() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+    let playing = render(&card).body;
+    card.status = Status::Paused;
+    card.revision += 1;
+    let paused = render(&card).body;
+    validate(&paused, REVISION + 1);
+    assert_eq!(playing["components"][0]["accent_color"], PLAYING_ACCENT);
+    assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
+    let status = |body| parts(body)[0]["content"].clone();
+    assert_eq!(
+        status(&playing),
+        "<a:nt_playing:9001> Playing · ends <t:1800000245:R>"
+    );
+    assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
+    let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
+    assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));
+    assert_eq!(id(&paused), format!("twm:{EPOCH}:{}:play", REVISION + 1));
+    assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
+    card.status = Status::Stopped;
+    assert_eq!(toggle(&render(&card).body)["disabled"], false);
+    card.resumable = false;
+    assert_eq!(toggle(&render(&card).body)["disabled"], true);
+}
