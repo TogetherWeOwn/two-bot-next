@@ -402,8 +402,12 @@ Full test suites and CI gates run on **GitHub Actions**, not on the shared host.
 Push the PR branch to run the existing
 [`check.yml`](.github/workflows/check.yml) workflow. Open the PR as a **draft**
 while work is incomplete; mark it ready only when the change is complete.
-The workflow runs on PR opened/synchronize/reopened events, including drafts;
-marking a PR ready is not a substitute for pushing its final head.
+The workflow runs on PR opened/synchronize/reopened/ready_for_review events,
+including drafts. Draft heads and heads behind their base run the affected-only
+selection. A ready head that already contains its base runs the full suite
+(every lane and coverage leg), and `ci-ok` records that with its
+`Attest full required suite for tree reuse` step. Mark a PR ready when it is
+complete, and bring the head up to date before its last run.
 
 ```sh
 git push origin HEAD:docs/describe-the-change

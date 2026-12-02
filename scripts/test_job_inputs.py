@@ -507,7 +507,8 @@ class GitCandidateSelectionTests(unittest.TestCase):
         step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
         output = self.root / "outputs"
-        env = {**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base,
+        env = {**os.environ, "EVENT_NAME": "pull_request", "FULL_SUITE": "false",
+               "BASE_SHA": base,
                "HEAD_SHA": head, "MERGE_SHA": merge, "RUNNER_TEMP": str(self.root),
                "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
         # A checkout-local copy cannot decide which suites run.

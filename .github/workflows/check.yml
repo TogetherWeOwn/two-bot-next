@@ -5,17 +5,12 @@ name: check
 
 on:
   pull_request:
-    # Pinned minimal PR surface: with no `types`, GitHub fires only on
-    # opened/synchronize/reopened (label, assignment, review-request and
-    # close events never run this workflow), so the explicit list below is
-    # identical to the bare trigger. It is written out so the offline trigger
-    # test can lock it: check.yml never reads the PR title or body, so
-    # `edited` would only re-run (and, via cancel-in-progress, restart) the
-    # full matrix on an unchanged SHA, and `ready_for_review` would re-run
-    # the same SHA with no draft gating. Every new head SHA arrives via
-    # opened or synchronize, so the gate always reports. Title re-lint on
-    # `edited` lives in supply-chain.yml, where it belongs.
-    types: [opened, synchronize, reopened]
+    # Pinned PR surface (scripts/ci/test_check_triggers.py). Every new head
+    # SHA arrives via opened or synchronize. `ready_for_review` re-runs a
+    # head as the full suite a tree-identical main push reuses. check.yml
+    # never reads the PR title or body, so `edited` would only re-run an
+    # unchanged SHA. Title re-lint on `edited` lives in supply-chain.yml.
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
   push:
@@ -1159,12 +1154,19 @@ jobs:
           PLAN_HEAD: ${{ github.sha }}
           PLAN_EVENT: ${{ github.event_name }}
           PLAN_REF: ${{ github.ref }}
+          PLAN_FULL: ${{ needs.job-inputs.outputs.full-suite }}
         run: |
           set -euo pipefail
+          # A full-suite run (a ready PR head) measures every leg so a
+          # tree-identical main push can reuse it.
+          full=()
+          if [[ "$PLAN_FULL" == true ]]; then
+            full=(--full)
+          fi
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
             --shards 4 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
-            --output plan.json
+            "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
           import os
@@ -2974,16 +2976,48 @@ jobs:
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
+      # Full-suite PR runs: CONTRIBUTING.md "Verification on GitHub Actions".
+      full-suite: ${{ steps.mode.outputs.full-suite }}
+      # The base the full-suite run tested (merge ref's first parent).
+      tested-base: ${{ steps.mode.outputs.tested-base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
           fetch-depth: 0
           persist-credentials: false
+      - name: Decide full-suite mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # A PR run is full (a reuse source) only when ready and its head
+          # tree equals the merge-ref tree, so every job tests one tree.
+          full_suite=true
+          tested_base=
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            full_suite=false
+            if [[ "$PR_DRAFT" == false && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              && head_tree=$(git rev-parse --verify --quiet "$HEAD_SHA^{tree}") \
+              && merge_tree=$(git rev-parse --verify --quiet "$MERGE_SHA^{tree}") \
+              && base=$(git rev-parse --verify --quiet "$MERGE_SHA^1") \
+              && [[ -n "$head_tree" && "$head_tree" == "$merge_tree" && "$base" =~ ^[0-9a-f]{40}$ ]]; then
+              full_suite=true
+              tested_base=$base
+            fi
+          fi
+          printf 'mode: full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
+            "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
+          printf 'full-suite=%s\ntested-base=%s\n' "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
       - name: Select jobs or run all
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
@@ -3007,9 +3041,11 @@ jobs:
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
             "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
-          # Only the immutable event base may grant a skip. An older policy,
-          # missing history, or invalid output defaults the whole plan to full.
-          if [[ "$EVENT_NAME" == pull_request && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          # Only the immutable event base may grant a skip, and never on a
+          # full-suite PR run (a ready, up-to-date head: main's tree-reuse
+          # source). An older policy, missing history, or invalid output
+          # defaults the whole plan to full.
+          if [[ "$EVENT_NAME" == pull_request && "$FULL_SUITE" != true && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
@@ -3831,7 +3867,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Aggregate CI verdict
+        id: aggregate
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_SUITE: ${{ needs.job-inputs.outputs.full-suite }}
+          COVERAGE_WIDENED: ${{ needs.coverage-plan.outputs.widened }}
           JOB_INPUTS_RESULT: ${{ needs.job-inputs.result }}
           CONTAINER_INPUTS_RESULT: ${{ needs.container-inputs.result }}
           RUST_SELECTED: ${{ needs.job-inputs.outputs.rust }}
@@ -3866,6 +3906,7 @@ jobs:
           import sys
 
           failures = []
+          full_attest = False
 
           if os.environ.get("JOB_INPUTS_RESULT") != "success":
               failures.append(
@@ -3895,6 +3936,8 @@ jobs:
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
+              if os.environ.get("FULL_SUITE") not in {"true", "false"}:
+                  failures.append("FULL_SUITE: missing or invalid job-inputs output")
               for job, result_var, sel_var in gated:
                   result = os.environ.get(result_var, "")
                   selected = os.environ.get(sel_var)
@@ -3907,14 +3950,34 @@ jobs:
                   result = os.environ.get(var, "")
                   if result != "success":
                       failures.append(f"{job}: result={result!r} (always-run gate)")
+              # A ready PR head that deselected nothing, measured every
+              # coverage leg and passed every lane a PR runs is a reuse
+              # source; the next step records that for main's lookup.
+              full_attest = (
+                  os.environ.get("EVENT_NAME") == "pull_request"
+                  and os.environ.get("FULL_SUITE") == "true"
+                  and os.environ.get("COVERAGE_WIDENED") == "true"
+                  and all(os.environ.get(result_var) == "success"
+                          for job, result_var, _ in gated if job not in {"rust-tests", "nextest"}))
 
           if failures:
               print("ci-ok FAILED:")
               for failure in failures:
                   print(f"  - {failure}")
               sys.exit(1)
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as out:
+                  out.write(f"full-attest={str(full_attest).lower()}\n")
           print("ci-ok passed")
           PY
+
+      # The tree-reuse lookup (scripts/ci/tree_reuse.py) requires this step,
+      # naming the merged PR and main's previous tip, to have succeeded in the
+      # source run's ci-ok job: GitHub drops a run's PR link with its branch.
+      - name: Attest full required suite for tree reuse (PR ${{ github.event.pull_request.number }} base ${{ needs.job-inputs.outputs.tested-base }})
+        if: steps.aggregate.outputs.full-attest == 'true'
+        run: echo "Full required suite passed on this ready PR head; a tree-identical main push may reuse this run."
 
   ci-evidence:
     # ci-ok: exempt Evidence publication depends on ci-ok and has its own verdict.

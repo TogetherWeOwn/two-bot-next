@@ -32,6 +32,8 @@ WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workf
 # Weekly, or a PR that changes the nextest lane's own inputs.
 NEXTEST_IF = ("needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' "
               "|| github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')")
+# job-inputs mode outputs: the harness sets these explicitly, never to `selected`.
+MODE_DEFAULTS = {"FULL_SUITE": "false"}
 
 
 def load_workflows():
@@ -351,13 +353,19 @@ class RequiredChecksReportTests(unittest.TestCase):
                     self.assertIn(consumed[0], script, f"{name}: {needed} result is mapped but never read")
 
     def run_aggregator(self, name, results, selected="true", plain_tests=None, nextest=None,
-                       nextest_output=None):
+                       nextest_output=None, mode=None):
+        return self.aggregate(name, results, selected, plain_tests, mode, nextest, nextest_output)[0]
+
+    def aggregate(self, name, results, selected="true", plain_tests=None, mode=None, nextest=None,
+                  nextest_output=None):
         _, env, script = self.aggregator(name)
         environ = {key: "" for key in env}
         for key, value in env.items():
             needed = re.search(r"needs\.([a-z-]+)\.result", value)
             if needed:
                 environ[key] = results.get(needed[1], "success")
+            elif key in MODE_DEFAULTS:
+                environ[key] = MODE_DEFAULTS.get(key, "")
             elif value.startswith("${{ needs.job-inputs.outputs."):
                 environ[key] = selected
         if plain_tests is not None:
@@ -367,9 +375,94 @@ class RequiredChecksReportTests(unittest.TestCase):
         if nextest_output is not None:
             environ["NEXTEST_OUTPUT"] = nextest_output
         environ["JOB_INPUTS_RESULT"] = results.get("job-inputs", "success")
-        run = subprocess.run([sys.executable, "-c", script], env={**os.environ, **environ},
-                             capture_output=True, text=True)
-        return run.returncode
+        environ.update(mode or {})
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_text("")
+            environ["GITHUB_OUTPUT"] = str(output)
+            environ["GITHUB_STEP_SUMMARY"] = str(Path(tmp) / "summary")
+            run = subprocess.run([sys.executable, "-c", script], env={**os.environ, **environ},
+                                 capture_output=True, text=True)
+            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return run.returncode, outputs, run.stdout
+
+    def test_full_attest_marks_only_a_ready_pr_head_that_ran_every_lane(self):
+        ready = {"EVENT_NAME": "pull_request", "FULL_SUITE": "true", "COVERAGE_WIDENED": "true"}
+        plain = {"rust-tests": "skipped", "nextest": "skipped"}
+        code, outputs, _ = self.aggregate("ci-ok", plain, plain_tests="false", mode=ready)
+        self.assertEqual((code, outputs.get("full-attest")), (0, "true"))
+        for label, mode, results, selected in (
+            ("draft head", {**ready, "FULL_SUITE": "false"}, plain, "true"),
+            ("affected coverage", {**ready, "COVERAGE_WIDENED": "false"}, plain, "true"),
+            ("main push", {**ready, "EVENT_NAME": "push"}, plain, "true"),
+            ("deselected lane", ready, {**plain, "fuzz-compile": "skipped"}, "false"),
+        ):
+            with self.subTest(case=label):
+                code, outputs, _ = self.aggregate("ci-ok", results, selected=selected,
+                                                  plain_tests="false", mode=mode)
+                self.assertEqual(outputs.get("full-attest"), "false")
+        job = self.workflows["check.yml"]["jobs"]["ci-ok"]
+        marker = next(step for step in job["steps"]
+                      if step.get("name", "").startswith("Attest full required suite for tree reuse"))
+        self.assertEqual(marker["if"], "steps.aggregate.outputs.full-attest == 'true'")
+        self.assertEqual(job["steps"][0]["id"], "aggregate")
+        sys.path.insert(0, str(ROOT / "scripts/ci"))
+        try:
+            import tree_reuse
+        finally:
+            sys.path.pop(0)
+        # The lookup matches this name with the merged PR and main's previous tip.
+        self.assertEqual(marker["name"], f"{tree_reuse.MARKER_STEP} (PR ${{{{ github.event.pull_request.number }}}}"
+                         " base ${{ needs.job-inputs.outputs.tested-base }})")
+
+    def test_full_selection_wiring(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        steps = {step.get("id"): step for step in jobs["job-inputs"]["steps"]}
+        self.assertEqual(steps["mode"]["env"]["PR_DRAFT"], "${{ github.event.pull_request.draft }}")
+        self.assertEqual(steps["select"]["env"]["FULL_SUITE"], "${{ steps.mode.outputs.full-suite }}")
+        order = [step.get("id") for step in jobs["job-inputs"]["steps"]]
+        self.assertLess(order.index("mode"), order.index("select"))
+        self.assertEqual(jobs["job-inputs"]["outputs"]["full-suite"], "${{ steps.mode.outputs.full-suite }}")
+        plan = next(step for step in jobs["coverage-plan"]["steps"] if step.get("id") == "plan")
+        self.assertEqual(plan["env"]["PLAN_FULL"], "${{ needs.job-inputs.outputs.full-suite }}")
+        self.assertIn('"${full[@]}"', plan["run"])
+
+    def test_mode_step_grants_full_suite_only_to_a_ready_up_to_date_pr(self):
+        step = next(step for step in self.workflows["check.yml"]["jobs"]["job-inputs"]["steps"]
+                    if step.get("id") == "mode")
+        self.assertNotIn("${{", step["run"])
+        head, merge = "b" * 40, "c" * 40
+        # Shim git: the head and merge trees are equal unless the merge ref
+        # brings in base commits the head lacks ("behind"), or git fails.
+        for event, draft, trees, expected in (
+            ("pull_request", "false", "same", "true"),
+            ("pull_request", "false", "behind", "false"),
+            ("pull_request", "false", "error", "false"),
+            ("pull_request", "true", "same", "false"),
+            ("pull_request", "", "same", "false"),
+            ("push", "", "same", "true"),
+            ("schedule", "", "same", "true"),
+        ):
+            shim = ("git() {\n"
+                    f"  [ \"$1 $2 $3\" = 'rev-parse --verify --quiet' ] || return 2\n"
+                    f"  [ {trees} = error ] && return 1\n"
+                    f"  [ \"$4\" = '{merge}^1' ] && {{ echo {'a' * 40}; return; }}\n"
+                    f"  [ \"$4\" = '{head}^{{tree}}' ] && {{ echo tree-head; return; }}\n"
+                    f"  [ {trees} = same ] && echo tree-head || echo tree-merge\n"
+                    "}\n")
+            with self.subTest(event=event, draft=draft, trees=trees), \
+                    tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                proc = subprocess.run(
+                    ["bash", "-e", "-c", shim + step["run"]],
+                    env={"PATH": os.defpath, "EVENT_NAME": event, "PR_DRAFT": draft,
+                         "HEAD_SHA": head, "MERGE_SHA": merge,
+                         "GITHUB_OUTPUT": str(output)},
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(values["full-suite"], expected)
+                self.assertEqual(values["tested-base"], "a" * 40 if expected == "true" and event == "pull_request" else "")
 
     def test_aggregators_reject_a_failed_cancelled_or_unexpectedly_skipped_job(self):
         needed = set(self.workflows["check.yml"]["jobs"]["ci-ok"]["needs"]) - {"job-inputs"}
