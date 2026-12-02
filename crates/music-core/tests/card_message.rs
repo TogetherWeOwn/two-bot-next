@@ -37,9 +37,30 @@ fn markers_are_random_and_controls_round_trip() {
             })
         );
     }
+    // Every rendered button parses back to its own action name, so a renamed or added button
+    // that the parser does not know fails here.
+    let body = render(&card).body;
+    let rows = &body["components"][0]["components"].as_array().unwrap();
+    for button in rows
+        .iter()
+        .rev()
+        .take(2)
+        .flat_map(|row| row["components"].as_array().unwrap())
+    {
+        let id = button["custom_id"].as_str().unwrap();
+        let control = Control::parse(id).unwrap();
+        assert_eq!(
+            id,
+            format!(
+                "twm:{MARKER}:{REVISION}:{}",
+                format!("{:?}", control.action).to_lowercase()
+            )
+        );
+    }
     let bad = [
         "twm:k3v9q2m7x4c8b1n5z6w0:41:",
         "twm:k3v9q2m7x4c8b1n5z6w0:41:x",
+        "twm:k3v9q2m7x4c8b1n5z6w0:41:Play",
         "twm:k3v9q2m7x4c8b1n5z6w0:41:play:1",
         "twm:k3v9q2m7x4c8b1n5z6w0:+41:play",
         "twm:k3v9q2m7x4c8b1n5z6w0:99999999999999999999:play",
@@ -79,7 +100,7 @@ fn create_uses_the_card_marker_as_its_nonce() {
 }
 
 #[test]
-fn recovery_past_nonce_expiry_keeps_a_newer_card() {
+fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let created = create(&card(Status::Playing, None)).unwrap().body;
     let mut stopped = card(Status::Stopped, None);
     (stopped.revision, stopped.resumable) = (99, false);
@@ -106,6 +127,9 @@ fn recovery_past_nonce_expiry_keeps_a_newer_card() {
     let messages = [
         reply,
         message(650, 99, 30, &created), // another bot's copy of our buttons
+        json!({"id": "660", "author": {"id": "020"}, "channel_id": "30", "components": created["components"]}),
+        json!({"id": "670", "author": {"id": "20"}, "channel_id": "30", "components": [{"type": 1,
+            "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}), // a select menu
         message(640, 20, 31, &created), // our own card in another channel
         message(500, 20, 30, &newer),
         message(300, 20, 30, &stopped),

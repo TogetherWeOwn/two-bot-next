@@ -109,7 +109,13 @@ pub struct Recovery {
 /// messages this bot wrote in `channel` count, and only their own buttons, never a quoted
 /// `referenced_message`. Any other marker, including a newer session's, is left alone.
 pub fn recover(bot: u64, channel: u64, marker: &str, messages: &[Value]) -> Recovery {
-    let id = |value: &Value| value.as_str().and_then(|id| id.parse::<u64>().ok());
+    // Discord snowflakes are canonical decimal strings; anything else is not our message.
+    let id = |value: &Value| {
+        value
+            .as_str()
+            .filter(|id| !id.starts_with('0'))
+            .and_then(|id| id.parse::<u64>().ok())
+    };
     let mut ids: Vec<u64> = messages
         .iter()
         .filter(|message| id(&message["author"]["id"]) == Some(bot))
@@ -128,7 +134,11 @@ pub fn recover(bot: u64, channel: u64, marker: &str, messages: &[Value]) -> Reco
 
 fn carries(components: &Value, marker: &str) -> bool {
     components.as_array().into_iter().flatten().any(|node| {
-        let id = node["custom_id"].as_str().and_then(Control::parse);
+        let button = node["type"] == 2;
+        let id = node["custom_id"]
+            .as_str()
+            .filter(|_| button)
+            .and_then(Control::parse);
         id.is_some_and(|control| control.marker == marker) || carries(&node["components"], marker)
     })
 }
