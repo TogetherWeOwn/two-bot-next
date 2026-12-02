@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0505_music_member_privacy.sql": {
+      "sha256": "75c9306719b2b7a61e934ea990bdd1428b8f6551ac1f9726a12432a24e0a5f54",
+      "justification": "Add the minimal guild-scoped music favorites and naming schema with a retained member erasure cutoff."
+    },
     "crates/cutover/migrations/0504_gateway_funnel_table_locks.sql": {
       "sha256": "2366b22deb38ab114cc5656859756925961ede51acfe480c349ee091fde9582a",
       "justification": "Acquire the existing privacy table locks within the gateway checkpoint statement."

@@ -21,7 +21,7 @@ use two_bot_core::backup::dump::{dump, restore, DbDumpError};
 use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
     DumpTableInfo, SequenceMark, DESTINATION_OWNED_COLUMNS, DUMP_TABLES, DUMP_VERSION,
-    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES, V19_ADDED_TABLES,
+    EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES, V19_ADDED_TABLES, V20_ADDED_TABLES,
 };
 use two_bot_core::realtime_wire::{watermark, Id};
 use two_bot_core::voice_access::{
@@ -236,11 +236,14 @@ async fn pre_attendance_archive(pool: &PgPool, directory: &ArchiveDirectory) -> 
     omit_populated_newer_tables(&mut contents, &ATTENDANCE_TABLES);
     omit_populated_newer_tables(&mut contents, V18_ADDED_TABLES);
     omit_populated_newer_tables(&mut contents, V19_ADDED_TABLES);
+    omit_populated_newer_tables(&mut contents, V20_ADDED_TABLES);
     contents
 }
 
 fn pre_attendance_missing_tables(contents: &DumpContents) -> Vec<&'static str> {
     let mut missing = contents.manifest.missing_tables();
+    assert!(missing.ends_with(V20_ADDED_TABLES));
+    missing.truncate(missing.len() - V20_ADDED_TABLES.len());
     assert!(missing.ends_with(V19_ADDED_TABLES));
     missing.truncate(missing.len() - V19_ADDED_TABLES.len());
     assert!(missing.ends_with(V18_ADDED_TABLES));
@@ -958,6 +961,63 @@ fn store_inventory_parser_negative_controls_run_without_database() {
         "store inventory controls failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
+            VALUES ('1', '2', '5acdcf55-7a17-4ade-af91-5c0ef50511a2');
+         INSERT INTO music_member_settings VALUES ('1', '2', true);
+         INSERT INTO music_member_erasure_fences VALUES
+            ('1', sha256('1:2'::bytea), '2026-01-01 00:00Z'),
+            ('1', sha256('1:3'::bytea), '2026-01-01 00:00Z'),
+            ('1', sha256('1:4'::bytea), '2026-01-01 00:00Z');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let directory = ArchiveDirectory::new();
+    let path = directory.path("music-cutoff.ndjson.gz");
+    let manifest = dump(pool, &path).await.unwrap();
+    assert_eq!(
+        manifest
+            .tables
+            .iter()
+            .filter(|t| t.name.starts_with("music_"))
+            .count(),
+        1
+    );
+    sqlx::raw_sql(
+        "UPDATE music_member_erasure_fences SET fenced_at = '2026-01-02 00:00Z'
+            WHERE member_key = sha256('1:2'::bytea);
+         UPDATE music_member_erasure_fences SET fenced_at = '2025-12-31 00:00Z'
+            WHERE member_key = sha256('1:4'::bytea);
+         DELETE FROM music_member_erasure_fences WHERE member_key = sha256('1:3'::bytea);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let report = restore(pool, &path).await.unwrap();
+    assert!(report.ok);
+    assert_eq!(report.restored["music_member_erasure_fences"], 3);
+    let preserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM music_member_erasure_fences
+                        WHERE member_key = sha256('1:2'::bytea) AND fenced_at = '2026-01-02 00:00Z')
+            AND EXISTS (SELECT FROM music_member_erasure_fences
+                        WHERE member_key = sha256('1:3'::bytea) AND fenced_at = '2026-01-01 00:00Z')
+            AND EXISTS (SELECT FROM music_member_erasure_fences
+                        WHERE member_key = sha256('1:4'::bytea) AND fenced_at = '2026-01-01 00:00Z')
+            AND NOT EXISTS (SELECT FROM music_favorites)
+            AND NOT EXISTS (SELECT FROM music_member_settings)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(preserved);
+    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -3327,7 +3387,7 @@ async fn v16_archive_restores_instance_windows_and_clears_attendance() {
     write_archive(&path, &old);
     let inspected = inspect(&path).unwrap();
     assert_eq!(inspected.manifest.version, 16);
-    let omissions = [attendance.as_slice(), V19_ADDED_TABLES].concat();
+    let omissions = [attendance.as_slice(), V19_ADDED_TABLES, V20_ADDED_TABLES].concat();
     assert_eq!(inspected.manifest.missing_tables(), omissions);
     assert_archive_omits_recovery_boundary(&inspected);
 
@@ -3662,7 +3722,9 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     );
     let after = snapshot(pool, &tables).await;
     for (table, archived) in &before {
-        if DUMP_TABLES[..22].contains(&table.as_str()) || V19_ADDED_TABLES.contains(&table.as_str())
+        if DUMP_TABLES[..22].contains(&table.as_str())
+            || V19_ADDED_TABLES.contains(&table.as_str())
+            || V20_ADDED_TABLES.contains(&table.as_str())
         {
             assert_eq!(
                 &after[table], archived,

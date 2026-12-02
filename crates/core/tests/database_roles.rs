@@ -348,6 +348,7 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         "clean plan drifted",
     )?;
 
+    exercise_music_grants(pool, roles).await?;
     exercise_voice_heat_grants(pool, roles).await?;
     denied(pool, &roles[1], "SELECT * FROM web_v1.voice_heat").await?;
     denied(pool, &roles[3], "SELECT * FROM web_v1.voice_heat").await?;
@@ -682,6 +683,45 @@ const POST_HEAT_VIEWS: [&str; 4] = [
     "voice_seeding_guild_summary",
     "guild_game_activity",
 ];
+
+async fn exercise_music_grants(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
+    as_role(
+        pool,
+        &roles[1],
+        "LOCK TABLE public.music_favorites, public.music_member_erasure_fences,
+             public.music_member_settings IN SHARE ROW EXCLUSIVE MODE;
+         INSERT INTO public.music_favorites (guild_id, member_user_id, recording_mbid)
+             VALUES ('1', '2', '5acdcf55-7a17-4ade-af91-5c0ef50511a2') RETURNING id;
+         INSERT INTO public.music_member_settings (guild_id, member_user_id)
+             VALUES ('1', '2') RETURNING show_name;
+         INSERT INTO public.music_member_erasure_fences (guild_id, member_key, fenced_at)
+             VALUES ('1', sha256('1:2'::bytea), clock_timestamp());
+         UPDATE public.music_member_erasure_fences SET fenced_at = clock_timestamp();
+         DELETE FROM public.music_favorites;
+         DELETE FROM public.music_member_settings;",
+    )
+    .await?;
+    for table in [
+        "music_favorites",
+        "music_member_erasure_fences",
+        "music_member_settings",
+    ] {
+        let select = format!("SELECT * FROM public.{table}");
+        denied(pool, &roles[2], &select).await?;
+        as_role(pool, &roles[3], &select).await?;
+        denied(pool, &roles[3], &format!("DELETE FROM public.{table}")).await?;
+        let revoke = format!("REVOKE DELETE ON public.{table} FROM {}", roles[1]);
+        let findings = transactional_drift(pool, roles, &revoke).await?;
+        require(
+            findings.contains(&format!(
+                "missing table privilege: {}/public.{table}/DELETE",
+                roles[1]
+            )),
+            "verifier missed revoked music DELETE privilege",
+        )?;
+    }
+    Ok(())
+}
 
 async fn exercise_voice_heat_backout(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     // A pre-heat verifier has none of the newer view entries.

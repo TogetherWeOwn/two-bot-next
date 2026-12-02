@@ -162,6 +162,19 @@ edit procedure in force.
 [merge-api]: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#merge-a-pull-request
 [draft-prs]: https://docs.github.com/en/pull-requests/reference/pull-requests#draft-pull-requests
 
+## Audio-receive policy
+
+Only `crates/music-audio` and `music-worker` may use crates.io `opusic-sys = "=0.7.9"`,
+`opusic-c = "=1.6.1"` and `davey = "=0.1.2"`. Songbird stays banned workspace-wide.
+The required `audio receive privacy` job skips ELF inspection only when the worker is absent.
+It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
+Link bundled Opus statically. Run `python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH`
+on the unstripped executable before copying the same bytes into the runtime image.
+
+Only the worker's `#![cfg(test)]` module in `src/tests.rs` may decrypt synthetic DAVE packets.
+Launch requires a staging test with two people speaking and zero incoming frames received or decoded.
+The product promise remains "never listens to, receives, records or transcribes anyone's voice".
+
 ## Recover a missing SBOM handoff on a Check retry
 
 GitHub can retain the image job's earlier success while retrying the verifier.

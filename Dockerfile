@@ -23,7 +23,8 @@ COPY crates/testsupport/Cargo.toml crates/testsupport/
 COPY crates/voice-probe/Cargo.toml crates/voice-probe/
 COPY crates/music-core/Cargo.toml crates/music-core/
 COPY crates/music-audio/Cargo.toml crates/music-audio/
-RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutover/src crates/store/src crates/testsupport/src crates/voice-probe/src crates/music-core/src crates/music-audio/src \
+COPY crates/music-nntune/Cargo.toml crates/music-nntune/
+RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutover/src crates/store/src crates/testsupport/src crates/voice-probe/src crates/music-core/src crates/music-audio/src crates/music-nntune/src \
     && echo '' > src/lib.rs \
     && echo 'fn main(){}' > crates/bot/src/main.rs \
     && echo '' > crates/core/src/lib.rs \
@@ -35,6 +36,7 @@ RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutove
     && echo '' > crates/voice-probe/src/lib.rs \
     && echo 'fn main(){}' > crates/voice-probe/src/main.rs \
     && echo '' > crates/music-audio/src/lib.rs \
+    && echo '' > crates/music-nntune/src/lib.rs \
     && cargo fetch --locked
 
 # Real sources; the release profile (opt-level=z, lto, strip) targets the

@@ -160,6 +160,97 @@ async fn warning_history_projects_bounded_metadata_and_respects_erasure() {
 }
 
 #[tokio::test]
+async fn music_member_schema_is_minimal_and_naming_defaults_off() {
+    let Some(db) = database().await else { return };
+    let columns: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, data_type::text, is_nullable = 'NO'
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name IN ('music_favorites', 'music_member_erasure_fences', 'music_member_settings')
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|(table, name, ty, required)| (
+                table.as_str(),
+                name.as_str(),
+                ty.as_str(),
+                *required
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("music_favorites", "guild_id", "text", true),
+            ("music_favorites", "member_user_id", "text", true),
+            ("music_favorites", "recording_mbid", "uuid", true),
+            ("music_favorites", "id", "bigint", true),
+            ("music_member_erasure_fences", "guild_id", "text", true),
+            ("music_member_erasure_fences", "member_key", "bytea", true),
+            (
+                "music_member_erasure_fences",
+                "fenced_at",
+                "timestamp with time zone",
+                true
+            ),
+            ("music_member_settings", "guild_id", "text", true),
+            ("music_member_settings", "member_user_id", "text", true),
+            ("music_member_settings", "show_name", "boolean", true),
+        ]
+    );
+    let show_name: bool = sqlx::query_scalar(
+        "INSERT INTO music_member_settings (guild_id, member_user_id)
+         VALUES ($1, $2) RETURNING show_name",
+    )
+    .bind(GUILD)
+    .bind(USER)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(!show_name);
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+         WHERE conrelid IN ('music_favorites'::regclass, 'music_member_erasure_fences'::regclass,
+                            'music_member_settings'::regclass) AND contype IN ('p', 'u')
+         ORDER BY conrelid::regclass::text, contype",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            "PRIMARY KEY (id)",
+            "UNIQUE (guild_id, member_user_id, recording_mbid)",
+            "PRIMARY KEY (guild_id, member_key)",
+            "PRIMARY KEY (guild_id, member_user_id)",
+        ]
+    );
+    let error = sqlx::query(
+        "INSERT INTO music_member_erasure_fences VALUES ($1, decode('01', 'hex'), now())",
+    )
+    .bind(GUILD)
+    .execute(db.pool())
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    let manifest = plan();
+    assert!(manifest.allowlist.iter().any(|entry| {
+        entry.table == "music_member_erasure_fences" && entry.column == "member_key"
+    }));
+    assert!(!manifest
+        .tables
+        .iter()
+        .any(|entry| entry.table == "music_member_erasure_fences"));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn migrated_schema_requires_every_member_column_and_detects_a_new_migration() {
     let Some(db) = database().await else { return };
     let mut conn = db.pool().acquire().await.unwrap();

@@ -86,6 +86,7 @@ use sqlx::PgPool;
 use two_bot_cutover::retention::{
     cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
     run_moderation_retention, run_retention, DeletionReceipt, RetentionMode, RetentionReport,
+    V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -1104,7 +1105,7 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
 #[tokio::test]
 async fn v12_cutover_preserves_each_legacy_window_until_publication() {
     use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
-    use two_bot_cutover::retention::{run_retention_with_cutover, V12Cutover};
+    use two_bot_cutover::retention::run_retention_with_cutover;
 
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -1187,14 +1188,28 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         .execute(pool)
         .await
         .unwrap();
-    run_moderation_retention(pool, RetentionMode::DryRun)
-        .await
-        .unwrap();
+    for setting in [None, Some("invalid"), Some("9999-12-31T00:00:00Z")] {
+        let cutover = V12Cutover::from_setting(setting);
+        assert_eq!(
+            run_moderation_retention(pool, RetentionMode::Execute, cutover)
+                .await
+                .unwrap(),
+            0,
+            "moderation expiry must stay inactive for {setting:?}"
+        );
+    }
+    let active = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
+    assert!(
+        run_moderation_retention(pool, RetentionMode::DryRun, active)
+            .await
+            .unwrap()
+            > 0
+    );
     assert_eq!(
         count(pool, "SELECT count(*) FROM containment_events").await,
         3
     );
-    run_moderation_retention(pool, RetentionMode::Execute)
+    run_moderation_retention(pool, RetentionMode::Execute, active)
         .await
         .unwrap();
     for table in [

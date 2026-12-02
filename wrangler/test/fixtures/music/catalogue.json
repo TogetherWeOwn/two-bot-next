@@ -1,0 +1,29 @@
+{
+  "first": {
+    "tracks": [
+      {
+        "mbid": "10000000-0000-4000-8000-000000000001",
+        "title": "Café Rain",
+        "artist": "The Trio",
+        "artist_mbid": "20000000-0000-4000-8000-000000000001",
+        "artist_credit": [{ "name": "Kōji" }],
+        "release": "Night Sessions",
+        "release_mbid": "30000000-0000-4000-8000-000000000001"
+      }
+    ],
+    "next_cursor": "next/one+two="
+  },
+  "last": {
+    "tracks": [
+      {
+        "mbid": "10000000-0000-4000-8000-000000000002",
+        "title": "Rain Again",
+        "artist": "Orchestra",
+        "artist_mbid": null,
+        "release": "Night Sessions",
+        "release_mbid": "30000000-0000-4000-8000-000000000002"
+      }
+    ],
+    "next_cursor": null
+  }
+}

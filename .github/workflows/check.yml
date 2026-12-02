@@ -72,6 +72,38 @@ jobs:
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+  audio-receive:
+    name: audio receive privacy
+    needs: [job-inputs]
+    if: needs.job-inputs.outputs.reuse != 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Enforce audio-receive privacy policy
+        if: hashFiles('crates/music-worker/Dockerfile') == ''
+        run: python3 scripts/ci/check_audio_receive.py --build-music-worker "$RUNNER_TEMP/music-worker"
+      - name: Verify the shipped worker executable from its container image
+        if: hashFiles('crates/music-worker/Dockerfile') != ''
+        shell: bash
+        run: |
+          docker build --platform linux/amd64 --file crates/music-worker/Dockerfile --tag music-worker-audio-check .
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' music-worker-audio-check)" = '["/music-worker"]'
+          image_env=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' music-worker-audio-check)
+          if grep -Eq '^LD_(PRELOAD|AUDIT|LIBRARY_PATH)=' <<< "$image_env"; then
+            exit 1
+          fi
+          container=$(docker create music-worker-audio-check)
+          trap 'docker container rm -- "$container"' EXIT
+          docker cp -L "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"
+          python3 scripts/ci/check_audio_receive.py --music-worker-binary "$RUNNER_TEMP/music-worker.bin"
+
   # CI lanes. The old single `check` job ran the offline guards, fmt, clippy, every
   # non-ignored test target and ~30 serial `--ignored` database steps in one
   # container (p50 ~16 min). It is now parallel jobs that start together once
@@ -1153,19 +1185,26 @@ jobs:
           if [[ "$PLAN_FULL" == true ]]; then
             full=(--full)
           fi
+          # 6 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 4 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards 2 --sweep-partitions 6 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
           import os
           plan = json.load(open("plan.json"))
           legs = plan["legs"]
-          shards = plan["shards"]
+          shards = plan["execution"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
+          tokens = [token for _, shard in nonempty for token in shard]
+          # Each leg runs once: whole, or as one complete set of k/n partitions.
           for sweep in ("sweep-nonignored", "sweep-ignored"):
-              assert sum(shard.count(sweep) for _, shard in nonempty) == 1, shards
+              assert sweep in legs and sweep not in tokens, shards
+              parts = [token.split(":", 1)[1] for token in tokens if token.startswith(sweep + ":")]
+              count = int(parts[0].split("/")[1])
+              assert len(parts) == count and sorted(parts) == sorted(f"{k}/{count}" for k in range(count)), shards
+          assert sorted(t for t in tokens if ":" not in t) == sorted(l for l in legs if not l.startswith("sweep-")), shards
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1447,15 +1486,16 @@ jobs:
             printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
           fi
 
-      # Per-shard entries: the instrumented llvm-cov graph never builds in
-      # `rust-tests`, so each shard saves its own dependency cache on push
-      # events under its shard index. Shards restore only their own entry.
+      # Sweep shards build one whole-workspace instrumented graph and share
+      # the existing `coverage-shard-0` entry; only non-ignored partition 0
+      # writes it. Dedicated-leg shards keep one entry per index. The daily
+      # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
-          shared-key: coverage-shard-${{ matrix.shard_index }}
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: ${{ contains(matrix.legs, 'sweep-') && 'coverage-shard-0' || format('coverage-shard-{0}', matrix.shard_index) }}
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && (!contains(matrix.legs, 'sweep-') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/')) }}
 
       - name: Prepare isolated test databases
         id: prepare_test_databases
@@ -1523,13 +1563,15 @@ jobs:
       - name: Generate command reference before coverage compilation
         run: python3 scripts/generate_command_reference.py
 
+      # Once per run: the unpartitioned sweep or its partition 0.
       - name: Generate command reference and verify isolated lifecycle
-        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}
         run: python3 scripts/generate_command_reference.py --verify-lifecycle
 
-      # Generated from live source (never committed).
+      # Generated from live source (never committed). Every sweep shard
+      # prepares it, so every partition lists the same test binaries.
       - name: prepare gateway lifecycle acceptance
-        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') }}
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
 
       # The HARD gate's measurement half: this shard runs its planner-assigned
@@ -1547,6 +1589,7 @@ jobs:
         env:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
+          PLANNED_LEGS: ${{ needs.coverage-plan.outputs.legs }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -1587,15 +1630,30 @@ jobs:
             fi
           }
           # Shard selection: SHARD_LEGS holds this shard's space-separated leg
-          # ids from the coverage-plan matrix. An unknown id fails the shard:
-          # silently dropping a leg would under-measure its crates. The id
-          # list below must match FULL_LEGS in plan-coverage-shards.py (pinned
-          # by scripts/ci/test_workflows.py).
+          # ids from the coverage-plan matrix. A sweep id may carry a libtest
+          # partition, `<id>:<k>/<n>`. An unknown id or a malformed partition
+          # fails the shard: silently dropping a leg would under-measure its
+          # crates. The id list below must match FULL_LEGS in
+          # plan-coverage-shards.py (pinned by scripts/ci/test_workflows.py).
           selected() {
             case " $SHARD_LEGS " in
-              *" $1 "*) return 0 ;;
+              *" $1 "*|*" $1:"*) return 0 ;;
               *) return 1 ;;
             esac
+          }
+          # The k/n partition of sweep $1 in this shard; empty when unpartitioned.
+          partition_of() {
+            for token in $SHARD_LEGS; do
+              case "$token" in
+                "$1":*) printf '%s\n' "${token#"$1":}"; return 0 ;;
+              esac
+            done
+          }
+          # True on the unpartitioned sweep or its partition 0 (extra steps).
+          base_partition() {
+            local part
+            part="$(partition_of "$1")"
+            [ -z "$part" ] || [ "${part%%/*}" = 0 ]
           }
           selected_any() {
             for want in "$@"; do
@@ -1605,12 +1663,40 @@ jobs:
             done
             return 1
           }
-          for leg in $SHARD_LEGS; do
+          # Space-separated canonical tokens only, so shell and Python split alike.
+          [[ "$SHARD_LEGS ${PLANNED_LEGS:-}" =~ ^[a-z0-9_:/\ -]*$ ]] || { echo "::error::non-canonical coverage legs" >&2; exit 1; }
+          seen_legs=
+          for token in $SHARD_LEGS; do
+            leg="${token%%:*}"
+            if [ "$leg" != "$token" ]; then
+              case "$leg" in
+                sweep-nonignored|sweep-ignored) ;;
+                *) echo "::error::only a workspace sweep can be partitioned: $token" >&2; exit 1 ;;
+              esac
+              part="${token#*:}"
+              if ! [[ "$part" =~ ^(0|[1-9][0-9]*)/([1-9][0-9]*)$ ]] || [ "${BASH_REMATCH[1]}" -ge "${BASH_REMATCH[2]}" ]; then
+                echo "::error::malformed coverage partition: $token" >&2
+                exit 1
+              fi
+            fi
             case " sweep-nonignored sweep-ignored core-stream_live_store discord-mutation_429_proves_no_effect_channel core-channel_moderation discord-channel_moderation_runtime discord-internal_channel_moderation core-feeds_store cutover-legacy_verify_db cutover-legacy_tls_fence cutover-staging_migrate_db discord-internal_events cutover-raid_list_db cutover-reengagement_list_db cutover-game_activity_report_db core-member_moderation_db store-invite_uses_saturation_acceptance " in
               *" $leg "*) ;;
               *) echo "::error::unknown coverage leg: $leg" >&2; exit 1 ;;
             esac
+            case " $seen_legs " in
+              *" $leg "*) echo "::error::coverage leg listed twice in one shard: $leg" >&2; exit 1 ;;
+            esac
+            seen_legs="$seen_legs $leg"
           done
+          # Cargo runs every test binary through the partition runner. With
+          # TWO_COV_PARTITION empty it runs the binary unchanged; with k/n it
+          # runs only that libtest partition (scripts/ci/coverage_partition.py).
+          # An existing runner (the single-core pin) still wraps the binary.
+          # The glibc job container's host triple is <arch>-unknown-linux-gnu.
+          runner_var="CARGO_TARGET_$(uname -m | tr 'a-z-' 'A-Z_')_UNKNOWN_LINUX_GNU_RUNNER"
+          export TWO_COV_INNER_RUNNER="${!runner_var:-}"
+          export "$runner_var=python3 $PWD/scripts/ci/coverage_partition.py"
+          export TWO_COV_PARTITION=
           # The member-moderation suite's guard panics without MEMBER_TESTDB. It
           # used to be exported just before the ignored sweep; every shard
           # exports it up front now, since the shard running the dedicated
@@ -1634,7 +1720,14 @@ jobs:
           # they run serially in the dedicated re-run below, never here.
           # sweep-nonignored is the one per-head gating test run, so it is
           # --no-fail-fast. Ticket skip/budget log assertions read the
-          # process-wide tracing capture, so they run alone below.
+          # process-wide tracing capture, so they run alone below. A
+          # partitioned shard runs its share of the sweep; only the base
+          # partition runs the serial re-runs after it.
+          # Partitioned sweeps record per-binary test inventories; the merge
+          # requires one inventory per sweep across all of its shards.
+          mkdir -p "${RUNNER_TEMP:?}/coverage-inventory"
+          TWO_COV_PARTITION="$(partition_of sweep-nonignored)"
+          export TWO_COV_INVENTORY="$RUNNER_TEMP/coverage-inventory/sweep-nonignored.tsv"
           if selected sweep-nonignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast --no-report -- \
@@ -1647,6 +1740,8 @@ jobs:
             --skip exact_i32_max_writes_without_saturation_warn \
             --skip settings_jobs::tests::ops_overrides_acceptance_tests:: \
             --skip ticket_runtime::cursor_budget
+          TWO_COV_PARTITION=
+          if base_partition sweep-nonignored; then
           # Run the env-mutating ops acceptance alone, before switching away
           # from its disposable bootstrap URL. Failure remains fail-closed.
           test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
@@ -1661,8 +1756,10 @@ jobs:
             echo "::error::property suite took ${property_elapsed}s (budget <30)" >&2
             tests_failed=1
           }
-          # Invite saturation runs on every Rust run, here or in its own leg.
-          selected store-invite_uses_saturation_acceptance || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
+          # Invite saturation runs on every Rust run, here or in its own leg
+          # (possibly on another shard of this plan).
+          selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
+          fi
           fi
           # The ignored sweep gates the `--ignored` database suites on every
           # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
@@ -1698,6 +1795,8 @@ jobs:
           # two_bot_test_ci URL on this step; they run in their dedicated sweep
           # below after TWO_TEST_DATABASE_URL is pinned to agent_test.
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
+          TWO_COV_PARTITION="$(partition_of sweep-ignored)"
+          TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
           if selected sweep-ignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast \
@@ -1750,6 +1849,7 @@ jobs:
             --skip persisted_rows_hold_ids_timestamps_enums_only \
             --skip resume_continues_from_persisted_cursors_per_family
           fi
+          TWO_COV_PARTITION=
           # Guarded channel suites accept the exact agent_test URL and the
           # workspace bootstrap URL (they always connect to agent_test with
           # an isolated schema). The sweep above already runs them green, and
@@ -1816,9 +1916,9 @@ jobs:
           cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Keep the fail-closed starboard replay with the ignored sweep's
-          # shard, not every shard. Its exact-URL fixtures refuse the broad
-          # sweep's bootstrap URL.
-          if selected_any sweep-ignored; then
+          # base partition, not every shard. Its exact-URL fixtures refuse the
+          # broad sweep's bootstrap URL.
+          if selected sweep-ignored && base_partition sweep-ignored; then
           cov_run env TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test "$COV" llvm-cov --no-report -p two-bot-store --locked --test starboard_store --test starboard_api --test starboard_config_updated_at -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Export this shard's collected profiles into its own LCOV for the
@@ -1856,6 +1956,7 @@ jobs:
           EXPECTED_SHARDS: ${{ needs.coverage-plan.outputs.expected-shards }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           SHARD_LEGS: ${{ matrix.legs }}
+          TWO_COV_INVENTORY_DIR: ${{ runner.temp }}/coverage-inventory
         run: |
           python3 scripts/ci/merge-coverage-shards.py --bind-shard "$SHARD_INDEX" \
             --expected-shards "$EXPECTED_SHARDS"
@@ -1872,13 +1973,13 @@ jobs:
           overwrite: true
           retention-days: 14
 
-      # llvm-cov cannot run doc tests on stable: uninstrumented dev build.
+      # llvm-cov cannot run doc tests on stable: uninstrumented dev build (once per run).
       - name: cargo test (docs)
-        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}
         run: cargo test --workspace --doc --features two-bot-core/db --locked
 
       - name: Measure metrics RSS (local fixtures only)
-        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') }}
+        if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}
         run: cargo run -p two-bot-core --example metrics_rss --locked
 
       - name: sccache stats (advisory speed evidence)
@@ -3081,9 +3182,6 @@ jobs:
       - name: Offline job-inputs regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_job_inputs.py' -v
 
-      - name: Enforce audio-receive privacy policy
-        run: python3 scripts/ci/check_audio_receive.py
-
       - name: Check migration numbering and immutability
         if: steps.select.outputs.migrations != 'false'
         env:
@@ -3865,7 +3963,7 @@ jobs:
   # workflow never starts. `always()` ensures a verdict even when a needed
   # job fails or is cancelled. A broken selector cannot turn skips green:
   # `skipped` is accepted only when selection explicitly deselected that job.
-  # Both selectors and lint are always-run gates. Container smoke remains
+  # Both selectors, lint and audio privacy are always-run gates. Container smoke remains
   # independently visible, with its exemption documented on that job.
   # Main's rules require `ci-ok`, `pr-lint` and `gitleaks`; there is no legacy
   # duplicate aggregate or ruleset transition left to perform.
@@ -3873,7 +3971,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -3901,6 +3999,7 @@ jobs:
           SUPPLY_SELECTED: ${{ needs.job-inputs.outputs.supply }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          AUDIO_RECEIVE_RESULT: ${{ needs.audio-receive.result }}
           RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
           COVERAGE_PLAN_RESULT: ${{ needs.coverage-plan.result }}
           COVERAGE_SHARD_RESULT: ${{ needs.coverage-shard.result }}
@@ -3992,10 +4091,11 @@ jobs:
                       continue
                   failures.append(f"{job}: result={result!r} selected={selected!r}")
               for job, var in (("check", "CHECK_RESULT"),
+                               ("audio receive privacy", "AUDIO_RECEIVE_RESULT"),
                                ("worker", "WORKER_RESULT"),
                                ("container-inputs", "CONTAINER_INPUTS_RESULT")):
                   result = os.environ.get(var, "")
-                  if result == "success" or (job == "check" and reuse and result == "skipped"):
+                  if result == "success" or (job in {"check", "audio receive privacy"} and reuse and result == "skipped"):
                       continue
                   failures.append(f"{job}: result={result!r} (always-run gate)")
               # A ready PR head that deselected nothing, measured every

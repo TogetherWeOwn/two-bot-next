@@ -30,14 +30,21 @@ BASE = fixture_base(Path(__file__).parents[1].joinpath("wrangler.toml").read_tex
 
 
 class ReleaseBindingTests(unittest.TestCase):
-    def test_voice_seeding_qualification_is_staging_only(self):
+    def test_production_executes_retention_before_voice_seeding(self):
         environments = tomllib.loads(BASE)["env"]
         staging = environments["staging"]["vars"]
         production = environments["production"]["vars"]
         self.assertEqual(staging["TWO_VOICE_LOBBY_BEACON_P0"], "1")
         self.assertEqual(staging["TWO_RETENTION_MODE"], "execute")
-        self.assertFalse("TWO_VOICE_LOBBY_BEACON_P0" in production)
-        self.assertFalse("TWO_RETENTION_MODE" in production)
+        for flag in (
+            "TWO_VOICE_LOBBY_BEACON_P0",
+            "TWO_EVENT_STORE_CAPTURE",
+            "TWO_EVENT_STORE_LIFECYCLE",
+            "TWO_VOICE_PRESENCE_CAPTURE",
+            "V12_EFFECTIVE_AT",
+        ):
+            self.assertNotIn(flag, production)
+        self.assertEqual(production.get("TWO_RETENTION_MODE"), "execute")
 
 
 class AlertBindingTests(unittest.TestCase):
