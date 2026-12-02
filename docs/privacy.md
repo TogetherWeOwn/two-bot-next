@@ -435,7 +435,7 @@ records, their old window. Periods use UTC calendar months. Replays use the
 original capture time. Operational Discord audit entries use the earlier of
 occurrence and insertion for cohort. Other operational log kinds keep 45 days.
 
-Moderation history expires after three calendar years, including before v12.
+Once v12 takes effect, moderation history expires after three calendar years.
 The sweep preserves active enforcement and recovery guards and processes up
 to 500 rows per table per tick. The bot database has no dedicated report,
 join-attempt, or member-data access log tables.

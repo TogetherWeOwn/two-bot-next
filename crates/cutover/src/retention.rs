@@ -18,9 +18,10 @@
 //! `schema_gap_deferrals` with the exact gaps in the warn log.
 //! The user-deletion deletes run in the same transaction that settles the
 //! receipt, excluding only the in-flight `retention_deletion_requests` row
-//! itself. Scheduled expiry also removes historical moderation evidence
-//! beyond three years in a separate transaction. Guild analytics toggles
-//! and opt-out suppression live on their original paths.
+//! itself. Once policy v12 takes effect, scheduled expiry also removes
+//! historical moderation evidence beyond three years in a separate
+//! transaction. Guild analytics toggles and opt-out suppression live on their
+//! original paths.
 //!
 //! ## Coverage limits (do not silently claim more)
 //!

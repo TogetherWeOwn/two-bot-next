@@ -4,7 +4,7 @@ use super::*;
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::{mpsc, Mutex};
-use two_bot_cutover::retention::{handle_guild_delete, request_user_deletion};
+use two_bot_cutover::retention::{handle_guild_delete, request_user_deletion, V12Cutover};
 use two_bot_testsupport::TestDatabase;
 
 pub(super) static RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
@@ -95,9 +95,17 @@ async fn seed_expired_attendance(pool: &PgPool) {
 /// The wrapper only forwards completion to HTTP shutdown; it does not fake the
 /// report, call cutover directly, or introduce its own scheduler.
 async fn tick(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, String) {
+    tick_with_cutover(pool, mode, V12Cutover::default()).await
+}
+
+async fn tick_with_cutover(
+    pool: &PgPool,
+    mode: RetentionMode,
+    cutover: V12Cutover,
+) -> (Result<(), ErrorClass>, String) {
     let capture = crate::tracing_capture::global();
     let offset = capture.text().len();
-    let mut registered = job(pool.clone(), mode);
+    let mut registered = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover);
     registered.startup_jitter = Duration::ZERO;
     let actual = registered.action.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -478,9 +486,10 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         .unwrap();
     let id = request_user_deletion(pool, GUILD, MEMBER).await.unwrap();
     sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
+    let cutover = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
     for _ in 0..2 {
         let before = snapshot(pool).await;
-        let (result, logs) = tick(pool, RetentionMode::Execute).await;
+        let (result, logs) = tick_with_cutover(pool, RetentionMode::Execute, cutover).await;
         result.unwrap();
         assert!(logs.contains("moderation_retention_failed"));
         let report = report_line(&logs);
@@ -499,7 +508,7 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
     }
     // Resolve the synthetic replay fence, never bypass the erasure guard.
     sqlx::query("UPDATE internal_idempotency SET state = 'completed', response_code = 'no_effect', http_status = 502 WHERE guild_id = $1").bind(GUILD).execute(pool).await.unwrap();
-    let (result, logs) = tick(pool, RetentionMode::Execute).await;
+    let (result, logs) = tick_with_cutover(pool, RetentionMode::Execute, cutover).await;
     result.unwrap();
     field(report_line(&logs), "deletions_completed", 1);
     field(report_line(&logs), "deletions_deferred", 0);
