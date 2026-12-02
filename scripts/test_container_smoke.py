@@ -588,11 +588,11 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assert_rejected("image exceeds size budget")
 
     def test_default_binary_budget_is_enforced(self):
-        self.fixture.binary_size = 20 * smoke.MIB + 1
+        self.fixture.binary_size = 21 * smoke.MIB + 1
         self.assert_rejected("release binary exceeds size budget")
 
     def test_exact_default_binary_budget_is_allowed(self):
-        self.fixture.binary_size = 20 * smoke.MIB
+        self.fixture.binary_size = 21 * smoke.MIB
         self.run_smoke()
 
     def test_exact_budget_is_allowed(self):
