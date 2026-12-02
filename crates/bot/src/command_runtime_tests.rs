@@ -591,8 +591,29 @@ fn runtime_without_db(
     automations: bool,
     origin: String,
 ) -> Arc<CommandRuntime> {
+    // Store-failure tests: the refused pool fails within a second.
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(1))
+}
+
+/// For tests that prove a reply needs no database: the pool's wait must
+/// outlast the test's own reply deadline, so an awaited read before
+/// validation times the test out instead of failing fast into the reply.
+fn runtime_without_db_reads(
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+) -> Arc<CommandRuntime> {
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(30))
+}
+
+fn runtime_with_refused_pool(
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+    acquire_timeout: Duration,
+) -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
+        .acquire_timeout(acquire_timeout)
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
@@ -4091,7 +4112,7 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
 #[tokio::test]
 async fn lfg_sticky_and_feed_routes_coexist_without_db() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_without_db_reads(gates(true, true), true, origin);
     runtime.set_identity(1111, 1111);
 
     // Each accepted route fails validation before SQL: LFG lacks required
@@ -4284,7 +4305,7 @@ async fn lfg_commands_preserve_manage_events_and_disabled_refusals() {
 async fn ordinary_member_lfg_select_reaches_the_feature_before_db() {
     for values in [Vec::new(), vec!["tank".to_owned(), "dps".to_owned()]] {
         let (mock, origin) = MockRest::start(Vec::new()).await;
-        let runtime = runtime_without_db(gates(true, true), true, origin);
+        let runtime = runtime_without_db_reads(gates(true, true), true, origin);
         runtime.set_identity(1111, 1111);
         // Zero admin permissions are intentional: signup is not gated by
         // ManageEvents/ManageGuild. Invalid cardinality avoids store access.
