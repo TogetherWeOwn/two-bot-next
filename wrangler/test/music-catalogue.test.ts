@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const key = Buffer.alloc(32, 7);
+const origin = "https://api.nntune.com";
+const canary = "canary-query-forest canary-name canary-nick 889902336000000077";
+const fixtures = JSON.parse(await readFile(new URL("./fixtures/music/catalogue.json", import.meta.url), "utf8"));
+
+function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1000)) {
+  const nonce = randomBytes(16);
+  const number = (value: number) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64BE(BigInt(value));
+    return bytes;
+  };
+  const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
+  for (const field of [method, target]) mac.update(number(Buffer.byteLength(field))).update(field);
+  mac.update(createHash("sha256").digest()).update(number(time)).update(nonce);
+  return { method, headers: {
+    "x-music-timestamp": String(time), "x-music-nonce": nonce.toString("hex"),
+    "x-music-signature": mac.digest("hex"),
+  } };
+}
+
+test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 5000 }, async (t) => {
+  const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
+  const bundle = await build({
+    stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
+      import worker, { Catalogue } from ${JSON.stringify(entry)};
+      export default worker;
+      export class FixtureCatalogue extends Catalogue {
+        delay = null;
+        async schedule(delay) {
+          this.delay = delay;
+          if (delay === 0) return super.schedule(60_000);
+          return super.schedule(delay);
+        }
+        async alarm() {}
+        async fetch(request) {
+          switch (new URL(request.url).pathname) {
+            case "/fixture-schedule": return Response.json(this.delay);
+            case "/fixture-step":
+              await super.alarm();
+              return Response.json(this.delay);
+            default: return super.fetch(request);
+          }
+        }
+      }`,
+    },
+    bundle: true, write: false, format: "esm", platform: "neutral", external: ["cloudflare:workers"],
+  });
+  const calls: string[] = [];
+  let redirect = false;
+  let holdPage: (() => Promise<void>) | undefined;
+  let pages = [fixtures.first, fixtures.last];
+  const options = (suffix = "") => convertV4MiniflareOptions({
+    modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
+    durableObjects: { CATALOGUE: { className: "FixtureCatalogue", useSQLite: true } },
+    bindings: {
+      MUSIC_CONTROL_HMAC: key.toString("hex"),
+      NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only",
+    },
+    outboundService: async (request: Request) => {
+      assert.equal(request.method, "GET");
+      assert.deepEqual([...request.headers].filter(([name]) => name === "authorization"), [["authorization", "Bearer ntk_fixture_only"]]);
+      assert.equal(await request.text(), "");
+      calls.push(request.url);
+      if (redirect) return Response.redirect("https://musicbrainz.org/", 302);
+      await holdPage?.();
+      const page = pages.shift();
+      return page ? Response.json(page) : new Response(null, { status: 503 });
+    },
+  });
+  const mf = new Miniflare(options());
+  t.after(() => mf.dispose());
+  const fixture = async (path: string) => {
+    const ns = await mf.getDurableObjectNamespace("CATALOGUE");
+    const result = await ns.getByName("nntune").fetch(`https://worker/fixture-${path}`);
+    return result.json();
+  };
+  const step = () => fixture("step");
+  const route = "/internal/search";
+  const search = (q: string) => {
+    const target = `${route}?q=${encodeURIComponent(q)}`;
+    return mf.dispatchFetch(`https://worker${target}`, signed(target));
+  };
+  assert.equal((await mf.dispatchFetch(`https://worker${route}`)).status, 401);
+  assert.equal((await mf.dispatchFetch(`https://worker${route}`, signed(route, "GET", 0))).status, 401);
+  const replay = signed(route);
+  const race = await Promise.all([0, 1].map(() => mf.dispatchFetch(`https://worker${route}`, replay)));
+  assert.deepEqual(race.map((response) => response.status).sort(), [200, 401]);
+  assert.equal((await mf.dispatchFetch(`https://worker${route}?q=changed`, signed(route))).status, 401);
+  assert.equal(await fixture("schedule"), 0); // First authorized search bootstraps the alarm.
+  const sync = "/internal/catalogue/sync";
+  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, { ...signed(sync, "POST"), body: "payload" })).status, 400);
+  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
+  assert.equal(await step(), 1);
+  assert.deepEqual(await (await search("rain")).json(), []);
+  await mf.setOptions(options("\n// reload with cursor persisted"));
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.deepEqual((await (await search("cafe koji")).json()).map((row) => row.title), ["Café Rain"]);
+  assert.deepEqual(await (await search('" AND *')).json(), []);
+  assert.equal((await search("a".repeat(161))).status, 400);
+  assert.deepEqual(await (await search(canary)).json(), []);
+  const initial = await (await search("night rain")).json();
+  assert.equal(initial.length, 2);
+  assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
+  pages = [fixtures.first, fixtures.first];
+  await step();
+  assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
+  assert.deepEqual(await (await search("night rain")).json(), initial);
+  assert.equal(await step(), 60_000); // 503 preserves the published snapshot.
+  assert.deepEqual(await (await search("night rain")).json(), initial);
+  redirect = true;
+  const before = calls.length;
+  await step();
+  assert.deepEqual(calls.slice(before), [`${origin}/v1/tracks`]);
+  assert.deepEqual(await (await search("night rain")).json(), initial);
+  redirect = false;
+  pages = [fixtures.last];
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  holdPage = () => {
+    entered.resolve();
+    return resume.promise;
+  };
+  const refresh = step();
+  await entered.promise;
+  try {
+    assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
+    assert.equal(await fixture("schedule"), 60_000);
+  } finally {
+    resume.resolve();
+  }
+  assert.equal(await refresh, 6 * 60 * 60 * 1000);
+  assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
+});
