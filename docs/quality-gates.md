@@ -188,14 +188,32 @@ HARD exit codes is one part of that evidence.
 
 ## Scanner dependency triage
 
-The hash-pinned `scripts/ci/semgrep-requirements.txt` targets CI's CPython 3.11
-on Linux x86_64 in the Bookworm job container, not the bot or Worker runtime.
+The HARD Semgrep step runs from the official `semgrep/semgrep` image, pinned by
+digest in `.github/workflows/check.yml` (1.187.0,
+`sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062`).
+GitHub runs it as a sibling container of the `check` job with the workspace
+mounted, and the image calls `scripts/ci/semgrep-gate.sh`. The image supplies
+Semgrep, `git`, Python and certifi. The repo tracks no Python manifest for the
+scanner, so the scanner's own dependencies no longer raise Dependabot alerts
+against this repo. The old hash-pinned `scripts/ci/semgrep-requirements.txt` is
+gone; `test_semgrep_trust_store.py` fails if it returns or if the step loses its
+digest pin. The step keeps its name, its `rust` selector and the vendored
+`.semgrep/rust-warn.yml` rules.
+
+The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api` and
+`wcmatch` (upstream: [semgrep/semgrep#11992](https://github.com/semgrep/semgrep/issues/11992),
+[#12018](https://github.com/semgrep/semgrep/issues/12018),
+[#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs a
+one-shot `semgrep scan` over vendored rules with metrics off. It never starts
+the MCP client or server or an OpenTelemetry exporter, and it runs in a
+throwaway container that holds no secrets.
+
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
-the pin stays at or above that release (2026.10.23 as of the 2026-11-01
-regeneration below).
-After the hash-checked install, the HARD Semgrep step runs
+the 1.187.0 image ships certifi 2026.11.20.
+
+Before scanning, the HARD Semgrep step runs
 `python3 scripts/ci/check-semgrep-trust-store.py` against that installed
-`certifi.where()` bundle before scanning. It rejects the compromised emSign ECC
+`certifi.where()` bundle inside the image. It rejects the compromised emSign ECC
 Root CA - G3 by its DER SHA-256, not its name, version or PEM formatting. Missing,
 invalid or empty bundles fail closed. The command is offline/read-only and emits
 JSON (`semgrep-trust-store.v1`): exit 0 is clean, 1 is a compromised anchor, and 2
@@ -214,71 +232,26 @@ They contain no private keys. The old G3 anchor is the negative case; ISRG Root 
 is the unaffected positive control. Tests pin both certificate identities and
 run the actual checker against both, separately and as a mixed bundle. Use
 `python3 scripts/ci/check-semgrep-trust-store.py --bundle PATH` to replay a bundle;
-CI always uses the default installed bundle so reverting the dependency pin
-restores G3 and fails the required lane. This is a targeted trust-anchor regression,
+CI always uses the image's installed bundle, so an image whose certifi still
+ships G3 fails the required lane. This is a targeted trust-anchor regression,
 not a general Python dependency advisory audit.
 
-Rechecked on 2026-12-01. Semgrep 1.187.0, the latest release, keeps the same
-constraints as the locked 1.183.0. All eight Dependabot alerts remain open
-against the CI lockfile.
-
-| Package | Semgrep constraint | Patched minimum | Open advisories | Upstream tracking |
-| --- | --- | --- | --- | --- |
-| `mcp` | `==1.29.0` | `1.30.0` | [GHSA-qx49-fqc8-xw99](https://github.com/advisories/GHSA-qx49-fqc8-xw99) (high), [GHSA-w4fh-qvv9-3v23](https://github.com/advisories/GHSA-w4fh-qvv9-3v23), [GHSA-5h93-6whr-6q8j](https://github.com/advisories/GHSA-5h93-6whr-6q8j), [GHSA-rwrf-2pqf-9j8j](https://github.com/advisories/GHSA-rwrf-2pqf-9j8j), [GHSA-84m7-p3x7-pcfv](https://github.com/advisories/GHSA-84m7-p3x7-pcfv) (four medium) | [semgrep/semgrep#11992](https://github.com/semgrep/semgrep/issues/11992) |
-| `opentelemetry-api` | `~=1.37.0` | `1.45.2` | [GHSA-xcq7-p3pf-p88h](https://github.com/advisories/GHSA-xcq7-p3pf-p88h) (fixed in `1.45.1`), [GHSA-mf5v-w3w3-f6cg](https://github.com/advisories/GHSA-mf5v-w3w3-f6cg) (fixed in `1.45.2`), both medium | [semgrep/semgrep#12018](https://github.com/semgrep/semgrep/issues/12018) |
-| `wcmatch` | `~=8.3` | `11.2` | [GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf) (medium) | [semgrep/semgrep#12098](https://github.com/semgrep/semgrep/issues/12098) |
-
-On the CI target, `uv pip compile` with `semgrep>=1.183.0` and each patched
-minimum individually is unsatisfiable. Resolving all three patched minimums
-with any Semgrep version is also unsatisfiable because every Semgrep release
-with a compatible wheel requires `wcmatch` below 9. Keep the alerts open
-and retain Semgrep's dependency constraints and wheel hashes.
-
-Regenerating the lockfile (CPython 3.11 / Linux x86_64, Bookworm glibc):
+Bumping the image:
 
 ```sh
-SCRATCH="${SCRATCH:-$(mktemp -d)}"
-mkdir -p "$SCRATCH/wheels" "$SCRATCH/installed"
-
-# 1. Resolve the newest Semgrep-compatible graph. The certifi floor keeps the
-#    GHSA-6q48-6c7w-9gw2 fix even if an older Semgrep is ever resolved.
-printf 'semgrep\ncertifi>=2026.10.19\n' > "$SCRATCH/in.txt"
-uv pip compile --python-version 3.11 --python-platform x86_64-manylinux_2_36 \
-  --only-binary :all: --no-emit-index-url \
-  "$SCRATCH/in.txt" -o "$SCRATCH/versions.txt"
-# Keep only the bare name==version lines as the download input.
-
-# 2. Download the exact wheels. Bookworm ships glibc 2.36, so cap the
-#    manylinux tiers there or pip plans wheels CI cannot install.
-python3 -m pip --isolated --disable-pip-version-check --no-cache-dir download \
-  --only-binary=:all: --python-version 3.11 --implementation cp \
-  --abi cp311 --abi abi3 --abi none \
-  --platform manylinux_2_17_x86_64 --platform manylinux_2_28_x86_64 \
-  --platform manylinux_2_31_x86_64 --platform manylinux_2_34_x86_64 \
-  --platform manylinux_2_35_x86_64 --platform manylinux_2_36_x86_64 \
-  --platform linux_x86_64 \
-  --requirement "$SCRATCH/versions.txt" --dest "$SCRATCH/wheels"
-
-# 3. Emit one --hash per package: SHA-256 of the downloaded wheel for a changed
-#    version. For an unchanged version keep the existing hash: packages with
-#    several manylinux tiers (and protobuf, which also has a pure wheel) make
-#    an off-CI download pick a different tier than CI's pip.
-# 4. Cross-check every emitted hash against the PyPI JSON metadata for that
-#    release, then replay the CI install itself with a CPython 3.11
-#    interpreter (for example `uv python install 3.11`):
-python3.11 -m pip --isolated --disable-pip-version-check --no-cache-dir install \
-  --only-binary=:all: --require-hashes \
-  --requirement scripts/ci/semgrep-requirements.txt --target "$SCRATCH/installed"
-PYTHONPATH="$SCRATCH/installed" python3.11 scripts/ci/check-semgrep-trust-store.py
+docker pull semgrep/semgrep:<version>
+docker inspect --format '{{json .RepoDigests}}' semgrep/semgrep:<version>
+docker run --rm --entrypoint sh semgrep/semgrep@sha256:<digest> -c \
+  'semgrep --version; python3 -c "import certifi; print(certifi.__version__)"'
 ```
 
-Use this environment only for the existing one-shot `semgrep scan` with
-vendored rules. The scan leaves the MCP client and server, including Streamable
-HTTP and SSE, and the instrumented inbound HTTP service paths unused. The
-`wcmatch` advisory concerns path matching and remains open alongside the MCP
-and OpenTelemetry alerts. CI maintainers must recheck constraints on the
-next Semgrep release and whenever the scanner invocation or advisory scope changes,
-and upgrade as soon as upstream publishes a compatible graph.
+Pin the new digest in `check.yml` and in this section. Then prove findings
+parity before merging: scan the tree with the old and new digests and compare
+the `(rule, path, line)` triples, and run `scripts/ci/semgrep-gate.sh` in the
+new image on a commit that adds a `panic!` to non-test code (exit 1, one new
+finding) and on its clean parent (exit 0). The 1.183.0 pip environment and the
+1.187.0 image both reported the same 28 findings on `main` at `5a063cc9a`, and
+both flagged the same added `panic!` line.
 
 ## Semgrep backlog (30 `panic!` hits, grandfathered until 2027-01-15)
 
