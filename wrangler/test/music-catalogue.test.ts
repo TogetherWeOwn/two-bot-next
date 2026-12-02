@@ -26,7 +26,7 @@ function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1
   } };
 }
 
-test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", async (t) => {
+test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 5000 }, async (t) => {
   const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
   const bundle = await build({
     stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
@@ -55,6 +55,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   });
   const calls: string[] = [];
   let redirect = false;
+  let holdPage: (() => Promise<void>) | undefined;
   let pages = [fixtures.first, fixtures.last];
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
@@ -69,6 +70,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       assert.equal(await request.text(), "");
       calls.push(request.url);
       if (redirect) return Response.redirect("https://musicbrainz.org/", 302);
+      await holdPage?.();
       const page = pages.shift();
       return page ? Response.json(page) : new Response(null, { status: 503 });
     },
@@ -120,6 +122,20 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(await (await search("night rain")).json(), initial);
   redirect = false;
   pages = [fixtures.last];
-  await step();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  holdPage = () => {
+    entered.resolve();
+    return resume.promise;
+  };
+  const refresh = step();
+  await entered.promise;
+  try {
+    assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
+    assert.equal(await fixture("schedule"), 60_000);
+  } finally {
+    resume.resolve();
+  }
+  assert.equal(await refresh, 6 * 60 * 60 * 1000);
   assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
 });

@@ -120,7 +120,7 @@ export class Catalogue extends DurableObject<Env> {
     });
     if (!claimed) return new Response(null, { status: 401 });
     if (action === "sync") {
-      await this.schedule(0);
+      if (!this.syncing) await this.schedule(0);
       return new Response(null, { status: 202 });
     }
     if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
