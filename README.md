@@ -239,3 +239,5 @@ edits require a fresh justification against the PR base, not just a new checksum
 ## License
 
 Business Source License 1.1, converting to MIT three years after each release. See [LICENSE](LICENSE).
+
+Music worker third-party licenses (MIT) include [`davey` 0.1.2](https://crates.io/crates/davey/0.1.2) and the [OpenMLS crates](https://github.com/openmls/openmls) `openmls`, `openmls_basic_credential`, `openmls_memory_storage`, `openmls_rust_crypto`, and `openmls_traits`.
