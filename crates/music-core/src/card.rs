@@ -224,23 +224,23 @@ fn clean(value: &str) -> String {
     out
 }
 
-/// An absolute HTTPS URL with a DNS host, valid escapes and only visible ASCII. The raw value
-/// is sent unchanged, so its host must equal the parsed one: no repairs, IPs or credentials.
+/// An absolute HTTPS URL with valid DNS labels and only visible ASCII. The raw value is sent
+/// unchanged, so any URL-parser syntax violation (a repair, credentials, a bad escape) fails it.
 fn https(raw: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw) else {
-        return false;
-    };
-    let raw_host = raw
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split(['/', '?', '#', ':']).next());
-    let dns = |host: &str| {
-        host.contains('.') && raw_host.is_some_and(|raw| raw.eq_ignore_ascii_case(host))
-    };
-    let mut escapes = raw.split('%').skip(1).map(|s| s.as_bytes().get(..2));
-    url.scheme() == "https"
-        && matches!(url.host(), Some(url::Host::Domain(host)) if dns(host))
-        && url.port() != Some(0)
-        && escapes.all(|hex| hex.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
+    let clean = std::cell::Cell::new(true);
+    let report = |_| clean.set(false);
+    let parsed = url::Url::options()
+        .syntax_violation_callback(Some(&report))
+        .parse(raw);
+    let label = |l: &str| (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-');
+    let dns = |host: &str| host.contains('.') && host.split('.').all(label);
+    parsed.is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(url.host(), Some(url::Host::Domain(host)) if dns(host))
+            && url.port() != Some(0)
+            && url.username().is_empty()
+            && url.password().is_none()
+    }) && clean.get()
         && raw.len() <= 2048
-        && raw.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+        && raw.bytes().all(|b| b.is_ascii_graphic())
 }

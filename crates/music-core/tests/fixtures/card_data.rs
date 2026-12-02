@@ -59,7 +59,7 @@ pub fn allowed(parent: u64) -> &'static [u64] {
 }
 pub const UP_NEXT: [&str; 4] = ["Second Song", "Third *Song*", "Fourth Song", "Fifth Song"];
 /// Image values NNTune must never return: each is a contract failure.
-pub const MALFORMED: [&str; 23] = [
+pub const MALFORMED: [&str; 27] = [
     "",
     "http://img.nntune.example/a.png",
     "https://",
@@ -74,6 +74,10 @@ pub const MALFORMED: [&str; 23] = [
     "https://img.nntune.example\\a.png",
     "https://localhost/a.png",
     "https://:443/a.png",
+    "https://img.nntune.example:demo@img.nntune.example/a.png",
+    "https://img..nntune.example/a.png",
+    "https://-img.nntune.example/a.png",
+    "https://img.nntune.example/<a>.png",
     "https://art.nntune.example/%ZZ.png",
     "https://art.nntune.example/a%2",
     "https://art.nntune.example.1/cover.png",
