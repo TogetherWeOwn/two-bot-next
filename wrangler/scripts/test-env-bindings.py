@@ -231,6 +231,12 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace("[env.staging.vars]", f"[env.staging.vars]\nTWO_MUSIC = {value}", 1)
                 self.assertTrue(any('must be exactly "1"' in e for e in self.check_config(config)))
 
+    def test_music_manifest_commits_no_secrets(self):
+        music = tomllib.loads((Path(__file__).parent.parent / "music.wrangler.toml").read_text())
+        tables = [music.get("vars", {})] + [env.get("vars", {}) for env in music.get("env", {}).values()]
+        secret = ("MUSIC_CONTROL_HMAC", "NNTUNE_API_KEY", "LISTENBRAINZ_TOKEN", "MUSIC_BOT_TOKEN_", "MUSIC_SMOKE_AUTH")
+        self.assertEqual([k for table in tables for k in table if k.startswith(secret)], [])
+
     def test_deploy_env_marker_is_staging_only_and_exact(self):
         staging = BASE.split("[env.staging.vars]", 1)[1].split("\n[", 1)[0]
         self.assertIn('TWO_DEPLOY_ENV = "staging"', staging)
