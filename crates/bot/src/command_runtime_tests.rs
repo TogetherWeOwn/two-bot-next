@@ -6063,7 +6063,7 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             delay: Duration::from_millis(50),
         }])
         .await;
-        let runtime = runtime_with_failing_store(gates(true, announcements), true, origin);
+        let runtime = runtime_without_db(gates(true, announcements), true, origin);
         runtime.dispatch(&Event::Resumed);
         runtime.dispatch(&Event::Resumed);
         wait_for(
