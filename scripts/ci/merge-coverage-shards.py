@@ -48,11 +48,33 @@ def artifact_context(expected):
                 or not isinstance(legs, str) or not legs.strip()):
             raise ValueError("invalid coverage shard index or legs in the matrix")
         shards[index] = legs
+    check_leg_tokens(shards.values())
 
     # GitHub retains successful shards across attempts of the same run.
     # Canonicalize the inputs so JSON serialization order cannot break reuse.
     identity = json.dumps([source, selector, sorted(shards.items())], sort_keys=True)
     return hashlib.sha256(identity.encode()).hexdigest(), shards
+
+
+def check_leg_tokens(shard_legs):
+    """Each leg runs once: whole, or as one complete set of k/n partitions."""
+    whole, parts = [], {}
+    for legs in shard_legs:
+        for token in legs.split():
+            leg, sep, part = token.partition(":")
+            if not sep:
+                whole.append(leg)
+                continue
+            match = re.fullmatch(r"(0|[1-9][0-9]*)/([1-9][0-9]*)", part)
+            if not leg or not match:
+                raise ValueError(f"malformed coverage partition in the matrix: {token}")
+            parts.setdefault(leg, []).append((int(match[1]), int(match[2])))
+    if len(whole) != len(set(whole)) or set(whole) & parts.keys():
+        raise ValueError("a coverage leg runs more than once in the matrix")
+    for leg, found in parts.items():
+        count = found[0][1]
+        if sorted(found) != [(index, count) for index in range(count)]:
+            raise ValueError(f"coverage leg {leg} does not run every partition exactly once")
 
 
 def report_identity(report, identity, index):
