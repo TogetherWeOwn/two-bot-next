@@ -24,9 +24,41 @@ pub const UNESCAPED: [&str; 6] = [
     "\u{2028}",
     "\u{202e}",
 ];
+/// Shuffle and loop states with their expected labels and provisioned glyphs.
+pub type Mode = (bool, LoopMode, [&'static str; 2], [Option<&'static str>; 2]);
+pub const MODES: [Mode; 3] = [
+    (
+        true,
+        LoopMode::Track,
+        ["Shuffle: on", "Loop: track"],
+        [Some("nt_shuffle_on"), Some("nt_loop_track")],
+    ),
+    (
+        false,
+        LoopMode::Queue,
+        ["Shuffle: off", "Loop: queue"],
+        [None, Some("nt_loop_queue")],
+    ),
+    (
+        false,
+        LoopMode::Off,
+        ["Shuffle: off", "Loop: off"],
+        [None, None],
+    ),
+];
+/// Allowed Components V2 child types per parent (0 is the message itself).
+pub fn allowed(parent: u64) -> &'static [u64] {
+    match parent {
+        0 => &[17],
+        17 => &[1, 9, 10, 14],
+        9 => &[10, 11],
+        1 => &[2],
+        _ => &[],
+    }
+}
 pub const UP_NEXT: [&str; 4] = ["Second Song", "Third *Song*", "Fourth Song", "Fifth Song"];
 /// Image values NNTune must never return: each is a contract failure.
-pub const MALFORMED: [&str; 15] = [
+pub const MALFORMED: [&str; 17] = [
     "",
     "http://img.nntune.example/a.png",
     "https://",
@@ -40,6 +72,8 @@ pub const MALFORMED: [&str; 15] = [
     "https://img.nntune.example:65536/a.png",
     "https://img.nntune.example\\a.png",
     "https://localhost/a.png",
+    "https://:443/a.png",
+    "https://img.nntune.example:99999/a.png",
     "https://-img.nntune.example/a.png",
     "https://img.nntune.example/\u{e9}.png",
 ];
@@ -52,6 +86,9 @@ pub fn emoji(name: &str) -> Option<Emoji> {
         "nt_play" => 9004,
         "nt_previous" => 9005,
         "nt_skip" => 9006,
+        "nt_shuffle_on" => 9007,
+        "nt_loop_track" => 9008,
+        "nt_loop_queue" => 9009,
         _ => return None,
     };
     Some(Emoji {

@@ -11,6 +11,7 @@ pub const IDLE_ACCENT: u32 = 0xD45656;
 const COMPONENTS_V2: u32 = 1 << 15;
 const UP_NEXT: usize = 3;
 const TEXT_CHARS: usize = 100;
+const IDLE: &str = "Nothing is playing. Queue something with `/music play`.";
 const MARKDOWN: &str = "\\*_~`|><#[]()-:@";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,9 +87,7 @@ pub fn render(card: &Card) -> Rendered {
     let mut art_contract_failure = false;
     let mut parts = vec![text(&status_line(card))];
     match &card.track {
-        None => parts.push(text(
-            "Nothing is playing. Queue something with `/music play`.",
-        )),
+        None => parts.push(text(IDLE)),
         Some(track) => {
             let details = details(track, card.quality);
             match track.art {
@@ -104,7 +103,7 @@ pub fn render(card: &Card) -> Rendered {
     if !card.up_next.is_empty() {
         let titles = card.up_next.iter().take(UP_NEXT).enumerate();
         let lines: Vec<_> = titles
-            .map(|(i, title)| format!("{}. {}", i + 1, clean(title)))
+            .map(|(i, t)| format!("{}. {}", i + 1, clean(t)))
             .collect();
         parts.push(json!({"type": 14}));
         parts.push(text(&format!("**Up next**\n{}", lines.join("\n"))));
@@ -156,20 +155,19 @@ fn details(track: &Track, quality: &str) -> Vec<Value> {
         Source::NamedFavorites(name) => last += &format!("\nFrom {}'s favorites", clean(name)),
     }
     let heading = format!("### {}\n{}", clean(track.title), clean(track.artists));
-    vec![text(&heading), text(&facts.join(" · ")), text(&last)]
+    let mut lines = vec![heading, facts.join(" · "), last];
+    lines.retain(|line| !line.trim().is_empty());
+    lines.iter().map(|line| text(line)).collect()
 }
 
 fn controls(card: &Card) -> [Value; 2] {
     let idle = card.track.is_none();
-    let (loop_asset, loop_label) = match card.loop_mode {
-        LoopMode::Off => ("nt_loop_off", "Loop: off"),
-        LoopMode::Track => ("nt_loop_track", "Loop: track"),
-        LoopMode::Queue => ("nt_loop_queue", "Loop: queue"),
+    let looping = match card.loop_mode {
+        LoopMode::Off => "off",
+        LoopMode::Track => "track",
+        LoopMode::Queue => "queue",
     };
-    let (shuffle_asset, shuffle_label) = match card.shuffle {
-        true => ("nt_shuffle_on", "Shuffle: on"),
-        false => ("nt_shuffle_off", "Shuffle: off"),
-    };
+    let shuffle = if card.shuffle { "on" } else { "off" };
     let toggle = match card.status {
         Status::Playing => ("pause", "nt_pause", "Pause", false),
         _ => ("play", "nt_play", "Play", !card.resumable),
@@ -192,8 +190,8 @@ fn controls(card: &Card) -> [Value; 2] {
             button("queue", "nt_queue", "Queue", 2, false),
         ]}),
         json!({"type": 1, "components": [
-            button("shuffle", shuffle_asset, shuffle_label, 2, false),
-            button("loop", loop_asset, loop_label, 2, false),
+            button("shuffle", &format!("nt_shuffle_{shuffle}"), &format!("Shuffle: {shuffle}"), 2, false),
+            button("loop", &format!("nt_loop_{looping}"), &format!("Loop: {looping}"), 2, false),
             button("favorite", "nt_favorite", "Favorite", 2, idle),
         ]}),
     ]
@@ -208,21 +206,17 @@ fn text(content: &str) -> Value {
     json!({"type": 10, "content": content})
 }
 
-/// Bidi controls are dropped so names cannot reorder the fixed text around them.
-const BIDI: [char; 12] = [
-    '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
-    '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}',
-];
-
-/// NNTune and member text is data: one line, bounded, with Markdown, mentions and timestamps escaped.
+/// NNTune and member text is data: one line, bounded, bidi controls dropped (they could reorder
+/// the fixed text around a name), Markdown, mentions and timestamps escaped.
 fn clean(value: &str) -> String {
     let mut out = String::new();
     for (i, c) in value.chars().enumerate() {
         match c {
             _ if i == TEXT_CHARS => return out + "…",
-            c if BIDI.contains(&c) => {}
-            '\u{2028}' | '\u{2029}' => out.push(' '),
-            c if c.is_control() => out.push(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'..='\u{200f}' => {}
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}') => {
+                out.push(' ')
+            }
             c if MARKDOWN.contains(c) => out.extend(['\\', c]),
             c => out.push(c),
         }

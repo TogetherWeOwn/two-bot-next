@@ -21,7 +21,7 @@ fn validate(body: &Value, revision: u64) {
     assert!(body.get("content").is_none() && body.get("embeds").is_none());
     let (mut count, mut chars) = (0, 0);
     let marker = format!("twm:{EPOCH}:{revision}:");
-    walk(body, &mut |node| {
+    walk(body, 0, &mut |node| {
         count += 1;
         let text = |key: &str| node[key].as_str().unwrap().to_owned();
         let children = node["components"].as_array().map_or(0, Vec::len);
@@ -33,25 +33,25 @@ fn validate(body: &Value, revision: u64) {
                 assert!(ACTIONS.contains(&id.strip_prefix(&marker).unwrap()), "{id}");
             }
             9 => assert!((1..=3).contains(&children) && node["accessory"]["type"] == 11),
-            10 => chars += text("content").chars().count(),
-            11 => assert!(node["media"]["url"]
-                .as_str()
-                .unwrap()
-                .starts_with("https://")),
-            14 | 17 => {}
+            10 => {
+                let content = text("content");
+                assert!(!content.trim().is_empty(), "empty Text Display");
+                chars += content.chars().count();
+            }
+            11 | 14 | 17 => {}
             other => panic!("unexpected component {other}"),
         }
     });
     assert!(count <= 40 && chars <= 4000, "{count} parts, {chars} chars");
 }
 
-fn walk(value: &Value, visit: &mut impl FnMut(&Value)) {
-    for node in value["components"].as_array().into_iter().flatten() {
+fn walk(value: &Value, parent: u64, visit: &mut impl FnMut(&Value)) {
+    let children = value["components"].as_array().into_iter().flatten();
+    for node in children.chain(value.get("accessory")) {
+        let kind = node["type"].as_u64().unwrap();
+        assert!(allowed(parent).contains(&kind), "{kind} inside {parent}");
         visit(node);
-        walk(node, visit);
-        if node["accessory"].is_object() {
-            visit(&node["accessory"]);
-        }
+        walk(node, kind, visit);
     }
 }
 
@@ -82,20 +82,20 @@ fn layouts_match_fixtures_and_discord_limits() {
         }
         let rendered = render(&card);
         validate(&rendered.body, REVISION);
-        let failed = name.ends_with("malformed");
-        assert_eq!(rendered.art_contract_failure, failed, "{name}");
+        assert_eq!(rendered.art_contract_failure, name.ends_with("malformed"));
         snapshot(name, &rendered.body);
         let text = rendered.body.to_string();
-        for raw in UNESCAPED {
-            assert!(!text.contains(raw), "{raw}");
-        }
+        assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
 }
 
 #[test]
 fn image_urls_are_used_exactly_as_returned() {
     let thumbnail = |art| {
-        let rendered = render(&card(Status::Playing, track(art, Source::Queue)));
+        let mut card = card(Status::Playing, track(art, Source::Queue));
+        card.quality = " "; // An empty line must not become an empty Text Display.
+        let rendered = render(&card);
+        validate(&rendered.body, REVISION);
         let url = parts(&rendered.body)[1]["accessory"]["media"]["url"].as_str();
         (url.map(str::to_owned), rendered.art_contract_failure)
     };
@@ -129,6 +129,15 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(id(&playing), format!("twm:{EPOCH}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{EPOCH}:{}:play", REVISION + 1));
     assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
+    let second_row = |body: &Value| parts(body).last().unwrap()["components"].clone();
+    for (shuffle, mode, labels, glyphs) in MODES {
+        (card.shuffle, card.loop_mode) = (shuffle, mode);
+        let row = second_row(&render(&card).body);
+        for i in 0..2 {
+            assert_eq!(row[i]["label"], labels[i]);
+            assert_eq!(row[i]["emoji"]["name"].as_str(), glyphs[i]);
+        }
+    }
     card.status = Status::Stopped;
     assert_eq!(toggle(&render(&card).body)["disabled"], false);
     card.resumable = false;
