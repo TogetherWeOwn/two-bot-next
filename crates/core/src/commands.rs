@@ -118,6 +118,9 @@ pub struct CommandOption {
     /// Nested options of a sub-command; empty for every other option.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub options: Vec<CommandOption>,
+    /// Discord asks the bot for suggestions while the member types.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub autocomplete: bool,
 }
 
 impl CommandOption {
@@ -136,7 +139,14 @@ impl CommandOption {
             choices: Vec::new(),
             channel_types: Vec::new(),
             options: Vec::new(),
+            autocomplete: false,
         }
+    }
+
+    #[must_use]
+    pub fn autocomplete(mut self) -> Self {
+        self.autocomplete = true;
+        self
     }
 
     /// Nested options for a [`CommandOptionType::SubCommand`]; required ones
@@ -289,6 +299,42 @@ pub const PERM_MANAGE_GUILD: u64 = 32;
 pub const PERM_MANAGE_EVENTS: u64 = 8589934592;
 
 pub const LOBBY_BEACON_COMMANDS: &[&str] = &["quiet", "lobby-note"];
+
+/// Published only while the bot-crate music handler is wired.
+pub const MUSIC_COMMANDS: &[&str] = &["music"];
+/// The music Worker's search refuses longer text (`wrangler/src/music`).
+pub const MUSIC_QUERY_MAX: u32 = 160;
+pub const MUSIC_QUEUE_PAGES: i64 = 100;
+
+pub fn music_commands() -> Vec<CommandDefinition> {
+    let sub = |name: &str, description: &str| {
+        CommandOption::new(name, description, CommandOptionType::SubCommand)
+    };
+    vec![
+        CommandDefinition::new("music", "Play music in your voice channel").options(vec![
+            sub("play", "Add a song to the queue").sub_options(vec![CommandOption::new(
+                "song",
+                "Song title, artist or album",
+                CommandOptionType::String,
+            )
+            .required()
+            .min_length(1)
+            .max_length(MUSIC_QUERY_MAX)
+            .autocomplete()]),
+            sub("queue", "Show the queue").sub_options(vec![CommandOption::new(
+                "page",
+                "Queue page",
+                CommandOptionType::Integer,
+            )
+            .int_range(1, MUSIC_QUEUE_PAGES)]),
+            sub("np", "Show the song now playing"),
+            sub("pause", "Pause playback"),
+            sub("resume", "Resume playback"),
+            sub("skip", "Skip the current song"),
+            sub("stop", "Stop playback and leave the channel"),
+        ]),
+    ]
+}
 
 pub fn lobby_beacon_commands() -> Vec<CommandDefinition> {
     vec![

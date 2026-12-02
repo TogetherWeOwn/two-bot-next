@@ -1120,7 +1120,10 @@ impl CommandRuntime {
         self.executor
             .command_identities()
             .slash_name(interaction)
-            .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
+            .is_some_and(|name| {
+                let router = &self.interactions.router;
+                router.voice_owns_command(&name) || router.music_owns_command(&name)
+            })
     }
 
     /// Admit before spawning, without waiting on SQL/REST in the shard loop.

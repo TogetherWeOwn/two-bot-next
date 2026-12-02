@@ -1186,7 +1186,7 @@ fn option_to_twilight(opt: &two_bot_core::commands::CommandOption) -> CommandOpt
         _ => CommandOptionType::String,
     };
     CommandOption {
-        autocomplete: None,
+        autocomplete: opt.autocomplete.then_some(true),
         channel_types: (!opt.channel_types.is_empty()).then(|| {
             opt.channel_types
                 .iter()
