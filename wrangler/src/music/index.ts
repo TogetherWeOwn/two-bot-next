@@ -1,6 +1,8 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
 
+export { GuildMusic } from "./guild.ts";
+
 const utf8 = new TextEncoder();
 
 interface Env {

@@ -1,0 +1,150 @@
+import { DurableObject } from "cloudflare:workers";
+
+/** The per-identity container owner; MusicBot implements it. */
+export interface BotStopper {
+  /** True only once the identity's container exit is confirmed. */
+  stopAndConfirm(epoch: number): Promise<boolean>;
+}
+
+export interface MusicEnv {
+  GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
+  MUSIC_BOT: { getByName(name: string): BotStopper };
+  /** Active identities 1..K (K <= 3); anything else is an empty pool. */
+  MUSIC_POOL_SIZE?: string;
+  /** The one guild this deployment serves; the pool's credentials never span guilds. */
+  MUSIC_GUILD_ID?: string;
+  NNTUNE_API_BASE?: string;
+  NNTUNE_API_KEY?: string;
+  [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
+}
+
+type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
+
+const MINUTE = 60_000;
+// A stop claim older than this was abandoned by a reset and is retried.
+const STOP_CLAIM_MS = 2 * MINUTE;
+export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
+export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
+
+export function poolSize(env: MusicEnv): number {
+  return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
+}
+
+/**
+ * One per guild: the single writer for bot-identity leases and epochs.
+ * Holds no member data. An identity is reassigned only after its old
+ * container's exit is confirmed.
+ */
+export class GuildMusic extends DurableObject<MusicEnv> {
+  protected readonly sql = this.ctx.storage.sql;
+
+  constructor(ctx: DurableObjectState, env: MusicEnv) {
+    super(ctx, env);
+    for (const ddl of [
+      "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
+    ]) this.sql.exec(ddl);
+  }
+
+  protected rows<T>(query: string, ...args: (string | number | null)[]): T[] {
+    return this.sql.exec(query, ...args).toArray() as T[];
+  }
+
+  /** Pins this object to the deployment's one guild. */
+  private bind(guild: string) {
+    if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID) throw RangeError("invalid guild");
+    const [bound] = this.rows<{ guild: string }>("INSERT INTO meta VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET guild = guild RETURNING guild", guild);
+    if (bound!.guild !== guild) throw RangeError("guild mismatch");
+  }
+
+  private bot(identity: number) {
+    const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
+    return this.env.MUSIC_BOT.getByName(`${guild}:${identity}`);
+  }
+
+  private busy(now: number): { busy: string[] } {
+    return { busy: this.rows<{ channel: string }>(
+      "SELECT DISTINCT channel FROM slots WHERE expires > ? AND identity <= ? ORDER BY channel", now, poolSize(this.env),
+    ).map((row) => row.channel) };
+  }
+
+  /** The identity already in `channel`, else a free one. An expired holder is stopped and confirmed first. */
+  async lease(guild: string, channel: string): Promise<{ identity: number; epoch: number } | { busy: string[] }> {
+    this.bind(guild);
+    if (!SNOWFLAKE.test(channel)) throw RangeError("invalid channel");
+    const pool = poolSize(this.env);
+    for (let identity = 1; identity <= pool; identity++) this.sql.exec("INSERT OR IGNORE INTO slots VALUES (?, 0, NULL, NULL, 0)", identity);
+    const now = Date.now();
+    const slots = this.rows<Slot>("SELECT * FROM slots WHERE identity <= ? AND stopping = 0 ORDER BY identity", pool);
+    const same = slots.find((slot) => slot.channel === channel && slot.expires! > now);
+    if (same) return { identity: same.identity, epoch: same.epoch };
+    const free = slots.find((slot) => slot.expires === null) ?? slots.find((slot) => slot.expires! <= now);
+    if (!free || (free.expires !== null && !await this.reap(free))) return this.busy(now);
+    // Another request may have placed this channel while the stop was confirmed.
+    const [placed] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND identity <= ?", channel, Date.now(), pool);
+    if (placed) return { identity: placed.identity, epoch: placed.epoch };
+    // Conditional on the slot still being vacant after any await above.
+    const [taken] = this.rows<Slot>(
+      "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
+      channel, Date.now() + LEASE_MS, free.identity, free.epoch,
+    );
+    if (!taken) return this.busy(Date.now());
+    await this.arm();
+    return { identity: taken.identity, epoch: taken.epoch };
+  }
+
+  /** Heartbeat renewal. False means the caller is stale and must exit. */
+  async renew(identity: number, epoch: number): Promise<boolean> {
+    const now = Date.now();
+    const renewed = this.rows("UPDATE slots SET expires = ? WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? RETURNING identity",
+      now + LEASE_MS, identity, epoch, now).length === 1;
+    if (renewed) await this.arm();
+    return renewed;
+  }
+
+  /** Called only after the identity's container has exited. */
+  async release(identity: number, epoch: number): Promise<void> {
+    this.ended(identity, epoch);
+    await this.arm();
+  }
+
+  /** Vacates the slot. Subclass hooks run in the same synchronous step. */
+  protected ended(identity: number, epoch: number) {
+    this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
+  }
+
+  /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
+  private async reap(slot: Slot): Promise<boolean> {
+    const now = Date.now();
+    if (this.rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND (stopping = 0 OR stopping < ?) RETURNING identity",
+      now, slot.identity, slot.epoch, now - STOP_CLAIM_MS).length !== 1) return false;
+    let stopped = false;
+    try { stopped = await this.bot(slot.identity).stopAndConfirm(slot.epoch); } catch { /* the alarm retries */ }
+    if (stopped) this.ended(slot.identity, slot.epoch);
+    else this.sql.exec("UPDATE slots SET stopping = 0 WHERE identity = ? AND epoch = ?", slot.identity, slot.epoch);
+    return stopped;
+  }
+
+  /** Earliest pending work; subclasses add their own due times. */
+  protected nextDue(now: number): number {
+    const { expiry } = this.sql.exec<{ expiry: number | null }>("SELECT min(expires) AS expiry FROM slots").one();
+    // A failed stop retries each minute rather than spinning.
+    return expiry === null ? Infinity : Math.max(expiry, expiry <= now ? now + MINUTE : 0);
+  }
+
+  /** Only ever moves the alarm earlier, so renewals cannot postpone a pending retry. */
+  protected async arm() {
+    const now = Date.now();
+    const next = Math.max(this.nextDue(now), now);
+    const pending = await this.ctx.storage.getAlarm();
+    if (next !== Infinity && (pending === null || next < pending)) await this.ctx.storage.setAlarm(next);
+  }
+
+  override async alarm() {
+    const now = Date.now();
+    for (const slot of this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND (stopping = 0 OR stopping < ?)", now, now - STOP_CLAIM_MS)) {
+      await this.reap(slot);
+    }
+    await this.arm();
+  }
+}
