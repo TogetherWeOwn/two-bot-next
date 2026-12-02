@@ -13,7 +13,8 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use music_core::control::{Direction, Envelope};
-use two_bot_core::Secret;
+use rand::{rngs::SysRng, TryRng};
+use two_bot_core::{commands::MUSIC_QUERY_MAX, Secret};
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,12 +80,10 @@ pub struct SignedMusic {
 }
 
 impl SignedMusic {
-    /// Accepts only a bare `http://<name>.internal` origin, which the outbound
-    /// route intercepts, and the 32-byte lowercase hex key the Worker accepts.
+    /// Signs to the one host two-bot's Worker forwards to the music binding,
+    /// with the 32-byte lowercase hex key the Worker accepts.
     #[must_use]
-    pub fn new(origin: &str, key: &str) -> Option<Self> {
-        let url = url::Url::parse(origin).ok()?;
-        let host = url.host_str()?;
+    pub fn new(key: &str) -> Option<Self> {
         let lowercase = key
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
@@ -93,19 +92,8 @@ impl SignedMusic {
             .filter(|_| lowercase)?
             .try_into()
             .ok()?;
-        if url.scheme() != "http"
-            || !host.ends_with(".internal")
-            || url.port().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return None;
-        }
         Some(Self {
-            origin: format!("http://{host}"),
+            origin: "http://music.internal".to_owned(),
             key: Secret::new(bytes),
             client: Client::builder(TokioExecutor::new())
                 .retry_canceled_requests(false)
@@ -114,7 +102,8 @@ impl SignedMusic {
     }
 
     fn signed_get(&self, target: &str, now: u64) -> Option<Request<Empty<Bytes>>> {
-        let nonce: [u8; 16] = rand::random();
+        let mut nonce = [0; 16];
+        SysRng.try_fill_bytes(&mut nonce).ok()?;
         let envelope = Envelope {
             method: "GET",
             target,
@@ -163,6 +152,9 @@ fn bounded_query(text: &str) -> String {
 impl MusicControl for SignedMusic {
     fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
+            if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
+                return Err(ControlError::Unavailable);
+            }
             let target = format!("/internal/search?{}", bounded_query(query));
             let body = tokio::time::timeout(TIMEOUT, self.get(&target)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
