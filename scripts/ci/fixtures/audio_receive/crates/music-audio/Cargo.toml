@@ -1,0 +1,8 @@
+[package]
+name = "two-bot-music-audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+opusic-sys.workspace = true
+binding = { package = "opusic-c", version = "=1.6.1" }

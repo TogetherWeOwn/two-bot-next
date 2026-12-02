@@ -94,11 +94,14 @@ jobs:
         shell: bash
         run: |
           docker build --platform linux/amd64 --file crates/music-worker/Dockerfile --tag music-worker-audio-check .
-          entrypoint=$(docker image inspect --format '{{json .Config.Entrypoint}}' music-worker-audio-check)
-          test "$entrypoint" = '["/music-worker"]'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' music-worker-audio-check)" = '["/music-worker"]'
+          image_env=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' music-worker-audio-check)
+          if grep -Eq '^LD_(PRELOAD|AUDIT|LIBRARY_PATH)=' <<< "$image_env"; then
+            exit 1
+          fi
           container=$(docker create music-worker-audio-check)
           trap 'docker container rm -- "$container"' EXIT
-          docker cp "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"
+          docker cp -L "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"
           python3 scripts/ci/check_audio_receive.py --music-worker-binary "$RUNNER_TEMP/music-worker.bin"
 
   # CI lanes. The old single `check` job ran the offline guards, fmt, clippy, every

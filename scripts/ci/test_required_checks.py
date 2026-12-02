@@ -560,11 +560,10 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(source["if"], f"{dockerfile} == ''")
         self.assertEqual(image["if"], f"{dockerfile} != ''")
         self.assertIn("--build-music-worker", source["run"])
-        self.assertIn("--file crates/music-worker/Dockerfile", image["run"])
-        self.assertIn("docker image inspect", image["run"])
-        self.assertIn('test "$entrypoint" = \'["/music-worker"]\'', image["run"])
-        self.assertIn('docker cp "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"', image["run"])
-        self.assertIn('--music-worker-binary "$RUNNER_TEMP/music-worker.bin"', image["run"])
+        for command in ("--file crates/music-worker/Dockerfile", "^LD_(PRELOAD|AUDIT|LIBRARY_PATH)=",
+                        'docker cp -L "$container:/music-worker" "$RUNNER_TEMP/music-worker.bin"',
+                        '--music-worker-binary "$RUNNER_TEMP/music-worker.bin"'):
+            self.assertIn(command, image["run"])
 
     def test_aggregators_accept_a_skip_only_when_the_selector_deselected_the_job(self):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and

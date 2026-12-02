@@ -34,11 +34,8 @@ DECODER = (
     r"\b(?:opus_(?:(?:custom|dred|multistream|projection)_)?decod\w*"
     r"|celt_decod\w*|silk_Decode\w*|silk_InitDecoder|silk_Get_Decoder_Size)\b"
 )
-MUSIC_RECEIVE = (
-    DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
-)
+MUSIC_RECEIVE = DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
 DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
-SYNTHETIC_TEST_MODULE = Path("crates/music-worker/src/tests.rs")
 FORBIDDEN_SYMBOL = re.compile(
     DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
@@ -104,7 +101,6 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
     # Follow the reverse closure, including target-specific, dev and build edges.
     # A main-bot crate must not get a waived dependency through either music crate.
     pending = sorted(exceptions)
-    seen = set(exceptions)
     for dependency in pending:
         for package in parents[dependency]:
             name = package["name"]
@@ -112,9 +108,8 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
                 continue  # The pinned upstream binding depends on the pinned sys crate.
             if package.get("source") is not None or approved.get(name) != package["version"]:
                 violations.append(f"Cargo.lock: {name!r} may not depend on {dependency!r}")
-            elif name not in seen:
+            elif name not in pending:
                 pending.append(name)
-                seen.add(name)
     return violations
 
 
@@ -142,7 +137,7 @@ def check(root: Path, workspace: dict) -> list[str]:
         filename = path.relative_to(root).as_posix().encode("unicode_escape").decode("ascii")
         source = path.read_text(encoding="utf-8")
         pattern = music_pattern if any(path.is_relative_to(path_root) for path_root in music_dirs) else main_pattern
-        if (WORKER in approved and path == root / SYNTHETIC_TEST_MODULE
+        if (WORKER in approved and path == root / "crates/music-worker/src/tests.rs"
                 and source.startswith("#![cfg(test)]\n")):
             # The compiler excludes this entire module from the release, even if a caller imports it.
             pattern = synthetic_test_pattern
@@ -216,10 +211,8 @@ def main() -> int:
         print(BLOCKED, *violations, sep="\n", file=sys.stderr)
         return 1
     print("Audio-receive check passed (Cargo manifests, Cargo.lock and workspace Rust files).")
-    if WORKER in workspace:
-        print("Music worker ELF passed (symbols and dynamic libraries).")
-    else:
-        print("Music worker ELF check skipped: workspace package is absent.")
+    status = "passed" if WORKER in workspace else "skipped: workspace package is absent"
+    print(f"Music worker ELF check {status}.")
     return 0
 
 

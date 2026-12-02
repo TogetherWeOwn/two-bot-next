@@ -164,33 +164,16 @@ edit procedure in force.
 
 ## Audio-receive policy
 
-The `audio receive privacy` job enforces the audio-receive package and source
-denylist as a required input to `ci-ok`. Only `crates/music-audio` and the
-planned `music-worker` package may use the crates.io versions
-`opusic-sys = "=0.7.9"`, `opusic-c = "=1.6.1"`,
-and `davey = "=0.1.2"`. This includes the pinned `opusic-c` dependency on
-`opusic-sys`. Cargo manifest requirements and the workspace lockfile enforce
-the exception across target, build and dev dependencies. Songbird and its
-receive feature remain blocked throughout the workspace.
+Only `crates/music-audio` and `music-worker` may use crates.io `opusic-sys = "=0.7.9"`,
+`opusic-c = "=1.6.1"` and `davey = "=0.1.2"`. Songbird stays banned workspace-wide.
+The required `audio receive privacy` job skips ELF inspection only when the worker is absent.
+It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
+Link bundled Opus statically. Run `python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH`
+on the unstripped executable before copying the same bytes into the runtime image.
 
-The verifier rejects Opus decoder symbols, audio-receive markers, dynamic Opus
-dependencies and runtime library loader imports. Builds that use Opus must
-link the bundled library statically and retain only the encoder. The worker
-container build must run
-`python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH` on the
-unstripped executable before copying those same bytes into the runtime image.
-When the worker Dockerfile exists, CI builds that image for Linux x86-64 and
-inspects the `/music-worker` entrypoint without running the container. Before
-the Dockerfile exists, CI builds and inspects the locked release executable
-directly. The ELF check skips only while the worker package is absent.
-
-The synthetic DAVE round-trip test can decrypt its own generated packets in the
-worker's `src/tests.rs` module, which must start with `#![cfg(test)]` so the
-compiler excludes it from the release. The decoder ban still applies there.
-
-Staging qualification for public launch requires two people speaking with zero
-incoming audio frames received or decoded. The product promise remains
-"never listens to, receives, records or transcribes anyone's voice".
+Only the worker's `#![cfg(test)]` module in `src/tests.rs` may decrypt synthetic DAVE packets.
+Launch requires a staging test with two people speaking and zero incoming frames received or decoded.
+The product promise remains "never listens to, receives, records or transcribes anyone's voice".
 
 ## Recover a missing SBOM handoff on a Check retry
 
