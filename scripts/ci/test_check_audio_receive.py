@@ -145,8 +145,8 @@ class AudioReceiveGuardTests(unittest.TestCase):
         manifest = self.source.parents[1] / "Cargo.toml"
         with manifest.open("a") as file:
             file.write('[target.\'cfg(windows)\'.dev-dependencies]\n'
-                       'renamed = { package = "davey", version = "=0.1.2" }\n')
-        self.assert_blocked("crates/fixture/Cargo.toml: davey requires")
+                       'renamed = { package = "opusic-sys", version = "=0.7.9" }\n')
+        self.assert_blocked("crates/fixture/Cargo.toml: opusic-sys requires")
 
     def test_lock_rejects_transitive_use_by_main_bot(self):
         self.music_workspace()
@@ -166,6 +166,13 @@ class AudioReceiveGuardTests(unittest.TestCase):
                               check_lock([{**binding, **replacement}], deny, approved))
         self.assertIn("Cargo.lock: 'two-bot-music-audio' may not depend on 'music-worker-dave'",
                       check_lock([binding, {**worker, "name": "two-bot-music-audio"}], deny, approved))
+
+    def test_music_library_runs_source_and_dependency_checks_without_elf(self):
+        source = self.music_workspace() / "src/main.rs"
+        source.rename(source.with_name("lib.rs"))
+        result = self.run_guard("--build-music-worker", str(self.root / "build"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no worker binary", result.stdout)
 
     def test_music_crates_reject_receive_source(self):
         source = self.music_workspace() / "src/main.rs"

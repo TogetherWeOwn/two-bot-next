@@ -6,6 +6,7 @@ use std::{
     path::Path,
     ptr::{self, NonNull},
     rc::Rc,
+    slice,
     sync::OnceLock,
 };
 
@@ -45,7 +46,15 @@ api! {
     session_new: (unsafe extern "C" fn(Raw, *const c_char, Failed, Raw) -> Raw) => b"daveSessionCreate",
     session_free: (Destroy) => b"daveSessionDestroy",
     init: (unsafe extern "C" fn(Raw, u16, u64, *const c_char)) => b"daveSessionInit",
+    add: (unsafe extern "C" fn(Raw, *const c_char)) => b"daveSessionAddRecognizedUser",
+    remove: (unsafe extern "C" fn(Raw, *const c_char)) => b"daveSessionRemoveRecognizedUser",
     sender: (unsafe extern "C" fn(Raw, *const u8, usize)) => b"daveSessionSetExternalSender",
+    package: (unsafe extern "C" fn(Raw, *mut *mut u8, *mut usize)) => b"daveSessionGetMarshalledKeyPackage",
+    proposals: (unsafe extern "C" fn(Raw, *const u8, usize, *mut *mut u8, *mut usize)) => b"daveSessionProcessProposals",
+    commit: (unsafe extern "C" fn(Raw, *const u8, usize) -> Raw) => b"daveSessionProcessCommit",
+    commit_failed: (unsafe extern "C" fn(Raw) -> bool) => b"daveCommitResultIsFailed",
+    commit_ignored: (unsafe extern "C" fn(Raw) -> bool) => b"daveCommitResultIsIgnored",
+    commit_free: (Destroy) => b"daveCommitResultDestroy",
     welcome: (unsafe extern "C" fn(Raw, *const u8, usize) -> Raw) => b"daveSessionProcessWelcome",
     welcome_free: (Destroy) => b"daveWelcomeResultDestroy",
     ratchet: (unsafe extern "C" fn(Raw, *const c_char) -> Raw) => b"daveSessionGetKeyRatchet",
@@ -57,6 +66,7 @@ api! {
     assign: (unsafe extern "C" fn(Raw, u32, c_uint)) => b"daveEncryptorAssignSsrcToCodec",
     capacity: (unsafe extern "C" fn(Raw, c_uint, usize) -> usize) => b"daveEncryptorGetMaxCiphertextByteSize",
     encrypt: (unsafe extern "C" fn(Raw, c_uint, u32, *const u8, usize, *mut u8, usize, *mut usize) -> c_uint) => b"daveEncryptorEncrypt",
+    free: (Destroy) => b"daveFree",
 }
 
 extern "C" fn discard_log(_: c_uint, _: *const c_char, _: c_int, _: *const c_char) {}
@@ -83,6 +93,28 @@ impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: the unique handle is paired with its C destructor at creation.
         unsafe { (self.1)(self.ptr()) };
+    }
+}
+
+struct Output(*mut u8, usize, Destroy);
+
+impl Output {
+    fn copy(&self) -> Result<Vec<u8>, Error> {
+        if self.1 == 0 {
+            return Ok(Vec::new());
+        }
+        if self.0.is_null() || self.1 > isize::MAX as usize {
+            return Err(Error);
+        }
+        // SAFETY: libdave allocated and initialized exactly this many bytes.
+        Ok(unsafe { slice::from_raw_parts(self.0, self.1) }.to_vec())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // SAFETY: daveFree accepts null and otherwise frees the library's output.
+        unsafe { (self.2)(self.0.cast()) };
     }
 }
 
@@ -156,10 +188,74 @@ impl Session {
         }
     }
 
+    pub fn recognize(&mut self, user: u64, present: bool) -> Result<(), Error> {
+        let user = CString::new(user.to_string()).map_err(|_| Error)?;
+        let update = if present {
+            self.api.add
+        } else {
+            self.api.remove
+        };
+        // SAFETY: the session is live and the user string lasts through the call.
+        unsafe { update(self.session.ptr(), user.as_ptr()) };
+        self.check()
+    }
+
     pub fn external_sender(&mut self, contents: &[u8]) -> Result<(), Error> {
         // SAFETY: the live session reads exactly the supplied slice during the call.
         unsafe { (self.api.sender)(self.session.ptr(), contents.as_ptr(), contents.len()) };
         self.check()
+    }
+
+    pub fn package(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out = Output(ptr::null_mut(), 0, self.api.free);
+        // SAFETY: the session is live and both output slots are writable.
+        unsafe { (self.api.package)(self.session.ptr(), &mut out.0, &mut out.1) };
+        self.check()?;
+        let bytes = out.copy()?;
+        if bytes.is_empty() {
+            Err(Error)
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    pub fn proposals(&mut self, contents: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Output(ptr::null_mut(), 0, self.api.free);
+        // SAFETY: input and output slots are valid for this synchronous call.
+        unsafe {
+            (self.api.proposals)(
+                self.session.ptr(),
+                contents.as_ptr(),
+                contents.len(),
+                &mut out.0,
+                &mut out.1,
+            )
+        };
+        self.check()?;
+        out.copy()
+    }
+
+    pub fn advance(&mut self, welcome: bool, contents: &[u8]) -> Result<(), Error> {
+        if welcome {
+            return self.welcome(contents);
+        }
+        let api = self.api;
+        // SAFETY: the live session reads the slice synchronously. The result
+        // is live until its matching destructor runs.
+        unsafe {
+            let commit = Owned::new(
+                (api.commit)(self.session.ptr(), contents.as_ptr(), contents.len()),
+                api.commit_free,
+            )?;
+            self.check()?;
+            if (api.commit_failed)(commit.ptr()) {
+                return Err(Error);
+            }
+            if (api.commit_ignored)(commit.ptr()) {
+                return if self.keyed { Ok(()) } else { Err(Error) };
+            }
+        }
+        self.install_ratchet()
     }
 
     pub fn welcome(&mut self, contents: &[u8]) -> Result<(), Error> {

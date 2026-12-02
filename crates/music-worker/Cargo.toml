@@ -1,0 +1,19 @@
+[package]
+name = "music-worker"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+[lints]
+workspace = true
+[dependencies]
+chacha20poly1305 = "=0.10.1"
+music-worker-dave = { path = "../music-worker-dave" }
+tokio.workspace = true
+twilight-model.workspace = true
+two-bot-voice-probe = { path = "../voice-probe" }
+
+[dev-dependencies]
+serde_json.workspace = true
+two-bot-music-audio = { path = "../music-audio" }

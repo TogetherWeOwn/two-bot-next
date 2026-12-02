@@ -1,0 +1,71 @@
+#![cfg(test)]
+
+use super::*;
+
+#[test]
+fn every_voice_update_stays_self_deafened() {
+    let channels = [("join", 7), ("reconnect", 7), ("resume", 7), ("move", 9)];
+    for (phase, channel) in channels {
+        let command = serde_json::to_value(voice_state(5, Some(channel))).unwrap();
+        assert_eq!(command["op"], 4, "{phase}");
+        assert_eq!(command["d"]["self_deaf"], true, "{phase}");
+        assert_eq!(command["d"]["channel_id"], channel.to_string(), "{phase}");
+    }
+}
+
+#[tokio::test]
+async fn outbound_rtp_preserves_the_single_encoded_packet() {
+    use chacha20poly1305::{
+        aead::{AeadInPlace, OsRng},
+        KeyInit, XChaCha20Poly1305, XNonce,
+    };
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_music_audio::{OpusEncoder, FRAME_SAMPLES, MAX_PACKET_BYTES};
+    use two_bot_voice_probe::discovery::{encode_request, encode_response};
+
+    let mut pcm = std::array::from_fn::<_, FRAME_SAMPLES, _>(|i| (i as f32 * 0.04).sin());
+    let mut packet = [0; MAX_PACKET_BYTES];
+    let size = OpusEncoder::new(128_000)
+        .unwrap()
+        .encode(&mut pcm, &mut packet)
+        .unwrap();
+    let opus = &packet[..size];
+    let key = XChaCha20Poly1305::generate_key(&mut OsRng);
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let server = async {
+        let mut buf = [0; MAX_PACKET_BYTES + 32];
+        let (size, worker) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..size], &encode_request(29));
+        peer.send_to(&encode_response(29, worker), worker)
+            .await
+            .unwrap();
+        let (size, _) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..size], &29_u32.to_be_bytes());
+        let (size, _) = peer.recv_from(&mut buf).await.unwrap();
+        let (header, payload) = buf[..size].split_at_mut(12);
+        assert_eq!(header, &[128, 120, 0, 1, 0, 0, 3, 192, 0, 0, 0, 29]);
+        let (body, trailer) = payload.split_at_mut(payload.len() - 20);
+        let (tag, suffix) = trailer.split_at(16);
+        assert_eq!(suffix, &1_u32.to_be_bytes());
+        let mut nonce = XNonce::default();
+        nonce[..4].copy_from_slice(suffix);
+        XChaCha20Poly1305::new(&key)
+            .decrypt_in_place_detached(&nonce, header, body, tag.into())
+            .unwrap();
+        assert_eq!(body, opus);
+    };
+    let sender = async {
+        let (mut udp, _) = udp::VoiceUdp::discover(address, 29).await.unwrap();
+        udp.install_key(&key.into()).unwrap();
+        assert!(udp.install_key(&key.into()).is_err());
+        udp.keepalive().await.unwrap();
+        udp.send(opus).await.unwrap();
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(sender, server)
+    })
+    .await
+    .unwrap();
+}
