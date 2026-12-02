@@ -1,4 +1,204 @@
+use std::sync::Mutex;
+
+use serde_json::{json, Value as Json};
+use twilight_model::gateway::payload::incoming::InteractionCreate;
+use twilight_model::http::interaction::InteractionResponseType::ApplicationCommandAutocompleteResult;
+use two_bot_discord::voice_rooms::RoomHttpError;
+
 use super::*;
+
+const MBID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+type Calls = Vec<(Invocation, Control)>;
+type Sent = InteractionResponse;
+type Done = Result<(), RoomHttpError>;
+
+#[derive(Default)]
+struct Fake(Vec<Song>, Option<Reply>, Mutex<Calls>);
+
+impl MusicControl for Fake {
+    fn search<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<Song>> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
+        self.2.lock().unwrap().push((at, control));
+        let reply = self.1.clone().unwrap_or(Reply::Done);
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[derive(Default)]
+struct Replies(Mutex<Vec<Sent>>);
+
+impl InteractionReplies for Replies {
+    async fn defer(&self, _: &Interaction) -> Done {
+        Ok(())
+    }
+    async fn complete(&self, _: &Interaction, sent: Sent) -> Done {
+        self.0.lock().unwrap().push(sent);
+        Ok(())
+    }
+    async fn respond(&self, at: &Interaction, sent: Sent) -> Done {
+        self.complete(at, sent).await
+    }
+}
+
+fn song(mbid: &str, title: &str) -> Song {
+    serde_json::from_value(json!({"mbid": mbid, "title": title, "artist": "Artist"})).unwrap()
+}
+
+fn interaction(kind: u8, guild: &str, name: &str, sub: Json) -> Interaction {
+    serde_json::from_value(json!({
+        "id": "1", "application_id": "2", "attachment_size_limit": 10485760,
+        "authorizing_integration_owners": {}, "entitlements": [], "type": kind,
+        "token": "token", "guild_id": guild, "channel_id": "30",
+        "member": {"user": {"id": "7", "username": "member", "discriminator": "0"},
+            "roles": ["5"], "deaf": false, "mute": false, "flags": 0,
+            "joined_at": "2026-01-01T00:00:00.000000+00:00"},
+        "data": {"id": "3", "name": name, "type": 1, "options": [sub]},
+    }))
+    .unwrap()
+}
+
+fn cache(channel: Option<u64>) -> DefaultInMemoryCache {
+    let cache = DefaultInMemoryCache::new();
+    let event = serde_json::from_value(json!({
+        "guild_id": "10", "user_id": "7", "channel_id": channel.map(|id| id.to_string()),
+        "session_id": "voice", "deaf": false, "mute": false, "self_deaf": false,
+        "self_mute": false, "self_video": false, "suppress": false,
+    }));
+    cache.update(&Event::VoiceStateUpdate(Box::new(event.unwrap())));
+    cache
+}
+
+async fn reply(fake: Fake, voice: Option<u64>, kind: u8, sub: Json) -> (Sent, Calls) {
+    let fake = Arc::new(fake);
+    let commands = commands(Arc::clone(&fake) as _);
+    let interaction = interaction(kind, "10", "music", sub);
+    let job = commands.accept(&interaction, &cache(voice)).expect("owned");
+    let MusicCommands { music, replies, .. } = commands;
+    MusicCommands::run(music, Arc::clone(&replies), interaction, job).await;
+    let sent = replies.0.lock().unwrap().pop().expect("one reply");
+    let calls = fake.2.lock().unwrap().drain(..).collect();
+    (sent, calls)
+}
+
+fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
+    let replies = Arc::new(Replies::default());
+    MusicCommands {
+        guild_id: 10,
+        music,
+        replies,
+    }
+}
+
+fn text(sent: &Sent) -> &str {
+    let data = sent.data.as_ref();
+    data.and_then(|data| data.content.as_deref()).unwrap_or("")
+}
+
+#[tokio::test]
+async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
+    let (sent, calls) = reply(Fake::default(), None, 2, json!({"name": "skip", "type": 1})).await;
+    assert_eq!(text(&sent), "Join a voice channel first.");
+    assert!(calls.is_empty());
+    let commands = commands(Arc::new(Fake::default()));
+    for (guild, name) in [("11", "music"), ("10", "kick")] {
+        let interaction = interaction(2, guild, name, json!({"name": "skip", "type": 1}));
+        assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
+    }
+    let np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
+    commands.observe(
+        &Event::InteractionCreate(Box::new(InteractionCreate(np))),
+        &cache(None),
+    );
+    while commands.replies.0.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn play_text_resolves_the_top_local_match_for_the_member_channel() {
+    let fake = Fake(
+        vec![song("bad", "Bad"), song(MBID, "Good")],
+        None,
+        Mutex::default(),
+    );
+    let option = json!({"name": "song", "type": 3, "value": "good song"});
+    let sub = json!({"name": "play", "type": 1, "options": [option]});
+    let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+    assert_eq!(text(&sent), "Added to the queue.");
+    let (at, control) = &calls[0];
+    assert_eq!((at.guild_id, at.channel_id, at.member_id), (10, 20, 7));
+    assert_eq!(
+        (&at.roles[..], control),
+        (&[5][..], &Control::Play(MBID.into()))
+    );
+}
+
+#[tokio::test]
+async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
+    let songs = vec![song("nope", "Bad"), song(MBID, &"x".repeat(150))];
+    let fake = Fake(songs, None, Mutex::default());
+    let option = json!({"name": "song", "type": 3, "value": "xx", "focused": true});
+    let sub = json!({"name": "play", "type": 1, "options": [option]});
+    let (sent, _) = reply(fake, None, 4, sub).await;
+    let choices = sent.data.unwrap().choices.unwrap();
+    let id = CommandOptionChoiceValue::String(MBID.to_owned());
+    assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 100));
+    assert!(choices[0].value == id && sent.kind == ApplicationCommandAutocompleteResult);
+}
+
+async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
+    let options: Vec<Json> = option.is_object().then_some(option).into_iter().collect();
+    let sub = json!({"name": name, "type": 1, "options": options});
+    let (sent, _) = reply(Fake(Vec::new(), answer, Mutex::default()), Some(20), 2, sub).await;
+    text(&sent).to_owned()
+}
+
+#[tokio::test]
+async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
+    let loud = "\\*\\*Loud\\*\\* \\_x\\_ — Artist";
+    let songs = vec![song(MBID, "**Loud** _x_")];
+    let paged = json!({"name": "page", "type": 4, "value": 2});
+    let page = Reply::Queue {
+        page: 2,
+        pages: 3,
+        songs: songs.clone(),
+    };
+    assert_eq!(
+        said("queue", paged, Some(page)).await,
+        format!("Queue, page 2 of 3\n- {loud}")
+    );
+    let empty = Reply::Queue {
+        page: 1,
+        pages: 1,
+        songs: Vec::new(),
+    };
+    assert_eq!(
+        said("queue", Json::Null, Some(empty)).await,
+        "The queue is empty."
+    );
+    let playing = Some(Reply::NowPlaying(songs.first().cloned()));
+    assert_eq!(
+        said("np", Json::Null, playing).await,
+        format!("Now playing: {loud}")
+    );
+    let idle = Some(Reply::NowPlaying(None));
+    assert_eq!(said("np", Json::Null, idle).await, "Nothing is playing.");
+    let stopped = "Stopped. TWO Music left the channel.";
+    for (name, done) in [
+        ("pause", "Paused."),
+        ("resume", "Resumed."),
+        ("stop", stopped),
+    ] {
+        assert_eq!(said(name, Json::Null, None).await, done);
+    }
+    let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
+    assert_eq!(
+        said("play", unmatched, None).await,
+        "No song matches that search."
+    );
+}
 
 #[test]
 fn only_a_32_byte_lowercase_key_is_accepted() {
