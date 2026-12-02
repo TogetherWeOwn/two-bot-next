@@ -28,28 +28,34 @@ WORKER_TIMEOUT_SECONDS = 1500
 LOG_TAIL_BYTES = 8 * 1024 * 1024
 
 
-def flatten(suite):
+def flatten(suite, custom):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
-            yield from flatten(item)
+            if type(item) is not unittest.TestSuite:
+                custom.append(item)
+            yield from flatten(item, custom)
         else:
             yield item
 
 
 def discover(start, pattern, exclude):
-    """Return (tests, digest of their ids) in discovery order."""
+    """Return (kept module suites, tests, digest of their ids, custom suite?)."""
     loader = unittest.TestLoader()
     suite = loader.discover(start, pattern=pattern, top_level_dir=start)
     if loader.errors:
         raise ValueError("test discovery failed:\n" + "\n".join(loader.errors))
-    tests = [test for test in flatten(suite) if test.id().split(".", 1)[0] not in exclude]
+    # Discovery yields one suite per module; leave excluded modules out whole.
+    kept = unittest.TestSuite(module for module in suite if not any(
+        test.id().split(".", 1)[0] in exclude for test in flatten(module, [])))
+    custom = []
+    tests = list(flatten(kept, custom))
     # Import failures surface as synthetic _FailedTest cases; never drop them.
     if any(test.id().startswith("unittest.loader.") for test in tests):
         raise ValueError("test discovery produced failed imports")
     if not tests:
         raise ValueError("no tests discovered")
     digest = hashlib.sha256("\n".join(test.id() for test in tests).encode()).hexdigest()
-    return tests, digest
+    return kept, tests, digest, bool(custom)
 
 
 def deal(items, jobs):
@@ -58,11 +64,14 @@ def deal(items, jobs):
 
 def run_worker_tests(args):
     """Worker mode: rediscover, verify the suite, run this worker's share."""
-    tests, digest = discover(args.start, args.pattern, set(args.exclude_module))
+    kept, tests, digest, _ = discover(args.start, args.pattern, set(args.exclude_module))
     if digest != args.expect:
         raise ValueError("worker discovered a different suite than the parent")
-    mine = tests[args.worker::args.jobs]
-    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(unittest.TestSuite(mine))
+    # A single worker runs the discovered suites as they are, so a custom
+    # TestSuite.run() (from load_tests) keeps its behavior.
+    mine = tests if args.jobs == 1 else tests[args.worker::args.jobs]
+    suite = kept if args.jobs == 1 else unittest.TestSuite(mine)
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
     if result.testsRun != len(mine):
         print(f"worker ran {result.testsRun} tests, expected {len(mine)}", flush=True)
         return 1
@@ -113,11 +122,13 @@ def main(argv=None):
     try:
         if args.worker is not None:
             return run_worker_tests(args)
-        tests, digest = discover(args.start, args.pattern, set(args.exclude_module))
+        _, tests, digest, custom = discover(args.start, args.pattern, set(args.exclude_module))
     except (ImportError, ValueError) as error:
         print(f"::error::{error}", flush=True)
         return 1
-    groups = deal(tests, args.jobs)
+    if custom:
+        print("a load_tests hook returned a custom TestSuite; running in one worker", flush=True)
+    groups = deal(tests, 1 if custom else args.jobs)
     jobs = len(groups)
     command = [sys.executable, str(Path(__file__).resolve()), "-s", args.start, "-p", args.pattern,
                "-j", str(jobs), "--expect", digest]

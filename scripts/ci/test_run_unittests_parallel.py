@@ -106,6 +106,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("configured instance ran", result.stdout)
 
+    def test_custom_suite_run_keeps_its_behavior(self):
+        (self.suites / "test_custom.py").write_text(
+            "import unittest\nclass Case(unittest.TestCase):\n def test_ok(self): pass\n"
+            "class Strict(unittest.TestSuite):\n def run(self, result, debug=False):\n"
+            "  result.addFailure(Case('test_ok'), (AssertionError, AssertionError('suite check'), None))\n"
+            "  return super().run(result, debug)\n"
+            "def load_tests(loader, tests, pattern):\n return Strict([Case('test_ok')])\n")
+        self.write("test_a", " def test_ok(self): pass")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("running in one worker", result.stdout)
+        self.assertIn("suite check", result.stdout)
+
     def test_worker_refuses_a_different_suite(self):
         self.write("test_a", " def test_ok(self): pass")
         result = subprocess.run([sys.executable, str(SCRIPT), "-s", "suites", "-j", "1", "--worker", "0",
