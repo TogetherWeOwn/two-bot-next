@@ -4,12 +4,22 @@ use super::*;
 
 #[test]
 fn every_voice_update_stays_self_deafened() {
-    let channels = [("join", 7), ("reconnect", 7), ("resume", 7), ("move", 9)];
+    let channels = [
+        ("join", Some(7)),
+        ("reconnect", Some(7)),
+        ("resume", Some(7)),
+        ("move", Some(9)),
+        ("leave", None),
+    ];
     for (phase, channel) in channels {
-        let command = serde_json::to_value(voice_state(5, Some(channel))).unwrap();
+        let command = serde_json::to_value(voice_state(Id::new(5), channel.map(Id::new))).unwrap();
         assert_eq!(command["op"], 4, "{phase}");
         assert_eq!(command["d"]["self_deaf"], true, "{phase}");
-        assert_eq!(command["d"]["channel_id"], channel.to_string(), "{phase}");
+        assert_eq!(
+            command["d"]["channel_id"],
+            serde_json::json!(channel.map(|id| id.to_string())),
+            "{phase}"
+        );
     }
 }
 

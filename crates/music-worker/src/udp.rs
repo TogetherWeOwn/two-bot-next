@@ -44,6 +44,7 @@ impl VoiceUdp {
         ))
     }
 
+    /// Install the fresh transport key negotiated for this socket's voice session.
     pub fn install_key(&mut self, key: &[u8; 32]) -> Result<(), Failure> {
         if self.key.is_some() {
             return Err(Failure::Protocol);
@@ -64,6 +65,7 @@ impl VoiceUdp {
     }
 
     pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), Failure> {
+        let key = self.key.as_ref().ok_or(Failure::Protocol)?;
         self.nonce = self.nonce.checked_add(1).ok_or(Failure::Protocol)?;
         let nonce = self.nonce.to_be_bytes();
         let mut header = [0x80, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -73,7 +75,6 @@ impl VoiceUdp {
         let mut body = payload.to_vec();
         let mut expanded = XNonce::default();
         expanded[..4].copy_from_slice(&nonce);
-        let key = self.key.as_ref().ok_or(Failure::Protocol)?;
         let tag = key
             .encrypt_in_place_detached(&expanded, &header, &mut body)
             .map_err(|_| Failure::Protocol)?;

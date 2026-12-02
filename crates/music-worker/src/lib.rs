@@ -4,7 +4,13 @@ pub mod udp;
 
 use std::io;
 
-use twilight_model::{gateway::payload::outgoing::UpdateVoiceState, id::Id};
+use twilight_model::{
+    gateway::payload::outgoing::UpdateVoiceState,
+    id::{
+        marker::{ChannelMarker, GuildMarker},
+        Id,
+    },
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
@@ -19,8 +25,8 @@ impl From<io::Error> for Failure {
     }
 }
 
-pub fn voice_state(guild: u64, channel: Option<u64>) -> UpdateVoiceState {
-    UpdateVoiceState::new(Id::new(guild), channel.map(Id::new), true, false)
+pub fn voice_state(guild: Id<GuildMarker>, channel: Option<Id<ChannelMarker>>) -> UpdateVoiceState {
+    UpdateVoiceState::new(guild, channel, true, false)
 }
 
 #[cfg(test)]

@@ -142,6 +142,7 @@ jobs:
           docker build --platform linux/amd64 --tag "$music_image" --file source/crates/music-worker/Dockerfile source
           trivy --cache-dir "$RUNNER_TEMP/trivy-cache" image --scanners vuln --format cyclonedx --output "$RUNNER_TEMP/music-worker.cdx.json" "$music_image"
           # Source builds and compiled headers have no runtime package records.
+          # Trivy's vulnerability gate below covers the packages it identifies in the image.
           jq -e --rawfile recipe source/crates/music-worker/Dockerfile '
             ([.[].name] | sort) == ["libdave", "mlspp", "nlohmann-json"] and
             all(.[]; .version as $version | ($version | length) > 0 and ($recipe | contains($version)))
