@@ -224,9 +224,11 @@ test("the dashboard serves the pinned full Cloudflare Web Analytics beacon", asy
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval|static\.cloudflareinsights\.com/);
   assert.equal(calls.length, 0);
 
-  const malformed = await get({ ...env, WEB_ANALYTICS_SITE_TAG: "'><script>unexpected</script>" }, OPS_DASHBOARD_PATH);
-  assert.doesNotMatch(await malformed.text(), /data-cf-beacon|unexpected/);
-  assert.doesNotMatch(malformed.headers.get("content-security-policy")!, /cloudflareinsights/);
+  for (const [siteTag, headers] of [["'><script>unexpected</script>", {}], [tag, { "sec-gpc": "1" }]] as const) {
+    const withheld = await get({ ...env, WEB_ANALYTICS_SITE_TAG: siteTag }, OPS_DASHBOARD_PATH, { headers });
+    assert.doesNotMatch(await withheld.text(), /data-cf-beacon|unexpected/);
+    assert.doesNotMatch(withheld.headers.get("content-security-policy")!, /cloudflareinsights/);
+  }
 });
 
 function extractPageScript(html: string): string {

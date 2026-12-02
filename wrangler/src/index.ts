@@ -3048,7 +3048,7 @@ export default {
       if (request.method !== "GET") {
         return new Response("not found", { status: 404, headers: withSecurityHeaders() });
       }
-      return dashboardPageResponse(env.WEB_ANALYTICS_SITE_TAG);
+      return dashboardPageResponse(request.headers.get("sec-gpc") === "1" ? undefined : env.WEB_ANALYTICS_SITE_TAG);
     }
     // Read-only ops summary (TOG-22860 + TOG-22861, dual-gate budget
     // TOG-29408): the roll-up serves two operator audiences, so either
