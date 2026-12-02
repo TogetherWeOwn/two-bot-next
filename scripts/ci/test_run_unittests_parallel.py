@@ -1,0 +1,96 @@
+"""Offline contracts for the parallel source-level unittest runner."""
+
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/ci/run_unittests_parallel.py"
+SPEC = importlib.util.spec_from_file_location("run_unittests_parallel", SCRIPT)
+runner = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(runner)
+
+CASE = "import unittest\nclass Case(unittest.TestCase):\n{}\n"
+
+
+class DealTests(unittest.TestCase):
+    def test_every_id_goes_to_exactly_one_worker(self):
+        ids = [f"m.C.t{i}" for i in range(23)]
+        for jobs in (1, 4, 23, 40):
+            with self.subTest(jobs=jobs):
+                groups = runner.deal(ids, jobs)
+                self.assertEqual(sorted(sum(groups, [])), sorted(ids))
+                self.assertTrue(all(groups))
+                self.assertEqual(len(groups), min(jobs, len(ids)))
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.suites = Path(self.temp.name, "suites")
+        self.suites.mkdir()
+
+    def write(self, module, body):
+        (self.suites / f"{module}.py").write_text(CASE.format(body))
+
+    def run_suites(self, *extra):
+        return subprocess.run([sys.executable, str(SCRIPT), "-s", "suites", "-j", "3", *extra],
+                              cwd=self.temp.name, capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+
+    def test_passing_suites_run_every_test_once(self):
+        for module in ("test_a", "test_b"):
+            self.write(module, "\n".join(f" def test_{i}(self): pass" for i in range(5)))
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("all 10 tests passed", result.stdout)
+        for module in ("test_a", "test_b"):
+            for i in range(5):
+                self.assertEqual(result.stdout.count(f"test_{i} ({module}.Case.test_{i}) ... ok"), 1)
+
+    def test_one_failing_test_fails_the_run(self):
+        self.write("test_a", " def test_ok(self): pass\n def test_bad(self): self.fail('boom')")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::unittest worker", result.stdout)
+        self.assertIn("boom", result.stdout)
+
+    def test_import_error_fails_closed(self):
+        self.write("test_a", " def test_ok(self): pass")
+        (self.suites / "test_broken.py").write_text("raise RuntimeError('cannot import')\n")
+        result = self.run_suites()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stdout)
+
+    def test_no_tests_fails_closed(self):
+        self.write("test_a", " pass")
+        self.assertEqual(self.run_suites().returncode, 1)
+
+    def test_excluded_module_does_not_run(self):
+        self.write("test_a", " def test_ok(self): pass")
+        self.write("test_skipme", " def test_bad(self): self.fail('excluded module ran')")
+        result = self.run_suites("--exclude-module", "test_skipme")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("excluded module ran", result.stdout)
+
+    def test_short_worker_run_fails_closed(self):
+        log = "Ran 1 test in 0.001s\n\nOK\n"
+        original = subprocess.run
+
+        def short(command, **kwargs):
+            kwargs["stdout"].write(log)
+            return subprocess.CompletedProcess(command, 0)
+        runner.subprocess.run = short
+        self.addCleanup(setattr, runner.subprocess, "run", original)
+        _, code, _, text = runner.run_worker(0, ["m.C.a", "m.C.b"], ".", self.temp.name)
+        self.assertEqual(code, 1)
+        self.assertIn("expected 2", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
