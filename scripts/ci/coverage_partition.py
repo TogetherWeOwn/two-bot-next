@@ -50,14 +50,14 @@ def parse_partition(value):
 
 
 def parse_list(output):
-    names = []
-    for line in output.splitlines():
-        if not line:
-            continue
-        match = re.fullmatch(r"(.+): (?:test|benchmark)", line)
-        if not match:
-            raise ValueError(f"unknown libtest --list line: {line!r}")
-        names.append(match[1])
+    """Entries of libtest's --list output; its closing summary must match them."""
+    lines = [line for line in output.splitlines() if line]
+    summary = re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", lines.pop() if lines else "")
+    entries = [re.fullmatch(r"(.+): (test|benchmark)", line) for line in lines]
+    if not summary or not all(entries) or [int(summary[1]), int(summary[2])] != [
+            sum(entry[2] == kind for entry in entries) for kind in ("test", "benchmark")]:
+        raise ValueError("libtest --list output lacks a matching summary or has unknown lines")
+    names = [entry[1] for entry in entries]
     if len(names) != len(set(names)):
         raise ValueError("duplicate libtest test name in one binary")
     return sorted(names)
@@ -76,7 +76,7 @@ def listing(command):
     # not merge two extra empty profiles per binary.
     env = dict(os.environ, LLVM_PROFILE_FILE=os.devnull)
     with tempfile.TemporaryFile("w+") as out:
-        subprocess.run(command + ["--list", "--format=terse"], env=env, stdout=out, check=True,
+        subprocess.run(command + ["--list"], env=env, stdout=out, check=True,
                        timeout=LIST_TIMEOUT_SECONDS, preexec_fn=cap_file_size)
         out.seek(0)
         return parse_list(out.read())

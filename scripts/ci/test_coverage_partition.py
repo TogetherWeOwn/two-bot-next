@@ -22,7 +22,7 @@ def load(name, path):
 
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
 
-# A libtest stand-in: --list/--format=terse, --exact, --ignored, substring
+# A libtest stand-in: --list (FAKE_SILENT_LIST drops the summary), --exact, --ignored, substring
 # --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
 FAKE_LIBTEST = textwrap.dedent('''\
     #!/usr/bin/env python3
@@ -37,7 +37,8 @@ FAKE_LIBTEST = textwrap.dedent('''\
     names = [n for n in sorted(TESTS) if (not filters or any(hit(n, f) for f in filters))
              and not any(hit(n, s) for s in skips) and ("--ignored" not in flags or TESTS[n])]
     if "--list" in flags:
-        sys.exit(print("".join(f"{n}: test\\n" for n in names), end=""))
+        sys.exit(print("".join(f"{n}: test\\n" for n in names) + ("" if os.environ.get("FAKE_SILENT_LIST")
+                       else f"\\n{len(names)} tests, 0 benchmarks\\n"), end=""))
     ran = [n for n in names if "--ignored" in flags or not TESTS[n]][:int(os.environ.get("FAKE_STOP", "99"))]
     with open(os.environ["FAKE_LOG"], "a") as log:
         log.writelines(n + "\\n" for n in ran)
@@ -56,9 +57,11 @@ class RunnerUnitTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.parse_partition(bad)
 
-    def test_parse_list_fails_closed_on_unknown_lines_and_duplicates(self):
-        self.assertEqual(runner.parse_list("b: test\n\na: test\nc: benchmark\n"), ["a", "b", "c"])
-        for bad in ("a: test\nrunning 1 test\n", "a: test\na: test\n", "a\n"):
+    def test_parse_list_requires_a_matching_summary(self):
+        self.assertEqual(runner.parse_list("b: test\na: test\nc: benchmark\n\n2 tests, 1 benchmark\n"), ["a", "b", "c"])
+        self.assertEqual(runner.parse_list("0 tests, 0 benchmarks\n"), [])
+        for bad in ("a: test\nrunning 1 test\n\n1 test, 0 benchmarks\n", "a: test\na: test\n\n2 tests, 0 benchmarks\n",
+                    "a: test\n\n2 tests, 0 benchmarks\n", "a: test\n", ""):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.parse_list(bad)
 
@@ -123,6 +126,12 @@ class RunnerExecutionTests(unittest.TestCase):
         for k in range(2):
             self.assertEqual(self.run_runner(f"{k}/2", "--skip", "two").returncode, 0)
             self.assertFalse({"a::two", "a::two_more"} & set(self.ran()))
+
+    def test_listing_without_a_summary_fails_closed(self):
+        # A binary that lists nothing (no libtest summary) must not be skipped.
+        with unittest.mock.patch.dict(os.environ, {"FAKE_SILENT_LIST": "1"}):
+            result = self.run_runner("0/2")
+        self.assertEqual((result.returncode, self.ran()), (1, []), result.stderr)
 
     def test_early_successful_exit_fails_closed(self):
         # The binary exits 0 after running only one of its selected tests.
