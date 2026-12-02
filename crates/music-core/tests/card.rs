@@ -45,13 +45,16 @@ fn validate(body: &Value, revision: u64) {
     assert!(count <= 40 && chars <= 4000, "{count} parts, {chars} chars");
 }
 
-fn walk(value: &Value, parent: u64, visit: &mut impl FnMut(&Value)) {
-    let children = value["components"].as_array().into_iter().flatten();
-    for node in children.chain(value.get("accessory")) {
-        let kind = node["type"].as_u64().unwrap();
-        assert!(allowed(parent).contains(&kind), "{kind} inside {parent}");
+fn walk(value: &Value, kind: u64, visit: &mut impl FnMut(&Value)) {
+    for node in value["components"].as_array().into_iter().flatten() {
+        let child = node["type"].as_u64().unwrap();
+        assert!(allowed(kind).contains(&child), "{child} inside {kind}");
         visit(node);
-        walk(node, kind, visit);
+        walk(node, child, visit);
+    }
+    if let Some(accessory) = value.get("accessory") {
+        assert!(kind == 9 && accessory["type"] == 11, "accessory on {kind}");
+        visit(accessory);
     }
 }
 

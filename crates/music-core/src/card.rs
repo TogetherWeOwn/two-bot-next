@@ -12,7 +12,7 @@ const COMPONENTS_V2: u32 = 1 << 15;
 const UP_NEXT: usize = 3;
 const TEXT_CHARS: usize = 100;
 const IDLE: &str = "Nothing is playing. Queue something with `/music play`.";
-const MARKDOWN: &str = "\\*_~`|><#[]()-:@";
+const MARKDOWN: &str = "\\*_~`|><#[]()-+.:@";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -224,27 +224,23 @@ fn clean(value: &str) -> String {
     out
 }
 
-/// An absolute HTTPS URL: an ASCII DNS host, an optional port, no credentials and only
-/// visible ASCII. The value itself is passed through unchanged.
-fn https(url: &str) -> bool {
-    let Some(rest) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")) else {
+/// An absolute HTTPS URL with a DNS host, valid escapes and only visible ASCII. The raw value
+/// is sent unchanged, so its host must equal the parsed one: no repairs, IPs or credentials.
+fn https(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    let authority = url[rest.len()..]
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
-    let label = |l: &str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
+    let raw_host = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#', ':']).next());
+    let dns = |host: &str| {
+        host.contains('.') && raw_host.is_some_and(|raw| raw.eq_ignore_ascii_case(host))
     };
-    host.contains('.')
-        && host.split('.').all(label)
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port > 0)
-        && url.len() <= 2048
-        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+    let mut escapes = raw.split('%').skip(1).map(|s| s.as_bytes().get(..2));
+    url.scheme() == "https"
+        && matches!(url.host(), Some(url::Host::Domain(host)) if dns(host))
+        && url.port() != Some(0)
+        && escapes.all(|hex| hex.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
+        && raw.len() <= 2048
+        && raw.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
