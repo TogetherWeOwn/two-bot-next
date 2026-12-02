@@ -973,7 +973,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
          INSERT INTO music_member_settings VALUES ('1', '2', true);
          INSERT INTO music_member_erasure_fences VALUES
             ('1', sha256('1:2'::bytea), '2026-01-01 00:00Z'),
-            ('1', sha256('1:3'::bytea), '2026-01-01 00:00Z');",
+            ('1', sha256('1:3'::bytea), '2026-01-01 00:00Z'),
+            ('1', sha256('1:4'::bytea), '2026-01-01 00:00Z');",
     )
     .execute(pool)
     .await
@@ -992,6 +993,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
     sqlx::raw_sql(
         "UPDATE music_member_erasure_fences SET fenced_at = '2026-01-02 00:00Z'
             WHERE member_key = sha256('1:2'::bytea);
+         UPDATE music_member_erasure_fences SET fenced_at = '2025-12-31 00:00Z'
+            WHERE member_key = sha256('1:4'::bytea);
          DELETE FROM music_member_erasure_fences WHERE member_key = sha256('1:3'::bytea);",
     )
     .execute(pool)
@@ -999,12 +1002,14 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
     .unwrap();
     let report = restore(pool, &path).await.unwrap();
     assert!(report.ok);
-    assert_eq!(report.restored["music_member_erasure_fences"], 2);
+    assert_eq!(report.restored["music_member_erasure_fences"], 3);
     let preserved: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM music_member_erasure_fences
                         WHERE member_key = sha256('1:2'::bytea) AND fenced_at = '2026-01-02 00:00Z')
             AND EXISTS (SELECT FROM music_member_erasure_fences
                         WHERE member_key = sha256('1:3'::bytea) AND fenced_at = '2026-01-01 00:00Z')
+            AND EXISTS (SELECT FROM music_member_erasure_fences
+                        WHERE member_key = sha256('1:4'::bytea) AND fenced_at = '2026-01-01 00:00Z')
             AND NOT EXISTS (SELECT FROM music_favorites)
             AND NOT EXISTS (SELECT FROM music_member_settings)",
     )

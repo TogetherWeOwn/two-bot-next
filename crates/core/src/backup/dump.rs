@@ -514,7 +514,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     let manifest = contents.manifest;
     let missing = manifest.missing_tables();
     if !missing.is_empty() {
-        tracing::warn!(version = manifest.version, tables = ?missing, "old dump lacks tables; restore clears missing data and preserves Steam erasure cutoffs");
+        tracing::warn!(version = manifest.version, tables = ?missing, "old dump lacks tables; restore clears missing data and preserves erasure cutoffs");
     }
     let mut dropped_columns: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -557,6 +557,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // TABLE is transactional: error/cancellation rolls back data AND guards.
     // trg_guild_settings_version stays enabled: it allocates fresh CAS tokens.
     // https://www.postgresql.org/docs/16/sql-altertable.html
+    // Take locks in the same order as erasure transactions.
     cleared_tables.sort_unstable();
     sqlx::query(audited(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",

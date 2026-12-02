@@ -1031,24 +1031,7 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     .get("version")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| refuse("manifest has an invalid version"))?;
-                if version != 3
-                    && version != 4
-                    && version != 5
-                    && version != 6
-                    && version != 7
-                    && version != 8
-                    && version != 9
-                    && version != 10
-                    && version != 11
-                    && version != 12
-                    && version != 13
-                    && version != 14
-                    && version != 15
-                    && version != 16
-                    && version != 17
-                    && version != 18
-                    && version != u64::from(DUMP_VERSION)
-                {
+                if !(3..=u64::from(DUMP_VERSION)).contains(&version) {
                     return Err(refuse(format!(
                         "dump version {version}, this build reads versions 3 through {DUMP_VERSION}"
                     )));
