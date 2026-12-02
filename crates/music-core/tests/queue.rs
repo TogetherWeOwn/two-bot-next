@@ -52,8 +52,11 @@ fn queue_edits_and_limits() {
     actual.sort_unstable();
     assert_eq!(actual, ["b", "d", "e", "f", "g", "p"]);
     queue.clear();
-    assert_eq!(queue.upcoming().len(), 0);
     assert_eq!(queue.current(), Some(&track("a")));
+    for member in 1..=4 {
+        queue.add(member, track(member), false).unwrap();
+    }
+    assert_eq!(order(&queue), ["1", "2", "3", "4"]);
 }
 
 #[test]

@@ -110,20 +110,18 @@ impl Queue {
             .map_or(0, |index| index + 1);
         let mut served = HashSet::new();
         if first == 0 {
-            if let Some(current) = &self.current {
-                served.insert(current.requester);
+            for entry in self.current.iter().chain(self.upcoming.front()) {
+                served.insert(entry.requester);
             }
         }
         let index = self
             .upcoming
             .iter()
             .enumerate()
-            .skip(first)
+            .skip(first.max(1))
             .find_map(|(index, queued)| (!served.insert(queued.requester)).then_some(index))
             .unwrap_or(self.upcoming.len());
-        // Keep the visible next slot, including an explicit play-next.
-        self.upcoming
-            .insert(index.max(1.min(self.upcoming.len())), entry);
+        self.upcoming.insert(index, entry);
     }
 
     pub fn upcoming(&self) -> impl ExactSizeIterator<Item = &Track> {
