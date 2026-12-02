@@ -24,22 +24,9 @@ void daveSessionSetExternalSender(void *handle, const uint8_t *input, size_t siz
     Session *session = handle;
     if (size != 1 || input[0] != 4) session->report("fixture", "discarded", session->context);
 }
-void daveSessionGetMarshalledKeyPackage(void *session, uint8_t **out, size_t *len) {
-    assert(session);
-    *out = malloc(1);
-    **out = 5;
-    *len = 1;
-}
-void *daveSessionProcessCommit(void *session, const uint8_t *input, size_t size) {
-    assert(session && size == 1);
-    uint8_t *result = malloc(1);
-    *result = input[0];
-    return result;
-}
-bool daveCommitResultIsFailed(void *result) { return *(uint8_t *)result == 2; }
-bool daveCommitResultIsIgnored(void *result) { return *(uint8_t *)result == 3; }
 void *daveSessionProcessWelcome(void *session, const uint8_t *input, size_t size) {
-    return daveSessionProcessCommit(session, input, size);
+    assert(session && size == 1 && input[0] == 1);
+    return malloc(1);
 }
 void *daveSessionGetKeyRatchet(void *session, const char *user) {
     assert(session && !strcmp(user, "5"));
@@ -70,7 +57,5 @@ unsigned daveEncryptorEncrypt(void *encryptor, unsigned media, uint32_t ssrc, co
 #define RELEASE(name) void name(void *ptr) { free(ptr); }
 RELEASE(daveSessionDestroy)
 RELEASE(daveWelcomeResultDestroy)
-RELEASE(daveCommitResultDestroy)
 RELEASE(daveKeyRatchetDestroy)
 RELEASE(daveEncryptorDestroy)
-RELEASE(daveFree)

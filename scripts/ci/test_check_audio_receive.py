@@ -1,11 +1,14 @@
 """Exercise the CI guard against disposable Cargo workspaces and ELF binaries."""
 
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from check_audio_receive import check_lock, load_toml
 
 GUARD = Path(__file__).with_name("check_audio_receive.py").resolve()
 FIXTURE = Path(__file__).with_name("fixtures") / "audio_receive"
@@ -150,6 +153,19 @@ class AudioReceiveGuardTests(unittest.TestCase):
         lock = self.root / "Cargo.lock"
         lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["two-bot-music-audio 0.1.0"]'))
         self.assert_blocked("Cargo.lock: 'fixture' may not depend on 'two-bot-music-audio'")
+
+    def test_native_binding_lock_is_limited_to_the_worker(self):
+        deny = re.compile("|".join(load_toml(GUARD.with_name("audio-receive-denylist.toml"))["packages"]))
+        approved = dict.fromkeys(("music-worker-dave", "music-worker", "two-bot-music-audio"), "0.1.0")
+        binding = {"name": "music-worker-dave", "version": "0.1.0"}
+        worker = {"name": "music-worker", "version": "0.1.0", "dependencies": [binding["name"]]}
+        self.assertEqual(check_lock([binding, worker], deny, approved), [])
+        for replacement in ({"version": "0.2.0"}, {"source": "registry+https://github.com/rust-lang/crates.io-index"}):
+            with self.subTest(replacement=replacement):
+                self.assertIn("Cargo.lock: disallowed package 'music-worker-dave'",
+                              check_lock([{**binding, **replacement}], deny, approved))
+        self.assertIn("Cargo.lock: 'two-bot-music-audio' may not depend on 'music-worker-dave'",
+                      check_lock([binding, {**worker, "name": "two-bot-music-audio"}], deny, approved))
 
     def test_music_crates_reject_receive_source(self):
         source = self.music_workspace() / "src/main.rs"

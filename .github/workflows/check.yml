@@ -87,6 +87,7 @@ jobs:
       - name: Install pinned Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install --no-self-update
       - name: Enforce audio-receive privacy policy
+        # The native runtime is buildable before the worker gets a binary target.
         if: hashFiles('crates/music-worker/Dockerfile') == '' || hashFiles('crates/music-worker/src/main.rs') == ''
         run: python3 scripts/ci/check_audio_receive.py --build-music-worker "$RUNNER_TEMP/music-worker"
       - name: Verify the shipped worker executable from its container image

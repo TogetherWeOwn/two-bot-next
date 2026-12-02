@@ -1,10 +1,11 @@
-use std::{env, fs, os::unix::fs::DirBuilderExt, process::Command};
+use std::{env, fs, os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
 
 use super::*;
 
 #[test]
-fn native_abi_handles_rekeys_and_encryption_failures() {
-    let dir = env::temp_dir().join(format!("music-worker-dave-{}", std::process::id()));
+fn native_abi_handles_welcome_and_encryption_failures() {
+    let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = env::temp_dir().join(format!("music-worker-dave-{}-{now}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let path = dir.join("libdave.so");
     assert!(Command::new("cc")
@@ -27,13 +28,8 @@ fn native_abi_handles_rekeys_and_encryption_failures() {
     assert!(session.protect(&[1]).is_err());
     assert!(session.external_sender(&[]).is_err());
     session.external_sender(&[4]).unwrap();
-    assert_eq!(session.package().unwrap(), [5]);
-    assert!(session.advance(false, &[2]).is_err());
-    assert!(session.advance(false, &[3]).is_err());
-    session.advance(true, &[1]).unwrap();
+    session.welcome(&[1]).unwrap();
     assert!(session.ready());
     assert!(session.protect(&[0]).is_err());
     assert_eq!(session.protect(&[1, 2, 3]).unwrap(), [1, 2, 3, 9]);
-    session.advance(false, &[1]).unwrap();
-    session.advance(false, &[3]).unwrap();
 }

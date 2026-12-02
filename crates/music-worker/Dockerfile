@@ -1,9 +1,10 @@
 FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS native-builder
-RUN apt-get update && apt-get install -y --no-install-recommends cmake \
-    libssl-dev=3.0.22-1~deb12u2 nlohmann-json3-dev=3.11.2-2
 WORKDIR /native
-# Install the current Debian security package over the older OpenSSL in distroless.
-RUN apt-get download libssl3=3.0.22-1~deb12u2 \
+# Keep the signed package indexes at the snapshot that contains these versions.
+RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/archive/\1/20261202T000000Z@' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends cmake=3.25.1-1 libssl-dev=3.0.22-1~deb12u2 nlohmann-json3-dev=3.11.2-2 \
+    && apt-get download libssl3=3.0.22-1~deb12u2 \
     && dpkg-deb --extract libssl3_*.deb /openssl-runtime \
     && mkdir -p /openssl-runtime/var/lib/dpkg/status.d \
     && dpkg-query -s libssl3 > /openssl-runtime/var/lib/dpkg/status.d/libssl3
