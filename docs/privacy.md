@@ -288,6 +288,11 @@ step summary.
 
 ## Retention and explicit exceptions
 
+After publication (`V12_EFFECTIVE_AT`), raw captures move to 13 calendar
+months and cached Discord audit entries to two years. Legacy records keep
+their existing expiry. TODO (2026-12-02) — schedule removal of the legacy
+branch for `V12_EFFECTIVE_AT + 90 days`, after that cohort has drained.
+
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling nominal windows when invoked: raw presence/voice rows use a
 30-day window and the audit-log cache uses 45 days. The 72-hour receipt target
