@@ -13,16 +13,18 @@ on:
         type: string
         required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: deploy-music-staging
+  group: ${{ github.ref == 'refs/heads/main' && github.ref_protected && 'staging-lifecycle' || format('music-staging-refused-{0}', github.run_id) }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 30

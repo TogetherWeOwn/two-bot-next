@@ -1,0 +1,79 @@
+{
+  "name": "deploy-music-staging",
+  "run-name": "Deploy TWO Music staging from ${{ github.sha }}",
+  "on": {
+    "workflow_dispatch": {
+      "inputs": {
+        "identity": {
+          "type": "choice",
+          "options": [
+            "s1",
+            "s2"
+          ],
+          "required": "true"
+        },
+        "channel_id": {
+          "description": "Staging voice channel ID for synthetic playback",
+          "type": "string",
+          "required": "true"
+        }
+      }
+    }
+  },
+  "permissions": {},
+  "concurrency": {
+    "group": "${{ github.ref == 'refs/heads/main' && github.ref_protected && 'staging-lifecycle' || format('music-staging-refused-{0}', github.run_id) }}",
+    "cancel-in-progress": "false",
+    "queue": "max"
+  },
+  "jobs": {
+    "deploy": {
+      "if": "github.ref == 'refs/heads/main' && github.ref_protected",
+      "permissions": {
+        "contents": "read"
+      },
+      "runs-on": "ubuntu-latest",
+      "environment": "staging",
+      "timeout-minutes": "30",
+      "defaults": {
+        "run": {
+          "working-directory": "wrangler"
+        }
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": "false"
+          }
+        },
+        {
+          "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+          "with": {
+            "node-version": "22",
+            "cache": "npm",
+            "cache-dependency-path": "wrangler/package-lock.json"
+          }
+        },
+        {
+          "run": "npm ci"
+        },
+        {
+          "name": "Deploy and play the synthetic FLAC",
+          "env": {
+            "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+            "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
+            "MUSIC_STAGING_S1_TOKEN": "${{ secrets.MUSIC_STAGING_S1_TOKEN }}",
+            "MUSIC_STAGING_S2_TOKEN": "${{ secrets.MUSIC_STAGING_S2_TOKEN }}",
+            "MUSIC_STAGING_GUILD_ID": "${{ vars.MUSIC_STAGING_GUILD_ID }}",
+            "MUSIC_STAGING_CHANNEL_ID": "${{ inputs.channel_id }}",
+            "MUSIC_STAGING_IDENTITY": "${{ inputs.identity }}",
+            "MUSIC_STAGING_RUN_ID": "${{ github.run_id }}-${{ github.run_attempt }}",
+            "WRANGLER_OUTPUT_FILE_PATH": "${{ runner.temp }}/two-music-wrangler.jsonl"
+          },
+          "run": "set -euo pipefail\n[[ \"$MUSIC_STAGING_GUILD_ID\" =~ ^[1-9][0-9]{16,19}$ ]]\n[[ \"$MUSIC_STAGING_CHANNEL_ID\" =~ ^[1-9][0-9]{16,19}$ ]]\n[[ \"$MUSIC_STAGING_IDENTITY\" == s1 || \"$MUSIC_STAGING_IDENTITY\" == s2 ]]\ncase \"$MUSIC_STAGING_IDENTITY\" in\n  s1) MUSIC_STAGING_DISCORD_TOKEN=$MUSIC_STAGING_S1_TOKEN\n      MUSIC_STAGING_APPLICATION_ID=1087892796129685564 ;;\n  s2) MUSIC_STAGING_DISCORD_TOKEN=$MUSIC_STAGING_S2_TOKEN\n      MUSIC_STAGING_APPLICATION_ID=1088180504634863616 ;;\nesac\nexport MUSIC_STAGING_DISCORD_TOKEN\nunset MUSIC_STAGING_S1_TOKEN MUSIC_STAGING_S2_TOKEN\ntest -n \"$MUSIC_STAGING_DISCORD_TOKEN\"\numask 077\ndeploy_secrets=$(mktemp)\ntrap 'rm -- \"$deploy_secrets\"' EXIT\nMUSIC_SMOKE_AUTH=$(openssl rand -hex 32)\necho \"::add-mask::$MUSIC_SMOKE_AUTH\"\nexport MUSIC_SMOKE_AUTH\njq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_STAGING_DISCORD_TOKEN}' > \"$deploy_secrets\"\nunset MUSIC_STAGING_DISCORD_TOKEN\nnpx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \\\n  --secrets-file \"$deploy_secrets\" --var \"MUSIC_STAGING_GUILD_ID:$MUSIC_STAGING_GUILD_ID\" \\\n  --var \"MUSIC_STAGING_CHANNEL_ID:$MUSIC_STAGING_CHANNEL_ID\" --var \"MUSIC_STAGING_IDENTITY:$MUSIC_STAGING_IDENTITY\" \\\n  --var \"MUSIC_STAGING_APPLICATION_ID:$MUSIC_STAGING_APPLICATION_ID\" --var \"MUSIC_STAGING_RUN_ID:$MUSIC_STAGING_RUN_ID\"\nworker=$(jq -er 'select(.type == \"deploy\" and .worker_name == \"two-music-staging\") | .targets[0]' \"$WRANGLER_OUTPUT_FILE_PATH\")\n[[ \"$worker\" =~ ^(https://)?two-music-staging\\.[a-z0-9-]+\\.workers\\.dev$ ]]\nprintf 'header = \"Authorization: Bearer %s\"\\n' \"$MUSIC_SMOKE_AUTH\" | \\\n  curl --config - --fail-with-body --silent --show-error --max-time 120 \\\n    --request POST \"https://${worker#https://}/smoke\" | \\\n  jq -e 'select(.self_deaf == true and (.opus_frames_sent | type == \"number\" and . > 0))'\n"
+        }
+      ]
+    }
+  }
+}
