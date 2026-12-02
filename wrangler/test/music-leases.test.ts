@@ -62,15 +62,17 @@ test("an expired identity is reassigned only after confirmed exit, and renewals 
   time.now += LEASE_MS - 1000;
   assert.equal(await music.renew(1, 1), false); // missed heartbeats: the old container is stale
   assert.equal(await music.renew(2, 1), true);
-  assert.deepEqual(await music.lease(GUILD, C), { busy: [B] });
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] }); // A's channel stays held until exit
   await fire();
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] }); // retries are paced for every caller
   assert.equal(state.alarm, time.now + 60_000); // an unconfirmed stop retries each minute
   time.now += 30_000;
   assert.equal(await music.renew(2, 1), true);
   assert.equal(state.alarm, time.now + 30_000); // a healthy heartbeat keeps the earlier retry
+  time.now += 30_000;
   confirm = true;
   assert.deepEqual(await music.lease(GUILD, C), { identity: 1, epoch: 2 });
-  assert.deepEqual(stops, [101, 101, 101]);
+  assert.deepEqual(stops, [101, 101]);
   assert.equal(await music.renew(1, 1), false);
 });
 
@@ -81,7 +83,7 @@ test("concurrent leases share neither a pending identity nor split one channel",
   await music.lease(GUILD, A);
   time.now += LEASE_MS;
   const first = music.lease(GUILD, B);
-  assert.deepEqual(await music.lease(GUILD, C), { busy: [] });
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A] });
   finish(true);
   assert.deepEqual(await first, { identity: 1, epoch: 2 });
 
@@ -91,6 +93,16 @@ test("concurrent leases share neither a pending identity nor split one channel",
   time.now += LEASE_MS;
   const [x, y] = await Promise.all([two.music.lease(GUILD, C), two.music.lease(GUILD, C)]);
   assert.deepEqual([x, y], [{ identity: 1, epoch: 2 }, { identity: 1, epoch: 2 }]);
+
+  // An expired channel reuses its own identity after exit, never a spare one.
+  let exit = false;
+  const spare = guild(t, "2", async () => exit);
+  await spare.music.lease(GUILD, A);
+  time.now += LEASE_MS;
+  assert.deepEqual(await spare.music.lease(GUILD, A), { busy: [A] });
+  time.now += 60_000;
+  exit = true;
+  assert.deepEqual(await spare.music.lease(GUILD, A), { identity: 1, epoch: 2 });
 });
 
 test("a stop claim abandoned by a reset is retried", async (t) => {

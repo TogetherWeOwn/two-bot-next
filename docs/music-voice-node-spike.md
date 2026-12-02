@@ -246,3 +246,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   confirmed. The slot stays fenced while the stop runs; an unconfirmed stop,
   or a claim abandoned by a reset, retries from the alarm, and renewals never
   postpone that retry. An absent or invalid `MUSIC_POOL_SIZE` is an empty pool.
+- A channel keeps its identity until that container's exit is confirmed, so
+  a spare identity never joins it. Failed stops are retried once a minute,
+  whoever asks.
+- One deployment serves one guild with one credential pool. Change
+  `MUSIC_GUILD_ID` only after draining: set `MUSIC_POOL_SIZE` to 0 and confirm
+  every music container has exited, because a new guild opens a fresh allocator.

@@ -21,7 +21,8 @@ export interface MusicEnv {
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 
 const MINUTE = 60_000;
-// A stop claim older than this was abandoned by a reset and is retried.
+// A stop claim older than this was abandoned by a reset and is retried. A failed
+// stop backdates its claim so the next attempt, from any caller, waits a minute.
 const STOP_CLAIM_MS = 2 * MINUTE;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
 export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
@@ -64,7 +65,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   private busy(now: number): { busy: string[] } {
     return { busy: this.rows<{ channel: string }>(
-      "SELECT DISTINCT channel FROM slots WHERE expires > ? AND identity <= ? ORDER BY channel", now, poolSize(this.env),
+      "SELECT DISTINCT channel FROM slots WHERE channel IS NOT NULL AND identity <= ? ORDER BY channel", poolSize(this.env),
     ).map((row) => row.channel) };
   }
 
@@ -75,10 +76,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const pool = poolSize(this.env);
     for (let identity = 1; identity <= pool; identity++) this.sql.exec("INSERT OR IGNORE INTO slots VALUES (?, 0, NULL, NULL, 0)", identity);
     const now = Date.now();
-    const slots = this.rows<Slot>("SELECT * FROM slots WHERE identity <= ? AND stopping = 0 ORDER BY identity", pool);
-    const same = slots.find((slot) => slot.channel === channel && slot.expires! > now);
-    if (same) return { identity: same.identity, epoch: same.epoch };
-    const free = slots.find((slot) => slot.expires === null) ?? slots.find((slot) => slot.expires! <= now);
+    const slots = this.rows<Slot>("SELECT * FROM slots WHERE identity <= ? ORDER BY identity", pool);
+    // A channel keeps its identity until that container's exit is confirmed: an
+    // expired or stopping holder is reaped and reused, never joined by a spare.
+    const same = slots.find((slot) => slot.channel === channel);
+    if (same && same.expires! > now && same.stopping === 0) return { identity: same.identity, epoch: same.epoch };
+    const free = same ?? slots.find((slot) => slot.expires === null && slot.stopping === 0)
+      ?? slots.find((slot) => slot.expires! <= now && slot.stopping <= now - STOP_CLAIM_MS);
     if (!free || (free.expires !== null && !await this.reap(free))) return this.busy(now);
     // Another request may have placed this channel while the stop was confirmed.
     const [placed] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND identity <= ?", channel, Date.now(), pool);
@@ -102,7 +106,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return renewed;
   }
 
-  /** Called only after the identity's container has exited. */
+  /** Trusted MusicBot callback: the identity's container exit is already confirmed. */
   async release(identity: number, epoch: number): Promise<void> {
     this.ended(identity, epoch);
     await this.arm();
@@ -116,20 +120,21 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
   private async reap(slot: Slot): Promise<boolean> {
     const now = Date.now();
-    if (this.rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND (stopping = 0 OR stopping < ?) RETURNING identity",
-      now, slot.identity, slot.epoch, now - STOP_CLAIM_MS).length !== 1) return false;
+    if (this.rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND expires <= ? AND stopping <= ? RETURNING identity",
+      now, slot.identity, slot.epoch, now, now - STOP_CLAIM_MS).length !== 1) return false;
     let stopped = false;
-    try { stopped = await this.bot(slot.identity).stopAndConfirm(slot.epoch); } catch { /* the alarm retries */ }
+    try { stopped = await this.bot(slot.identity).stopAndConfirm(slot.epoch); } catch { /* retried after a minute */ }
     if (stopped) this.ended(slot.identity, slot.epoch);
-    else this.sql.exec("UPDATE slots SET stopping = 0 WHERE identity = ? AND epoch = ?", slot.identity, slot.epoch);
+    else this.sql.exec("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND stopping = ?",
+      Date.now() - STOP_CLAIM_MS + MINUTE, slot.identity, slot.epoch, now);
     return stopped;
   }
 
   /** Earliest pending work; subclasses add their own due times. */
   protected nextDue(now: number): number {
-    const { expiry } = this.sql.exec<{ expiry: number | null }>("SELECT min(expires) AS expiry FROM slots").one();
-    // A failed stop retries each minute rather than spinning.
-    return expiry === null ? Infinity : Math.max(expiry, expiry <= now ? now + MINUTE : 0);
+    const { due } = this.sql.exec<{ due: number | null }>(
+      "SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL", STOP_CLAIM_MS).one();
+    return due ?? Infinity;
   }
 
   /** Only ever moves the alarm earlier, so renewals cannot postpone a pending retry. */
@@ -142,7 +147,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   override async alarm() {
     const now = Date.now();
-    for (const slot of this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND (stopping = 0 OR stopping < ?)", now, now - STOP_CLAIM_MS)) {
+    for (const slot of this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)) {
       await this.reap(slot);
     }
     await this.arm();
