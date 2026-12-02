@@ -1,8 +1,6 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
 pub enum Direction {
     ToMusic = 1,
     ToBot = 2,

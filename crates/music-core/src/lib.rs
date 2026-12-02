@@ -1,4 +1,4 @@
-//! Pure playback and control policies for TWO Music.
+//! In-memory playback rules for a single music session.
 pub mod autoplay;
 pub mod control;
 pub mod lease;

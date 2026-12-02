@@ -91,7 +91,7 @@ impl Queue {
         Ok(())
     }
 
-    fn check_length(&self, track: &Track) -> Result<(), AddError> {
+    pub(crate) fn check_length(&self, track: &Track) -> Result<(), AddError> {
         (!track.duration.is_zero() && track.duration <= self.limits.max_track_length)
             .then_some(())
             .ok_or(AddError::TrackLength)

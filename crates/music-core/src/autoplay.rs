@@ -1,155 +1,160 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use rand::seq::SliceRandom;
 
 use crate::lease::{Lease, Session};
 use crate::queue::{Queue, Track};
 
-pub struct VoiceEligibility {
+pub struct Voice {
+    pub member: u64,
     pub channel: u64,
     pub deaf: bool,
     pub self_deaf: bool,
+    pub read_at: u64,
 }
 
-/// Use for each fresh lookup after channel-members and again during the turn.
-pub fn eligible(channel: u64, lookup: Option<VoiceEligibility>) -> bool {
-    lookup.is_some_and(|voice| voice.channel == channel && !voice.deaf && !voice.self_deaf)
+/// Check fresh Discord results before requesting favorites for the verified IDs.
+pub fn eligible(channel: u64, voice: &Voice) -> bool {
+    voice.channel == channel && !voice.deaf && !voice.self_deaf
 }
 
-pub struct Favorite {
-    pub recording_mbid: String,
-    pub candidate_version: String,
+#[derive(Clone, Copy)]
+pub struct Favorite<'a> {
+    pub member: u64,
+    pub recording_mbid: &'a str,
+    pub version: &'a str,
+}
+
+pub fn candidates<'a>(
+    verified: &HashSet<u64>,
+    mut lists: Vec<Vec<Favorite<'a>>>,
+    queue: &Queue,
+    rng: &mut impl rand::Rng,
+) -> Vec<Favorite<'a>> {
+    lists.shuffle(rng);
+    for list in &mut lists {
+        list.shuffle(rng);
+    }
+    let mut lists = VecDeque::from(lists);
+    let mut seen = HashSet::new();
+    std::iter::from_fn(|| {
+        while let Some(mut list) = lists.pop_front() {
+            if let Some(favorite) = list.pop() {
+                lists.push_back(list);
+                return Some(favorite);
+            }
+        }
+        None
+    })
+    .filter(|favorite| {
+        verified.contains(&favorite.member)
+            && !queue.recently_played(favorite.recording_mbid)
+            && seen.insert(favorite.recording_mbid)
+    })
+    .take(4)
+    .collect()
 }
 
 #[derive(Clone, Copy)]
 pub struct Pick {
-    session: Session,
-    switch_revision: u64,
+    pub session: Session,
+    pub switch_revision: u64,
     queue_revision: u64,
 }
 
 impl Pick {
-    /// Capture before querying channel members. A disabled switch has no enabled revision.
-    pub fn begin(session: Session, enabled_revision: Option<u64>, queue: &Queue) -> Option<Self> {
+    /// Capture before querying channel members. None represents a disabled switch.
+    pub fn begin(session: Session, revision: Option<u64>, queue: &Queue) -> Option<Self> {
         Some(Self {
             session,
-            switch_revision: enabled_revision?,
+            switch_revision: revision?,
             queue_revision: queue.autoplay_revision()?,
         })
     }
 
-    /// Use exactly the freshly verified members for the favorites-for request.
-    pub fn candidates(
-        self,
-        verified: &HashSet<u64>,
-        favorites: HashMap<u64, Vec<Favorite>>,
-        queue: &Queue,
-        rng: &mut impl rand::Rng,
-    ) -> impl Iterator<Item = Candidate> {
-        let current = queue.autoplay_revision() == Some(self.queue_revision);
-        let mut lists = VecDeque::new();
-        for (member, mut list) in favorites {
-            if !current || !verified.contains(&member) {
-                continue;
-            }
-            list.retain(|favorite| !queue.recently_played(&favorite.recording_mbid));
-            if !list.is_empty() {
-                list.shuffle(rng);
-                lists.push_back((member, list));
-            }
-        }
-        lists.make_contiguous().shuffle(rng);
-        std::iter::from_fn(move || {
-            let (member, mut list) = lists.pop_front()?;
-            let favorite = list.pop()?;
-            if !list.is_empty() {
-                lists.push_back((member, list));
-            }
-            Some(Candidate {
-                pick: self,
-                member,
-                favorite,
-            })
-        })
-        .take(4)
-    }
-}
-
-pub struct Candidate {
-    pick: Pick,
-    pub member: u64,
-    pub favorite: Favorite,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct TurnRequest {
-    pub session: Session,
-    pub switch_revision: u64,
-    pub attempt_id: u128,
-}
-
-impl Candidate {
-    pub fn request(&self, attempt_id: u128) -> TurnRequest {
-        TurnRequest {
-            session: self.pick.session,
-            switch_revision: self.pick.switch_revision,
-            attempt_id,
-        }
-    }
-
-    /// Finish inside the guild turn using fresh voice and version-confirmation reads.
-    pub fn commit(
-        self,
-        turn: Turn,
-        attempt_id: u128,
-        read: Readback,
-        queue: &mut Queue,
-    ) -> Option<Attribution> {
-        if turn.request != self.request(attempt_id)
-            || read.session != self.pick.session
-            || read.now >= turn.expires
-            || read.track.recording_mbid != self.favorite.recording_mbid
-            || read.confirmed_version.as_deref() != Some(self.favorite.candidate_version.as_str())
-            || read.confirmed_member != self.member
-            || !eligible(self.pick.session.channel, read.voice)
-        {
-            return None;
-        }
-        queue.commit_autoplay(self.pick.queue_revision, read.track)?;
-        Some(Attribution(read.show_name.then_some(self.member)))
-    }
-}
-
-/// A successful confirmation supplies the current naming choice for this candidate version.
-pub struct Readback {
-    pub session: Session,
-    pub now: u64,
-    pub track: Track,
-    pub voice: Option<VoiceEligibility>,
-    pub confirmed_member: u64,
-    pub confirmed_version: Option<String>,
-    pub show_name: bool,
-}
-
-pub struct Attribution(pub Option<u64>);
-
-/// The guild writer must hold this turn across the fresh reads and session commit.
-pub struct Turn {
-    request: TurnRequest,
-    expires: u64,
-}
-
-impl TurnRequest {
-    pub fn admit(self, enabled_revision: Option<u64>, lease: &Lease, now: u64) -> Option<Turn> {
-        if enabled_revision != Some(self.switch_revision) {
-            return None;
-        }
-        let expires = now
-            .checked_add(5)?
-            .min(lease.expires_at(self.session, now)?);
-        Some(Turn {
-            request: self,
+    /// The guild writer serializes switch and lease changes and claims the one-use ID.
+    pub fn admit(self, revision: Option<u64>, lease: &Lease, id: u128, now: u64) -> Option<Turn> {
+        let lease_expiry = lease.expires_at(self.session, now)?;
+        let expires = now.checked_add(5_000)?.min(lease_expiry);
+        (revision == Some(self.switch_revision)).then_some(Turn {
+            pick: self,
+            id,
+            admitted: now,
             expires,
         })
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reject {
+    Member,
+    Discard,
+}
+
+pub struct Turn {
+    pick: Pick,
+    id: u128,
+    admitted: u64,
+    expires: u64,
+}
+
+impl Turn {
+    /// Use before opening the confirmation transaction and again under its locks.
+    pub fn check(&self, queue: &Queue, voice: Option<&Voice>, now: u64) -> Result<(), Reject> {
+        if now >= self.expires || queue.autoplay_revision() != Some(self.pick.queue_revision) {
+            return Err(Reject::Discard);
+        }
+        voice
+            .filter(|voice| {
+                voice.read_at > self.admitted
+                    && voice.read_at <= now
+                    && eligible(self.pick.session.channel, voice)
+            })
+            .map(|_| ())
+            .ok_or(Reject::Member)
+    }
+
+    /// The actor defers queue commands while the reservation holds its mutable borrow.
+    /// Drop it on abort or timeout. Invoke it only on a confirmed transaction success.
+    pub fn reserve<'a>(
+        self,
+        read: Provisional,
+        track: &Track,
+        queue: &'a mut Queue,
+    ) -> Result<impl FnOnce(u128, u64, bool) -> Option<Option<u64>> + use<'a>, Reject> {
+        if read.session != self.pick.session || read.id != self.id {
+            return Err(Reject::Discard);
+        }
+        self.check(queue, read.voice.as_ref(), read.now)?;
+        let revision = self.pick.queue_revision;
+        if read.version != Some(read.favorite.version)
+            || track.recording_mbid != read.favorite.recording_mbid
+            || read
+                .voice
+                .is_none_or(|voice| voice.member != read.favorite.member)
+            || queue.recently_played(&track.recording_mbid)
+            || queue.check_length(track).is_err()
+        {
+            return Err(Reject::Member);
+        }
+        let track = track.clone();
+        let member = read.favorite.member;
+        Ok(move |id, now, show_name| {
+            if id != self.id || !(read.now..self.expires).contains(&now) {
+                return None;
+            }
+            queue.commit_autoplay(revision, track)?;
+            Some(show_name.then_some(member))
+        })
+    }
+}
+
+pub struct Provisional<'a> {
+    pub session: Session,
+    pub id: u128,
+    pub now: u64,
+    pub voice: Option<Voice>,
+    pub favorite: Favorite<'a>,
+    /// Matching version read while the favorite and erasure state are locked.
+    pub version: Option<&'a str>,
 }

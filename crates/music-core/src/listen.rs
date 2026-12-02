@@ -1,27 +1,25 @@
 use serde::Serialize;
 
 #[derive(Serialize)]
-pub struct ListenPayload {
-    /// Omit for a playing-now update.
+pub struct ListenPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listened_at: Option<u64>,
-    pub track_metadata: SongDetails,
+    pub track_metadata: SongDetails<'a>,
 }
 
 #[derive(Serialize)]
-pub struct SongDetails {
-    pub artist_name: String,
-    pub track_name: String,
+pub struct SongDetails<'a> {
+    pub artist_name: &'a str,
+    pub track_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub release_name: Option<String>,
-    pub additional_info: MusicBrainzIds,
+    pub release_name: Option<&'a str>,
+    pub additional_info: MusicBrainzIds<'a>,
 }
 
 #[derive(Serialize)]
-pub struct MusicBrainzIds {
-    pub recording_mbid: String,
+pub struct MusicBrainzIds<'a> {
+    pub recording_mbid: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub release_mbid: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub artist_mbids: Vec<String>,
+    pub release_mbid: Option<&'a str>,
+    pub artist_mbids: &'a [&'a str],
 }
