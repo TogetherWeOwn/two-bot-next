@@ -21,6 +21,8 @@
  */
 
 import { Container } from "@cloudflare/containers";
+import { env as workerEnv, WorkerEntrypoint } from "cloudflare:workers";
+import { forwardControl, MUSIC_CALLBACK_PREFIX, MUSIC_HOST, musicEnabled } from "./music-bridge.ts";
 import type { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 // SDK 0.3.7 reattaches outbound callbacks even for an already-running process.
 // https://developers.cloudflare.com/containers/container-package/
@@ -189,6 +191,12 @@ function sameAutomodServingPin(pin: AutomodServingPin, observed: AutomodServingP
 
 export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv {
   TWO_BOT: DurableObjectNamespace<TwoBotContainer>;
+  /** Service binding to the two-music Worker's MusicControl entrypoint. */
+  MUSIC_CONTROL?: Fetcher;
+  /** Exact "1" routes music control both ways; anything else keeps it dark. */
+  TWO_MUSIC_ENABLED?: string;
+  /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
+  MUSIC_CONTROL_HMAC?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
   CF_VERSION_METADATA?: { id: string };
   /** Dedicated control bearer secret; absent means no control operations. */
@@ -907,6 +915,8 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.TWO_OPS_CONFIG_URL && env.OPS_CONTROL_TOKEN) {
     vars["TWO_OPS_CONFIG_TOKEN"] = env.OPS_CONTROL_TOKEN;
   }
+  // The music signing key reaches the container only while enabled; never logged.
+  if (musicEnabled(env) && env.MUSIC_CONTROL_HMAC) vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC;
   return vars;
 }
 
@@ -1390,6 +1400,7 @@ export class TwoBotContainer extends Container<Env> {
     if (url.pathname === STAGING_AUTOMOD_PATH) return this.stagingAutomodBridge(request);
     if (url.pathname === ACTIONS_PATH) return this.internalActions(request);
     if (url.pathname === EVENTSUB_PATH) return this.internalEventsub(request);
+    if (url.pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return this.musicCallback(request);
     const mcpAuditRead = url.origin === "http://c" && url.pathname === OPS_AUDIT_PATH
       && !url.search && request.method === "GET" && request.headers.get(MCP_AUDIT_READ_HEADER) === "1";
     if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH
@@ -1700,6 +1711,22 @@ export class TwoBotContainer extends Container<Env> {
       status: upstream.status,
       headers: withSecurityHeaders({ "content-type": contentType, "cache-control": "no-store" }),
     });
+  }
+
+  /** MusicCallback's signed calls, fenced; never starts the Container. Rust verifies. */
+  private async musicCallback(request: Request): Promise<Response> {
+    if (!musicEnabled(this.env)) return notFound();
+    try {
+      return await this.owned(async () => {
+        await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        if (!this.ctx.container?.running) return new Response(null, { status: 503 });
+        const container = { fetch: (forward: Request) => this.containerFetch(forward) } as Fetcher;
+        return forwardControl(request, container, "http://c");
+      });
+    } catch (error) {
+      refused(error);
+      return new Response(null, { status: 503 });
+    }
   }
 
   /**
@@ -2750,6 +2777,28 @@ export class TwoBotContainer extends Container<Env> {
     // The SDK logs errors thrown by hooks too; replace rather than rethrow the
     // original exception, and do not retain a credential-bearing cause.
     throw new Error("container_lifecycle_failed");
+  }
+}
+
+/** The two-bot container's calls to TWO Music, over the MUSIC_CONTROL binding. */
+export function musicOutbound(request: Request, env: Env): Promise<Response> | Response {
+  if (!musicEnabled(env)) return new Response(null, { status: 503 });
+  return forwardControl(request, env.MUSIC_CONTROL, "https://two-music.internal");
+}
+
+// Registered (via the SDK's static setter) only while enabled, so a dark
+// deployment starts the container exactly as before, with no interception.
+if (musicEnabled(workerEnv as Partial<Env>)) TwoBotContainer.outboundByHost = { [MUSIC_HOST]: musicOutbound };
+
+/** TWO Music's private service-binding entrypoint into two-bot. */
+export class MusicCallback extends WorkerEntrypoint<Env> {
+  override async fetch(request: Request): Promise<Response> {
+    if (!musicEnabled(this.env) || !new URL(request.url).pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return notFound();
+    const forwarded = new Request(request);
+    forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(this.env.CF_VERSION_METADATA?.id));
+    try {
+      return await this.env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
+    } catch (error) { return refused(error); }
   }
 }
 

@@ -1,0 +1,28 @@
+# two-music: the TWO Music control Worker (docs/music-voice-node-spike.md).
+# No deploy workflow targets this config yet; production music config is a
+# separate protected change. Secrets (MUSIC_CONTROL_HMAC, NNTUNE_API_KEY) and
+# NNTUNE_API_BASE are set per environment, never committed.
+name = "two-music"
+main = "src/music/index.ts"
+compatibility_date = "2026-09-29"
+workers_dev = false
+preview_urls = false
+
+[env.staging]
+name = "two-music-staging"
+workers_dev = false
+preview_urls = false
+
+[[env.staging.durable_objects.bindings]]
+name = "CATALOGUE"
+class_name = "Catalogue"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["Catalogue"]
+
+# Music-to-bot calls enter only two-bot's MusicCallback entrypoint.
+[[env.staging.services]]
+binding = "TWO_BOT"
+service = "two-bot-next-staging"
+entrypoint = "MusicCallback"

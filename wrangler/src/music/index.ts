@@ -1,5 +1,5 @@
-import { DurableObject } from "cloudflare:workers";
-import { verifiedNonce } from "./control.ts";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { claimNonce, verifiedNonce } from "./control.ts";
 
 interface Env {
   CATALOGUE: DurableObjectNamespace<Catalogue>;
@@ -19,12 +19,17 @@ function route({ url, method }: Request) {
   if (method === "POST" && target.pathname === "/internal/catalogue/sync" && !target.search) return "sync";
 }
 
-export default {
-  fetch(request: Request, env: Env) {
+// Internal control routes are reachable only through the MusicControl
+// service-binding entrypoint, never this Worker's public origin.
+export default { fetch: () => new Response(null, { status: 404 }) };
+
+/** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
+export class MusicControl extends WorkerEntrypoint<Env> {
+  override fetch(request: Request) {
     if (!route(request)) return new Response(null, { status: 404 });
-    return env.CATALOGUE.getByName("nntune").fetch(request);
-  },
-};
+    return this.env.CATALOGUE.getByName("nntune").fetch(request);
+  }
+}
 
 function boundedText(value: unknown): string {
   if (typeof value !== "string" || value.length > 1024) throw Error("invalid catalogue text");
@@ -79,9 +84,8 @@ export class Catalogue extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, published INTEGER, synced INTEGER, cursor TEXT, clock INTEGER, alerted INTEGER);
-      INSERT OR IGNORE INTO state VALUES (1, 0, 0, NULL, 0, 0);
-      CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, published INTEGER, synced INTEGER, cursor TEXT, alerted INTEGER);
+      INSERT OR IGNORE INTO state VALUES (1, 0, 0, NULL, 0);
       CREATE TABLE IF NOT EXISTS cursors (cursor TEXT PRIMARY KEY);
     `);
     for (const slot of [0, 1]) {
@@ -93,8 +97,8 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   private state() {
-    return this.sql.exec<{ published: number; synced: number; cursor: string | null; clock: number; alerted: number }>(
-      "SELECT published, synced, cursor, clock, alerted FROM state WHERE id = 1",
+    return this.sql.exec<{ published: number; synced: number; cursor: string | null; alerted: number }>(
+      "SELECT published, synced, cursor, alerted FROM state WHERE id = 1",
     ).one();
   }
 
@@ -108,16 +112,9 @@ export class Catalogue extends DurableObject<Env> {
     const target = new URL(request.url);
     const query = target.searchParams.get("q") ?? "";
     if (query.length > 160) return new Response(null, { status: 400 });
-    const now = () => Math.max(this.state().clock, Math.floor(Date.now() / 1000));
-    const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, now());
-    if (signed && request.body && !(await request.body.getReader().read()).done) return new Response(null, { status: 400 });
-    const claimed = signed && this.ctx.storage.transactionSync(() => {
-      const time = now();
-      if (Math.abs(time - signed.time) > 60) return false;
-      this.sql.exec("UPDATE state SET clock = ?", time);
-      this.sql.exec("DELETE FROM nonces WHERE expires < ?", time);
-      return this.sql.exec("INSERT OR IGNORE INTO nonces VALUES (?, ?) RETURNING nonce", signed.nonce, time + 120).toArray().length === 1;
-    });
+    const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
+    if (signed?.body.length) return new Response(null, { status: 400 });
+    const claimed = signed && claimNonce(this.ctx.storage, signed);
     if (!claimed) return new Response(null, { status: 401 });
     if (action === "sync") {
       if (!this.syncing) await this.schedule(0);

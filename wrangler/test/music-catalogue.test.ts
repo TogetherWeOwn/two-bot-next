@@ -10,7 +10,7 @@ const origin = "https://api.nntune.com";
 const canary = "canary-query-forest canary-name canary-nick 889902336000000077";
 const fixtures = JSON.parse(await readFile(new URL("./fixtures/music/catalogue.json", import.meta.url), "utf8"));
 
-function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1000)) {
+function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1000), body = "") {
   const nonce = randomBytes(16);
   const number = (value: number) => {
     const bytes = Buffer.alloc(8);
@@ -19,8 +19,8 @@ function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1
   };
   const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
   for (const field of [method, target]) mac.update(number(Buffer.byteLength(field))).update(field);
-  mac.update(createHash("sha256").digest()).update(number(time)).update(nonce);
-  return { method, headers: {
+  mac.update(createHash("sha256").update(body).digest()).update(number(time)).update(nonce);
+  return { method, body: body || undefined, headers: {
     "x-music-timestamp": String(time), "x-music-nonce": nonce.toString("hex"),
     "x-music-signature": mac.digest("hex"),
   } };
@@ -30,8 +30,15 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
   const bundle = await build({
     stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
-      import worker, { Catalogue } from ${JSON.stringify(entry)};
-      export default worker;
+      import worker, { Catalogue, MusicControl } from ${JSON.stringify(entry)};
+      // Public requests use the real default export; the rest model the
+      // private MUSIC_CONTROL service-binding entrypoint.
+      export default {
+        fetch(request, env, ctx) {
+          if (new URL(request.url).hostname === "public") return worker.fetch(request);
+          return new MusicControl(ctx, env).fetch(request);
+        },
+      };
       export class FixtureCatalogue extends Catalogue {
         delay = null;
         async schedule(delay) {
@@ -88,6 +95,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
     const target = `${route}?q=${encodeURIComponent(q)}`;
     return mf.dispatchFetch(`https://worker${target}`, signed(target));
   };
+  assert.equal((await mf.dispatchFetch(`https://public${route}`, signed(route))).status, 404);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`)).status, 401);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, signed(route, "GET", 0))).status, 401);
   const replay = signed(route);
@@ -96,7 +104,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${route}?q=changed`, signed(route))).status, 401);
   assert.equal(await fixture("schedule"), 0); // First authorized search bootstraps the alarm.
   const sync = "/internal/catalogue/sync";
-  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, { ...signed(sync, "POST"), body: "payload" })).status, 400);
+  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, { ...signed(sync, "POST"), body: "payload" })).status, 401);
+  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST", undefined, "payload"))).status, 400);
   assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
   assert.equal(await step(), 1);
   assert.deepEqual(await (await search("rain")).json(), []);
