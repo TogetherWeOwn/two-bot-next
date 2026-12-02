@@ -591,19 +591,19 @@ fn runtime_without_db(
     automations: bool,
     origin: String,
 ) -> Arc<CommandRuntime> {
-    // Store-failure tests: the refused pool fails within a second.
-    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(1))
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(30))
 }
 
-/// For tests that prove a reply needs no database: the pool's wait must
-/// outlast the test's own reply deadline, so an awaited read before
-/// validation times the test out instead of failing fast into the reply.
-fn runtime_without_db_reads(
+/// For registry-publication tests whose store read must fail and which have
+/// no reply deadline: the refused pool gives up after a second, not sqlx's
+/// default 30 s per acquire. Reply-deadline tests keep `runtime_without_db`,
+/// whose wait outlasts their watchdogs.
+fn runtime_with_failing_store(
     gates: RouterGates,
     automations: bool,
     origin: String,
 ) -> Arc<CommandRuntime> {
-    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(30))
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(1))
 }
 
 fn runtime_with_refused_pool(
@@ -2898,7 +2898,6 @@ fn member_gates() -> RouterGates {
 
 fn lazy_pool() -> PgPool {
     PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool")
 }
@@ -3632,7 +3631,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         RestResponse::status(404),
     ])
     .await;
-    let runtime = runtime_without_db_reads(gates(true, true), true, origin);
+    let runtime = runtime_without_db(gates(true, true), true, origin);
     assert!(runtime.interaction_ack_metrics.set(&ACKS).is_ok());
     // A malformed option is handled after the defer and finishes by edit,
     // so both the initial ACK and completion run without a database.
@@ -3768,7 +3767,6 @@ async fn dispatch_remaining_ready_mismatch_keeps_boot_pin_unarmed() {
 async fn dispatch_remaining_ready_wakes_tickets_and_survives_failed_lookup() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
@@ -4112,7 +4110,7 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
 #[tokio::test]
 async fn lfg_sticky_and_feed_routes_coexist_without_db() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db_reads(gates(true, true), true, origin);
+    let runtime = runtime_without_db(gates(true, true), true, origin);
     runtime.set_identity(1111, 1111);
 
     // Each accepted route fails validation before SQL: LFG lacks required
@@ -4212,7 +4210,6 @@ async fn lfg_list_store_failure_reaches_read_path_without_other_rest_effects() {
     for automations in [false, true] {
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let pool = PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         // Fail reads immediately without connecting to any database.
@@ -4305,7 +4302,7 @@ async fn lfg_commands_preserve_manage_events_and_disabled_refusals() {
 async fn ordinary_member_lfg_select_reaches_the_feature_before_db() {
     for values in [Vec::new(), vec!["tank".to_owned(), "dps".to_owned()]] {
         let (mock, origin) = MockRest::start(Vec::new()).await;
-        let runtime = runtime_without_db_reads(gates(true, true), true, origin);
+        let runtime = runtime_without_db(gates(true, true), true, origin);
         runtime.set_identity(1111, 1111);
         // Zero admin permissions are intentional: signup is not gated by
         // ManageEvents/ManageGuild. Invalid cardinality avoids store access.
@@ -4385,7 +4382,6 @@ async fn production_build_requires_authoritative_custom_rows_before_full_publica
         let has_authoritative_rows = custom_commands.is_some();
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let pool = PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         pool.close().await;
@@ -4469,7 +4465,7 @@ async fn boot_publication_failure_is_reported_and_remains_retryable() {
         },
     ])
     .await;
-    let runtime = runtime_without_db(gates(false, true), false, origin);
+    let runtime = runtime_with_failing_store(gates(false, true), false, origin);
     runtime.set_identity(1111, 1111);
     let error = runtime
         .publish_registry_checked(Some(1111))
@@ -4828,7 +4824,6 @@ fn help_embed_description(data: &serde_json::Value) -> &str {
 async fn help_focused_dispatch_rejects_duplicate_roots_in_both_orders() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -6068,7 +6063,7 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             delay: Duration::from_millis(50),
         }])
         .await;
-        let runtime = runtime_without_db(gates(true, announcements), true, origin);
+        let runtime = runtime_with_failing_store(gates(true, announcements), true, origin);
         runtime.dispatch(&Event::Resumed);
         runtime.dispatch(&Event::Resumed);
         wait_for(
@@ -6130,7 +6125,7 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
 #[tokio::test]
 async fn ready_sync_makes_later_resumed_connections_no_ops() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_with_failing_store(gates(true, true), true, origin);
     runtime.publish_registry(Some(1111)).await;
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;
@@ -6159,7 +6154,7 @@ async fn resumed_lookup_failure_or_invalid_id_never_guesses_a_publish_target() {
             delay: Duration::ZERO,
         }])
         .await;
-        let runtime = runtime_without_db(gates(true, true), true, origin);
+        let runtime = runtime_with_failing_store(gates(true, true), true, origin);
         runtime.publish_registry(None).await;
         let requests = mock.requests();
         assert_eq!(requests.len(), 1, "failed discovery has no PUT");
@@ -6185,7 +6180,7 @@ async fn failed_resumed_publication_can_retry_on_a_later_connection() {
         RestResponse::status(200),
     ])
     .await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_with_failing_store(gates(true, true), true, origin);
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;
@@ -8371,7 +8366,6 @@ async fn sticky_remove_store_failure_audits_one_rejected_row() {
 async fn sticky_store_failures_on_dead_pool_reply_safely() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -9505,7 +9499,6 @@ async fn feed_store_failures_on_dead_pool_warn_and_reply_safely() {
     let log_start = capture.text().len();
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -11772,7 +11765,6 @@ async fn schedule_list_deep_pages_succeed_without_audit_when_no_query_fails() {
 async fn schedule_list_deep_page_on_dead_pool_replies_safely() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -11818,7 +11810,6 @@ async fn store_failure_replies_on_a_dead_pool_carry_the_flow_reference() {
         tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -11902,7 +11893,6 @@ async fn store_failure_replies_on_a_dead_pool_carry_the_flow_reference() {
 async fn schedule_store_failures_on_dead_pool_reply_safely() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;
@@ -12224,7 +12214,6 @@ async fn self_role_reactions_have_their_own_bounded_lane() {
 
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
@@ -12423,7 +12412,6 @@ async fn self_role_reactions_enforce_per_member_fairness() {
         () => {{
             let (mock, origin) = MockRest::start(Vec::new()).await;
             let pool = PgPoolOptions::new()
-                .acquire_timeout(std::time::Duration::from_secs(1))
                 .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
                 .expect("lazy pool");
             let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin))
@@ -13980,7 +13968,6 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
 
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin.clone()))

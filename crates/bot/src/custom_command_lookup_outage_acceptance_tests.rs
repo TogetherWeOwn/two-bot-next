@@ -63,7 +63,6 @@ fn slash(id: u64, name: &str) -> Interaction {
 async fn closed_pool() -> sqlx::PgPool {
     // Never connects: closed before use, so every lookup fails immediately.
     let pool = PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     pool.close().await;

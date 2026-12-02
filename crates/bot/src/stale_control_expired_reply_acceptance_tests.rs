@@ -108,7 +108,6 @@ fn sr_gates() -> RouterGates {
 
 fn lazy_pool() -> PgPool {
     PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool")
 }
