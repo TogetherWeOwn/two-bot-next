@@ -47,14 +47,14 @@ FULL_LEGS = [
             "--skip ticket_runtime::cursor_budget"
         ),
         "supplemental_commands": [
-            "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+            "cargo llvm-cov --no-report --workspace --bin two-bot "
             "--features two-bot-core/db --locked -- "
             "settings_jobs::tests::ops_overrides_acceptance_tests:: "
             "--test-threads=1 --skip regenerate_reference_docs",
-            "cargo llvm-cov --no-report -p two-bot --lib "
+            "cargo llvm-cov --no-report --workspace --lib "
             "--features two-bot-core/db --locked -- "
             "voice_rooms::tests::name_filter_acceptance --test-threads=1",
-            "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+            "cargo llvm-cov --no-report --workspace --bin two-bot "
             "--features two-bot-core/db --locked -- "
             "ticket_runtime::cursor_budget --test-threads=1",
             "cargo llvm-cov --no-report --workspace --lib --bins --tests "
@@ -267,7 +267,7 @@ ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 # ("<leg>:<k>/<n>", scripts/ci/coverage_partition.py). Sweep shard k runs
 # non-ignored k and ignored n-1-k, so the two partition-0 shards (which run the
 # extra steps) differ.
-SWEEP_PARTITIONS = 6
+SWEEP_PARTITIONS = 10
 
 _CRATE_DIRS = {
     "core": "two-bot-core",

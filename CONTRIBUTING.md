@@ -243,7 +243,7 @@ finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), the sharded
 database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
 integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
-test and coverage verdicts stay separate. Each sweep runs as six libtest partitions
+test and coverage verdicts stay separate. Each sweep runs as ten libtest partitions
 (`<leg>:<k>/<n>` in the shard matrix, run by `scripts/ci/coverage_partition.py`): a
 sweep shard builds the instrumented workspace once and runs one partition of each
 sweep, and the dedicated legs share two smaller shards. The uninstrumented
