@@ -11,17 +11,20 @@ const ACK: &str = "{\"op\":11,\"d\":null}";
 
 /// Accept one connection and take its RESUME. Answer it with an ACK before
 /// any dispatch (unconfirmed connection), then, once `go` fires, replay the
-/// last committed dispatch (a duplicate, so nothing commits), send `then` and
-/// ACK again.
+/// last committed dispatch (a duplicate, so nothing commits), send `then`,
+/// wait for `gate` (when given), ACK again and send `after`.
 async fn quiet_gateway(
     go: tokio::sync::oneshot::Receiver<()>,
     then: Vec<Value>,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    after: Vec<Value>,
 ) -> (String, mpsc::Receiver<Value>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("mock listen");
     let url = format!("ws://{}", listener.local_addr().expect("address"));
     let (sender, auth) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         let mut go = Some(go);
+        let mut gate = gate;
         let (stream, _) = listener.accept().await.expect("mock accept");
         let (_, mut ws) = ServerBuilder::new()
             .accept(stream)
@@ -53,9 +56,17 @@ async fn quiet_gateway(
                         .await
                         .expect("live dispatch");
                 }
+                if let Some(gate) = gate.take() {
+                    gate.await.expect("gate");
+                }
                 ws.send(Message::text(ACK.to_owned()))
                     .await
                     .expect("confirmed ack");
+                for frame in &after {
+                    ws.send(Message::text(frame.to_string()))
+                        .await
+                        .expect("later frame");
+                }
             }
         }
     });
@@ -158,7 +169,7 @@ async fn a_blocked_or_late_refresh_never_commits() {
 async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
-    let (url, mut auth, mock) = quiet_gateway(wait, Vec::new()).await;
+    let (url, mut auth, mock) = quiet_gateway(wait, Vec::new(), None, Vec::new()).await;
     // Old enough to need a refresh, young enough that this boot RESUMEs it.
     let age = CHECKPOINT_TOUCH_AFTER_MS + 60_000;
     db.store
@@ -238,14 +249,12 @@ fn presence(sequence: u64) -> Value {
 async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
+    let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
     let (url, mut auth, mock) = quiet_gateway(
         wait,
-        vec![
-            presence(43),
-            presence(44),
-            serde_json::from_str(ACK).expect("ack"),
-            presence(45),
-        ],
+        vec![presence(43), presence(44)],
+        Some(ack_wait),
+        vec![presence(45), serde_json::from_str(ACK).expect("ack")],
     )
     .await;
     db.store
@@ -266,15 +275,24 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 42);
 
-    let acked_from = two_bot_core::funnel::now_millis_for_test();
+    // Both presence updates reach reception, but they alone move nothing.
     go.send(()).expect("mock waiting");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        db.store.load().await.unwrap().unwrap().sequence,
+        42,
+        "presence updates skip the commit"
+    );
+
+    let acked_from = two_bot_core::funnel::now_millis_for_test();
+    ack_go.send(()).expect("mock gated");
     let advanced = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let row = db.store.load().await.unwrap().expect("checkpoint kept");
             if row.sequence == 44 {
                 break row;
             }
-            assert_eq!(row.sequence, 42, "only an ACK may move the cursor");
+            assert_eq!(row.sequence, 42, "only the ACK may move the cursor");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

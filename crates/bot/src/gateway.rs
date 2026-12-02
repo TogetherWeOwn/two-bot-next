@@ -1972,7 +1972,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
-                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
+                                    liveness.trailing.store(false, Ordering::Release);
+ return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
                                 }
                                 continue;
                             }
@@ -2122,7 +2123,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
-                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
+                                liveness.trailing.store(false, Ordering::Release);
+ return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
                             }
                             continue;
                         }
@@ -2334,9 +2336,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
-                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
-                            liveness.trailing.store(true, Ordering::Release);
-                        }
+                        // Any other dispatch commits this cursor, covering the
+                        // presence updates before it.
+                        liveness.trailing.store(
+                            dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))),
+                            Ordering::Release,
+                        );
                         return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
                     }
                     Ok(None)
