@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn only_a_bare_internal_http_origin_and_a_32_byte_key_are_accepted() {
-        let key = "ab".repeat(32);
+        let key = hex::encode(rand::random::<[u8; 32]>());
         for origin in [
             "https://music.internal",
             "http://music.example",
@@ -183,7 +183,8 @@ mod tests {
 
     #[test]
     fn search_requests_carry_a_to_music_envelope_over_the_exact_target() {
-        let music = SignedMusic::new("http://music.internal", &"ab".repeat(32)).unwrap();
+        let key: [u8; 32] = rand::random();
+        let music = SignedMusic::new("http://music.internal", &hex::encode(key)).unwrap();
         let target = "/internal/search?q=a+b%26c";
         let request = music.signed_get(target, 1_000).unwrap();
         assert_eq!(
@@ -201,7 +202,6 @@ mod tests {
             nonce,
         };
         let tag = hex::decode(header("x-music-signature")).unwrap();
-        let key = [0xab; 32];
         assert!(envelope.verify(&key, Direction::ToMusic, 1_000, &tag, |_, _| true));
         assert!(!envelope.verify(&key, Direction::ToBot, 1_000, &tag, |_, _| true));
         let again = music.signed_get(target, 1_000).unwrap();
