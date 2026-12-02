@@ -101,16 +101,20 @@ pub struct Recovery {
     pub duplicates: Vec<u64>,
 }
 
-/// Find the card with `marker` among this identity's own `(message id, message)` pairs, read
-/// from history. Only each message's own buttons count, never a quoted `referenced_message`,
-/// and any other marker, including a newer session's, is left alone.
-pub fn recover(marker: &str, messages: &[(u64, &Value)]) -> Recovery {
+/// Find the card with `marker` among raw Discord message objects from channel history. Only
+/// messages this bot wrote in `channel` count, and only their own buttons, never a quoted
+/// `referenced_message`. Any other marker, including a newer session's, is left alone.
+pub fn recover(bot: u64, channel: u64, marker: &str, messages: &[Value]) -> Recovery {
+    let id = |value: &Value| value.as_str().and_then(|id| id.parse::<u64>().ok());
     let mut ids: Vec<u64> = messages
         .iter()
-        .filter(|(_, message)| carries(&message["components"], marker))
-        .map(|(id, _)| *id)
+        .filter(|message| id(&message["author"]["id"]) == Some(bot))
+        .filter(|message| id(&message["channel_id"]) == Some(channel))
+        .filter(|message| carries(&message["components"], marker))
+        .filter_map(|message| id(&message["id"]))
         .collect();
     ids.sort_unstable();
+    ids.dedup();
     let mut ids = ids.into_iter();
     Recovery {
         card: ids.next(),

@@ -85,17 +85,26 @@ fn recovery_past_nonce_expiry_keeps_a_newer_card() {
     let mut newer = card(Status::Playing, None);
     newer.marker = "z9y8x7w6v5u4t3s2r1q0";
     let newer = render(&newer).body;
-    let reply = json!({"components": [], "referenced_message": created.clone()});
-    let other = json!({"components": [{"type": 1, "components": [{"custom_id": "poll:1"}]}]});
+    let message = |id: u64, author: u64, channel: u64, body: &Value| {
+        let (id, author, channel) = (id.to_string(), author.to_string(), channel.to_string());
+        let components = body["components"].clone();
+        json!({"id": id, "author": {"id": author}, "channel_id": channel, "components": components})
+    };
+    let mut reply = message(700, 20, 30, &json!({"components": []}));
+    reply["referenced_message"] = message(200, 20, 30, &created);
+    let poll = json!({"components": [{"type": 1, "components": [{"custom_id": "poll:1"}]}]});
     let messages = [
-        (600, &reply),
-        (500, &newer),
-        (300, &stopped),
-        (200, &created),
-        (100, &other),
+        reply,
+        message(650, 99, 30, &created), // another bot's copy of our buttons
+        message(640, 20, 31, &created), // our own card in another channel
+        message(500, 20, 30, &newer),
+        message(300, 20, 30, &stopped),
+        message(200, 20, 30, &created),
+        message(200, 20, 30, &created), // a page retry repeats it
+        message(100, 20, 30, &poll),
     ];
-    let found = recover(MARKER, &messages);
-    // Deleting at session end touches only this marker's cards: not the reply or the newer card.
+    // Deleting at session end touches only this bot's cards with this marker in this channel.
+    let found = recover(20, 30, MARKER, &messages);
     assert_eq!(
         found,
         Recovery {
@@ -103,9 +112,12 @@ fn recovery_past_nonce_expiry_keeps_a_newer_card() {
             duplicates: vec![300]
         }
     );
-    assert_eq!(recover("z9y8x7w6v5u4t3s2r1q0", &messages).card, Some(500));
     assert_eq!(
-        recover("a0a0a0a0a0a0a0a0a0a0", &messages),
+        recover(20, 30, "z9y8x7w6v5u4t3s2r1q0", &messages).card,
+        Some(500)
+    );
+    assert_eq!(
+        recover(20, 30, "a0a0a0a0a0a0a0a0a0a0", &messages),
         Recovery::default()
     );
 }
