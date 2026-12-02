@@ -28,7 +28,7 @@ pub struct Song {
 }
 
 /// Who asked, and the voice channel they were in when they asked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Invocation {
     pub guild_id: u64,
     pub channel_id: u64,
@@ -83,12 +83,11 @@ pub struct SignedMusic {
 
 impl SignedMusic {
     /// Accepts only a bare `http://<name>.internal` origin, which the outbound
-    /// route intercepts, and a 32-byte hex key.
+    /// route intercepts, and the 32-byte lowercase hex key the Worker accepts.
     #[must_use]
     pub fn new(origin: &str, key: &str) -> Option<Self> {
         let url = url::Url::parse(origin).ok()?;
         let host = url.host_str()?;
-        // The Worker accepts only lowercase hex, so refuse a key it would reject.
         let lowercase = key
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
@@ -147,8 +146,7 @@ impl SignedMusic {
     }
 }
 
-/// `q=<text>` cut to whole characters so `?q=...` stays within the Worker's
-/// 1,024-byte query limit; 160 multibyte characters can encode longer.
+/// `q=<text>` cut to whole characters within the Worker's 1,024-byte query limit.
 fn bounded_query(text: &str) -> String {
     let mut end = text.len();
     loop {

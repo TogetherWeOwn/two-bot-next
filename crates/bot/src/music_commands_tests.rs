@@ -26,8 +26,8 @@ fn search_requests_carry_a_to_music_envelope_over_the_exact_target() {
     let target = "/internal/search?q=a+b%26c";
     let request = music.signed_get(target, 1_000).unwrap();
     assert_eq!(
-        request.uri(),
-        "http://music.internal/internal/search?q=a+b%26c"
+        request.uri().to_string(),
+        format!("http://music.internal{target}")
     );
     let header = |name| request.headers()[name].to_str().unwrap().to_owned();
     let mut nonce = [0; 16];
@@ -75,13 +75,7 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     let request = served.await.unwrap();
     assert!(request.starts_with("GET /internal/search?q=a+b%26c HTTP/1.1\r\n"));
     assert!(request.contains("x-music-signature: "));
-    let at = Invocation {
-        guild_id: 1,
-        channel_id: 2,
-        member_id: 3,
-        roles: Vec::new(),
-    };
-    let control = music.control(at, Control::Skip).await;
+    let control = music.control(Invocation::default(), Control::Skip).await;
     assert_eq!(control, Err(ControlError::Unavailable));
     for (status, body) in [("503 Service Unavailable", "[]"), ("200 OK", "{")] {
         let (music, _served) = serve(status, body.to_owned()).await;
