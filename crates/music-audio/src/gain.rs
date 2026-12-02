@@ -59,7 +59,8 @@ impl Gain {
         if base == 1.0 && !self.ducked && self.hold == 0 && self.duck == 0.0 {
             return;
         }
-        for frame in stereo.chunks_exact_mut(2) {
+        let (frames, _) = stereo.as_chunks_mut::<2>();
+        for frame in frames {
             if self.ducked || self.hold > 0 {
                 self.hold = self.hold.saturating_sub(1);
                 self.duck = (self.duck + self.attack_step).min(1.0);
