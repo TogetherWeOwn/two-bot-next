@@ -102,6 +102,7 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 const RETAINED_LIMITS: &str = "Retained control-plane exceptions: privacy_opt_outs suppression \
     tombstone; privacy_opt_out_audit (member_id, actor) purge receipts; \
     steam_member_erasure_fences guild-scoped digest and cutoff; \
+    music_member_erasure_fences guild-scoped member digest and cutoff, if present; \
     retention_deletion_requests request/receipt ledger; operator-released \
     moderation_idempotency replay fence and its executions; guild_settings, \
     guild_settings_audit, audit_kill_switch, member_erasure_audit; moderation, \
@@ -329,7 +330,8 @@ pub async fn deletion_status_for_requester(
 fn deletion_receipt_scope(guild_id: &str, requester_id: &str) -> String {
     format!(
         "guild {guild_id} member {requester_id} member-footprint erasure \
-         (erasable rows in the member erasure plan; request ledger retained)"
+         (erasable rows in the member erasure plan; request ledger retained). \
+         This includes any saved favorites (music_favorites) and naming preference (music_member_settings)."
     )
 }
 
@@ -392,10 +394,15 @@ mod tests {
     fn receipt_discloses_retained_audit_and_only_member_erasure_scope() {
         assert!(RETAINED_LIMITS.contains("privacy_opt_out_audit (member_id, actor)"));
         assert!(RETAINED_LIMITS.contains("retention_deletion_requests request/receipt ledger"));
+        assert!(RETAINED_LIMITS
+            .contains("music_member_erasure_fences guild-scoped member digest and cutoff"));
         let scope = deletion_receipt_scope("711111111111111111", "744444444444444444");
         assert!(scope.contains("guild 711111111111111111 member 744444444444444444"));
         assert!(scope.contains("erasable rows in the member erasure plan"));
         assert!(scope.contains("request ledger retained"));
+        assert!(scope.contains("saved favorites (music_favorites)"));
+        assert!(scope.contains("naming preference (music_member_settings)"));
+        assert!(!scope.contains("music_member_erasure_fences"));
         assert!(!scope.contains("purge queue"));
     }
 }

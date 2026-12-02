@@ -1,6 +1,16 @@
 {
   "tables": [
     {
+      "table": "music_favorites",
+      "columns": ["member_user_id"],
+      "predicate": "guild_id = $1 AND member_user_id = $2"
+    },
+    {
+      "table": "music_member_settings",
+      "columns": ["member_user_id"],
+      "predicate": "guild_id = $1 AND member_user_id = $2"
+    },
+    {
       "table": "steam_member_games",
       "columns": ["discord_user_id"],
       "predicate": "guild_id = $1 AND discord_user_id = $2"
@@ -337,6 +347,11 @@
     }
   ],
   "allowlist": [
+    {
+      "table": "music_member_erasure_fences",
+      "column": "member_key",
+      "reason": "A guild-scoped member digest and cutoff prevent delayed writes and stale picks from restoring erased music data. The digest is identifiable given a member ID. Retain until permanent music decommission for the guild after replay and restore paths are retired."
+    },
     {
       "table": "steam_member_erasure_fences",
       "column": "member_key",
