@@ -762,3 +762,7 @@ VALUES (100000000000000001, 100000000000000003, 100000000000000006,
 
 INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
 VALUES ('100000000000000001', decode(repeat('7b', 32), 'hex'), '2026-11-30T00:00:00Z');
+
+INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
+VALUES ('100000000000000001', sha256('100000000000000001:100000000000000002'::bytea),
+        '2026-11-30T00:00:00Z');

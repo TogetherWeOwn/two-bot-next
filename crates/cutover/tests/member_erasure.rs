@@ -210,6 +210,35 @@ async fn music_member_schema_is_minimal_and_naming_defaults_off() {
     .await
     .unwrap();
     assert!(!show_name);
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+         WHERE conrelid IN ('music_favorites'::regclass, 'music_member_erasure_fences'::regclass,
+                            'music_member_settings'::regclass) AND contype IN ('p', 'u')
+         ORDER BY conrelid::regclass::text, contype",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            "PRIMARY KEY (id)",
+            "UNIQUE (guild_id, member_user_id, recording_mbid)",
+            "PRIMARY KEY (guild_id, member_key)",
+            "PRIMARY KEY (guild_id, member_user_id)",
+        ]
+    );
+    let error = sqlx::query(
+        "INSERT INTO music_member_erasure_fences VALUES ($1, decode('01', 'hex'), now())",
+    )
+    .bind(GUILD)
+    .execute(db.pool())
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
     let manifest = plan();
     assert!(manifest.allowlist.iter().any(|entry| {
         entry.table == "music_member_erasure_fences" && entry.column == "member_key"

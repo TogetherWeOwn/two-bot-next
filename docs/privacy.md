@@ -541,6 +541,13 @@ restored data to users. The erasure receipt deliberately does not retain a subje
 list. Backup destruction/rotation or a new retention policy is not authorized by
 this CLI.
 
+Logical bot archives exclude favorites and naming preferences. A logical
+restore clears those tables and merges the music fences, keeping the latest
+cutoff for each guild/member digest. Before reopening a restored database to
+music, verify its cutoffs include erasures after the recovery point and retire
+in-flight picks from the old database. Provider snapshots can include the
+music rows and require the same erasure reconciliation before use.
+
 ## Procedure
 
 1. Verify an authorized member request, guild and exact Discord snowflake. Use an

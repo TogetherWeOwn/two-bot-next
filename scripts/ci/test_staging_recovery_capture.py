@@ -90,6 +90,20 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
             self.assertEqual(capture.main(), 1)
             database_target.assert_not_called()
 
+    def test_music_tables_are_required_after_0505(self):
+        tables = [
+            "public.music_favorites",
+            "public.music_member_settings",
+            "public.music_member_erasure_fences",
+        ]
+        for version, covered in ((504, True), (505, False)):
+            with self.subTest(version=version):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": tables,
+                    "absent_expected": tables,
+                    "cutover_ledger": [{"version": version}],
+                }), covered)
+
     def test_pinned_recipient_capture_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "key.pem"

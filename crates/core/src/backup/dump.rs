@@ -46,12 +46,19 @@ pub enum DbDumpError {
     Refused(String),
 }
 
-/// Derived tables omitted from archives but cleared along with restored data.
+/// Tables omitted from archives but cleared along with restored data.
 const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "voice_heat_hours",
     "backfill_metadata_daily_counts",
     "steam_member_games",
     "steam_member_links",
+    "music_favorites",
+    "music_member_settings",
+];
+
+const ERASURE_FENCES: &[(&str, &str)] = &[
+    ("steam_member_erasure_fences", "erased_at"),
+    ("music_member_erasure_fences", "fenced_at"),
 ];
 
 /// Total, locale-independent order even for composite keys or tables without
@@ -460,7 +467,7 @@ pub struct RestoreReport {
     /// `voice_access_controls` rows the 0469/0470 replays inserted for
     /// guilds whose restrictions only the legacy stores held.
     pub voice_access_controls_added: u64,
-    steam_fence_count: u64,
+    erasure_fence_counts: BTreeMap<&'static str, u64>,
     pub ok: bool,
 }
 
@@ -483,8 +490,13 @@ impl RestoreReport {
                 archived.saturating_sub(self.translated_voice_command_role_members)
             }
             "voice_access_controls" => archived + self.voice_access_controls_added,
-            "steam_member_erasure_fences" => self.steam_fence_count,
-            _ => archived + self.initialized_tables.get(table).copied().unwrap_or(0),
+            _ => self
+                .erasure_fence_counts
+                .get(table)
+                .copied()
+                .unwrap_or_else(|| {
+                    archived + self.initialized_tables.get(table).copied().unwrap_or(0)
+                }),
         }
     }
 }
@@ -545,6 +557,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // TABLE is transactional: error/cancellation rolls back data AND guards.
     // trg_guild_settings_version stays enabled: it allocates fresh CAS tokens.
     // https://www.postgresql.org/docs/16/sql-altertable.html
+    cleared_tables.sort_unstable();
     sqlx::query(audited(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
         cleared_tables.join(", ")
@@ -626,9 +639,12 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // A single explicit truncate covers all FK dependencies, without CASCADE
     // touching foreign/website tables. No RESTART IDENTITY: that would discard
     // the target's own high-water mark, which the restarts below preserve.
-    let mut steam_fence_count = count_of(&mut tx, "steam_member_erasure_fences").await? as u64;
     // Keep destination erasures. Count only newly inserted archive keys.
-    cleared_tables.retain(|name| *name != "steam_member_erasure_fences");
+    let mut erasure_fence_counts = BTreeMap::new();
+    for &(table, _) in ERASURE_FENCES {
+        erasure_fence_counts.insert(table, count_of(&mut tx, table).await? as u64);
+        cleared_tables.retain(|name| *name != table);
+    }
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
@@ -766,13 +782,19 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                 placeholders.push(format!("({})", tuple.join(", ")));
             }
             sql.push_str(&placeholders.join(", "));
-            if table.name == "steam_member_erasure_fences" {
+            if let Some(&(_, cutoff)) = ERASURE_FENCES.iter().find(|(name, _)| *name == table.name)
+            {
                 let mut insert = sqlx::query(audited(format!("{sql} ON CONFLICT DO NOTHING")));
                 for param in &params {
                     insert = insert.bind(param);
                 }
-                steam_fence_count += insert.execute(&mut *tx).await?.rows_affected();
-                sql.push_str(" ON CONFLICT (guild_id, member_key) DO UPDATE SET erased_at = EXCLUDED.erased_at WHERE steam_member_erasure_fences.erased_at < EXCLUDED.erased_at");
+                *erasure_fence_counts.entry(name).or_default() +=
+                    insert.execute(&mut *tx).await?.rows_affected();
+                sql.push_str(&format!(
+                    " ON CONFLICT (guild_id, member_key) DO UPDATE SET {cutoff} = EXCLUDED.{cutoff}
+                      WHERE {}.{cutoff} < EXCLUDED.{cutoff}",
+                    table.name
+                ));
             }
             let mut query = sqlx::query(audited(sql));
             for param in params {
@@ -1100,7 +1122,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         translated_voice_command_role_members,
         translated_voice_creation_gates,
         voice_access_controls_added,
-        steam_fence_count,
+        erasure_fence_counts,
         ok: true,
     };
     for table in &target_tables {
@@ -1152,7 +1174,7 @@ mod tests {
             translated_voice_command_role_members: translated_members,
             translated_voice_creation_gates: 0,
             voice_access_controls_added: added,
-            steam_fence_count: 0,
+            erasure_fence_counts: BTreeMap::new(),
             ok: true,
         }
     }

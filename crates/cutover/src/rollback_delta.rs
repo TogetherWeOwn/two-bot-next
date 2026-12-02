@@ -279,6 +279,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "steam_member_erasure_fences", measure: TableMeasure::Columns(&["erased_at"]) },
     TableSpec { table: "steam_member_games", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
     TableSpec { table: "steam_member_links", measure: TableMeasure::Unmeasurable("derived snapshot cleared on restore and rebuilt from the web contract", DISPOSITION_ACCEPT_WITH_REASON) },
+    TableSpec { table: "music_favorites", measure: TableMeasure::Unmeasurable("member favorites have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
+    TableSpec { table: "music_member_settings", measure: TableMeasure::Unmeasurable("naming preferences have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
+    TableSpec { table: "music_member_erasure_fences", measure: TableMeasure::Columns(&["fenced_at"]) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     // Claim/start/stamp/takeover transitions rewrite claimed_at,
     // send_started_at and delivered_at without touching the others, so the
