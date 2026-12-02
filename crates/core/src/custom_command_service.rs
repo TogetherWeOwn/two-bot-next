@@ -137,7 +137,7 @@ pub async fn clone_command(
         text_trigger: None,
     };
     validate_put_input(&definition, &builtins)?;
-    check_capacity(rows.len(), true, builtins.len())?;
+    check_capacity(rows.len(), true, publishable_builtin_names().len())?;
     let row = StoredCommand {
         guild_id: guild.to_owned(),
         name: destination,

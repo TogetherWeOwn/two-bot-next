@@ -462,6 +462,7 @@ pub struct InteractionRouter {
     gates: RouterGates,
     staging_automod_preview: OnceLock<()>,
     lobby_beacon: OnceLock<()>,
+    music: OnceLock<()>,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -484,6 +485,7 @@ impl InteractionRouter {
             gates,
             staging_automod_preview: OnceLock::new(),
             lobby_beacon: OnceLock::new(),
+            music: OnceLock::new(),
             handlers: HashMap::new(),
         }
     }
@@ -510,6 +512,16 @@ impl InteractionRouter {
         if self.gates.voice {
             let _ = self.lobby_beacon.set(());
         }
+    }
+
+    /// Publish `/music` and yield it to the bot-crate music handler.
+    pub fn enable_music(&self) {
+        let _ = self.music.set(());
+    }
+
+    #[must_use]
+    pub fn music_owns_command(&self, name: &str) -> bool {
+        self.music.get().is_some() && crate::commands::MUSIC_COMMANDS.contains(&name)
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -685,6 +697,9 @@ impl InteractionRouter {
         if self.lobby_beacon.get().is_some()
             && crate::commands::LOBBY_BEACON_COMMANDS.contains(&ctx.name)
         {
+            return SlashOutcome::Ignore;
+        }
+        if self.music_owns_command(ctx.name) {
             return SlashOutcome::Ignore;
         }
         // Voice names belong to the bot-crate voice sink, which answers every
@@ -1101,6 +1116,13 @@ impl InteractionRouter {
         if self.gates.voice {
             reserved.extend(voice_command_names().iter().cloned());
         }
+        if self.music.get().is_some() {
+            reserved.extend(
+                crate::commands::MUSIC_COMMANDS
+                    .iter()
+                    .map(ToString::to_string),
+            );
+        }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
                 crate::commands::LOBBY_BEACON_COMMANDS
@@ -1274,6 +1296,10 @@ impl InteractionRouter {
             && merged.commands.len() < GUILD_COMMAND_LIMIT
         {
             merged.commands.push(automod_preview_definition());
+        }
+        // `/music` also takes only a spare slot, so it never evicts a custom row.
+        if self.music.get().is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.extend(crate::commands::music_commands());
         }
         Ok(merged)
     }
@@ -2642,6 +2668,43 @@ mod tests {
             enabled.route_component("two:beacon:quiet:4", Some(GUILD)),
             ComponentOutcome::Ignore
         ));
+    }
+
+    #[test]
+    fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
+        let router = InteractionRouter::new(all_on());
+        let music = |router: &InteractionRouter| {
+            let set = router.publish_set(&[]).expect("registry");
+            set.into_iter().find(|command| command.name == "music")
+        };
+        assert!(music(&router).is_none());
+        assert!(!router.music_owns_command("music"));
+        router.enable_music();
+        let play = &music(&router).expect("published").options[0];
+        assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
+        assert!(router.music_owns_command("music"));
+        assert!(matches!(
+            router.route_slash(&ctx("music", Some(GUILD), None)),
+            SlashOutcome::Ignore
+        ));
+        // At the ceiling `/music` waits for a spare slot instead of evicting a row.
+        let builtins = router.publish_set(&[]).expect("registry").len() - 1;
+        let rows = |count: usize| -> Vec<CustomCommand> {
+            let row = |i| CustomCommand {
+                name: format!("c{i}"),
+                description: "c".into(),
+                enabled: true,
+            };
+            (0..count).map(row).collect()
+        };
+        let full = router
+            .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
+            .expect("full");
+        assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
+        let spare = router
+            .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
+            .expect("spare");
+        assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
     }
 
     #[test]

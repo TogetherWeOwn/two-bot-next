@@ -14052,3 +14052,18 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
     assert_one_expired_reply(&mock.requests());
     mock.shutdown().await;
 }
+
+#[tokio::test]
+async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_without_db(gates(true, false), true, origin);
+    let slash_music = slash("music", Some(CHANNEL), Vec::new());
+    let mut autocomplete = slash_music.clone();
+    autocomplete.kind = InteractionType::ApplicationCommandAutocomplete;
+    assert!(!runtime.voice_owns_interaction(&slash_music));
+    assert!(!runtime.voice_owns_interaction(&autocomplete));
+    runtime.enable_music();
+    assert!(runtime.voice_owns_interaction(&slash_music));
+    assert!(runtime.voice_owns_interaction(&autocomplete));
+    mock.shutdown().await;
+}

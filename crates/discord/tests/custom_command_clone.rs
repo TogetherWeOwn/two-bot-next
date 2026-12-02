@@ -26,7 +26,7 @@ use two_bot_core::{
     custom_command_service::{self as service, ServiceError},
     custom_command_store as store,
     custom_commands::{
-        reserved_command_names, AuditRecord, AutomationMessageAcceptance, CloneCommandInput,
+        publishable_builtin_names, AuditRecord, AutomationMessageAcceptance, CloneCommandInput,
         CommandError, StoredCommand,
     },
     InteractionRouter, RouterGates,
@@ -1128,7 +1128,7 @@ async fn fill_to(f: &Fixture, count: usize) {
 async fn quota_includes_disabled_rows_and_refuses_without_publishing() {
     let f = Fixture::new(true).await;
     let limit = 100usize
-        .checked_sub(reserved_command_names().len())
+        .checked_sub(publishable_builtin_names().len())
         .expect("registry leaves room");
     assert!(limit > 2);
     fill_to(&f, limit).await;
@@ -1153,7 +1153,7 @@ async fn quota_includes_disabled_rows_and_refuses_without_publishing() {
 async fn race(final_slot: bool) {
     let f = Fixture::new(true).await;
     let limit = 100usize
-        .checked_sub(reserved_command_names().len())
+        .checked_sub(publishable_builtin_names().len())
         .expect("registry capacity");
     if final_slot {
         fill_to(&f, limit - 1).await;

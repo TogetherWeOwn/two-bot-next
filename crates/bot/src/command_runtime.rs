@@ -1116,15 +1116,24 @@ impl CommandRuntime {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
     }
 
-    fn voice_owns_interaction(&self, interaction: &Interaction) -> bool {
+    pub(crate) fn voice_owns_interaction(&self, interaction: &Interaction) -> bool {
         let application_id = self.application_id.load(Ordering::Relaxed);
         if application_id != 0 && interaction.application_id.get() != application_id {
             return false;
         }
+        // Music autocomplete is the music handler's too; never admit it here.
+        use twilight_model::application::interaction::{InteractionData, InteractionType};
+        if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
+            return matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data))
+                if self.interactions.router.music_owns_command(&data.name));
+        }
         self.executor
             .command_identities()
             .slash_name(interaction)
-            .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
+            .is_some_and(|name| {
+                let router = &self.interactions.router;
+                router.voice_owns_command(&name) || router.music_owns_command(&name)
+            })
     }
 
     /// Admit before spawning, without waiting on SQL/REST in the shard loop.
