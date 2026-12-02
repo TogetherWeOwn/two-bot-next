@@ -73,14 +73,33 @@ def check_leg_tokens(shard_legs):
         raise ValueError("a coverage leg runs more than once in the matrix")
     for leg, found in parts.items():
         count = found[0][1]
-        if sorted(found) != [(index, count) for index in range(count)]:
+        # Compare sizes first so a huge claimed n cannot drive the enumeration.
+        if count != len(found) or sorted(found) != [(index, count) for index in range(count)]:
             raise ValueError(f"coverage leg {leg} does not run every partition exactly once")
 
 
-def report_identity(report, identity, index):
+def partitioned_legs(legs):
+    return sorted({token.partition(":")[0] for token in legs.split() if ":" in token})
+
+
+def shard_inventory(legs):
+    """Digest of each partitioned sweep's per-binary inventory, which
+    coverage_partition.py appends to $TWO_COV_INVENTORY_DIR/<leg>.tsv. The
+    merge requires one digest per sweep across all of its shards."""
+    inventory = {}
+    for leg in partitioned_legs(legs):
+        lines = Path(os.environ.get("TWO_COV_INVENTORY_DIR", ""), f"{leg}.tsv").read_text().splitlines()
+        if not lines:
+            raise ValueError(f"no test inventory recorded for partitioned leg {leg}")
+        inventory[leg] = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+    return inventory
+
+
+def report_identity(report, identity, index, inventory):
     with report.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return f"{identity}:{index}:{digest}\n".encode()
+    bound = json.dumps(inventory, sort_keys=True, separators=(",", ":"))
+    return f"{identity}:{index}:{digest}\t{bound}\n".encode()
 
 
 def bind_report(index, expected):
@@ -90,7 +109,8 @@ def bind_report(index, expected):
     report = Path(f"lcov-shard-{index}.info")
     if report.stat().st_size == 0:
         raise ValueError(f"shard report is empty: {report}")
-    report.with_suffix(".identity").write_bytes(report_identity(report, identity, index))
+    inventory = shard_inventory(shards[index])
+    report.with_suffix(".identity").write_bytes(report_identity(report, identity, index, inventory))
 
 
 def artifact_reports(directory, expected):
@@ -100,11 +120,19 @@ def artifact_reports(directory, expected):
              for suffix in (".info", ".identity")}
     if {path.name for path in directory.iterdir()} != names:
         raise ValueError(f"downloaded reports and identity files do not match the {expected} planned indices")
+    inventories = {}
     for index, report in reports.items():
-        bound_identity = report_identity(report, identity, index)
         with report.with_suffix(".identity").open("rb") as stamp:
-            if stamp.read(len(bound_identity) + 1) != bound_identity:
-                raise ValueError(f"coverage shard {index} identity mismatch (source, selector, plan or report)")
+            stamped = stamp.read(65536)
+        _, _, bound = stamped.decode("utf-8", errors="replace").partition("\t")
+        inventory = decode_json(bound.removesuffix("\n"), max_depth=2)
+        if (not isinstance(inventory, dict) or sorted(inventory) != partitioned_legs(shards[index])
+                or stamped != report_identity(report, identity, index, inventory)):
+            raise ValueError(f"coverage shard {index} identity mismatch (source, selector, plan, inventory or report)")
+        for leg, digest in inventory.items():
+            inventories.setdefault(leg, set()).add(digest)
+    if any(len(digests) != 1 for digests in inventories.values()):
+        raise ValueError("partitions of one sweep listed different test inventories")
     return list(reports.values())
 
 

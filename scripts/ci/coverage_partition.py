@@ -11,15 +11,15 @@ unchanged. When it is ``k/n``, the runner:
 2. keeps every n-th name of the sorted listing, starting at k;
 3. adds those names as ``--exact`` filters and lists again, failing closed
    unless libtest selects exactly those names;
-4. replaces itself with that run, so the libtest exit status reaches Cargo.
+4. records the binary's listing digest in ``TWO_COV_INVENTORY``, then execs
+   that run so the libtest exit status reaches Cargo.
 
-Every shard builds the same binaries from the same source, so it gets the same
-listing. The partitions k = 0..n-1 are therefore disjoint, and together they
-contain every test the unpartitioned sweep runs. The planner and the merge
-check that every k from 0 to n-1 has a shard. ``TWO_COV_INNER_RUNNER`` keeps a
-runner that was already set, such as the single-core ``taskset`` pin.
+Partitions 0..n-1 are disjoint and cover the whole sweep when every shard lists
+the same tests; the merge checks every k has a shard and that a sweep's shards
+recorded one inventory. ``TWO_COV_INNER_RUNNER`` keeps an existing runner.
 """
 
+import hashlib
 import os
 import re
 import shlex
@@ -27,6 +27,7 @@ import subprocess
 import sys
 
 PARTITION_ENV = "TWO_COV_PARTITION"
+INVENTORY_ENV = "TWO_COV_INVENTORY"
 INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 # Linux caps argv+envp near 2 MiB; stay well below it.
 ARG_BUDGET = 1_000_000
@@ -97,7 +98,13 @@ def main(argv=None):
     label = os.path.basename(argv[0])
     try:
         index, count = parse_partition(raw)
+        inventory = os.environ.get(INVENTORY_ENV, "")
+        if not inventory:
+            raise ValueError(f"{INVENTORY_ENV} must name the inventory file")
         final, names, chosen = plan(command, index, count)
+        digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
+        with open(inventory, "a", encoding="utf-8") as record:
+            record.write(f"{label}\t{len(names)}\t{digest}\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"::error::coverage partition {raw}: {label}: {error}", file=sys.stderr)
         return 1
