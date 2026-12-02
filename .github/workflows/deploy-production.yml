@@ -1987,6 +1987,19 @@ jobs:
         working-directory: tooling
         env: *release-deploy-env
         run: python3 scripts/production_release.py authorize-deploy
+      - name: Verify safe inheritance of event-social secrets
+        if: env.MODE == 'deploy'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          enabled="$(python3 ../tooling/scripts/production_event_social.py)"
+          case "$enabled" in
+            true) echo "EXPECT_EVENT_SOCIAL=true" >> "$GITHUB_ENV" ;;
+            false) echo "EXPECT_EVENT_SOCIAL=false" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
       - name: Prepare the paired event-social secret upload
         if: env.ENABLE_EVENT_SOCIAL == 'true'
         env:
@@ -1994,19 +2007,27 @@ jobs:
           TWO_EVENT_SOCIAL_WEBHOOK_SECRET: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_SECRET }}
         shell: python3 {0}
         run: |
-          import json, os
+          import ipaddress, json, os
           from urllib.parse import urlsplit
 
           url = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_URL"]
           secret = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"]
           try:
               destination = urlsplit(url)
+              port = destination.port
+              try:
+                  ipaddress.ip_address(destination.hostname or "")
+                  domain = False
+              except ValueError:
+                  domain = bool(destination.hostname)
               valid = (destination.scheme == "https" and destination.hostname
+                       and (port is None or 0 <= port <= 65535)
+                       and domain and len(url.encode()) <= 2048 and "?" not in url and "#" not in url
                        and destination.username is None and destination.password is None
-                       and not destination.fragment and not any(char.isspace() for char in url))
+                       and not any(char.isspace() for char in url))
           except ValueError:
               valid = False
-          if not valid or not 32 <= len(secret.encode()) <= 256:
+          if not valid or secret.strip() != secret or not 32 <= len(secret.encode()) <= 256:
               raise SystemExit("Event-social requires a valid HTTPS destination and signing secret")
           path = os.path.join(os.environ["RUNNER_TEMP"], "production-event-social.json")
           with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
@@ -2324,14 +2345,18 @@ jobs:
             fi
             sleep 10
           done
-          if [ "${ENABLE_EVENT_SOCIAL:-}" = "true" ]; then
-            python3 - "$readyz" <<'PY'
+          if [ "${EXPECT_EVENT_SOCIAL:-}" = "true" ]; then
+            if ! python3 - "$readyz" <<'PY'
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as file:
               job = json.load(file).get("jobs", {}).get("event_social")
           if not isinstance(job, dict) or job.get("parked") is not False:
               raise SystemExit("Event-social job is missing or parked")
           PY
+            then
+              echo "- Gate failed: event-social job is missing or parked. Roll back." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
           fi
           echo "- /health 200, /readyz 200 with gateway ready, stable 18/18 polls ($first_state)" >> "$GITHUB_STEP_SUMMARY"
       - name: Recheck the promoted image after the stable readiness window

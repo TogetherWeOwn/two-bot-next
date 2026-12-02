@@ -26,6 +26,8 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+import production_event_social as event_social
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/deploy-production.yml"
 STAGING = ROOT / ".github/workflows/deploy-staging.yml"
@@ -548,10 +550,13 @@ class StaticGuardTests(unittest.TestCase):
             secrets = {"TWO_EVENT_SOCIAL_WEBHOOK_URL": "https://receiver.example.test/webhook",
                        "TWO_EVENT_SOCIAL_WEBHOOK_SECRET": "example-" * 12}
             env = {"RUNNER_TEMP": tmp, **secrets}
-            for name in secrets:
-                with self.subTest(missing=name):
-                    incomplete = {**env, name: ""}
-                    result = subprocess.run([sys.executable, "-c", inline_script(prepare_name)], env=incomplete,
+            url_key, secret_key = "TWO_EVENT_SOCIAL_WEBHOOK_URL", "TWO_EVENT_SOCIAL_WEBHOOK_SECRET"
+            cases = ((url_key, ""), (secret_key, ""), (secret_key, f"{secrets[secret_key]} "),
+                     (url_key, "https://127.0.0.1/webhook"), (url_key, "https://receiver.example.test/webhook?"))
+            for name, value in cases:
+                with self.subTest(binding=name, present=bool(value)):
+                    rejected = {**env, name: value}
+                    result = subprocess.run([sys.executable, "-c", inline_script(prepare_name)], env=rejected,
                                             capture_output=True, check=False)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(path.exists())
@@ -565,6 +570,36 @@ class StaticGuardTests(unittest.TestCase):
             subprocess.run([sys.executable, "-c", inline_script(remove_name)],
                            env={"RUNNER_TEMP": tmp}, check=True)
             self.assertFalse(path.exists())
+
+    def test_event_social_rollback_cannot_reenable_inherited_secrets(self):
+        active = "11111111-1111-4111-8111-111111111111"
+        inactive = "22222222-2222-4222-8222-222222222222"
+        paired = [{"name": name, "type": "secret_text"} for name in sorted(event_social.PAIR)]
+        script = event_social.SCRIPT
+
+        def verify(active_bindings, latest_bindings, script_bindings, latest, activate=False):
+            resources = {
+                f"{script}/deployments": {"deployments": [{"versions": [
+                    {"version_id": active, "percentage": 100}
+                ]}]},
+                f"{script}/versions/{active}": {"id": active, "resources": {"bindings": active_bindings}},
+                f"{script}/versions/{inactive}": {"id": inactive, "resources": {"bindings": latest_bindings}},
+                f"{script}/versions?per_page=1": {"items": [{"id": latest}]},
+                f"{script}/secrets": script_bindings,
+            }
+            client = type("FakeClient", (), {"api": staticmethod(resources.__getitem__)})()
+            return event_social.expected_binding_state(client, activate)
+
+        self.assertFalse(verify([], [], [], inactive))
+        self.assertTrue(verify(paired, [], paired, active))
+        self.assertTrue(verify([], paired, paired, inactive, activate=True))
+        for latest_bindings, script_bindings in ((paired, []), ([], paired)):
+            with self.assertRaisesRegex(event_social.GateError, "event_social_secret_inheritance_unproved"):
+                verify([], latest_bindings, script_bindings, inactive)
+        with self.assertRaisesRegex(event_social.GateError, "event_social_secret_pair_incomplete"):
+            verify([], paired[:1], [], inactive)
+        with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
+            verify(paired, [], paired, active, activate=True)
 
     def test_snapshot_and_auto_rollback_share_the_reviewed_script(self):
         snapshot = inline_script(SNAPSHOT_STEP)
@@ -2804,7 +2839,7 @@ class ShellStepTests(unittest.TestCase):
         # the compute step existed; the gate then judges the legacy shape.
         extra = {} if deploy_id is None else {"DEPLOY_ID": deploy_id}
         if enable_event_social:
-            extra["ENABLE_EVENT_SOCIAL"] = "true"
+            extra["EXPECT_EVENT_SOCIAL"] = "true"
         with ScriptedWorker(routes) as worker:
             code, summary, _ = self.bash(GATE, cwd=WRANGLER_DIR, PRODUCTION_URL=worker.url,
                                          MODE=mode, SHA=sha,
