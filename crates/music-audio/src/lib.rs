@@ -43,8 +43,8 @@ impl Playback {
         })
     }
 
-    /// Seek to a zero-based frame at the source rate and clear the filter
-    /// history. After a read or seek error, seek successfully before resuming.
+    /// Seek to a zero-based source frame and reset the filter history.
+    /// If rebuilding the demuxer fails, reopen the track before resuming.
     pub fn seek(&mut self, source_frame: u64) -> io::Result<()> {
         self.track.seek(source_frame)?;
         self.pending.clear();
@@ -69,7 +69,6 @@ impl Playback {
         let Some(resample) = &mut self.resample else {
             return self.track.append(output);
         };
-
         let chunk = resample.input_frames_next();
         while self.pending.len() < chunk * 2 {
             let previous = self.pending.len();
