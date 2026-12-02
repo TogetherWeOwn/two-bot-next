@@ -590,12 +590,22 @@ class RequiredChecksReportTests(unittest.TestCase):
             fixture = "import unittest\nclass Fixture(unittest.TestCase):\n def test_fixture(self): {}\n"
             (suites / "test_workflows.py").write_text(fixture.format("self.fail('workflow suite ran')"))
             (suites / "test_other.py").write_text(fixture.format("pass"))
-            run = subprocess.run(["bash", "-e", "-c", docs["run"]], cwd=directory,
+            runner = "scripts/ci/run_unittests_parallel.py"
+            self.assertIn(runner, docs["run"])
+            command = docs["run"].replace(runner, str(ROOT / runner))
+            run = subprocess.run(["bash", "-e", "-c", command], cwd=directory,
                                  env={**os.environ, "RUNNER_TEMP": directory},
-                                 capture_output=True, text=True, timeout=5)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertIn("test_other.Fixture", run.stderr)
-            self.assertNotIn("test_workflows.Fixture", run.stderr)
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("test_other.Fixture", run.stdout)
+            self.assertNotIn("test_workflows.Fixture", run.stdout)
+            # The full route runs the workflow suite and fails on its failure.
+            command = full["run"].replace(runner, str(ROOT / runner))
+            run = subprocess.run(["bash", "-e", "-c", command], cwd=directory,
+                                 env={**os.environ, "RUNNER_TEMP": directory},
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn("workflow suite ran", run.stdout)
 
     def test_gitleaks_runs_whatever_pr_lint_concluded(self):
         self.assertIn("!cancelled()", self.workflows["supply-chain.yml"]["jobs"]["gitleaks"]["if"])

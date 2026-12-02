@@ -16,7 +16,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-DISCOVER = re.compile(r"unittest\s+discover\b(?P<args>[^\n]*)")
+# `run_unittests_parallel.py` takes the same -s/-p arguments as discover.
+DISCOVER = re.compile(r"(?:unittest\s+discover|scripts/ci/run_unittests_parallel\.py)\b(?P<args>[^\n]*)")
 SUITE_DIR = re.compile(r"""(?:^|\s)-s\s+(?P<q>['"]?)(?P<dir>[^\s'"]+)(?P=q)""")
 SUITE_PATTERN = re.compile(r"""(?:^|\s)-p\s+(?P<q>['"]?)(?P<pat>[^\s'"]+)(?P=q)""")
 
@@ -229,7 +230,9 @@ class PythonSuiteRoutingTests(unittest.TestCase):
         self.assertIn("test_rollback_readiness_probe.py", patterns)
         self.assertIn("test_cutover_freeze_drill.py", patterns)
         self.assertIn("test*pipeline_bench*.py", patterns)
-        self.assertEqual(discover_patterns(workflow_commands(ROOT), "scripts/ci"), ["test_*.py"])
+        # The full and prose-change routes of the parallel source-level runner.
+        self.assertEqual(discover_patterns(workflow_commands(ROOT), "scripts/ci"),
+                         ["test_*.py", "test_*.py"])
 
     def test_a_fixture_with_an_unrouted_suite_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

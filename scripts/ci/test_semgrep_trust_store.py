@@ -152,7 +152,7 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", lane)
         self.assertEqual(step["if"], "needs.job-inputs.outputs.rust != 'false'")
         self.assertIn("check", workflow["jobs"]["ci-ok"]["needs"])
-        self.assertTrue(any("unittest discover -s scripts/ci -p 'test_*.py'" in s.get("run", "")
+        self.assertTrue(any("scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py'" in s.get("run", "")
                             for s in lane["steps"]))
 
     def test_requirements_lockfile_keeps_every_package_hash_pinned(self):
