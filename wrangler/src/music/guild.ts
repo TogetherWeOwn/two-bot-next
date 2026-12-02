@@ -55,11 +55,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   /** Pins this object to the deployment's one guild. */
   private bind(guild: string) {
-    // The object's own name must be that guild too, so one pool has exactly one allocator.
-    const name = (this.ctx.id as DurableObjectId | undefined)?.name;
-    if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID || (name !== undefined && name !== guild)) {
-      throw RangeError("invalid guild");
-    }
+    // This object must be the guild's named one, so one pool has exactly one allocator.
+    if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID
+      || !this.ctx.id.equals(this.env.GUILD_MUSIC.idFromName(guild))) throw RangeError("invalid guild");
     const [bound] = this.rows<{ guild: string }>("INSERT INTO meta VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET guild = guild RETURNING guild", guild);
     if (bound!.guild !== guild) throw RangeError("guild mismatch");
   }
@@ -87,7 +85,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // A channel keeps its identity until that container's exit is confirmed: an
     // expired or stopping holder is reaped first, never joined by a spare.
     const same = slots.find((slot) => slot.channel === channel);
-    if (same && same.expires! > now && same.stopping === 0) return { identity: same.identity, epoch: same.epoch };
+    if (same && same.expires! > now && same.stopping === 0) {
+      return same.identity <= pool ? { identity: same.identity, epoch: same.epoch } : this.busy(); // draining
+    }
     const grantable = slots.filter((slot) => slot.identity <= pool && slot !== same);
     const candidates = [...(same ? [same] : []),
       ...grantable.filter((slot) => slot.expires === null && slot.stopping === 0),
@@ -98,9 +98,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (slot === same) break;
         continue;
       }
-      // Another request may have placed this channel while a stop was confirmed.
-      const placed = this.placed(channel);
-      if (placed) return placed;
+      // Another request may have reserved this channel while a stop was confirmed.
+      const held = this.held(channel, pool);
+      if (held) return held;
       if (slot.identity > pool) continue; // a retired identity is reaped, never reassigned
       // Conditional on the slot still being vacant after any await above.
       const [taken] = this.rows<Slot>(
@@ -113,19 +113,23 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
     }
     await this.arm(); // a failed stop above needs its retry armed
-    return this.placed(channel) ?? this.busy();
+    return this.held(channel, pool) ?? this.busy();
   }
 
-  private placed(channel: string) {
-    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ? AND expires > ? AND stopping = 0", channel, Date.now());
-    return slot && { identity: slot.identity, epoch: slot.epoch };
+  /** Any reservation of `channel`: its live grant, or busy while it awaits exit or drains. */
+  private held(channel: string, pool: number) {
+    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
+    if (!slot) return;
+    return slot.expires! > Date.now() && slot.stopping === 0 && slot.identity <= pool
+      ? { identity: slot.identity, epoch: slot.epoch } : this.busy();
   }
 
   /** Heartbeat renewal. False means the caller is stale and must exit. */
   async renew(identity: number, epoch: number): Promise<boolean> {
     const now = Date.now();
-    const renewed = this.rows("UPDATE slots SET expires = ? WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? RETURNING identity",
-      now + LEASE_MS, identity, epoch, now).length === 1;
+    // Identities removed from the pool are refused so their containers drain.
+    const renewed = this.rows("UPDATE slots SET expires = ? WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ? RETURNING identity",
+      now + LEASE_MS, identity, epoch, now, poolSize(this.env)).length === 1;
     if (renewed) await this.arm();
     return renewed;
   }

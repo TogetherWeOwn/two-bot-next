@@ -19,10 +19,11 @@ function guild(t: TestContext, pool: string, stop: Stop = async () => true, db =
     getAlarm: async () => state.alarm,
     setAlarm: async (at: number) => { state.alarm = at; },
   };
-  const env = { MUSIC_POOL_SIZE: pool, MUSIC_GUILD_ID: GUILD, MUSIC_BOT: { getByName: (name: string) => ({
+  const env = { MUSIC_POOL_SIZE: pool, MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { idFromName: (name: string) => ({ name }) }, MUSIC_BOT: { getByName: (name: string) => ({
     stopAndConfirm: (epoch: number) => (stops.push(Number(name.split(":")[1]) * 100 + epoch), stop(epoch)),
   }) } } as unknown as MusicEnv;
-  const music = new GuildMusic({ storage } as unknown as DurableObjectState, env);
+  const id = { equals: (other: { name: string }) => other.name === GUILD };
+  const music = new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
   // The runtime clears a fired alarm before calling alarm().
   const fire = () => { state.alarm = null; return music.alarm(); };
   return { music, state, stops, db, fire };
@@ -141,11 +142,12 @@ test("a failed stop tries the next expired identity", async (t) => {
 test("a shrunk pool still holds its old channels, a failed lease stop arms its retry, and one allocator serves the guild", async (t) => {
   const time = clock(t);
   const { music, stops } = guild(t, "2");
-  const internals = music as unknown as { env: MusicEnv; ctx: { id?: { name?: string } } };
+  const internals = music as unknown as { env: MusicEnv; ctx: { id: { equals(other: unknown): boolean } } };
   await music.lease(GUILD, A);
   await music.lease(GUILD, B);
   internals.env.MUSIC_POOL_SIZE = "1";
-  assert.deepEqual(await music.lease(GUILD, B), { identity: 2, epoch: 1 });
+  assert.deepEqual(await music.lease(GUILD, B), { busy: [A, B] }); // identity 2 drains
+  assert.equal(await music.renew(2, 1), false);
   assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] });
   time.now += LEASE_MS;
   assert.deepEqual(await music.lease(GUILD, B), { identity: 1, epoch: 2 }); // identity 2 is reaped, never reassigned
@@ -159,6 +161,6 @@ test("a shrunk pool still holds its old channels, a failed lease stop arms its r
   assert.deepEqual(await failing.music.lease(GUILD, C), { busy: [A] });
   assert.equal(failing.state.alarm, time.now + 60_000);
 
-  internals.ctx.id = { name: "100000000000000009" };
+  internals.ctx.id = { equals: () => false }; // a second, differently named allocator
   await assert.rejects(music.lease(GUILD, C), /invalid guild/);
 });

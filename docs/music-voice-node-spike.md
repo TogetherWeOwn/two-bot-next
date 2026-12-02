@@ -249,6 +249,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 - A channel keeps its identity until that container's exit is confirmed, so
   a spare identity never joins it. Failed stops are retried once a minute,
   whoever asks.
-- One deployment serves one guild with one credential pool. Change
+- Shrinking `MUSIC_POOL_SIZE` drains the removed identities: their renewals
+  are refused and their channels stay held until exit is confirmed.
+- One deployment serves one guild with one credential pool, held by the
+  object named for that guild. Change
   `MUSIC_GUILD_ID` only after draining: set `MUSIC_POOL_SIZE` to 0 and confirm
   every music container has exited, because a new guild opens a fresh allocator.
