@@ -8,17 +8,12 @@ dependencies = []
 [[package]]
 name = "music-worker"
 version = "0.1.0"
-dependencies = ["davey", "two-bot-music-audio"]
+dependencies = ["two-bot-music-audio"]
 
 [[package]]
 name = "two-bot-music-audio"
 version = "0.1.0"
 dependencies = ["opusic-c", "opusic-sys"]
-
-[[package]]
-name = "davey"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "opusic-c"

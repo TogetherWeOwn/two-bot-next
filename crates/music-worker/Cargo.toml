@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 chacha20poly1305 = "=0.10.1"
-davey = { version = "=0.1.2", default-features = false }
+music-worker-dave = { path = "../music-worker-dave" }
 futures-util = { workspace = true, features = ["sink"] }
 rustls.workspace = true
 serde.workspace = true
@@ -29,7 +29,3 @@ two-bot-voice-probe = { path = "../voice-probe" }
 
 [dev-dependencies]
 tower.workspace = true
-openmls = "=0.7.2"
-openmls_basic_credential = "=0.4.1"
-openmls_rust_crypto = "=0.4.1"
-tls_codec = "=0.4.2"

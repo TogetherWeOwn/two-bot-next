@@ -18,9 +18,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 # Preserve transitive advisory coverage after cargo-deny 0.22 changed its default.
 unmaintained = "all"
-ignore = [
-  { id = "RUSTSEC-2024-0384", reason = "transitive via davey =0.1.2 in music-worker only; owner-approved pin 2026-12-02; revisit when davey moves off instant or by 2027-03-02" },
-]
 
 [licenses]
 allow = [

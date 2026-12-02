@@ -165,7 +165,7 @@ edit procedure in force.
 ## Audio-receive policy
 
 Only `crates/music-audio` and `music-worker` may use crates.io `opusic-sys = "=0.7.9"`,
-`opusic-c = "=1.6.1"` and `davey = "=0.1.2"`. Songbird stays banned workspace-wide.
+`opusic-c = "=1.6.1"`. The music worker alone links the send-only libdave bindings. Songbird and davey stay banned workspace-wide.
 The required `audio receive privacy` job skips ELF inspection until the worker has a binary target.
 It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
 Link bundled Opus statically. Run `python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH`

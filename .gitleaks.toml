@@ -30,3 +30,12 @@ regexTarget = "secret"
 commits = ["b27e06432dc6437fc3da5ca7b2219b3fec41765e"]
 paths = ['''^crates/core/src/member_moderation\.rs$''']
 regexes = ['''^key-tempban-429$''']
+
+# Cargo emits these adjacent public dependency names in libcrux-ml-kem's lock entries.
+[[allowlists]]
+description = "Public libcrux dependency names in Cargo.lock"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^Cargo\.lock$''']
+regexes = ['''^libcrux-secrets",\n "libcrux-sha3"$''']

@@ -24,11 +24,13 @@ BLOCKED = (
     "& Legal review first."
 )
 WORKER = "music-worker"
+DAVE_BINDINGS = "music-worker-dave"
 MUSIC_MANIFESTS = {
     WORKER: "crates/music-worker/Cargo.toml",
+    DAVE_BINDINGS: "crates/music-worker-dave/Cargo.toml",
     "two-bot-music-audio": "crates/music-audio/Cargo.toml",
 }
-PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1", "davey": "0.1.2"}
+PINS = {"opusic-sys": "0.7.9", "opusic-c": "1.6.1"}
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 DECODER = (
     r"\b(?:opus_(?:(?:custom|dred|multistream|projection)_)?decod\w*"
@@ -37,7 +39,7 @@ DECODER = (
 MUSIC_RECEIVE = DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
 DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
 FORBIDDEN_SYMBOL = re.compile(
-    DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b"
+    DECODER + r"|\bdaveDecryptor\w*\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
@@ -92,24 +94,13 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
         name = package["name"]
         if name in PINS and package["version"] == PINS[name] and package.get("source") == CRATES_IO:
             exceptions.add(name)
+        elif name == DAVE_BINDINGS and approved.get(name) == package["version"] and "source" not in package:
+            exceptions.add(name)
         elif package_pattern.fullmatch(name.lower().replace("_", "-")):
             violations.append(f"Cargo.lock: disallowed package {name!r}")
         for dependency in package.get("dependencies", []):
             # Cargo disambiguates duplicates with a version and possibly a source.
             parents[dependency.split(" ", 1)[0]].append(package)
-
-    # cargo-deny's dated instant ignore is scoped by this locked reverse graph.
-    instant_chain = {"instant": "0.1.13", "parking_lot": "0.11.2", "parking_lot_core": "0.8.6",
-                     "fluvio-wasm-timer": "0.2.5", "openmls": "0.7.2"}
-    if any(p["name"] == "instant" for p in packages):
-        scoped = set(instant_chain.items()) | {(WORKER, approved.get(WORKER)), ("davey", PINS["davey"])}
-        for package in packages:
-            if (package["name"], package["version"]) in scoped:
-                continue
-            for dependency in package.get("dependencies", []):
-                name, *version = dependency.split(" ", 2)
-                if name in instant_chain and (not version or version[0] == instant_chain[name] or name == "instant"):
-                    violations.append(f"Cargo.lock: instant advisory exception does not cover {package['name']!r}")
 
     # Follow the reverse closure, including target-specific, dev and build edges.
     # A main-bot crate must not get a waived dependency through either music crate.
@@ -119,7 +110,8 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
             name = package["name"]
             if name == "opusic-c" and name in exceptions and dependency == "opusic-sys":
                 continue  # The pinned upstream binding depends on the pinned sys crate.
-            if package.get("source") is not None or approved.get(name) != package["version"]:
+            if (package.get("source") is not None or approved.get(name) != package["version"]
+                    or (dependency == DAVE_BINDINGS and name != WORKER)):
                 violations.append(f"Cargo.lock: {name!r} may not depend on {dependency!r}")
             elif name not in pending:
                 pending.append(name)

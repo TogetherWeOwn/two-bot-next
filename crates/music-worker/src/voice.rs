@@ -147,7 +147,7 @@ pub(crate) async fn play(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
-                            send(&mut socket, dave.start(join.user, join.channel)?).await?;
+                            send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
                             acknowledged = true;

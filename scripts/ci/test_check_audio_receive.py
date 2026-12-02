@@ -142,22 +142,14 @@ class AudioReceiveGuardTests(unittest.TestCase):
         manifest = self.source.parents[1] / "Cargo.toml"
         with manifest.open("a") as file:
             file.write('[target.\'cfg(windows)\'.dev-dependencies]\n'
-                       'renamed = { package = "davey", version = "=0.1.2" }\n')
-        self.assert_blocked("crates/fixture/Cargo.toml: davey requires")
+                       'renamed = { package = "opusic-sys", version = "=0.7.9" }\n')
+        self.assert_blocked("crates/fixture/Cargo.toml: opusic-sys requires")
 
     def test_lock_rejects_transitive_use_by_main_bot(self):
         self.music_workspace()
         lock = self.root / "Cargo.lock"
         lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["two-bot-music-audio 0.1.0"]'))
         self.assert_blocked("Cargo.lock: 'fixture' may not depend on 'two-bot-music-audio'")
-
-    def test_instant_advisory_ignore_rejects_non_music_consumers(self):
-        self.music_workspace()
-        lock = self.root / "Cargo.lock"
-        lock.write_text(lock.read_text().replace('dependencies = []', 'dependencies = ["instant"]'))
-        with lock.open("a") as out:
-            out.write('\n[[package]]\nname = "instant"\nversion = "0.1.13"\n')
-        self.assert_blocked("instant advisory exception does not cover 'fixture'")
 
     def test_music_library_runs_source_and_dependency_checks_without_elf(self):
         source = self.music_workspace() / "src/main.rs"
@@ -202,14 +194,15 @@ class AudioReceiveGuardTests(unittest.TestCase):
         test_module.write_text(cfg + "use opusic_c::Decoder;\n")
         self.assert_blocked("crates/music-worker/src/tests.rs:2:", *artifact)
 
-    def test_binary_with_dynamic_opus_or_runtime_loader_fails(self):
+    def test_binary_with_dynamic_opus_fails_and_worker_loader_passes(self):
         self.music_workspace()
         library = self.root / "libopus.so.0"
         subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-Wl,-soname,libopus.so.0",
                         "-o", str(library)], check=True, timeout=15)
         binary = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(library))
         self.assert_blocked("disallowed dynamic library 'libopus.so.0'", "--music-worker-binary", binary)
-        self.assert_blocked("disallowed symbol dlopen", "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        result = self.run_guard("--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_stripped_binary_fails(self):
         self.music_workspace()

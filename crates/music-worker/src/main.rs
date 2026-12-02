@@ -72,12 +72,22 @@ async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Result<usize, Fai
     let application = snowflake("MUSIC_STAGING_APPLICATION_ID")?;
     let token = Secret::new(env("MUSIC_STAGING_DISCORD_TOKEN").ok_or(Failure::Config)?);
     let opus = synthetic_opus()?;
-    timeout(
-        Duration::from_secs(75),
-        gateway::play(guild, channel, application, &token, &opus),
-    )
+    // libdave requires the MLS signaling calls to stay on one native thread.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                timeout(
+                    Duration::from_secs(75),
+                    gateway::play(guild, channel, application, &token, &opus),
+                )
+                .await
+                .map_err(|_| Failure::Timeout)?
+            })
+    })
     .await
-    .map_err(|_| Failure::Timeout)?
+    .map_err(|_| Failure::Gateway)?
 }
 
 fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
