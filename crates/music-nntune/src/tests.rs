@@ -5,7 +5,7 @@ use std::sync::Mutex;
 #[path = "../fixtures/replay.rs"]
 mod replay;
 
-pub(super) type Capture = Box<dyn Fn(reqwest::Request) -> Response + Send + Sync>;
+pub(super) type Capture = Box<dyn Fn(reqwest::Request) -> Result<Response, Error> + Send + Sync>;
 
 #[tokio::test]
 async fn saturated_pool_and_canary_requests() {
@@ -32,24 +32,22 @@ async fn saturated_pool_and_canary_requests() {
         if frame.range.is_some() {
             assert_eq!(request.headers()[header::RANGE], "bytes=0-4194303");
         }
-        frame.response()
+        frame.response().ok_or(Error::Transport)
     }));
-    let mut queue = tape.canary_queue();
-    let track = queue.start_next().unwrap();
+    let track = tape.canary_queue().start_next().unwrap().clone();
     let mut slots = std::array::from_fn::<_, 5, _>(|_| Playback::new(&client));
+    let flac = (b"fLaC".to_vec(), 4);
     for (index, action, expected) in &tape.steps {
         let slot = &mut slots[*index];
+        replay::make_due(slot, action);
         let result = match action.as_str() {
-            "advance" => slot.advance(track).await,
-            "heartbeat" | "renew" => {
-                replay::make_due(slot, action);
-                slot.maintain().await
-            }
-            "read" => slot.read(0).await.map(|bytes| assert_eq!(bytes, b"fLaC")),
+            "advance" | "quarantine_elapsed" => slot.advance(&track).await,
+            "heartbeat" | "renew" | "lease_expired" => slot.maintain().await,
+            "read" => slot.read(0).await.map(|range| assert_eq!(range, flac)),
             "stop" => slot.stop().await,
             _ => panic!("unknown fixture action"),
         };
         assert_eq!(&format!("{result:?}"), expected, "slot {index} {action}");
     }
-    assert_eq!(client.track(track).await.unwrap()["mbid"], tape.track);
+    assert_eq!(client.track(&track).await.unwrap()["mbid"], tape.track);
 }

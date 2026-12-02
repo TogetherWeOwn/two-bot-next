@@ -3,7 +3,7 @@ use music_core::queue::{Limits, Queue, Track};
 use reqwest::Response;
 use serde::Deserialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Deserialize)]
 pub struct Frame {
@@ -16,7 +16,10 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn response(self) -> Response {
+    pub fn response(self) -> Option<Response> {
+        if self.status == 0 {
+            return None;
+        }
         let mut reply = http::Response::builder().status(self.status);
         if let Some(range) = self.range {
             reply = reply.header("content-range", range);
@@ -30,7 +33,7 @@ impl Frame {
             }
             data = json.to_string();
         }
-        reply.body(data).unwrap().into()
+        Some(reply.body(data).unwrap().into())
     }
 }
 
@@ -68,11 +71,12 @@ pub fn request_json(request: &reqwest::Request) -> Value {
 }
 
 pub fn make_due(slot: &mut crate::Playback<'_>, action: &str) {
-    let play = slot.play.as_mut().unwrap();
-    if action == "renew" {
-        play.expires_at = crate::now() + 1;
-    } else {
-        play.heartbeat_at = 0;
+    match action {
+        "renew" => slot.play.as_mut().unwrap().expires_at = crate::now() + 1,
+        "heartbeat" => slot.play.as_mut().unwrap().heartbeat_at = 0,
+        "lease_expired" => slot.play.as_mut().unwrap().lease_expires_at = crate::now(),
+        "quarantine_elapsed" => slot.uncertain.as_mut().unwrap().0 = Instant::now(),
+        _ => {}
     }
 }
 

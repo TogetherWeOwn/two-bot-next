@@ -48,6 +48,11 @@
     ],
     [
       0,
+      "heartbeat",
+      "Err(Transport)"
+    ],
+    [
+      0,
       "stop",
       "Err(Status(503))"
     ],
@@ -80,6 +85,36 @@
       4,
       "read",
       "Err(Closed)"
+    ],
+    [
+      4,
+      "advance",
+      "Err(Transport)"
+    ],
+    [
+      4,
+      "advance",
+      "Err(Busy)"
+    ],
+    [
+      4,
+      "read",
+      "Err(Closed)"
+    ],
+    [
+      4,
+      "quarantine_elapsed",
+      "Err(Contract)"
+    ],
+    [
+      4,
+      "advance",
+      "Ok(())"
+    ],
+    [
+      4,
+      "lease_expired",
+      "Ok(())"
     ],
     [
       4,
@@ -200,6 +235,16 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
+      "status": 0,
+      "response": "null",
+      "body": {
+        "play_id": "e",
+        "lease_epoch": 1
+      },
+      "session": "e",
+      "target": "POST https://api.nntune.com/v1/plays/heartbeat Bearer ntk_fixture_only"
+    },
+    {
       "status": 503,
       "response": "null",
       "body": {
@@ -256,6 +301,72 @@
       },
       "session": "bad",
       "target": "POST https://api.nntune.com/v1/plays/bad/end Bearer ntk_fixture_only"
+    },
+    {
+      "status": 0,
+      "response": "null",
+      "body": {
+        "track_id": "10000000-0000-4000-8000-000000000001"
+      },
+      "session": "unknown",
+      "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
+    },
+    {
+      "status": 200,
+      "response": "{\"grant\":\"fixture_grant\",\"stream_url\":\"https://stream.nntune.com/play/10000000-0000-4000-8000-000000000001\",\"play_id\":\"long\",\"lease_epoch\":1,\"expires_at\":180,\"lease_expires_at\":60,\"heartbeat_interval_secs\":15}",
+      "body": {
+        "track_id": "10000000-0000-4000-8000-000000000001"
+      },
+      "session": "long",
+      "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
+    },
+    {
+      "status": 204,
+      "response": "null",
+      "body": {
+        "play_id": "long",
+        "lease_epoch": 1
+      },
+      "session": "long",
+      "target": "POST https://api.nntune.com/v1/plays/long/end Bearer ntk_fixture_only"
+    },
+    {
+      "status": 200,
+      "response": "{\"grant\":\"fixture_grant\",\"stream_url\":\"https://stream.nntune.com/play/10000000-0000-4000-8000-000000000001\",\"play_id\":\"good\",\"lease_epoch\":1,\"expires_at\":180,\"lease_expires_at\":45,\"heartbeat_interval_secs\":15}",
+      "body": {
+        "track_id": "10000000-0000-4000-8000-000000000001"
+      },
+      "session": "good",
+      "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
+    },
+    {
+      "status": 204,
+      "response": "null",
+      "body": {
+        "play_id": "good",
+        "lease_epoch": 1
+      },
+      "session": "good",
+      "target": "POST https://api.nntune.com/v1/plays/good/end Bearer ntk_fixture_only"
+    },
+    {
+      "status": 200,
+      "response": "{\"grant\":\"fixture_grant\",\"stream_url\":\"https://stream.nntune.com/play/10000000-0000-4000-8000-000000000001\",\"play_id\":\"resumed\",\"lease_epoch\":1,\"expires_at\":180,\"lease_expires_at\":45,\"heartbeat_interval_secs\":15}",
+      "body": {
+        "track_id": "10000000-0000-4000-8000-000000000001"
+      },
+      "session": "resumed",
+      "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
+    },
+    {
+      "status": 204,
+      "response": "null",
+      "body": {
+        "play_id": "resumed",
+        "lease_epoch": 1
+      },
+      "session": "resumed",
+      "target": "POST https://api.nntune.com/v1/plays/resumed/end Bearer ntk_fixture_only"
     },
     {
       "status": 204,

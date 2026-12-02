@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 const RANGE: u64 = 4 * 1024 * 1024;
 const TIMEOUT: u64 = 10;
+const LEASE_TTL: u64 = 45;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -80,7 +81,7 @@ impl Client {
         let request = request.build().map_err(|_| Error::Contract)?;
         #[cfg(test)]
         if let Some(capture) = &self.capture {
-            return Ok(capture(request));
+            return capture(request);
         }
         let response = self.http.execute(request).await;
         response.map_err(|_| Error::Transport)
@@ -102,12 +103,9 @@ fn endpoint(raw: &str, path: &str) -> Result<Url, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Contract)?;
     // Pin NNTune's registrable domain instead of guessing it from the last labels.
     let host = url.domain().ok_or(Error::Contract)?;
-    if host != "nntune.com" && !host.ends_with(".nntune.com") {
-        return Err(Error::Contract);
-    }
-    (url.as_str() == format!("https://{host}{path}"))
-        .then_some(url)
-        .ok_or(Error::Contract)
+    let allowed_host = host == "nntune.com" || host.ends_with(".nntune.com");
+    let allowed_url = allowed_host && url.as_str() == format!("https://{host}{path}");
+    allowed_url.then_some(url).ok_or(Error::Contract)
 }
 
 fn recording_id(track: &Track) -> Result<&str, Error> {
@@ -206,8 +204,9 @@ impl<'a> Playback<'a> {
         self.fence(Some(play.receipt()));
         let time = now();
         play.stream_url = endpoint(&play.stream_url, &format!("/play/{track}"))?.into();
+        let lease_ttl = play.lease_expires_at.saturating_sub(time);
         if play.expires_at <= time + TIMEOUT + 1
-            || play.lease_expires_at <= time
+            || !(1..=LEASE_TTL).contains(&lease_ttl)
             || !(1..=15).contains(&play.heartbeat_interval_secs)
         {
             return Err(Error::Contract);
@@ -234,11 +233,11 @@ impl<'a> Playback<'a> {
             return self.issue(&play.track.clone(), Some(play)).await;
         }
         let client = self.client;
-        let ack: Value = client
-            .json("/v1/plays/heartbeat", Some(play.receipt()))
-            .await?;
+        let receipt = play.receipt();
+        let ack: Value = client.api("/v1/plays/heartbeat", Some(receipt)).await?;
         let expiry = ack["lease_expires_at"].as_u64().unwrap_or_default();
-        if ack["lease"] != "active" || ack["lease_epoch"] != play.lease_epoch || expiry <= now() {
+        let active = ack["lease"] == "active" && ack["lease_epoch"] == play.lease_epoch;
+        if !active || !(1..=LEASE_TTL).contains(&expiry.saturating_sub(now())) {
             return Err(Error::Contract);
         }
         play.lease_expires_at = expiry;
@@ -249,7 +248,8 @@ impl<'a> Playback<'a> {
     }
 
     fn fence(&mut self, receipt: Option<Value>) {
-        self.uncertain = Some((Instant::now() + Duration::from_secs(TIMEOUT + 45), receipt));
+        let window = Duration::from_secs(TIMEOUT + LEASE_TTL);
+        self.uncertain = Some((Instant::now() + window, receipt));
     }
 
     async fn end(&mut self) -> Result<(), Error> {
@@ -272,8 +272,8 @@ impl<'a> Playback<'a> {
         self.end().await
     }
 
-    /// Read up to 4 MiB at a byte offset. Empty bytes indicate verified EOF.
-    pub async fn read(&mut self, offset: u64) -> Result<Vec<u8>, Error> {
+    /// Return up to 4 MiB at an offset and the total size. Empty bytes indicate EOF.
+    pub async fn read(&mut self, offset: u64) -> Result<(Vec<u8>, u64), Error> {
         self.maintain().await?;
         let play = self.play.as_ref().ok_or(Error::Closed)?;
         let end = offset.saturating_add(RANGE - 1);
@@ -292,7 +292,7 @@ impl<'a> Playback<'a> {
         let total: u64 = total.parse().map_err(|_| Error::Contract)?;
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && bounds == "*" && offset >= total {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), total));
         }
         let end = end.min(total.saturating_sub(1));
         if status != StatusCode::PARTIAL_CONTENT
@@ -302,8 +302,10 @@ impl<'a> Playback<'a> {
             return Err(Error::Contract);
         }
         let size = (end - offset + 1) as usize;
-        let body = bounded(response, size).await?;
-        (body.len() == size).then_some(body).ok_or(Error::Contract)
+        let range = (bounded(response, size).await?, total);
+        (range.0.len() == size)
+            .then_some(range)
+            .ok_or(Error::Contract)
     }
 }
 
