@@ -83,6 +83,7 @@ export const FORWARDED_FLAGS = [
   // (docs/voice-presence.md); needs the app's Presence Intent grant first.
   "TWO_VOICE_PRESENCE",
   "TWO_VOICE_PRESENCE_CAPTURE",
+  "TWO_VOICE_LOBBY_BEACON_P0",
   "TWO_TEMP_VOICE",
   "TWO_TEMP_VOICE_CATEGORY_ID",
   "TWO_TEMP_VOICE_CREATE_COOLDOWN_SECONDS",
@@ -289,7 +290,6 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_DISCORD_SNAPSHOT_POLL_VOTERS: "operator-only poll-voter switch requiring published policy wording",
   TWO_EVENT_STORE_GUILD_METADATA: "guild metadata capture stays dormant until its separate activation",
   TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
-  TWO_VOICE_LOBBY_BEACON_P0: "voice lobby card activation remains outside managed forwarding until Gate P0 clears",
   TWO_GATEWAY_RESUME_DENIAL_EVIDENCE: "dormant gateway receipt switch requiring separate authorization for managed Container forwarding",
   TWO_GATEWAY_READINESS_FAIL_INJECTION: "staging rollback-drill switch; reaches the Container only through an explicit containerEnvVars line while TWO_DEPLOY_ENV is exactly \"staging\" (index.ts), never this flag allowlist, and never a committed wrangler.toml var (check-env-bindings.py)",
   TWO_VOICE_STALL_FAULT_INJECTION: "staging remediation-drill switch; Worker-only trigger input for the fault injector (staging-fault.ts), never forwarded to the Container, and never a committed wrangler.toml var (check-env-bindings.py)",

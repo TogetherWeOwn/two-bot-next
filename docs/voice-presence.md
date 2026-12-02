@@ -45,9 +45,9 @@ music) never renames a room.
 
 ## Automated voice lobby cards
 
-The managed Worker withholds `TWO_VOICE_LOBBY_BEACON_P0`. Keep it disabled until
-Privacy Policy v9 is live, Voice Seeding B1–B5 and web integration W1–W2 are
-merged and deployed, and `TWO_RETENTION_MODE=execute` is active. Activation also requires `TWO_VOICE=1`,
+The managed Worker forwards `TWO_VOICE_LOBBY_BEACON_P0` when configured. Follow
+the [production activation procedure](production-deploy.md#voice-seeding-activation)
+before setting it to `1`. Automated cards also require `TWO_VOICE=1`,
 the beacon tables and an enabled `lobby_beacon_settings` row for the guild. Use
 a dedicated text channel and a zero-permission opt-in role the bot can mention.
 Restart to load settings. `TWO_VOICE_PRESENCE` supplies game names when Discord

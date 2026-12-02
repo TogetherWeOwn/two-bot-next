@@ -397,13 +397,33 @@ code alone does not flip the live setting.
 ### Voice Seeding activation
 
 Before enabling Lobby Starter, Rooms Sparked, or automated `#voice-lobby`
-cards in production, verify that Privacy Policy Version 9 is live at
+cards in production, verify that the live Privacy Policy includes the Version 9
+Voice Seeding disclosure at
 [togetherweown.com/privacy](https://togetherweown.com/privacy) and
 [`/privacy.md`](https://togetherweown.com/privacy.md). Confirm that the serving
-production revisions include all five bot slices and both web slices. Confirm
-the bot runs with `TWO_RETENTION_MODE=execute`. Verify the effective mode with a successful
-production Workers Logs `retention_run` event showing `mode=Execute` for that
-same revision.
+production revisions include all five bot slices and both web slices.
+
+Before the retention-only release, check the production Worker's live binding
+names, including secrets, and record that `TWO_VOICE_LOBBY_BEACON_P0` is absent.
+While the live policy predates Version 12, confirm `V12_EFFECTIVE_AT` is also
+absent from the production bindings and release config. Review a dry-run
+`retention_run` from the serving revision for the expected expiry backlog.
+If guild purges are pending, confirm they target departed guilds before
+enabling Execute. Worker and image rollback cannot restore deleted rows.
+
+Verify `TWO_RETENTION_MODE=execute` with a successful production Workers Logs
+`retention_run` event showing `mode=Execute` for the retention-only revision.
+Then set `TWO_VOICE_LOBBY_BEACON_P0=1` in the tracked production Wrangler vars
+and deploy through the protected workflow. Keep this flag out of Worker
+secrets so a later deploy uses the tracked value. Verify Execute again on the
+activated revision. Check the first Spark writes using only a row count and
+the earliest and latest `recorded_at` timestamps in `voice_spark_events`.
+
+To switch off capture while keeping expiry active, use the protected rollback
+to the previously verified retention-only Worker version and container image.
+Verify the restored Worker has no P0 binding. Remove the tracked P0 setting
+before the next promotion and keep automatic promotion disabled until a
+flag-off revision is eligible. Existing Spark rows remain subject to expiry.
 The approved rollout uses the published policy without a Discord
 `#announcements` post.
 
