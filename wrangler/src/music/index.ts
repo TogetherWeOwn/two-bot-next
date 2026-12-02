@@ -98,27 +98,32 @@ export class Catalogue extends DurableObject<Env> {
     ).one();
   }
 
+  protected schedule(delay: number) {
+    return this.ctx.storage.setAlarm(Date.now() + delay);
+  }
+
   async fetch(request: Request) {
     const action = route(request);
     if (!action) return new Response(null, { status: 404 });
     const target = new URL(request.url);
     const query = target.searchParams.get("q") ?? "";
     if (query.length > 160) return new Response(null, { status: 400 });
-    const now = Math.max(this.state().clock, Math.floor(Date.now() / 1000));
-    const nonce = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, now);
-    if (nonce && request.body && !(await request.body.getReader().read()).done) return new Response(null, { status: 400 });
-    const claimed = nonce && this.ctx.storage.transactionSync(() => {
-      const clock = this.state().clock;
-      if (clock > now) return false;
-      this.sql.exec("UPDATE state SET clock = ?", now);
-      this.sql.exec("DELETE FROM nonces WHERE expires < ?", now);
-      return this.sql.exec("INSERT OR IGNORE INTO nonces VALUES (?, ?) RETURNING nonce", nonce, now + 120).toArray().length === 1;
+    const now = () => Math.max(this.state().clock, Math.floor(Date.now() / 1000));
+    const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, now());
+    if (signed && request.body && !(await request.body.getReader().read()).done) return new Response(null, { status: 400 });
+    const claimed = signed && this.ctx.storage.transactionSync(() => {
+      const time = now();
+      if (Math.abs(time - signed.time) > 60) return false;
+      this.sql.exec("UPDATE state SET clock = ?", time);
+      this.sql.exec("DELETE FROM nonces WHERE expires < ?", time);
+      return this.sql.exec("INSERT OR IGNORE INTO nonces VALUES (?, ?) RETURNING nonce", signed.nonce, time + 120).toArray().length === 1;
     });
     if (!claimed) return new Response(null, { status: 401 });
     if (action === "sync") {
-      await this.ctx.storage.setAlarm(Date.now());
+      await this.schedule(0);
       return new Response(null, { status: 202 });
     }
+    if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
     const tokens = query.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
     const table = this.state().published === 0 ? "tracks0" : "tracks1";
     const results = tokens.length ? this.sql.exec(
@@ -142,14 +147,17 @@ export class Catalogue extends DurableObject<Env> {
   private async refresh() {
     const { cursor, published, synced, alerted } = this.state();
     const slot = published === 0 ? 1 : 0;
-    await this.ctx.storage.setAlarm(Date.now() + RETRY);
+    await this.schedule(RETRY);
     try {
       const { rows, next } = await page(this.env, cursor);
       this.ctx.storage.transactionSync(() => {
         if (cursor === null) {
           this.sql.exec(`DELETE FROM tracks${slot}; DELETE FROM ids${slot}; DELETE FROM cursors`);
         }
-        if (next !== null) this.sql.exec("INSERT INTO cursors VALUES (?)", next);
+        if (next !== null) {
+          const { rowid } = this.sql.exec<{ rowid: number }>("INSERT INTO cursors VALUES (?) RETURNING rowid", next).one();
+          if (rowid >= 10_000) throw Error("catalogue page limit exceeded");
+        }
         for (const row of rows) {
           const fresh = this.sql.exec(`INSERT OR IGNORE INTO ids${slot} VALUES (?) RETURNING mbid`, row[0]!).toArray();
           if (fresh.length) this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
@@ -160,7 +168,7 @@ export class Catalogue extends DurableObject<Env> {
           this.sql.exec("UPDATE state SET cursor = ?", next);
         }
       });
-      await this.ctx.storage.setAlarm(Date.now() + (next === null ? 6 * HOUR : 1));
+      await this.schedule(next === null ? 6 * HOUR : 1);
     } catch {
       this.sql.exec("UPDATE state SET cursor = NULL");
       const now = Date.now();

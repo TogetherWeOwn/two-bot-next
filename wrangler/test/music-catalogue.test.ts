@@ -33,11 +33,21 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       import worker, { Catalogue } from ${JSON.stringify(entry)};
       export default worker;
       export class FixtureCatalogue extends Catalogue {
+        delay = null;
+        async schedule(delay) {
+          this.delay = delay;
+          if (delay === 0) return super.schedule(60_000);
+          return super.schedule(delay);
+        }
         async alarm() {}
         async fetch(request) {
-          if (new URL(request.url).pathname !== "/fixture-step") return super.fetch(request);
-          await super.alarm();
-          return new Response(null, {status: 204});
+          switch (new URL(request.url).pathname) {
+            case "/fixture-schedule": return Response.json(this.delay);
+            case "/fixture-step":
+              await super.alarm();
+              return Response.json(this.delay);
+            default: return super.fetch(request);
+          }
         }
       }`,
     },
@@ -46,8 +56,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const calls: string[] = [];
   let redirect = false;
   let pages = [fixtures.first, fixtures.last];
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-09-29",
+  const options = (suffix = "") => convertV4MiniflareOptions({
+    modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
     durableObjects: { CATALOGUE: { className: "FixtureCatalogue", useSQLite: true } },
     bindings: {
       MUSIC_CONTROL_HMAC: key.toString("hex"),
@@ -62,10 +72,15 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       const page = pages.shift();
       return page ? Response.json(page) : new Response(null, { status: 503 });
     },
-  }));
+  });
+  const mf = new Miniflare(options());
   t.after(() => mf.dispose());
-  const ns = await mf.getDurableObjectNamespace("CATALOGUE");
-  const step = () => ns.getByName("nntune").fetch("https://worker/fixture-step");
+  const fixture = async (path: string) => {
+    const ns = await mf.getDurableObjectNamespace("CATALOGUE");
+    const result = await ns.getByName("nntune").fetch(`https://worker/fixture-${path}`);
+    return result.json();
+  };
+  const step = () => fixture("step");
   const route = "/internal/search";
   const search = (q: string) => {
     const target = `${route}?q=${encodeURIComponent(q)}`;
@@ -77,11 +92,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const race = await Promise.all([0, 1].map(() => mf.dispatchFetch(`https://worker${route}`, replay)));
   assert.deepEqual(race.map((response) => response.status).sort(), [200, 401]);
   assert.equal((await mf.dispatchFetch(`https://worker${route}?q=changed`, signed(route))).status, 401);
+  assert.equal(await fixture("schedule"), 0); // First authorized search bootstraps the alarm.
   const sync = "/internal/catalogue/sync";
+  assert.equal((await mf.dispatchFetch(`https://worker${sync}`, { ...signed(sync, "POST"), body: "payload" })).status, 400);
   assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
-  assert.equal((await step()).status, 204);
+  assert.equal(await step(), 1);
   assert.deepEqual(await (await search("rain")).json(), []);
-  assert.equal((await step()).status, 204);
+  await mf.setOptions(options("\n// reload with cursor persisted"));
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
   assert.deepEqual((await (await search("cafe koji")).json()).map((row) => row.title), ["Café Rain"]);
   assert.deepEqual(await (await search('" AND *')).json(), []);
   assert.equal((await search("a".repeat(161))).status, 400);
@@ -91,9 +109,9 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
   pages = [fixtures.first, fixtures.first];
   await step();
-  await step(); // Repeated cursor rolls back the incomplete refresh.
+  assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
   assert.deepEqual(await (await search("night rain")).json(), initial);
-  await step(); // 503 preserves the published snapshot.
+  assert.equal(await step(), 60_000); // 503 preserves the published snapshot.
   assert.deepEqual(await (await search("night rain")).json(), initial);
   redirect = true;
   const before = calls.length;

@@ -30,5 +30,5 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   lengths.setBigUint64(offset + 32, BigInt(time));
   data.set(nonceBytes, offset + 40);
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  if (await crypto.subtle.verify("HMAC", key, mac, data)) return nonce ?? undefined;
+  if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time };
 }
