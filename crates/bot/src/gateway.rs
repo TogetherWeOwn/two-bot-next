@@ -4505,6 +4505,7 @@ mod tests {
         let generation = AtomicU64::new(0);
         let failures = AtomicU64::new(0);
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
@@ -4591,6 +4592,7 @@ mod tests {
         let generation = AtomicU64::new(0);
         let failures = AtomicU64::new(0);
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
@@ -4680,6 +4682,7 @@ mod tests {
         let generation = AtomicU64::new(0);
         let failures = AtomicU64::new(0);
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
@@ -4787,6 +4790,7 @@ mod tests {
             "fixture message must queue a leveling award"
         );
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let executor = two_bot_discord::ActionExecutor::with_proxy(
@@ -5079,6 +5083,7 @@ mod tests {
         // The exact worker call site: Bypassed never dispatches (so `on_message`
         // never runs and no sticky post is possible); Accept still dispatches.
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let runtime_executor = ActionExecutor::with_proxy(

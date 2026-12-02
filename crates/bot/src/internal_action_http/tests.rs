@@ -97,13 +97,16 @@ fn config_vars(bind: &str) -> HashMap<String, String> {
 }
 
 fn lazy_pool() -> sqlx::PgPool {
-    sqlx::postgres::PgPoolOptions::new().connect_lazy_with(
-        sqlx::postgres::PgConnectOptions::new()
-            .host("agent-testdb")
-            .port(5432)
-            .username("agent_test")
-            .database("internal_http_unit"),
-    )
+    // The database does not exist, so every acquire fails; bound the retry.
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_lazy_with(
+            sqlx::postgres::PgConnectOptions::new()
+                .host("agent-testdb")
+                .port(5432)
+                .username("agent_test")
+                .database("internal_http_unit"),
+        )
 }
 
 #[derive(Clone, Copy)]

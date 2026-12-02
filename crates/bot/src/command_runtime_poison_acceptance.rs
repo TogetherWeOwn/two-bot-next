@@ -70,6 +70,7 @@ fn drop_poison_count(guard: &str) -> Option<u64> {
 /// Offline runtime: lazy pool, validated-but-uncalled executor, bare router.
 fn offline_runtime() -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool never connects");
     // Validated, never called: these tests drop guards without touching REST.

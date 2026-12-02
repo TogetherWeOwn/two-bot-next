@@ -30,6 +30,7 @@ async fn closed_runtime(
 ) -> (Arc<CommandRuntime>, MockRest) {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("unavailable fixture pool");
     pool.close().await;

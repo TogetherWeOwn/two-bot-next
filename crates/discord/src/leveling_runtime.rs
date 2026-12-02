@@ -1661,6 +1661,7 @@ mod tests {
     async fn enable_with_config_arms_the_sink_with_the_given_config() {
         let buffer = DeferredCommunityFacts::new();
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         let config = ClassifierConfig::from_map(

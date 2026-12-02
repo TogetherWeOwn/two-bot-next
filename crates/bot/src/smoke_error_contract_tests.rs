@@ -315,6 +315,7 @@ fn option(name: &str, value: CommandOptionValue) -> CommandDataOption {
 /// smoke harness must classify. No test database is touched.
 fn runtime_without_db(origin: String) -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =

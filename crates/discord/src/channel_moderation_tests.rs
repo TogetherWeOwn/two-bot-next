@@ -97,6 +97,7 @@ fn retryable_refusal_pins_no_mutation_accepted_wording() {
 async fn missing_context_reply_pins_required_guild_member_and_channel_wording() {
     // A closed lazy pool makes any unexpected SQL fail, without a database.
     let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy test pool");
     pool.close().await;
