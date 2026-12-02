@@ -1,10 +1,7 @@
 //! Rolling-window retention: raw roll-off, guild purge queue, deletion SLA.
 //!
-//! Legacy thresholds come from the parent acceptance text (raw presence/voice rows
-//! roll off at 30 days, raw attendance sessions at 90 days, audit-log cache
-//! at 45 days, and user deletions complete in under 72 hours). These windows
-//! are not derived from a growth-analysis report.
-//!
+//! Privacy Policy v12 lengthens selected windows after its configured
+//! publication instant. Pre-publication records retain their old expiry.
 //! ## Reuse boundary (adjacent consent-driven work, not re-implemented here)
 //!
 //! Per-member suppression/purge semantics belong to the [`crate::member_erasure`]
@@ -21,10 +18,9 @@
 //! `schema_gap_deferrals` with the exact gaps in the warn log.
 //! The user-deletion deletes run in the same transaction that settles the
 //! receipt, excluding only the in-flight `retention_deletion_requests` row
-//! itself. The time-driven deletes never touch the member-scoped audit tables
-//! (`moderation_audit` and friends) beyond that user-deletion path, which
-//! stays under the erasure predicates. Guild analytics toggles and opt-out
-//! suppression live elsewhere and are not duplicated here.
+//! itself. Scheduled expiry also removes historical moderation evidence
+//! beyond three years in a separate transaction. Guild analytics toggles
+//! and opt-out suppression live on their original paths.
 //!
 //! ## Coverage limits (do not silently claim more)
 //!
@@ -32,9 +28,8 @@
 //!   `event_type` — the producer's real `voice_session_start` /
 //!   `voice_session_end` values plus the historical `voice_session_started` /
 //!   `voice_session_ended` spellings already stored — and `event_store`
-//!   capture rows. By `event_time`, raw captures expire at 30 days,
-//!   cached Discord audit entries at 45 days, and per-member poll votes
-//!   at 90 days. Replays and backfills keep the original expiry.
+//!   capture rows. The raw, audit and individual-detail windows use the
+//!   original `event_time` for retries and backfills.
 //!   The supervised job defaults to dry run.
 //! * Guild purges cover every guild-keyed erasure-plan table (plus
 //!   `presence_probe`) and leave `retention_deletion_requests` to the receipt
@@ -59,8 +54,10 @@
 //!   and operator-released `moderation_idempotency` replay-fence rows are
 //!   never selected by any delete below.
 
+mod moderation;
 mod windows;
 
+pub use moderation::sweep as run_moderation_retention;
 pub(crate) use windows::pg_cutoff;
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
@@ -145,17 +142,17 @@ pub enum RetentionMode {
 /// Per-class metrics for one retention run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionReport {
-    /// Raw presence rows deleted (older than 30 days): `presence_probe` `presence_probe`
+    /// Expired raw presence rows: `presence_probe`
     /// rows plus `event_store` `PRESENCE_UPDATE` captures by `event_time`.
     pub presence_raw_deleted: u64,
-    /// Raw voice rows deleted (older than 30 days): voice-session `events` voice-session `events`
+    /// Expired raw voice rows: voice-session `events`
     /// rows plus `event_store` voice captures by `event_time`.
     pub voice_raw_deleted: u64,
     /// Raw attendance sessions expired by `joined_at`.
     pub attendance_raw_deleted: u64,
     /// Expired Spark events and closed lobby beacons.
     pub voice_seeding_detail_expired: u64,
-    /// Audit-cache rows deleted (older than 45 days):
+    /// Expired audit-cache rows:
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
     pub audit_cache_deleted: u64,
@@ -898,21 +895,6 @@ async fn retention_coverage_gaps(
     Ok(gaps)
 }
 
-/// Count the full bounded-policy backlog for the lifecycle's dry-run report.
-/// Execute drains a bounded portion of this eligible set per run; the
-/// read-only projection must not report only the first batch as the total
-/// would-delete count.
-///
-/// Execute stages run time-window, then eligible user deletions, then guild
-/// purges, and only then the capped raw batches (see [`run_retention`] and
-/// [`run_retention_stages`]). The dry-run count therefore excludes rows those
-/// preceding stages would already delete, mirroring the dry-run core: captures
-/// matching an eligible (guard-clear, schema-covered) pending deletion settle
-/// as receipts, never as raw row counts, and captures in a queued guild whose
-/// purge would succeed are purged as guild rows. Guard-deferred and
-/// schema-gapped guilds stay queued, and guard-deferred deletions stay
-/// pending, so the independent raw age policy still removes those captures
-/// and they remain counted here.
 #[derive(Clone, Copy)]
 struct RawCutoffs {
     raw: OffsetDateTime,
@@ -930,6 +912,21 @@ impl RawCutoffs {
     }
 }
 
+/// Count the full bounded-policy backlog for the lifecycle's dry-run report.
+/// Execute drains a bounded portion of this eligible set per run; the
+/// read-only projection must not report only the first batch as the total
+/// would-delete count.
+///
+/// Execute stages run time-window, then eligible user deletions, then guild
+/// purges, and only then the capped raw batches (see [`run_retention`] and
+/// [`run_retention_stages`]). The dry-run count therefore excludes rows those
+/// preceding stages would already delete, mirroring the dry-run core: captures
+/// matching an eligible (guard-clear, schema-covered) pending deletion settle
+/// as receipts, never as raw row counts, and captures in a queued guild whose
+/// purge would succeed are purged as guild rows. Guard-deferred and
+/// schema-gapped guilds stay queued, and guard-deferred deletions stay
+/// pending, so the independent raw age policy still removes those captures
+/// and they remain counted here.
 async fn count_raw_expiry_candidates(
     pool: &PgPool,
     cutoffs: RawCutoffs,

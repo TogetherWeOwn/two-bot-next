@@ -54,8 +54,7 @@
 //! * Long-term aggregates = `member_levels` (counts) and `member_ranks`
 //!   (streaks/ladders): never time-purged, however old.
 //! * Audit-log cache = `operational_audit_log` rows keyed by `occurred_at`.
-//!   Member-scoped audit tables (e.g. `moderation_audit`) stay under the
-//!   per-member erasure path, not time-driven retention.
+//!   The v12 regression tests below also cover age expiry of moderation records.
 //! * `run_retention(Execute)` also drains the guild-purge queue filled by
 //!   `handle_guild_delete` and completes pending user-deletion requests.
 //!
@@ -86,7 +85,7 @@
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
-    run_retention, DeletionReceipt, RetentionMode, RetentionReport,
+    run_moderation_retention, run_retention, DeletionReceipt, RetentionMode, RetentionReport,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -1176,6 +1175,50 @@ async fn v12_cutover_preserves_each_legacy_window_until_publication() {
             if expected { 8 } else { 0 },
             "{cohort} raw captures"
         );
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn moderation_records_expire_after_three_years_with_live_fences_preserved() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!("fixtures/retention_safety.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    run_moderation_retention(pool, RetentionMode::DryRun)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM containment_events").await,
+        3
+    );
+    run_moderation_retention(pool, RetentionMode::Execute)
+        .await
+        .unwrap();
+    for table in [
+        "join_risk_flags",
+        "containment_events",
+        "containment_incidents",
+        "moderation_idempotency",
+        "moderation_audit",
+        "moderation_warnings",
+        "moderation_scheduled_unbans",
+        "moderation_member_bans",
+        "automod_delivery_claims",
+        "automod_processed_messages",
+        "automod_violations",
+        "voice_vote_kick_audit",
+    ] {
+        let query = sqlx::AssertSqlSafe(format!("SELECT guild_id FROM {table} ORDER BY guild_id"));
+        let survivors: Vec<String> = sqlx::query_scalar(query).fetch_all(pool).await.unwrap();
+        let expected: &[&str] = match table {
+            "moderation_idempotency" => &["expired", "guarded", "retained"],
+            "join_risk_flags" | "moderation_warnings" | "voice_vote_kick_audit" => &["retained"],
+            _ => &["guarded", "retained"],
+        };
+        assert_eq!(survivors, expected, "{table}");
     }
     db.close().await.unwrap();
 }
