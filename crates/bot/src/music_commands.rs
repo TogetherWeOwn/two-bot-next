@@ -61,11 +61,8 @@ pub enum Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
     /// No control route is configured, reachable or answering validly.
+    /// Refusals join this when the music Worker's control routes define them.
     Unavailable,
-    /// The member is not in the session's voice channel.
-    OtherChannel,
-    MemberCap,
-    TrackTooLong,
 }
 
 /// The music Worker as two-bot sees it; tests substitute a fixture double.
