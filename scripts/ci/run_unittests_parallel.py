@@ -67,8 +67,8 @@ def unit_key(position, test):
     module = sys.modules.get(cls.__module__)
     if hasattr(module, "setUpModule") or hasattr(module, "tearDownModule"):
         return ("module", cls.__module__)
-    if any(getattr(cls, name).__func__ is not getattr(unittest.TestCase, name).__func__
-           for name in ("setUpClass", "tearDownClass")):
+    if any(name in vars(base) for base in cls.__mro__[:cls.__mro__.index(unittest.TestCase)]
+           for name in ("setUpClass", "tearDownClass")):  # any override, static or class
         return ("class", cls.__module__, cls.__qualname__)
     return ("test", position)
 

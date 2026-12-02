@@ -138,6 +138,12 @@ class RunnerTests(unittest.TestCase):
             "import unittest\nclass Case(unittest.TestCase):\n seen = []\n"
             " def test_a(self): self.seen.append('a')\n def test_b(self): self.seen.append('b')\n"
             " @classmethod\n def tearDownClass(cls): assert cls.seen == ['a', 'b'], 'class fixture split'\n")
+        (self.suites / "test_modfix.py").write_text(  # module fixture across two classes
+            "import unittest\nseen = []\ndef tearDownModule(): assert seen == ['c', 'd'], 'module fixture split'\n"
+            "class C(unittest.TestCase):\n def test_c(self): seen.append('c')\n"
+            "class D(unittest.TestCase):\n def test_d(self): seen.append('d')\n")
+        (self.suites / "test_static.py").write_text(  # a static setUpClass override
+            "import unittest\nclass S(unittest.TestCase):\n setUpClass = staticmethod(lambda: None)\n def test_s(self): pass\n")
         result = self.run_suites()
         self.assertEqual(result.returncode, 0, result.stdout)
 
