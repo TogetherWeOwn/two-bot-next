@@ -1,7 +1,9 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
 
+export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";
+export { ContainerProxy } from "@cloudflare/containers";
 
 const utf8 = new TextEncoder();
 
