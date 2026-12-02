@@ -194,8 +194,8 @@ class TreeReuseReplayTests(unittest.TestCase):
         names -= tree_reuse.PR_SKIP_ALLOWED | {"coverage shard", "PR SBOM dry-run"}
         names |= {f"PR SBOM dry-run / {job.get('name')}" for job in sbom.values()}
         self.assertEqual(names, tree_reuse.REQUIRED)
-        self.assertIn("--shards 2 --sweep-partitions 6", jobs["coverage-plan"]["steps"][-1]["run"])
-        self.assertEqual(tree_reuse.SHARDS, 6 + 2)
+        self.assertIn("--shards 2 --sweep-partitions 10", jobs["coverage-plan"]["steps"][-1]["run"])
+        self.assertEqual(tree_reuse.SHARDS, 10 + 2)
 
     def test_cli_writes_one_line_outputs_and_never_fails(self):
         out, summary = self.root / "out", self.root / "summary"

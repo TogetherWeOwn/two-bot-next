@@ -512,7 +512,7 @@ jobs:
 
       # Lint lane: its own entry (compile-only artifacts), saved on pushes to main only.
       - name: Restore cargo cache
-        if: needs.job-inputs.outputs.rust != 'false'
+        if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -887,6 +887,7 @@ jobs:
 
       # Restore-only: `ignored-db-stores` writes `check` on pushes.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1184,10 +1185,10 @@ jobs:
           if [[ "$PLAN_FULL" == true ]]; then
             full=(--full)
           fi
-          # 6 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
+          # 10 sweep-partition shards plus 2 dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 2 --sweep-partitions 6 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards 2 --sweep-partitions 10 --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
@@ -1277,8 +1278,13 @@ jobs:
       # backend is ref-scoped by the platform: pushes to main warm the entries
       # PR shards restore, and PR writes stay on the merge ref, so a PR can
       # never poison main's cache.
+      # Cache-restore policy (every Rust lane): restore compiled artifacts
+      # only when the cache scope chain is main's, i.e. a PR into main or a
+      # run on main. A stacked PR or an off-main dispatch could read entries
+      # another producer wrote to its base ref, so it compiles from source
+      # (sccache on local disk only, Swatinem restores skipped).
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_ENABLED: ${{ (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'true' || 'false' }}
     services:
       agent-testdb:
         image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
@@ -1490,6 +1496,7 @@ jobs:
       # writes it. Dedicated-leg shards keep one entry per index. The daily
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1743,10 +1750,10 @@ jobs:
           if base_partition sweep-nonignored; then
           # Run the env-mutating ops acceptance alone, before switching away
           # from its disposable bootstrap URL. Failure remains fail-closed.
-          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report --workspace --bin two-bot --features two-bot-core/db --locked -- settings_jobs::tests::ops_overrides_acceptance_tests:: --test-threads=1 --skip regenerate_reference_docs
           # Global metric deltas: a fresh process with serial tests.
-          test_run "$COV" llvm-cov --no-report -p two-bot --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
-          test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
+          test_run "$COV" llvm-cov --no-report --workspace --lib --features two-bot-core/db --locked -- voice_rooms::tests::name_filter_acceptance --test-threads=1
+          test_run "$COV" llvm-cov --no-report --workspace --bin two-bot --features two-bot-core/db --locked -- ticket_runtime::cursor_budget --test-threads=1
           property_start=$SECONDS
           test_run "$COV" llvm-cov --no-report --workspace --lib --bins --tests --features two-bot-core/db --locked -- property_
           property_elapsed=$((SECONDS - property_start))
@@ -2297,6 +2304,7 @@ jobs:
 
       # Sole `check` cache writer, on main pushes (GitHub-hosted, as before).
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -2777,6 +2785,7 @@ jobs:
 
       # Restore-only: the entry is written by the `ignored-db-stores` lane on pushes.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -2983,7 +2992,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
-        if: needs.job-inputs.outputs.rust != 'false'
+        if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3493,6 +3502,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3572,6 +3582,7 @@ jobs:
       # Per-job dependency cache: the key includes the job id (no
       # shared-key), so this job keeps its own entry; saved on pushes only.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -3618,6 +3629,7 @@ jobs:
       # Key and prune the per-job cache using the separate fuzz workspace.
       # Keep the installed tool and registry data, and compile from source.
       - name: Restore cargo cache
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main' || github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo

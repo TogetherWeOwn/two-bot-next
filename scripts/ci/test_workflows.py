@@ -34,6 +34,10 @@ from voice_measurement_policy import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+# Cache-restore policy for every Rust lane (#2955): a PR into main or a run on
+# main. Stacked PRs and off-main dispatches skip shared executable caches.
+TRUSTED_CACHE_SCOPE = ("(github.event_name == 'pull_request' && github.base_ref == 'main' "
+                       "|| github.event_name != 'pull_request' && github.ref == 'refs/heads/main')")
 _HISTORY_SPEC = importlib.util.spec_from_file_location(
     "synthetic_alert_history", ROOT / "scripts/synthetic_alert_history.py")
 _HISTORY_MODULE = importlib.util.module_from_spec(_HISTORY_SPEC)
@@ -6744,7 +6748,7 @@ class WorkflowTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(isolated), 1)
                 step, command = isolated[0]
-                self.assertIn("-p two-bot --bin two-bot", command)
+                self.assertIn("--workspace --bin two-bot" if job_name == "coverage-shard" else "-p two-bot --bin two-bot", command)
                 self.assertIn("--features two-bot-core/db", command)
                 self.assertIn("--locked", command)
                 self.assertIn("--test-threads=1", command)
@@ -6759,7 +6763,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(
                         shlex.split(command),
                         shlex.split(
-                            'test_run "$COV" llvm-cov --no-report -p two-bot --bin two-bot '
+                            'test_run "$COV" llvm-cov --no-report --workspace --bin two-bot '
                             '--features two-bot-core/db --locked -- '
                             f'{suite} --test-threads=1 --skip regenerate_reference_docs'
                         ),
@@ -6848,7 +6852,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn(f"--skip {suite}", commands[0])
                         self.assertEqual(commands[1], isolated[0])
                         self.assertEqual(shlex.split(isolated[0]), shlex.split(
-                            "llvm-cov --no-report -p two-bot --bin two-bot "
+                            "llvm-cov --no-report --workspace --bin two-bot "
                             "--features two-bot-core/db --locked -- "
                             f"{suite} --test-threads=1 --skip regenerate_reference_docs"
                         ))
@@ -7231,10 +7235,14 @@ class WorkflowTests(unittest.TestCase):
             "--skip list_is_guild_scoped_selector_shaped_and_read_only",
             ignored_sweep,
         )
-        guarded = [run for run in cov_runs if "llvm-cov --no-report -p " in run
+        # Targeted re-runs: `-p` legs, plus the base-partition supplementals
+        # that keep the sweep's workspace feature set (no second build).
+        targeted = ("llvm-cov --no-report -p ", "llvm-cov --no-report --workspace --bin ",
+                    "llvm-cov --no-report --workspace --lib --features ")
+        guarded = [run for run in cov_runs if any(t in run for t in targeted)
                    and "--skip regenerate_reference_docs" in run]
         self.assertEqual(len(guarded), 17)
-        isolated = [run for run in cov_runs if "llvm-cov --no-report -p " in run
+        isolated = [run for run in cov_runs if any(t in run for t in targeted)
                     and "--skip regenerate_reference_docs" not in run]
         self.assertEqual(
             [run.split(" -- ", 1)[1] for run in isolated],
@@ -7818,7 +7826,7 @@ class WorkflowTests(unittest.TestCase):
                          "github.event.before || 'origin/main' }}")
         self.assertEqual(step["env"]["PLAN_HEAD"], "${{ github.sha }}")
         self.assertIn("scripts/ci/plan-coverage-shards.py", step["run"])
-        self.assertIn("--shards 2 --sweep-partitions 6", step["run"])
+        self.assertIn("--shards 2 --sweep-partitions 10", step["run"])
         self.assertIn("--output plan.json", step["run"])
         self.assertIn('"shard_index"', step["run"])
         self.assertIn('"legs"', step["run"])
@@ -7924,14 +7932,14 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIn("--no-fail-fast", leg["command"])
                     self.assertNotIn("--ignore-run-fail", leg["command"])
                     self.assertEqual(supplemental, [
-                        "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+                        "cargo llvm-cov --no-report --workspace --bin two-bot "
                         "--features two-bot-core/db --locked -- "
                         "settings_jobs::tests::ops_overrides_acceptance_tests:: "
                         "--test-threads=1 --skip regenerate_reference_docs",
-                        "cargo llvm-cov --no-report -p two-bot --lib "
+                        "cargo llvm-cov --no-report --workspace --lib "
                         "--features two-bot-core/db --locked -- "
                         "voice_rooms::tests::name_filter_acceptance --test-threads=1",
-                        "cargo llvm-cov --no-report -p two-bot --bin two-bot "
+                        "cargo llvm-cov --no-report --workspace --bin two-bot "
                         "--features two-bot-core/db --locked -- "
                         "ticket_runtime::cursor_budget --test-threads=1",
                         "cargo llvm-cov --no-report --workspace --lib --bins --tests "
@@ -7962,6 +7970,22 @@ class WorkflowTests(unittest.TestCase):
             [shlex.split(invite["command"])],
         )
 
+    def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
+        restores = 0
+        for name in ("check.yml", "reusable-rust-nextest.yml"):
+            for job_id, job in self.workflows[name]["jobs"].items():
+                for step in job.get("steps", []):
+                    if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
+                        continue
+                    restores += 1
+                    with self.subTest(workflow=name, job=job_id):
+                        condition = str(step.get("if", ""))
+                        self.assertTrue(
+                            condition == TRUSTED_CACHE_SCOPE
+                            or condition.endswith(" && " + TRUSTED_CACHE_SCOPE),
+                            condition)
+        self.assertGreaterEqual(restores, 10)
+
     def test_coverage_shard_caches_the_instrumented_build(self):
         # Each shard restores its own rust-cache entry and reports sccache
         # stats for the hit rate; the GitHub cache backend is ref-scoped by
@@ -7969,7 +7993,9 @@ class WorkflowTests(unittest.TestCase):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         env = job.get("env", {})
         self.assertEqual(env.get("RUSTC_WRAPPER"), "sccache")
-        self.assertEqual(env.get("SCCACHE_GHA_ENABLED"), "true")
+        # One cache-restore policy for every Rust lane (#2955): shared
+        # entries are read only when the cache scope chain is main's.
+        self.assertEqual(env.get("SCCACHE_GHA_ENABLED"), f"${{{{ {TRUSTED_CACHE_SCOPE} && 'true' || 'false' }}}}")
         start = next(
             step for step in job["steps"] if step.get("name") == "Start sccache")
         self.assertTrue(start.get("uses", "").startswith("mozilla-actions/sccache-action@"))
