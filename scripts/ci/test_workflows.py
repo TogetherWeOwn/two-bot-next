@@ -34,10 +34,9 @@ from voice_measurement_policy import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-# Cache-restore policy for every Rust lane (#2955): a PR into main or a run on
-# main. Stacked PRs and off-main dispatches skip shared executable caches.
-TRUSTED_CACHE_SCOPE = ("(github.event_name == 'pull_request' && github.base_ref == 'main' "
-                       "|| github.event_name != 'pull_request' && github.ref == 'refs/heads/main')")
+# Cache-restore policy for every Rust lane (#2955): job-inputs decides it
+# case-sensitively in the shell; restores consume only that output.
+TRUSTED_CACHE_SCOPE = "needs.job-inputs.outputs.trusted-cache == 'true'"
 _HISTORY_SPEC = importlib.util.spec_from_file_location(
     "synthetic_alert_history", ROOT / "scripts/synthetic_alert_history.py")
 _HISTORY_MODULE = importlib.util.module_from_spec(_HISTORY_SPEC)
@@ -7972,7 +7971,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
         restores = 0
-        for name in ("check.yml", "reusable-rust-nextest.yml"):
+        expected = {"check.yml": TRUSTED_CACHE_SCOPE,
+                    "reusable-rust-nextest.yml": "inputs.trusted-cache == 'true'"}
+        for name, guard in expected.items():
             for job_id, job in self.workflows[name]["jobs"].items():
                 for step in job.get("steps", []):
                     if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
@@ -7980,11 +7981,45 @@ class WorkflowTests(unittest.TestCase):
                     restores += 1
                     with self.subTest(workflow=name, job=job_id):
                         condition = str(step.get("if", ""))
-                        self.assertTrue(
-                            condition == TRUSTED_CACHE_SCOPE
-                            or condition.endswith(" && " + TRUSTED_CACHE_SCOPE),
-                            condition)
+                        self.assertTrue(condition == guard or condition.endswith(" && " + guard),
+                                        condition)
         self.assertGreaterEqual(restores, 10)
+        jobs = self.workflows["check.yml"]["jobs"]
+        self.assertEqual(jobs["nextest"]["with"]["trusted-cache"],
+                         "${{ needs.job-inputs.outputs.trusted-cache }}")
+        inputs = self.workflows["reusable-rust-nextest.yml"]["on"]["workflow_call"]["inputs"]
+        self.assertEqual(inputs["trusted-cache"]["default"], "false")
+        build = next(step for step in jobs["container"]["steps"]
+                     if step.get("name") == "Build runtime image (local only)")
+        self.assertEqual(build["with"]["cache-from"],
+                         "${{ steps.cache_scope.outputs.trusted-cache == 'true' "
+                         "&& 'type=gha,scope=two-bot-runtime-amd64' || '' }}")
+
+    def test_cache_scope_decision_is_case_sensitive(self):
+        cases = [
+            ("pull_request", "main", "refs/pull/1/merge", "true"),
+            ("pull_request", "Main", "refs/pull/1/merge", "false"),
+            ("pull_request", "feature/x", "refs/pull/1/merge", "false"),
+            ("push", "", "refs/heads/main", "true"),
+            ("schedule", "", "refs/heads/main", "true"),
+            ("workflow_dispatch", "", "refs/heads/Main", "false"),
+            ("workflow_dispatch", "", "refs/heads/feature", "false"),
+            ("merge_group", "", "refs/heads/gh-readonly-queue/main/pr-1", "false"),
+        ]
+        jobs = self.workflows["check.yml"]["jobs"]
+        steps = [next(step for step in jobs[job]["steps"] if step.get("id") == "cache_scope")
+                 for job in ("job-inputs", "container")]
+        self.assertEqual(steps[0]["run"], steps[1]["run"])
+        self.assertEqual(jobs["job-inputs"]["outputs"]["trusted-cache"],
+                         "${{ steps.cache_scope.outputs.trusted-cache }}")
+        for event, base, ref, want in cases:
+            with self.subTest(event=event, base=base, ref=ref), \
+                    tempfile.TemporaryDirectory() as scratch:
+                output = Path(scratch) / "out"
+                subprocess.run(["bash", "-c", steps[0]["run"]], check=True, env={
+                    "PATH": os.defpath, "GITHUB_OUTPUT": str(output), "CACHE_EVENT": event,
+                    "CACHE_BASE_REF": base, "CACHE_REF": ref})
+                self.assertEqual(output.read_text(), f"trusted-cache={want}\n")
 
     def test_coverage_shard_caches_the_instrumented_build(self):
         # Each shard restores its own rust-cache entry and reports sccache
