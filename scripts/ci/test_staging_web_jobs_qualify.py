@@ -20,7 +20,8 @@ NOW = datetime.datetime(2026, 12, 3, 18, 30, tzinfo=datetime.timezone.utc)
 class FakeReceiver:
     """Mimics the receiver: verifies HMAC, refuses unmapped cancels, burns nonces."""
 
-    def __init__(self, upsert_status=200):
+    def __init__(self, upsert_status=200, receipt=None):
+        self.receipt = {"outcome": "created", "event_id": "123456789012345678"} if receipt is None else receipt
         self.seen = set()
         self.calls = []
         self.upsert_status = upsert_status
@@ -39,7 +40,7 @@ class FakeReceiver:
             return 403, {"ok": False, "request_id": "r2", "error": {"code": "action_not_allowed"}}
         if self.upsert_status != 200:
             return self.upsert_status, {"ok": False, "request_id": "r3", "error": {"code": "unavailable"}}
-        return 200, {"ok": True, "request_id": "r3", "result": {"event_id": "1"}}
+        return 200, {"ok": True, "request_id": "r3", "result": self.receipt}
 
 
 class SigningTest(unittest.TestCase):
@@ -82,6 +83,20 @@ class QualifyTest(unittest.TestCase):
     def test_non_json_answers_fail_closed(self):
         report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)
         self.assertFalse(report["passed"])
+
+    def test_upsert_without_an_event_receipt_fails(self):
+        for receipt in ({}, {"outcome": "created"}, {"outcome": "noop", "event_id": "123456789012345678"},
+                        {"outcome": "created", "event_id": "1"}):
+            with self.subTest(receipt=receipt):
+                report = qualify.qualify(SECRET, "123", send=FakeReceiver(receipt=receipt), now=NOW)
+                self.assertFalse(report["checks"][2]["passed"])
+
+    def test_upsert_key_is_stable_across_reruns_of_the_same_run(self):
+        first, second = FakeReceiver(), FakeReceiver()
+        qualify.qualify(SECRET, "123", send=first, now=NOW)
+        qualify.qualify(SECRET, "123", send=second, now=NOW)
+        self.assertEqual(first.calls[2][4], "web-jobs-qualify-123-upsert")
+        self.assertEqual(first.calls[2][4], second.calls[2][4])
 
     def test_the_secret_never_enters_the_report(self):
         report = qualify.qualify(SECRET, "123", send=FakeReceiver(), now=NOW)

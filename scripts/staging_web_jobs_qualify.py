@@ -30,6 +30,8 @@ MAX_ANSWER_BYTES = 64 * 1024
 TIMEOUT_SECONDS = 30
 SECRET_SHAPE = re.compile(r"[0-9a-f]{64}")
 RUN_ID_SHAPE = re.compile(r"[1-9][0-9]{0,19}")
+SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
+UPSERT_OUTCOMES = ("created", "updated")
 
 
 class QualifyError(Exception):
@@ -98,7 +100,10 @@ def observe(name, status, answer, want_status, want_code):
     code = error.get("code") if isinstance(error, dict) else None
     ok = (answer or {}).get("ok")
     if want_code is None:
-        passed = status == want_status and ok is True
+        result = (answer or {}).get("result")
+        receipt = isinstance(result, dict) and result.get("outcome") in UPSERT_OUTCOMES \
+            and isinstance(result.get("event_id"), str) and SNOWFLAKE.fullmatch(result["event_id"]) is not None
+        passed = status == want_status and ok is True and receipt
     else:
         passed = status == want_status and ok is False and code == want_code
     request_id = (answer or {}).get("request_id")
@@ -129,7 +134,9 @@ def qualify(secret, run_id, send=post, now=None, clock=time.time, nonce=None, id
     status, answer = send(secret, cancel_body(run_id), stamp(), nonce(), idem())
     checks.append(observe("unmapped_cancel", status, answer, 403, "action_not_allowed"))
 
-    body, ts, upsert_nonce, key = upsert_body(run_id, now), stamp(), nonce(), idem()
+    # A rerun keeps the run id, so it reuses this key and replays the stored
+    # receipt instead of minting a second claim and a second staging event.
+    body, ts, upsert_nonce, key = upsert_body(run_id, now), stamp(), nonce(), f"web-jobs-qualify-{run_id}-upsert"
     status, answer = send(secret, body, ts, upsert_nonce, key)
     checks.append(observe("upsert", status, answer, 200, None))
 
