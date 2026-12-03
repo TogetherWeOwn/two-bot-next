@@ -109,7 +109,8 @@ test("a card is recorded before its create and deleted by its verified ID when t
 test("a reported ID that is missing or not this card is never deleted, and its record is kept", async (t) => {
   const select = { ...card(ID, BOT, MARKER), components: [{ type: 1, components: [{ type: 3, custom_id: `twm:${MARKER}:3:pause` }] }] };
   const unknown = { ...card(ID, BOT, MARKER), components: [{ type: 2, custom_id: `twm:${MARKER}:3:dance` }] };
-  for (const reply of [() => Response.json(card(ID, OTHER_BOT, MARKER)), () => Response.json(select), () => Response.json(unknown),
+  const overflow = { ...card(ID, BOT, MARKER), components: [{ type: 2, custom_id: `twm:${MARKER}:18446744073709551616:pause` }] };
+  for (const reply of [() => Response.json(card(ID, OTHER_BOT, MARKER)), () => Response.json(select), () => Response.json(unknown), () => Response.json(overflow),
     () => new Response(null, { status: 404 })]) {
     const { calls, fire, cards, ended } = setup(t, discord((call) =>
       call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}` ? reply() : undefined));

@@ -19,7 +19,7 @@ export interface MusicEnv {
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 type Card = {
-  marker: string; identity: number; epoch: number; channel: string; started: number; state: "unresolved" | "created" | "failed";
+  marker: string; identity: number; epoch: number; channel: string; started: number; begun: number | null; state: "unresolved" | "created" | "failed";
   message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number;
 };
 
@@ -56,14 +56,16 @@ export function poolSize(env: MusicEnv): number {
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
-const CONTROL = /^twm:([a-z0-9]{20}):\d{1,20}:(?:previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
 function carries(value: unknown, marker: string): boolean {
   if (Array.isArray(value)) return value.some((item) => carries(item, marker));
   if (!value || typeof value !== "object") return false;
   const { type, custom_id: id, components, accessory } = value as Record<string, unknown>;
-  if (type === 2 && typeof id === "string" && CONTROL.exec(id)?.[1] === marker) return true;
+  const control = type === 2 && typeof id === "string" ? CONTROL.exec(id) : null;
+  if (control?.[1] === marker && BigInt(control[2]!) <= MAX_REVISION) return true;
   return carries(components, marker) || carries(accessory, marker);
 }
 
@@ -95,7 +97,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS presses_expires ON presses (expires)",
       // One row per session card: routing, create state and scan cursor only.
       `CREATE TABLE IF NOT EXISTS cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL,
-        channel TEXT NOT NULL, started INTEGER NOT NULL, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
+        channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
         failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`,
     ]) this.sql.exec(ddl);
   }
@@ -211,8 +213,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
       "SELECT count(*) FILTER (WHERE identity = ? AND epoch = ?) AS lease, count(*) AS total FROM cards WHERE marker != ?", identity, epoch, marker).one();
     if (lease >= CARDS_PER_LEASE || total >= CARD_RECORDS) return false;
-    this.sql.exec("INSERT INTO cards (marker, identity, epoch, channel, started, state) VALUES (?, ?, ?, ?, ?, 'unresolved') ON CONFLICT DO NOTHING",
-      marker, identity, epoch, slot.channel, now);
+    // `started` is the first begin, where a history scan starts; `begun` is the latest, which a create may follow.
+    this.sql.exec(`INSERT INTO cards (marker, identity, epoch, channel, started, begun, state) VALUES (?, ?, ?, ?, ?, ?, 'unresolved')
+      ON CONFLICT (marker) DO UPDATE SET begun = excluded.begun
+      WHERE identity = excluded.identity AND epoch = excluded.epoch AND state = 'unresolved' AND ended IS NULL`,
+      marker, identity, epoch, slot.channel, now, now);
     // A retried begin for the same session's pending card is accepted; another session's marker is not.
     return this.rows("SELECT marker FROM cards WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
       marker, identity, epoch).length === 1;
