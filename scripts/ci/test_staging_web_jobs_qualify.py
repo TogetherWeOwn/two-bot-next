@@ -77,7 +77,7 @@ class QualifyTest(unittest.TestCase):
     def test_failed_upsert_fails_the_run(self):
         report = qualify.qualify(SECRET, "123", send=FakeReceiver(upsert_status=503), now=NOW)
         self.assertFalse(report["passed"])
-        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, False])
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, True])
 
     def test_non_json_answers_fail_closed(self):
         report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)

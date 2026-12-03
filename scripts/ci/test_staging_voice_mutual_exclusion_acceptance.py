@@ -960,6 +960,7 @@ def target_fixture(group=FIXTURE_GROUP):
     wfs[CONTAINER]["concurrency"] = dict(lock)
     wfs[ROLLBACK]["jobs"]["drill"]["concurrency"] = dict(lock)
     wfs[MCP]["concurrency"] = dict(lock)
+    wfs[WEB_JOBS]["concurrency"] = dict(lock)
     jobs = wfs[PRODUCTION]["jobs"]
     jobs[SOAK] = soak_fixture(dict(lock))
     jobs[PUBLISHER] = publisher_fixture()
