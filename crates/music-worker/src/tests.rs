@@ -673,8 +673,8 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         // The external sender, then a welcome with transition 0.
         Binary(vec![0, 1, 25, 4]),
         Binary(vec![0, 2, 30, 0, 0, 1]),
-        Frames(60),
-        Hold,
+        // 55 tone frames and five trailing silence frames, then the worker closes.
+        Until,
     ];
     let voice = tokio::spawn(voice.run(script));
     let env = |key: &str| match key {
@@ -688,8 +688,8 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
             gateway::play_with(config, guild, channel, opus, stats).await
         })
         .await;
-    voice.abort();
     assert!(matches!(played.0, Ok(55)), "{played:?}");
+    assert_eq!(voice.await.unwrap().frames, 60);
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);

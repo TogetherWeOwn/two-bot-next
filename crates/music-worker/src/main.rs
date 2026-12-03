@@ -16,10 +16,19 @@ async fn main() -> Result<(), Failure> {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
-    let epoch = HeaderValue::try_from(epoch).map_err(|_| Failure::Config)?;
+    let epoch = valid_epoch(&epoch).ok_or(Failure::Config)?;
     let playback = play_fixture(|key| std::env::var(key).ok());
     axum::serve(listener, receipt_app(epoch, playback)).await?;
     Ok(())
+}
+
+/// A positive decimal of at most 16 digits, as `MusicBot`'s heartbeat accepts.
+fn valid_epoch(raw: &str) -> Option<HeaderValue> {
+    let digits = (1..=16).contains(&raw.len()) && raw.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits || raw.starts_with('0') {
+        return None;
+    }
+    HeaderValue::from_str(raw).ok()
 }
 
 /// Serves one playback's receipt. Failures still report their counters.
@@ -68,8 +77,16 @@ mod tests {
             unobserved: false,
         });
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let zero = Some(Stats::default());
         let cases = [
             ((Ok(55), counted), StatusCode::OK, 55, json!(1), json!(2)),
+            (
+                (Err(Failure::Config), zero),
+                unavailable,
+                0,
+                json!(0),
+                json!(0),
+            ),
             (
                 (Err(Failure::Gateway), None),
                 unavailable,
@@ -88,8 +105,18 @@ mod tests {
             let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(receipt["self_deaf"], true);
             assert_eq!(receipt["opus_frames_sent"], frames);
-            assert_eq!(receipt["close_4017"], closes);
-            assert_eq!(receipt["media_datagrams"], media);
+            // `get`: a missing key must not pass as an explicit null.
+            assert_eq!(receipt.get("close_4017"), Some(&closes));
+            assert_eq!(receipt.get("media_datagrams"), Some(&media));
+        }
+    }
+
+    #[test]
+    fn epoch_must_be_a_positive_decimal() {
+        assert_eq!(valid_epoch("7").unwrap(), "7");
+        assert!(valid_epoch("9999999999999999").is_some());
+        for raw in ["", "0", "07", "-1", "1.5", "x", "12345678901234567"] {
+            assert!(valid_epoch(raw).is_none(), "{raw}");
         }
     }
 }
