@@ -17,7 +17,7 @@ async fn main() -> Result<(), Failure> {
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
     let epoch = HeaderValue::try_from(epoch).map_err(|_| Failure::Config)?;
-    let playback = play_fixture(|key| std::env::var(key).ok(), |config| config);
+    let playback = play_fixture(|key| std::env::var(key).ok());
     axum::serve(listener, receipt_app(epoch, playback)).await?;
     Ok(())
 }

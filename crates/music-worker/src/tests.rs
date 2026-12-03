@@ -682,7 +682,12 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
         _ => Some("token".into()),
     };
-    let played = playback::play_fixture(env, |config| config.proxy_url(url)).await;
+    let played =
+        playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
+            let config = gateway::config(token).proxy_url(url).build();
+            gateway::play_with(config, guild, channel, opus, stats).await
+        })
+        .await;
     voice.abort();
     assert!(matches!(played.0, Ok(55)), "{played:?}");
     let stats = played.1.unwrap();
@@ -702,9 +707,9 @@ fn synthetic_flac_yields_bounded_opus_frames() {
 #[tokio::test]
 async fn fixture_reports_a_missing_setting_as_a_zero_measurement() {
     // Nothing connected, so the zero counters are a measurement.
-    let missing = playback::play_fixture(|_| None, |config| config).await;
+    let missing = playback::play_fixture(|_| None).await;
     assert!(matches!(missing, (Err(Failure::Config), Some(_))));
     // The gateway refused the target after setup: no measurement.
-    let invalid = playback::play_fixture(|_| Some("0".into()), |config| config).await;
+    let invalid = playback::play_fixture(|_| Some("0".into())).await;
     assert!(matches!(invalid, (Err(Failure::Config), None)));
 }

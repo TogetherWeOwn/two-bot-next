@@ -1,10 +1,8 @@
 //! The synthetic qualification playback: a fixture tone, encoded once and
 //! played through the gateway in one voice channel.
 
-use std::{io, time::Duration};
+use std::io;
 
-use tokio::time::timeout;
-use twilight_gateway::ConfigBuilder;
 use two_bot_core::Secret;
 use two_bot_music_audio::{OpusEncoder, Playback, RangeReader, FRAME_SAMPLES, MAX_PACKET_BYTES};
 
@@ -30,10 +28,23 @@ impl RangeReader for Fixture {
 /// `None` counters: the measurement was lost, so the receipt reports them as null.
 pub type Played = (Result<usize, Failure>, Option<Stats>);
 
-/// `route` adjusts the shard settings; production passes them through unchanged.
-pub async fn play_fixture(
+/// Play the fixture with the settings in `env`.
+///
+/// No outer timeout: `gateway::play` bounds every step itself, and dropping it
+/// after the join would skip the leave.
+pub async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Played {
+    play_fixture_with(env, async |token, guild, channel, opus, stats| {
+        gateway::play(token, guild, channel, opus, stats).await
+    })
+    .await
+}
+
+/// `play` stands in for `gateway::play`; only tests pass anything else.
+pub(crate) async fn play_fixture_with(
     env: impl Fn(&str) -> Option<String>,
-    route: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+    play: impl AsyncFnOnce(&Secret<String>, u64, u64, &[Vec<u8>], &mut Stats) -> Result<usize, Failure>
+        + Send
+        + 'static,
 ) -> Played {
     let snowflake = |key| {
         env(key)
@@ -51,7 +62,6 @@ pub async fn play_fixture(
         // Nothing connected yet, so zero is a measurement.
         Err(failure) => return (Err(failure), Some(Stats::default())),
     };
-    let config = route(gateway::config(&token)).build();
     // libdave requires the MLS signaling calls to stay on one native thread.
     tokio::task::spawn_blocking(move || {
         let mut stats = Stats::default();
@@ -59,16 +69,7 @@ pub async fn play_fixture(
             .enable_all()
             .build()
             .map_err(Failure::from)
-            .and_then(|runtime| {
-                runtime.block_on(async {
-                    timeout(
-                        Duration::from_secs(75),
-                        gateway::play(config, guild, channel, &opus, &mut stats),
-                    )
-                    .await
-                    .map_err(|_| Failure::Timeout)?
-                })
-            });
+            .and_then(|runtime| runtime.block_on(play(&token, guild, channel, &opus, &mut stats)));
         (
             result,
             (result.is_ok() && !stats.unobserved).then_some(stats),
