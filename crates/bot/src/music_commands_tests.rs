@@ -337,23 +337,22 @@ async fn search_refuses_positional_repeated_and_oversized_answers() {
             "T".repeat(pad)
         )
     };
-    let (music, _served) = serve("200 OK", sized(MAX_RESPONSE)).await;
+    let (music, _served) = serve("200 OK", sized(65_536)).await;
     assert_eq!(music.search("x").await.map(|songs| songs.len()), Ok(1));
-    for body in [positional, repeated, sized(MAX_RESPONSE + 1)] {
+    for body in [positional, repeated, sized(65_537)] {
         let (music, _served) = serve("200 OK", body).await;
         assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
     }
 }
 
-#[tokio::test(start_paused = true)]
+/// Real time, so the headers and the first body byte arrive before the stall.
+#[tokio::test]
 async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
     let stalled = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n[".to_owned();
     let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
-    let started = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
     let waited = started.elapsed();
-    assert!(
-        (TIMEOUT..TIMEOUT + Duration::from_millis(500)).contains(&waited),
-        "{waited:?}"
-    );
+    let window = Duration::from_secs(2)..Duration::from_millis(2_900);
+    assert!(window.contains(&waited), "{waited:?}");
 }
