@@ -57,6 +57,8 @@ DEBUG_FIXTURE = re.compile(r"#\[cfg\(all\([^\n]*\bdebug_assertions\b[^\n]*\)\)\]
 TEST_MODULE = re.compile(r"#\[cfg\(all\(test\b[^\n]*\)\)\]\nmod tests;")
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b|\bLibrary::new\(")
 LOADER_CRATE = "libloading"
+# libdave also exports its decryptor. Naming it anywhere would let a symbol lookup reach it.
+DAVE_DECRYPTOR = re.compile(r"daveDecryptor\w*")
 # glibc's x86-64 loader, the only interpreter the worker image ships.
 INTERPRETER = "/lib64/ld-linux-x86-64.so.2"
 PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
@@ -156,8 +158,6 @@ def check(root: Path, workspace: dict) -> list[str]:
     violations.extend(check_lock(packages, re.compile("|".join(denylist["packages"])), approved))
     music_dirs = tuple(root / Path(MUSIC_MANIFESTS[name]).parent for name in approved)
     dave_dir = root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent
-    # The loader ban covers every music crate, approved or not.
-    loader_dirs = (*music_dirs, *(path for path in (root / "crates").glob("music*") if path.is_dir()))
     dave_lib = dave_dir / "src/lib.rs"
     dave_root = dave_lib.read_text(encoding="utf-8") if dave_lib.is_file() else ""
     # Test-only modules the compiler leaves out of a release build.
@@ -184,8 +184,11 @@ def check(root: Path, workspace: dict) -> list[str]:
             if (source.count("Library::new(") > 1 or ("Library::new(" in source and not pinned)
                     or (unpinned and not excluded.get(path))):
                 match = LOADER_SOURCE.search(source) or ANY_LOAD.search(source)
-        elif not match and any(path.is_relative_to(path_root) for path_root in loader_dirs):
+        elif not match:
+            # Every other workspace source, including the worker's own dependencies.
             match = LOADER_SOURCE.search(source)
+        if not match and DAVE_DECRYPTOR.search(source):
+            match = DAVE_DECRYPTOR.search(source)
         if match:
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{filename}:{line}: disallowed audio-receive marker")
@@ -238,6 +241,8 @@ def check_binary(binary: Path) -> list[str]:
                 sites += 1
         if sites != 1:
             violations.add(f"music-worker ELF: expected one runtime loader call site, found {sites}")
+        for name in sorted({name.decode() for name in re.findall(rb"daveDecryptor\w*", content)}):
+            violations.add(f"music-worker ELF: names the libdave decryptor {name}")
         if PINNED_LIBRARY not in content or unpinned:
             violations.add(f"music-worker ELF: runtime loader may name only {PINNED_LIBRARY.decode()}, found {unpinned}")
     return sorted(violations)

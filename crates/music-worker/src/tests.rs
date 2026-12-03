@@ -101,7 +101,7 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &reply[..],
             &29_u32.to_be_bytes(),
             media,
-            // Larger than the read buffer: truncated, and still one media datagram.
+            // Longer than any control datagram: truncated, and still one media datagram.
             &[0x80; 1600],
         ] {
             peer.send_to(datagram, worker).await.unwrap();

@@ -178,6 +178,8 @@ The worker's ELF may use the runtime loader only through `music-worker-dave`, fr
 the pinned `/opt/dave/lib/libdave.so` and its own `NEEDED` libraries. It may carry no `AUDIT`, `FILTER`, `RPATH` or `RUNPATH` tag, and its
 interpreter must be `/lib64/ld-linux-x86-64.so.2`. In source, only `music-worker-dave` may use the loader, with one pinned load; its sole
 other load is a test fixture module that compiles only with debug assertions. Only that crate may depend on `libloading`.
+No workspace source and no worker ELF may name the libdave decryptor (`daveDecryptor*`), so no symbol lookup can reach it.
+Inbound datagrams are read into a 75-byte buffer: enough to recognize control traffic, so at most 75 bytes of any media are copied.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".
 
 ## Recover a missing SBOM handoff on a Check retry

@@ -255,6 +255,18 @@ class AudioReceiveGuardTests(unittest.TestCase):
         core.write_text("fn load(p: &Path) { Library::new(p); }\n")
         self.assert_blocked("crates/music-core/src/lib.rs:1:", *artifact)
 
+    def test_loader_or_decryptor_names_fail_in_any_crate(self):
+        self.music_workspace()
+        artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))
+        for source in ("fn load(p: &Path) { Library::new(p); }\n", "extern \"C\" { fn dlopen(); }\n",
+                       "const NAME: &[u8] = b\"daveDecryptorDecrypt\";\n"):
+            with self.subTest(source=source):
+                self.source.write_text(source)
+                self.assert_blocked("crates/fixture/src/lib.rs:1:", *artifact)
+        self.source.write_text("fn main() {}\n")
+        decryptor = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="daveDecryptorDecrypt"')
+        self.assert_blocked("names the libdave decryptor daveDecryptorDecrypt", "--music-worker-binary", decryptor)
+
     def test_only_the_bindings_may_depend_on_the_loader_crate(self):
         deny = re.compile("|".join(load_toml(GUARD.with_name("audio-receive-denylist.toml"))["packages"]))
         binding = {"name": "music-worker-dave", "version": "0.1.0", "dependencies": ["libloading"]}

@@ -3,11 +3,15 @@ use std::{net::SocketAddr, time::Duration};
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
 use music_worker_dave::Session;
 use tokio::net::UdpSocket;
-use two_bot_voice_probe::discovery::{decode_response, encode_request};
+use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_LEN};
 
 use crate::Failure;
 
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
+
+/// Room for the largest control datagram plus one byte. A longer datagram is
+/// truncated by the kernel, so at most this much of any media is ever copied.
+const CONTROL: usize = DISCOVERY_LEN + 1;
 
 pub struct VoiceUdp {
     socket: UdpSocket,
@@ -32,7 +36,7 @@ impl VoiceUdp {
         socket.connect(peer).await?;
         socket.send(&encode_request(ssrc)).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut datagram = [0; 1500];
+        let mut datagram = [0; CONTROL];
         let address = loop {
             let size = tokio::time::timeout_at(deadline, socket.recv(&mut datagram))
                 .await
@@ -45,7 +49,7 @@ impl VoiceUdp {
             match decode_response(datagram, ssrc) {
                 Ok(reply) => break reply.source,
                 _ if datagram == ssrc.to_be_bytes() => {}
-                _ => *media += 1,
+                _ => *media = media.saturating_add(1),
             }
         };
         Ok((
@@ -71,7 +75,7 @@ impl VoiceUdp {
     /// Reads one inbound datagram without decrypting or buffering it. True
     /// when it is neither a keepalive echo nor an IP-discovery reply: media.
     pub async fn ingress(&self) -> Result<bool, Failure> {
-        let mut datagram = [0; 1500];
+        let mut datagram = [0; CONTROL];
         let size = self.socket.recv(&mut datagram).await?;
         let datagram = &datagram[..size];
         Ok(datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err())
