@@ -94,7 +94,7 @@ jobs:
           Path("music.qualify.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
           PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
-          npx --no-install wrangler deploy --config music.qualify.toml --env staging --containers-rollout=immediate \
+          npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:2 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
           rm -- "$scratch/secrets.json"
@@ -127,10 +127,11 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
+          # --keep-vars keeps operator-set staging vars; the pool and expiry are explicit.
           # Secret bindings survive uploads, so overwrite the S1/S2 tokens too: later
           # staging code never inherits them (launch then fails at Discord login).
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"}' > "$scratch/secrets.json"
-          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"
           python3 scripts/music-deploy.py live --env staging --sha "$GITHUB_SHA" \

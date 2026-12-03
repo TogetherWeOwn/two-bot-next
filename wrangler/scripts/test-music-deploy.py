@@ -111,6 +111,8 @@ class MusicDeployTest(unittest.TestCase):
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):
             def urlopen(request, timeout):
+                if request.full_url.endswith("/workers/scripts/two-bot-next-production/settings"):
+                    return contextlib.nullcontext()
                 self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
                 if status == 200:
                     return contextlib.nullcontext()
@@ -127,6 +129,11 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
                     mock.patch("urllib.request.urlopen", answer(status, body)), self.assertRaises(music.Refused):
                 music.production_absent()
+        def other_account(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "x", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+        with mock.patch.dict("os.environ", env), mock.patch("urllib.request.urlopen", other_account), \
+                self.assertRaises(music.Refused):
+            music.production_absent()  # no two-bot-next-production here: the wrong account
         with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(music.Refused):
             music.production_absent()
 

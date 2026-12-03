@@ -128,11 +128,17 @@ def production_absent() -> bool:
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not token:
         raise Refused("Cloudflare account and token are required to prove production absent")
-    request = urllib.request.Request(
-        f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/two-music-production/settings",
-        headers={"Authorization": f"Bearer {token}"})
+    def script(name: str) -> urllib.request.Request:
+        return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
+                                      headers={"Authorization": f"Bearer {token}"})
+    # A 404 proves nothing in the wrong account: this one must host production two-bot.
     try:
-        with urllib.request.urlopen(request, timeout=30):
+        with urllib.request.urlopen(script("two-bot-next-production"), timeout=30):
+            pass
+    except OSError as error:
+        raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
+    try:
+        with urllib.request.urlopen(script("two-music-production"), timeout=30):
             return False  # it exists
     except urllib.error.HTTPError as error:
         if error.code != 404:
