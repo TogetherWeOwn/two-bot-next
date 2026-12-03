@@ -9,6 +9,10 @@ use crate::Failure;
 
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 
+/// Room for the largest control datagram plus one byte. A longer datagram is
+/// truncated by the kernel, so at most this much of any media is ever copied.
+const CONTROL: usize = DISCOVERY_LEN + 1;
+
 pub struct VoiceUdp {
     socket: UdpSocket,
     pub ssrc: u32,
@@ -17,7 +21,12 @@ pub struct VoiceUdp {
 }
 
 impl VoiceUdp {
-    pub async fn discover(peer: SocketAddr, ssrc: u32) -> Result<(Self, SocketAddr), Failure> {
+    /// IP discovery. Any other datagram that arrives first counts in `media` and is dropped.
+    pub async fn discover(
+        peer: SocketAddr,
+        ssrc: u32,
+        media: &mut u64,
+    ) -> Result<(Self, SocketAddr), Failure> {
         let bind = if peer.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -26,13 +35,23 @@ impl VoiceUdp {
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(peer).await?;
         socket.send(&encode_request(ssrc)).await?;
-        let mut reply = [0; DISCOVERY_LEN + 1];
-        let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut reply))
-            .await
-            .map_err(|_| Failure::Socket)??;
-        let address = decode_response(&reply[..size], ssrc)
-            .map_err(|_| Failure::Protocol)?
-            .source;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut datagram = [0; CONTROL];
+        let address = loop {
+            let size = tokio::time::timeout_at(deadline, socket.recv(&mut datagram))
+                .await
+                .map_err(|_| Failure::Socket)??;
+            // A datagram already queued at expiry must not complete discovery late.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Failure::Socket);
+            }
+            let datagram = &datagram[..size];
+            match decode_response(datagram, ssrc) {
+                Ok(reply) => break reply.source,
+                _ if datagram == ssrc.to_be_bytes() => {}
+                _ => *media = media.saturating_add(1),
+            }
+        };
         Ok((
             Self {
                 socket,
@@ -51,6 +70,15 @@ impl VoiceUdp {
         }
         self.key = Some(XChaCha20Poly1305::new(key.into()));
         Ok(())
+    }
+
+    /// Reads one inbound datagram without decrypting or buffering it. True
+    /// when it is neither a keepalive echo nor an IP-discovery reply: media.
+    pub async fn ingress(&self) -> Result<bool, Failure> {
+        let mut datagram = [0; CONTROL];
+        let size = self.socket.recv(&mut datagram).await?;
+        let datagram = &datagram[..size];
+        Ok(datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err())
     }
 
     pub async fn keepalive(&self) -> Result<(), Failure> {

@@ -1,3 +1,4 @@
+#![cfg(test)]
 use std::{env, fs, os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
 
 use super::*;
@@ -19,7 +20,7 @@ fn native_abi_handles_welcome_and_encryption_failures() {
         .unwrap()
         .success());
     // SAFETY: this test built the trusted fixture using the expected ABI.
-    let api = unsafe { Api::load(&path) }.unwrap();
+    let api = unsafe { Api::bind(libloading::Library::new(&path).unwrap()) }.unwrap();
     fs::remove_dir_all(dir).unwrap();
     // SAFETY: the fixture invokes this exact callback signature synchronously.
     unsafe { (api.log_sink)(discard_log) };

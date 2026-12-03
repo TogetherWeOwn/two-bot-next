@@ -210,14 +210,136 @@ class AudioReceiveGuardTests(unittest.TestCase):
         test_module.write_text(cfg + "use opusic_c::Decoder;\n")
         self.assert_blocked("crates/music-worker/src/tests.rs:2:", *artifact)
 
-    def test_binary_with_dynamic_opus_or_runtime_loader_fails(self):
+    def test_binary_with_dynamic_opus_or_unpinned_loader_fails(self):
         self.music_workspace()
         library = self.root / "libopus.so.0"
         subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-Wl,-soname,libopus.so.0",
                         "-o", str(library)], check=True, timeout=15)
         binary = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(library))
         self.assert_blocked("disallowed dynamic library 'libopus.so.0'", "--music-worker-binary", binary)
-        self.assert_blocked("disallowed symbol dlopen", "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        for flags in ((), ('-DEXTRA="/run/music/worker.sock"',)):
+            with self.subTest(flags=flags):
+                result = self.run_guard("--music-worker-binary", self.compile_elf("pinned_loader.c", "-ldl", *flags))
+                self.assertEqual(result.returncode, 0, result.stderr)
+        loader = "runtime loader may name only /opt/dave/lib/libdave.so"
+        self.assert_blocked(loader, "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        argv = self.compile_elf("pinned_and_argv_loader.c", "-ldl")
+        self.assert_blocked("expected one runtime loader call site, found 2", "--music-worker-binary", argv)
+        extra = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="libopus.so.0"')
+        self.assert_blocked(loader + ", found ['libopus.so.0']", "--music-worker-binary", extra)
+        # A needed library's name in another directory, or a bare name, is still another library.
+        for name in ("/tmp/libc.so.6", "codec.so", "xlibc.so.6"):
+            with self.subTest(name=name):
+                other = self.compile_elf("pinned_loader.c", "-ldl", f'-DEXTRA="{name}"')
+                self.assert_blocked(loader + f", found ['{name}']", "--music-worker-binary", other)
+        bare = self.root / "libbare.so"
+        subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-o", str(bare)], check=True, timeout=15)
+        path_needed = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(bare))
+        self.assert_blocked(f"disallowed dynamic library '{bare}'", "--music-worker-binary", path_needed)
+        # A relative path whose first component has a "]" is read in full.
+        (self.root / "d]x").mkdir()
+        bare.rename(self.root / "d]x/libbare.so")
+        subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-o", "music-worker", "-Wl,--no-as-needed", "d]x/libbare.so"],
+                       cwd=self.root, check=True, timeout=15)
+        self.assert_blocked("disallowed dynamic library 'd]x/libbare.so'", "--music-worker-binary", path_needed)
+        (self.music_workspace() / "src/load.rs").write_text("use libloading::Library;\n")
+        self.assert_blocked("crates/music-worker/src/load.rs:1:", "--music-worker-binary", extra)
+
+    def test_loader_source_is_confined_to_one_pinned_load(self):
+        self.music_workspace()
+        artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))
+        # Sources outside the fixture workspace's members are still scanned.
+        workspace = self.root / "Cargo.toml"
+        workspace.write_text(workspace.read_text().replace(
+            "[workspace]\n", '[workspace]\nexclude = ["crates/music-worker-dave", "crates/music-core"]\n'))
+        dave = self.root / "crates/music-worker-dave/src"
+        dave.mkdir(parents=True)
+        pinned = ('use libloading::Library;\nconst LIBDAVE: &str = "/opt/dave/lib/libdave.so";\n'
+                  "macro_rules! api { ($($symbol:literal),+) => {\n"
+                  "fn load() { bind(Library::new(LIBDAVE)); }\n"
+                  "fn bind(library: Library) { $(library.get::<$signature>($symbol);)+ }\n} }\n")
+        (dave / "lib.rs").write_text(pinned)
+        fixture = "fn load(path: &Path) { bind(Library::new(path)); }\n"
+        expects = "music-worker-dave: release loader expects"
+        for gate, passes in (("#![cfg(debug_assertions)]\n", 1), ("// The fixture.\n#![cfg(test)]\n", 1), ("", 0),
+                             ("#![cfg(not(test))]\n", 0), ("#![cfg(any(test, unix))]\n", 0), ("#![cfg(all(test, unix))]\n", 0),
+                             ("// #![cfg(test)]\n", 0), ("use x;\n#![cfg(test)]\n", 0)):
+            with self.subTest(gate=gate):
+                (dave / "fixture.rs").write_text(gate + fixture)
+                result = self.run_guard(*artifact)
+                self.assertEqual(result.returncode, 1 - passes, result.stderr)
+                if not passes:
+                    self.assertIn(expects + r" 1 of /\bLibrary::new\b/, found 2", result.stderr)
+        (dave / "fixture.rs").write_text("#![cfg(test)]\n" + fixture)
+        for source, reason in (
+                ("fn other(p: &Path) { Library::new(p); }\n", r"1 of /\bLibrary::new\b/, found 2"),
+                ("fn shadow() { let LIBDAVE = env!(\"PATH\"); }\n", r"2 of /\bLIBDAVE\b/, found 3"),
+                ("use libloading::Library as Open;\n", r"1 of /\blibloading\b/, found 2"),
+                ("macro_rules! open { ($p:expr) => { Library::new($p) } }\n", r"1 of /\bLibrary::new\b/, found 2"),
+                ("fn find(l: &Library, n: &[u8]) { l.get::<u8>(n); }\n", r"1 of /\.get\b/, found 2"),
+                ("fn two() { Library::new::<&str>(\"x\"); }\n", r"1 of /\bLibrary::new\b/, found 2"),
+                ("fn find(l: &Library) { let f: u8 = *l.get(b\"daveFree\"); }\n", r"1 of /\.get\b/, found 2"),
+                ("fn find(l: &Library) { Library::get(l, n); }\n", "crates/music-worker-dave/src/lib.rs:7:"),
+                ('api! { stats: (u8) => b"daveEncryptorGetStats" }\n', "crates/music-worker-dave/src/lib.rs:7:"),
+                ("type Open = Library;\n", "crates/music-worker-dave/src/lib.rs:7:"),
+                ("fn raw() { dlsym(); }\n", "crates/music-worker-dave/src/lib.rs:7:")):
+            with self.subTest(source=source):
+                (dave / "lib.rs").write_text(pinned + source)
+                self.assert_blocked(reason if reason.startswith("crates/") else f"{expects} {reason}", *artifact)
+        (dave / "lib.rs").write_text(pinned.replace("/opt/dave/lib", "/tmp"))
+        self.assert_blocked(expects + " 1 of /^const LIBDAVE", *artifact)
+        (dave / "lib.rs").write_text(pinned)
+        core = self.root / "crates/music-core/src/lib.rs"
+        core.parent.mkdir(parents=True)
+        core.write_text("fn load(p: &Path) { Library::new(p); }\n")
+        self.assert_blocked("crates/music-core/src/lib.rs:1:", *artifact)
+        core.write_text("fn main() {}\n")
+        original = workspace.read_text()
+        for profile in ("[profile.release]\ndebug-assertions = true\n",
+                        '[profile.release.package.music-worker-dave]\ndebug-assertions = true\n'):
+            with self.subTest(profile=profile):
+                workspace.write_text(original + profile)
+                self.assert_blocked("the release profile may not enable debug assertions", *artifact)
+
+    def test_loader_or_decryptor_names_fail_in_any_crate(self):
+        self.music_workspace()
+        artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))
+        for source in ("fn load(p: &Path) { Library::new(p); }\n", "extern \"C\" { fn dlopen(); }\n",
+                       "const NAME: &[u8] = b\"daveDecryptorDecrypt\";\n"):
+            with self.subTest(source=source):
+                self.source.write_text(source)
+                self.assert_blocked("crates/fixture/src/lib.rs:1:", *artifact)
+        self.source.write_text("fn main() {}\n")
+        decryptor = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="daveDecryptorDecrypt"')
+        self.assert_blocked("names the libdave decryptor daveDecryptorDecrypt", "--music-worker-binary", decryptor)
+        # The name is checked in a binary without a runtime loader as well.
+        named = self.compile_elf("encoder.c", '-DNAME="daveDecryptorDecrypt"')
+        self.assert_blocked("names the libdave decryptor daveDecryptorDecrypt", "--music-worker-binary", named)
+
+    def test_only_the_bindings_may_depend_on_the_loader_crate(self):
+        deny = re.compile("|".join(load_toml(GUARD.with_name("audio-receive-denylist.toml"))["packages"]))
+        binding = {"name": "music-worker-dave", "version": "0.1.0", "dependencies": ["libloading"]}
+        approved = {"music-worker-dave": "0.1.0"}
+        self.assertEqual(check_lock([binding], deny, approved), [])
+        other = {"name": "fixture", "version": "0.1.0", "dependencies": ["libloading 0.8.9"]}
+        self.assertIn("Cargo.lock: 'fixture' may not depend on 'libloading'", check_lock([binding, other], deny, approved))
+
+    def test_binary_with_search_paths_or_another_interpreter_fails(self):
+        self.music_workspace()
+        runpath = self.compile_elf("encoder.c", "-Wl,-rpath,/tmp/music", "-Wl,--enable-new-dtags")
+        self.assert_blocked("disallowed dynamic tag RUNPATH", "--music-worker-binary", runpath)
+        interpreter = self.compile_elf("encoder.c", "-Wl,--dynamic-linker=/tmp/ld.so")
+        self.assert_blocked("unexpected program interpreter", "--music-worker-binary", interpreter)
+        for tag, flag in (("AUDIT", "--audit"), ("DEPAUDIT", "--depaudit")):
+            with self.subTest(tag=tag):
+                audit = self.compile_elf("encoder.c", f"-Wl,{flag}=libaudit.so")
+                self.assert_blocked(f"disallowed dynamic tag {tag}", "--music-worker-binary", audit)
+        # readelf shows this path cut at its "]"; the guard reads the whole PT_INTERP.
+        longer = self.compile_elf("encoder.c", "-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2]x")
+        self.assert_blocked("unexpected program interpreter [b'/lib64/ld-linux-x86-64.so.2]x']",
+                            "--music-worker-binary", longer)
+        static = self.compile_elf("encoder.c", "-static-pie")
+        self.assert_blocked("unexpected program interpreter []", "--music-worker-binary", static)
 
     def test_stripped_binary_fails(self):
         self.music_workspace()

@@ -67,7 +67,7 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
         assert_eq!(body, opus);
     };
     let sender = async {
-        let (mut udp, _) = udp::VoiceUdp::discover(address, 29).await.unwrap();
+        let (mut udp, _) = udp::VoiceUdp::discover(address, 29, &mut 0).await.unwrap();
         udp.install_key(&key.into()).unwrap();
         assert!(udp.install_key(&key.into()).is_err());
         udp.keepalive().await.unwrap();
@@ -78,4 +78,73 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn ingress_counts_an_injected_media_datagram_only() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let server = async {
+        let mut buf = [0; 128];
+        let (_, worker) = peer.recv_from(&mut buf).await.unwrap();
+        let reply = encode_response(29, worker);
+        let media = &[0x80, 0x78, 0, 1, 0, 0, 0, 0];
+        // Media and an echo before the reply, then a late duplicate, an echo and media.
+        for datagram in [
+            &media[..],
+            &29_u32.to_be_bytes(),
+            &reply[..],
+            &reply[..],
+            &29_u32.to_be_bytes(),
+            media,
+            // Longer than any control datagram, even with a reply as its prefix: media.
+            &[0x80; 1600],
+            &[&reply[..], &[0; 1600]].concat(),
+        ] {
+            peer.send_to(datagram, worker).await.unwrap();
+        }
+    };
+    let worker = async {
+        // One media datagram arrives before the reply; the count saturates.
+        let mut media = u64::MAX;
+        let (udp, _) = udp::VoiceUdp::discover(address, 29, &mut media)
+            .await
+            .unwrap();
+        assert_eq!(media, u64::MAX);
+        // A duplicate reply and an echo are control traffic; the rest is media.
+        let mut kinds = Vec::new();
+        for _ in 0..5 {
+            kinds.push(udp.ingress().await.unwrap());
+        }
+        assert_eq!(kinds, [false, false, true, true, true]);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(server, worker)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_fails_a_reply_queued_at_expiry() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::advance};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    // The reply is already queued when the deadline passes: discovery still fails.
+    let mut media = 0;
+    let (late, ()) = tokio::join!(udp::VoiceUdp::discover(address, 29, &mut media), async {
+        let (_, worker) = peer.recv_from(&mut [0; 128]).await.unwrap();
+        peer.send_to(&encode_response(29, worker), worker)
+            .await
+            .unwrap();
+        advance(Duration::from_secs(3)).await;
+    });
+    assert!(matches!(late, Err(Failure::Socket)));
 }
