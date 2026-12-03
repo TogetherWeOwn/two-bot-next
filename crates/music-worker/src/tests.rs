@@ -351,6 +351,7 @@ fn voice_urls_stay_on_discord_media() {
         "127.0.0.1",
         "C-1.discord.media.",
         "user@c-1.discord.media",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.discord.media",
     ] {
         assert!(endpoint::voice_url(host).is_err(), "{host}");
     }
@@ -391,6 +392,9 @@ fn voice_media_goes_only_to_public_addresses() {
         "::ffff:198.18.0.1",
         "192.0.0.8",
         "192.88.99.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "::ffff:192.175.48.1",
         "fec0::1",
         "100::1",
         "2001::1",

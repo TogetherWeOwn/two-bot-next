@@ -20,7 +20,8 @@ pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
     let name = host
         .strip_suffix(".discord.media")
         .ok_or(Failure::Protocol)?;
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    let valid = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if name.is_empty() || name.len() > 63 || !valid {
         return Err(Failure::Protocol);
     }
     Ok(match port {
@@ -39,7 +40,10 @@ fn port_number(port: &str) -> Result<u16, Failure> {
 /// Media may go only to globally routable unicast: IPv4 outside every
 /// special-purpose range, or native IPv6 global unicast (`2000::/3`) outside
 /// the documentation, protocol-assignment and transition prefixes. IPv4-mapped
-/// IPv6 is judged as IPv4; NAT64, IPv4-compatible and other embeddings are refused.
+/// IPv6 is judged as IPv4; NAT64 (64:ff9b::/96), IPv4-compatible and other
+/// embeddings are refused. A network-specific NAT64 prefix inside `2000::/3`
+/// cannot be recognized here: the container's egress must not route one to
+/// private IPv4.
 pub fn public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -56,6 +60,8 @@ pub fn public(ip: IpAddr) -> bool {
                 || (a == 100 && b & 0xC0 == 64)
                 || (a == 192 && b == 0 && c == 0)
                 || (a == 192 && b == 88 && c == 99)
+                // AMT and AS112 anycast relays.
+                || (a == 192 && ((b == 31 && c == 196) || (b == 52 && c == 193) || (b == 175 && c == 48)))
                 || (a == 198 && b & 0xFE == 18))
         }
         IpAddr::V6(v6) => {
