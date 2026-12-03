@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from script_intake import decode_json  # noqa: E402
+from script_intake import decode_json
 
 
 def count(value) -> bool:
