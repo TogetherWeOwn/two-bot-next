@@ -11,7 +11,12 @@ are outside this implementation's scope.
   IDs and an internal row ID for ordering. The only member music preference
   (`music_member_settings`) is whether to show the member's name when their
   favorite is picked. It defaults to off. Both tables are covered by
-  guild-scoped member erasure.
+  guild-scoped member erasure. `/privacy delete` fulfillment, operator erasure
+  and leaving the server each delete both and advance the member's
+  `music_member_erasure_fences` cutoff in the same transaction. A music write
+  commits only for a current member whose interaction is after that cutoff,
+  after the current join, and not covered by a pending or later-completed
+  deletion request.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions

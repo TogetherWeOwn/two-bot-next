@@ -656,11 +656,7 @@ async fn run_retention_core(
             // the purge queue, sorted so concurrent erasures lock in the
             // same order.
             let erasure_plan = crate::member_erasure::plan();
-            let mut lock_tables: Vec<&str> = erasure_plan
-                .tables
-                .iter()
-                .map(|entry| entry.table.as_str())
-                .collect();
+            let mut lock_tables = crate::member_erasure::lock_tables(&erasure_plan);
             lock_tables.push("presence_probe");
             lock_tables.extend(EVENT_INSTANCE_GUILD_PURGE_TABLES);
             lock_tables.push("retention_guild_purge_queue");
@@ -1308,12 +1304,9 @@ pub async fn fulfill_user_deletion(
     // Same sorted-lock discipline as erase_member for the tables
     // complete_request touches (every plan table, including the ledger).
     let erasure_plan = crate::member_erasure::plan();
-    let mut tables: Vec<&str> = erasure_plan
-        .tables
-        .iter()
-        .map(|entry| entry.table.as_str())
-        .collect();
+    let mut tables = crate::member_erasure::lock_tables(&erasure_plan);
     tables.sort_unstable();
+    tables.dedup();
     let lock_sql = format!(
         "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
         tables.join(", ")
@@ -1415,6 +1408,7 @@ async fn complete_request(
             .await?;
     }
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
+    crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \

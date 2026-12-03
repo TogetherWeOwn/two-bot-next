@@ -43,6 +43,7 @@ pub mod mee6_xp;
 pub mod member_catchup;
 pub mod member_erasure;
 pub mod message_scan;
+pub mod music_member;
 pub mod parse;
 pub mod privacy;
 pub mod raid_tools;
