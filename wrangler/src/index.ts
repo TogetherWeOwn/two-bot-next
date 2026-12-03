@@ -2811,9 +2811,13 @@ export class TwoBotContainer extends Container<Env> {
 
 const MUSIC_DEADLINE_HEADER = "x-two-music-deadline";
 
-/** Enabled and holding a well-formed signing key; anything less keeps both routes dark. */
+/**
+ * Enabled, bound to TWO Music and holding a well-formed signing key; anything
+ * less keeps both routes dark and the key out of the container.
+ */
 function musicReady(env: Partial<Env>): boolean {
-  return musicEnabled(env) && /^[0-9a-f]{64}$/.test(env.MUSIC_CONTROL_HMAC ?? "");
+  return musicEnabled(env) && typeof env.MUSIC_CONTROL?.fetch === "function"
+    && typeof env.MUSIC_CONTROL_HMAC === "string" && /^[0-9a-f]{64}$/.test(env.MUSIC_CONTROL_HMAC);
 }
 
 /** The two-bot container's calls to TWO Music, over the MUSIC_CONTROL binding. */
