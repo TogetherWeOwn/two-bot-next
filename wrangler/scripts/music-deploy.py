@@ -5,7 +5,8 @@ Every check reads the deployment Cloudflare is actually serving, never a
 local claim:
 
   live      the environment serves exactly one version, at 100%, tagged SHA
-            (and, with --pool, that MUSIC_POOL_SIZE)
+            (with --run, uploaded with that message; with --pool, serving that
+            MUSIC_POOL_SIZE or the committed one)
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
@@ -130,16 +131,22 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
-    parser.add_argument("--pool", type=int, help="live: also require this served pool size")
+    parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
+    parser.add_argument("--run", help="live: also require this exact upload message")
     args = parser.parse_args(argv)
     try:
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "live":
             version = served(args.env)
-            require_tag(version, args.sha)
-            if args.pool is not None and live_pool(version) != args.pool:
-                raise Refused(f"{args.env} does not serve MUSIC_POOL_SIZE {args.pool}")
+            message = require_tag(version, args.sha)
+            if args.run is not None and message != args.run:
+                raise Refused(f"{args.env} does not serve the version uploaded by {args.run!r}")
+            pool = args.pool
+            if pool == "committed":
+                pool = str(committed_pool(tomllib.loads(Path(CONFIG).read_text()), args.env))
+            if pool is not None and live_pool(version) != int(pool):
+                raise Refused(f"{args.env} does not serve MUSIC_POOL_SIZE {pool}")
             print(f"{args.env} serves {version.get('id')} tagged {args.sha}")
         elif args.check == "promote":
             staging = served("staging")

@@ -82,6 +82,16 @@ class MusicDeployTest(unittest.TestCase):
         for check in ("live", "promote", "drain"):
             self.assertEqual(music.main([check, "--sha", "abc"]), 1)
 
+    def test_live_binds_this_runs_upload_and_its_pool(self):
+        served, music.served = music.served, lambda env: version(message="music production run 7", bindings=[pool("3")])
+        try:
+            live = ["live", "--sha", SHA, "--run", "music production run 7"]
+            self.assertEqual(music.main(live + ["--pool", "3"]), 0)
+            self.assertEqual(music.main(live[:3] + ["--run", "music production run 6"]), 1)
+            self.assertEqual(music.main(live + ["--pool", "committed"]), 1)  # production commits 0
+        finally:
+            music.served = served
+
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
         production, staging = config["env"]["production"], config["env"]["staging"]
