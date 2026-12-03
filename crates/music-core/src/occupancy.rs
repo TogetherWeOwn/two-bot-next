@@ -48,6 +48,8 @@ pub enum Action {
 /// a `next_wake` timer, passes its current reading.
 pub struct Occupancy {
     epoch: u64,
+    // Reconcile slots fall every `RECONCILE` after this.
+    started: u64,
     verified_at: u64,
     next_check: u64,
     // The latest request, when it was sent, and whether an empty signal followed it. Every
@@ -64,6 +66,7 @@ impl Occupancy {
     pub fn start(epoch: u64, now: u64) -> Self {
         Self {
             epoch,
+            started: now,
             verified_at: now,
             next_check: now.saturating_add(RECONCILE),
             pending: None,
@@ -125,13 +128,21 @@ impl Occupancy {
         }
         let final_due = self.final_due(now);
         if now >= self.next_check {
-            self.next_check = now.saturating_add(RECONCILE);
+            // A late timer keeps the fixed slots: advance to the first one after `now`.
+            let slots = now.saturating_sub(self.started) / RECONCILE;
+            self.next_check = self
+                .started
+                .saturating_add(slots.saturating_add(1).saturating_mul(RECONCILE));
         } else if !final_due {
             return None;
         }
         match self.pending {
             // A request in flight serves a reconcile until it has had a full interval.
-            Some((_, sent, _)) if !final_due && now < sent.saturating_add(RECONCILE) => None,
+            // Replace it as soon as it has had that interval, not a slot later.
+            Some((_, sent, _)) if !final_due && now < sent.saturating_add(RECONCILE) => {
+                self.next_check = self.next_check.min(sent.saturating_add(RECONCILE));
+                None
+            }
             // An unanswered request counts as unverifiable before the next one replaces it.
             Some((request, ..)) => self
                 .answer(now, request, Presence::Unverifiable)
