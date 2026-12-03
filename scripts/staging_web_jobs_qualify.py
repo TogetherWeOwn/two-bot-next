@@ -2,7 +2,8 @@
 
 Signs like the two-web-next jobs Worker (key id web-jobs-staging-v1) and checks:
 wrong secret -> 401 unauthorized, unmapped cancel -> 403 action_not_allowed,
-one run-scoped event.upsert -> 200, its replay -> 409 replayed. The secret comes
+one run-scoped event.upsert -> 200, its replay -> 409 replayed, then the mapped
+cancel -> 200 cancelled (which also removes the event). The secret comes
 from TWO_WEB_JOBS_SECRET only; the evidence holds statuses, codes and request ids.
 """
 
@@ -31,7 +32,7 @@ TIMEOUT_SECONDS = 30
 SECRET_SHAPE = re.compile(r"[0-9a-f]{64}")
 RUN_ID_SHAPE = re.compile(r"[1-9][0-9]{0,19}")
 SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
-UPSERT_OUTCOMES = ("created", "updated")
+RECEIPT_OUTCOMES = {"upsert": ("created", "updated"), "cancel": ("cancelled",)}
 
 
 class QualifyError(Exception):
@@ -61,9 +62,8 @@ def upsert_body(run_id, now):
     }, separators=(",", ":")).encode()
 
 
-def cancel_body(run_id):
-    return json.dumps({"action": "event.cancel", "event_key": f"web-jobs-unmapped-{run_id}"},
-                      separators=(",", ":")).encode()
+def cancel_body(event_key):
+    return json.dumps({"action": "event.cancel", "event_key": event_key}, separators=(",", ":")).encode()
 
 
 _OPENER = no_redirect_opener()
@@ -71,14 +71,9 @@ _OPENER = no_redirect_opener()
 
 def post(secret, body, timestamp, nonce, idempotency_key):
     request = urllib.request.Request(STAGING_ORIGIN + ACTIONS_PATH, data=body, method="POST", headers={
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-        "Idempotency-Key": idempotency_key,
-        "X-TWO-Key-Id": KEY_ID,
-        "X-TWO-Timestamp": timestamp,
-        "X-TWO-Nonce": nonce,
-        "X-TWO-Signature": sign(secret, timestamp, nonce, body),
-    })
+        "Content-Type": "application/json", "User-Agent": USER_AGENT, "Idempotency-Key": idempotency_key,
+        "X-TWO-Key-Id": KEY_ID, "X-TWO-Timestamp": timestamp, "X-TWO-Nonce": nonce,
+        "X-TWO-Signature": sign(secret, timestamp, nonce, body)})
     try:
         with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
             status, raw = response.status, read_with_overflow(response, MAX_ANSWER_BYTES)
@@ -99,7 +94,8 @@ def observe(name, status, answer, want_status, want_code):
     ok = (answer or {}).get("ok")
     if want_code is None:
         result = (answer or {}).get("result")
-        receipt = isinstance(result, dict) and result.get("outcome") in UPSERT_OUTCOMES \
+        outcomes = RECEIPT_OUTCOMES["cancel" if name == "cancel" else "upsert"]
+        receipt = isinstance(result, dict) and result.get("outcome") in outcomes \
             and isinstance(result.get("event_id"), str) and SNOWFLAKE.fullmatch(result["event_id"]) is not None
         passed = status == want_status and ok is True and receipt
     else:
@@ -118,7 +114,8 @@ def observe(name, status, answer, want_status, want_code):
 
 def qualify(secret, run_id, send=post, now=None, clock=time.time):
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    stamp, nonce, cancel = (lambda: str(int(clock()))), (lambda: secrets.token_hex(16)), cancel_body(run_id)
+    stamp, nonce = (lambda: str(int(clock()))), (lambda: secrets.token_hex(16))
+    cancel = cancel_body(f"web-jobs-unmapped-{run_id}")
     checks = [observe("wrong_secret", *send(secrets.token_hex(32), cancel, stamp(), nonce(), str(uuid.uuid4())),
                       401, "unauthorized"),
               observe("unmapped_cancel", *send(secret, cancel, stamp(), nonce(), str(uuid.uuid4())),
@@ -128,6 +125,9 @@ def qualify(secret, run_id, send=post, now=None, clock=time.time):
     upsert = (secret, upsert_body(run_id, now), stamp(), nonce(), f"web-jobs-qualify-{run_id}-upsert")
     checks.append(observe("upsert", *send(*upsert), 200, None))
     checks.append(observe("replay", *send(*upsert), 409, "replayed"))
+    # A mapped cancel proves the Web Jobs cancel verb is enabled and removes the event.
+    mapped = (secret, cancel_body(f"web-jobs-qualify-{run_id}"), stamp(), nonce(), f"web-jobs-qualify-{run_id}-cancel")
+    checks.append(observe("cancel", *send(*mapped), 200, None))
     return {"schema": "two-bot-staging-web-jobs-qualify.v1", "key_id": KEY_ID, "run_id": run_id,
             "checks": checks, "passed": all(check["passed"] for check in checks)}
 

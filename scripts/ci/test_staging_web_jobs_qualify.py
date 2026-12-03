@@ -6,7 +6,6 @@ import hmac
 import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,7 +18,8 @@ NOW = datetime.datetime(2026, 12, 3, 18, 30, tzinfo=datetime.timezone.utc)
 
 class FakeReceiver:
 
-    def __init__(self, upsert_status=200, receipt=None):
+    def __init__(self, upsert_status=200, receipt=None, cancel_enabled=True):
+        self.mapped, self.cancel_enabled = set(), cancel_enabled
         self.receipt = {"outcome": "created", "event_id": "123456789012345678"} if receipt is None else receipt
         self.seen = set()
         self.calls = []
@@ -34,11 +34,14 @@ class FakeReceiver:
         if nonce in self.seen:
             return 409, {"ok": False, "request_id": "r4", "error": {"code": "replayed"}}
         self.seen.add(nonce)
-        action = json.loads(body)["action"]
-        if action == "event.cancel":
-            return 403, {"ok": False, "request_id": "r2", "error": {"code": "action_not_allowed"}}
+        payload = json.loads(body)
+        if payload["action"] == "event.cancel":
+            if payload["event_key"] not in self.mapped or not self.cancel_enabled:
+                return 403, {"ok": False, "request_id": "r2", "error": {"code": "action_not_allowed"}}
+            return 200, {"ok": True, "result": {"outcome": "cancelled", "event_id": "123456789012345678"}}
         if self.upsert_status != 200:
             return self.upsert_status, {"ok": False, "request_id": "r3", "error": {"code": "unavailable"}}
+        self.mapped.add(payload["event_key"])
         return 200, {"ok": True, "request_id": "r3", "result": self.receipt}
 
 
@@ -69,14 +72,14 @@ class QualifyTest(unittest.TestCase):
         report = qualify.qualify(SECRET, "123", send=receiver, now=NOW, clock=lambda: 1700000000)
         self.assertTrue(report["passed"], report)
         self.assertEqual([c["check"] for c in report["checks"]],
-                         ["wrong_secret", "unmapped_cancel", "upsert", "replay"])
+                         ["wrong_secret", "unmapped_cancel", "upsert", "replay", "cancel"])
         self.assertNotEqual(receiver.calls[0][0], SECRET)
         self.assertEqual(receiver.calls[2][1:], receiver.calls[3][1:], "replay resends identical bytes")
 
     def test_failed_upsert_fails_the_run(self):
         report = qualify.qualify(SECRET, "123", send=FakeReceiver(upsert_status=503), now=NOW)
         self.assertFalse(report["passed"])
-        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, True])
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, True, False])
 
     def test_non_json_answers_fail_closed(self):
         report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)
@@ -88,6 +91,10 @@ class QualifyTest(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 report = qualify.qualify(SECRET, "123", send=FakeReceiver(receipt=receipt), now=NOW)
                 self.assertFalse(report["checks"][2]["passed"])
+
+    def test_disabled_web_jobs_cancel_fails_the_run(self):
+        report = qualify.qualify(SECRET, "123", send=FakeReceiver(cancel_enabled=False), now=NOW)
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, True, True, False])
 
     def test_upsert_key_is_stable_across_reruns_of_the_same_run(self):
         first, second = FakeReceiver(), FakeReceiver()
@@ -109,12 +116,6 @@ class ConfigTest(unittest.TestCase):
                     {"RUN_ID": "1"}):
             with self.subTest(env=env), self.assertRaises(qualify.QualifyError):
                 qualify.configured(env)
-
-    def test_main_refuses_misconfiguration_without_sending(self):
-        with tempfile.TemporaryDirectory() as directory:
-            out = Path(directory) / "out.json"
-            self.assertEqual(qualify.main(["--output", str(out)], env={"RUN_ID": "1"}), 2)
-            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

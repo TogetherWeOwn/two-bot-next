@@ -100,12 +100,12 @@ HTTPS origin in `BOT_ENDPOINT_URL` and the matching `BOT_KEY_ID` and
 missing its event key refuses before Discord effects. The same nonce returns
 `409 replayed`. Removing the production bot secret disables this ingress.
 
-Staging serves only inside a staging-use window. To qualify it, store the
-same secret as the `staging` Environment secret `STAGING_WEB_JOBS_SECRET` and
-dispatch `staging-web-jobs-qualify` from main (four signed checks, artifact
-holds statuses, codes and request ids only). While the staging secret is
-installed the general staging receiver is off; remove it and redeploy to
-restore those gates.
+Outside a staging-use window staging refuses with `503`. To qualify it, store
+the same secret as the `staging` Environment secret `STAGING_WEB_JOBS_SECRET`
+and dispatch `staging-web-jobs-qualify` from main: five signed checks inside
+its own window (wrong secret, unmapped cancel, upsert, replay, mapped cancel).
+While the staging secret is installed the general staging receiver is off;
+remove it and redeploy to restore those gates.
 
 ## Staging ingress (default dark)
 
