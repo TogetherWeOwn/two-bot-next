@@ -121,6 +121,10 @@ impl VoiceServer {
                     }
                 }
                 Step::Quiet(ms) => {
+                    // Count RTP that was already queued before this step began.
+                    while let Ok(received) = self.udp.try_recv(&mut datagram) {
+                        seen.frames += usize::from(received > 12);
+                    }
                     let quiet = tokio::time::sleep(std::time::Duration::from_millis(ms));
                     tokio::pin!(quiet);
                     loop {

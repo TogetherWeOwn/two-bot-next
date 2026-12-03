@@ -438,6 +438,7 @@ async fn voice_session_keys_plays_resumes_and_drains() {
             Frames(2),
             Close(4015),
             Accept,
+            hello(250),
             Expect(7),
             Send(9, Value::Null),
             // No audio until the resume heartbeat is acknowledged.

@@ -152,6 +152,8 @@ async fn session(
                         resuming = true;
                         voice_state(true)?;
                         socket = connect(&uri).await?;
+                        // The new connection's Hello sets its own interval.
+                        heartbeat = timer(Duration::from_secs(45));
                         send(&mut socket, json_message(7, json!({"server_id": join.server.to_string(),
                             "session_id": join.session.expose(), "token": join.token.expose(), "seq_ack": seq,
                         }))).await?;
@@ -224,7 +226,8 @@ async fn session(
                 if !acknowledged { return Err(Failure::Timeout); }
                 nonce += 1;
                 acknowledged = false;
-                send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await?;
+                // A failed write is a dropped link: the read side reports it and decides on the resume.
+                let _ = send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await;
             }
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
