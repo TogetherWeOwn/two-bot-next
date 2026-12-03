@@ -224,7 +224,6 @@ async fn exercise(boundary: Boundary, inject: bool) {
             None,
             None,
             None,
-            None,
         )
     });
     let saved = store

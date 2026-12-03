@@ -108,7 +108,6 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
                 None,
                 None,
                 None,
-                None,
             )
             .expect("dispatch checkpoint")
         });
