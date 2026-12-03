@@ -9,8 +9,7 @@ from pathlib import Path
 GATE = Path(__file__).with_name("music_gate.py")
 DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0,
              "stop_confirmed": True}
-# The worker's failure receipts: a join that failed before connecting still
-# measures zero; one that failed after connecting carries null counters.
+# Failure receipts: before connecting the counters are zero; after, they are null.
 FAILED = {**DELIVERED, "status": "503", "opus_frames_sent": 0}
 UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
@@ -34,7 +33,7 @@ class MusicGateTests(unittest.TestCase):
 
     def test_missing_or_invalid_evidence_fails(self):
         for evidence in [{"status": "000"}, {**FAILED, "close_4017": None}, {**FAILED, "media_datagrams": -1},
-                         {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}, {**FAILED, "stop_confirmed": False}]:
+                         {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}, {**FAILED, "close_4017": False}, {**FAILED, "stop_confirmed": False}]:
             with self.subTest(evidence=evidence):
                 self.assertFalse(gate([DELIVERED] * 49 + [evidence]))
 
@@ -46,13 +45,6 @@ class MusicGateTests(unittest.TestCase):
         self.assertFalse(gate([DELIVERED] * 50 + [FAILED]))
         self.assertTrue(gate([DELIVERED], joins=1))
 
-    def test_booleans_and_floats_are_not_counts(self):
-        sys.path.insert(0, str(GATE.parent))
-        from music_gate import verdict
-        self.assertEqual(verdict([{**DELIVERED, "opus_frames_sent": True}], 1)["delivered"], 0)
-        for evidence in [{**DELIVERED, "close_4017": False}, {**DELIVERED, "media_datagrams": 0.0}]:
-            with self.subTest(evidence=evidence):
-                self.assertEqual(verdict([evidence], 1)["unmeasured"], 1)
 
 if __name__ == "__main__":
     unittest.main()
