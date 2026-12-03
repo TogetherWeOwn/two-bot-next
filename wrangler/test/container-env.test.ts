@@ -516,3 +516,12 @@ test("the v12 publication instant comes only from deployment configuration", () 
   assert.equal(containerEnv(configured)["V12_EFFECTIVE_AT"], instant);
   assert.equal(Object.hasOwn(forwardedFlagVars(configured), "V12_EFFECTIVE_AT"), false);
 });
+
+test("the music signing key reaches the container only with the flag and the MUSIC_CONTROL binding", () => {
+  const key = "ab".repeat(32); // a fixture key, not a credential
+  const binding = { fetch: async () => new Response() } as unknown as Fetcher;
+  const music = (env: Partial<Env>) => containerEnv(env).MUSIC_CONTROL_HMAC;
+  assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key }), undefined);
+  assert.equal(music({ TWO_MUSIC_ENABLED: "0", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), undefined);
+  assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), key);
+});

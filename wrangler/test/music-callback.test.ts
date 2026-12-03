@@ -14,7 +14,11 @@ function recorder(response = () => Response.json({ ok: true })) {
 test("the two-bot container reaches music only through the gated outbound host", async () => {
   // Dark module load: no interception is registered, so container startup is unchanged.
   assert.equal(TwoBotContainer.outboundByHost, undefined);
-  (globalThis as { __WORKER_ENV__?: object }).__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC };
+  const worker = globalThis as { __WORKER_ENV__?: object };
+  // Enabled with a key but no MUSIC_CONTROL binding: still dark.
+  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC };
+  assert.equal((await import(`../src/index.ts?unbound`)).TwoBotContainer.outboundByHost, undefined);
+  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() };
   const enabled = await import(`../src/index.ts?enabled`);
   assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
   const target = recorder();
@@ -34,7 +38,7 @@ test("the two-bot container reaches music only through the gated outbound host",
 test("music callbacks enter only the fenced Durable Object route", async (t) => {
   const seen: Request[] = [];
   const env = (flag?: string) => ({
-    TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, CF_VERSION_METADATA: { id: "version-1" },
+    TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder(), CF_VERSION_METADATA: { id: "version-1" },
     TWO_BOT: { getByName: (name: string) => ({ fetch: async (request: Request) => {
       assert.equal(name, "two-bot");
       seen.push(request);
@@ -65,7 +69,7 @@ test("the fenced callback reaches only an already-running container", async () =
     getTcpPort: (port: number) => (ports.push(port), recorder(() => new Response("ok", { status: 202 }))) };
   const callback = (flag: string, onFence: () => unknown = () => {}, deadline = String(Date.now() + 10_000)) =>
     (Object.assign(Object.create(TwoBotContainer.prototype), {
-      env: { TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
+      env: { TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
       ownership: { require: async () => onFence() }, owned: async (operation: () => Promise<Response>) => operation(),
     }) as { musicCallback(request: Request): Promise<Response> }).musicCallback(new Request("http://c/internal/music/confirm",
       { method: "POST", body: "{}", headers: { cookie: "c", "x-two-music-deadline": deadline } }));
@@ -89,7 +93,7 @@ test("a callback that expires at the real gate takes no ownership check and leav
   let gate = held; // another caller holds the Durable Object's input gate
   const checks: string[] = [];
   const container = Object.assign(Object.create(TwoBotContainer.prototype), {
-    env: { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC }, defaultPort: 8080, id: () => "d",
+    env: { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() }, defaultPort: 8080, id: () => "d",
     initialization: Promise.resolve(), recoveryFailed: false, boundedStaging: () => false,
     ctx: {
       container: { running: true, getTcpPort: () => assert.fail("an expired callback must never dispatch") },
