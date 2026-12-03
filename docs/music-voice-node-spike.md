@@ -220,9 +220,8 @@ release) and applies `scripts/ci/music_gate.py`: every join recorded, at least
 that fails after connecting has no counters, so the gate fails: diagnose the
 driver before retry. It always re-uploads disarmed from the committed config
 (pool 0, key replaced, tokens overwritten, workers.dev off) and verifies pool 0;
-`joins` 0 runs only that disarm. `music qualify run` uploads never satisfy the
-release staging-first check. Audibility, rekeys and sustained playback still
-need a person in the channel.
+`joins` 0 runs only that disarm. Audibility, rekeys and sustained playback
+still need a person in the channel.
 
 ## TWO Music control path (Phase 5a)
 

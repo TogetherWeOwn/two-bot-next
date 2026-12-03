@@ -4,6 +4,9 @@ Passes (exit 0) only if every join is recorded and measured, >=98% are delivered
 and close 4017 and inbound media are both zero."""
 import json
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from script_intake import decode_json  # noqa: E402
 
 
 def count(value) -> bool:
@@ -23,7 +26,7 @@ def verdict(receipts: list, joins: int) -> dict:
 
 
 if __name__ == "__main__":
-    receipts = [json.loads(line) for line in sys.stdin if line.strip()]
+    receipts = [decode_json(line) for line in sys.stdin if line.strip()]
     summary = verdict([r if isinstance(r, dict) else {} for r in receipts], int(sys.argv[1]))
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)
