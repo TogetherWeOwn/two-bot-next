@@ -201,8 +201,8 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     );
 }
 
-#[test]
-fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
+#[tokio::test]
+async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
     let key = hex::encode(rand::random::<[u8; 32]>());
     let upper = key.to_uppercase();
     let on = HashMap::from([("TWO_MUSIC", "1"), ("MUSIC_CONTROL_HMAC", key.as_str())]);
