@@ -1023,12 +1023,14 @@ export class TwoBotContainer extends Container<Env> {
     return result.value;
   }
 
-  /** A `signal` aborted while the call waited for the gate refuses before any check runs. */
-  private async owned<T>(operation: (use?: StagingUse) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  /** A caller whose deadline `lapsed` while it waited for the gate, or during the
+   * fence read, refuses before the next check or any staging admission runs. */
+  private async owned<T>(operation: (use?: StagingUse) => Promise<T>, lapsed?: () => boolean): Promise<T> {
     return this.gated(async () => {
-      if (signal?.aborted) throw new OwnershipRefused("deadline_expired");
+      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
       if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
       await this.ownership.require(this.id());
+      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
       if (!this.boundedStaging()) return operation();
       const use = await this.requireStagingUse();
       try { return await operation(use); }
@@ -1728,22 +1730,26 @@ export class TwoBotContainer extends Container<Env> {
     if (!musicReady(this.env)) return notFound();
     const remaining = Number(request.headers.get(MUSIC_DEADLINE_HEADER)) - Date.now();
     if (!(remaining > 0)) return new Response(null, { status: 503 });
-    const signal = AbortSignal.timeout(Math.min(remaining, FORWARD_TIMEOUT_MS));
+    const budget = Math.min(remaining, FORWARD_TIMEOUT_MS);
+    const deadline = Date.now() + budget;
+    const signal = AbortSignal.timeout(budget);
+    // The clock, not only the timer: a gate can resume before the abort timer fires.
+    const lapsed = () => signal.aborted || Date.now() >= deadline;
     const forward = await controlRequest(request, "http://c", signal);
     if (!forward) return new Response(null, { status: 400 });
-    if (signal.aborted) return new Response(null, { status: 503 });
+    if (lapsed()) return new Response(null, { status: 503 });
     const expired = new Promise<Response>((resolve) => {
       signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true });
     });
     // A callback that expired while queued takes no ownership or staging check
     // inside the gate, and its late refusal is handled here, after the race.
     const admitted = this.owned(async () => {
-      if (signal.aborted) return new Response(null, { status: 503 });
+      if (lapsed()) return new Response(null, { status: 503 });
       await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
       const container = this.ctx.container;
-      if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
+      if (lapsed() || !container?.running) return new Response(null, { status: 503 });
       return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
-    }, signal).catch((error: unknown) => {
+    }, lapsed).catch((error: unknown) => {
       refused(error);
       return new Response(null, { status: 503 });
     });

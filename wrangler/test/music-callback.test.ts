@@ -101,8 +101,10 @@ test("a callback that expires at the real gate takes no ownership check and leav
     },
     ownership: { require: async (id: string) => { checks.push(id); } },
   }) as { musicCallback(request: Request): Promise<Response> };
-  // The gate's own fence read outlives the deadline: the callback's deployment read never starts.
+  // The gate's own fence read outlives the deadline: no staging admission or deployment read starts.
+  const staging: string[] = [];
   const slow = Object.assign(Object.create(container), {
+    boundedStaging: () => true, requireStagingUse: async () => { staging.push("use"); return {}; },
     ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => run() },
     ownership: { require: async (id: string) => { checks.push(id); await new Promise((resolve) => setTimeout(resolve, 50)); } },
   }) as { musicCallback(request: Request): Promise<Response> };
@@ -121,7 +123,19 @@ test("a callback that expires at the real gate takes no ownership check and leav
       { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
     assert.equal((await late).status, 503);
     await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.deepEqual([checks, unhandled], [["d"], []]);
+    assert.deepEqual([checks, staging, unhandled], [["d"], [], []]);
+    // The gate resumes after the deadline but before the abort timer fires: the clock still refuses.
+    const stalled = Object.assign(Object.create(container), {
+      ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => {
+        for (const end = Date.now() + 40; Date.now() < end;); // the event loop cannot run the timer
+        return run();
+      } },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const resumed = stalled.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await resumed).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, staging, unhandled], [["d"], [], []]);
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
