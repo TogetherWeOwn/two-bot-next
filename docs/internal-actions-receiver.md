@@ -341,40 +341,28 @@ and public records.
    The entry uses the current job's lease, and the bound provider uses the
    job's clock. The in-process job returns `disabled`, `failed`,
    `passed` (mock evidence) or `passed_live`.
-   The [live provider](../wrangler/scripts/staging-voice-move-live.mjs)
-   `bindLiveStagingVoiceMoveProvider(env)` binds the real transports from
-   protected environment secrets: the fixture, the member's signed Web session
-   cookie for the companion and `POST /__probe/voice-move`, a separate
-   read-only observer bot token for Discord REST occupancy and effective
-   Connect, the Web revision pin, and the `qualification` and `soakReceipt`
-   records. The prior rehearsal's retained lease artifact supplies
-   `previousReady` and `previousOff`. Only that provider, over its real
-   transports and the pinned staging Worker, can yield `passed_live`.
-   The live run does not repeat the in-process disabled-baseline handoff:
-   Web Operations' `qualification` for the pinned Worker version, the
-   unmodified soak receipt and a fresh authenticated companion match on the
-   same session admit it instead. A different Worker version still needs its
-   own qualification record before the run.
+   The [live provider](../wrangler/scripts/staging-voice-move-live.mjs) binds
+   the real transports from `staging` environment secrets and reads
+   `previousReady` and `previousOff` from the rehearsal's lease artifact. Only
+   it, over real transports and the pinned staging Worker, yields `passed_live`.
+   Instead of the in-process disabled-baseline handoff, Web Operations'
+   `qualification` for the pinned Worker version, the unmodified soak receipt
+   and a fresh companion match on the same session admit the live run.
 
-   To run it, set these `staging` environment secrets:
-   `STAGING_VOICE_MOVE_FIXTURE` (the fixture JSON),
-   `STAGING_VOICE_MOVE_WEB_SESSION` (the member's signed session cookie value),
-   `STAGING_VOICE_MOVE_OBSERVER_TOKEN` (a bot other than the staging bot whose
-   existing roles give it effective View Channel and Connect in both rooms,
-   which Discord requires to read a member's voice state, so the room
-   overwrites stay unchanged), `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
-   `STAGING_VOICE_MOVE_WEB_QUALIFICATION` and
-   `STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT`. Then dispatch the
-   [workflow](../.github/workflows/staging-voice-move.yml) from main twice, at the same commit; the proof refuses any other rehearsal run.
-   First dispatch it with `verify_lease=true` as the rehearsal. The proof's
-   lease must be acquired within 15 minutes of that rehearsal's final status,
-   so queue and approval time count. Dispatch it with
-   `verify_lease=true`, `prove_move=true` and `previous_run_id` set to the
-   rehearsal run. The job fetches that run's lease artifact before it acquires
-   the window. It logs each fixed checkpoint name and emits the notice
-   `staging_voice_move_member_leave_now` when the ordinary member must leave B.
-   On success it prints `staging_voice_move_live_proof_passed`. On failure
-   it repeats the leave notice, because a move may already have landed.
+   Set `STAGING_VOICE_MOVE_FIXTURE`, `STAGING_VOICE_MOVE_WEB_SESSION` (the
+   member's signed session cookie value), `STAGING_VOICE_MOVE_OBSERVER_TOKEN`
+   (a bot other than the staging bot whose existing roles give it View Channel
+   and Connect in both rooms, which Discord requires to read voice state),
+   `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
+   `STAGING_VOICE_MOVE_WEB_QUALIFICATION` and `STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT`.
+   Dispatch the [workflow](../.github/workflows/staging-voice-move.yml) from
+   main at one commit: first `verify_lease=true` as the rehearsal, then
+   `verify_lease=true`, `prove_move=true` and `previous_run_id` set to it. The
+   proof refuses any other rehearsal run, and its lease must be acquired within
+   15 minutes of the rehearsal's final status, so queue and approval time count.
+   The job logs fixed checkpoint names, emits `staging_voice_move_member_leave_now`
+   when the member must leave B and again on any failure, and prints
+   `staging_voice_move_live_proof_passed` on success.
 
    For a protected live invocation, coordinate the ordinary-member custodian
    with the [proof runner](../wrangler/scripts/staging-voice-move-acceptance.mjs)
