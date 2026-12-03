@@ -272,15 +272,25 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
 
-### Card cleanup (Phase 5a.1b)
+### Card cleanup and guild settings (Phase 5a.1b)
 
 - A live lease records its card's marker with `GuildMusic` before the create
   (`cardBegin`, at most 4 per lease and 256 per guild), then the message ID or
   a definitive failure (`cardSettled`). Records hold no member data.
-- When the lease ends, the alarm deletes the card with that identity's token,
-  by its recorded ID, only after reading it back as this bot's message with
-  the exact `twm:<marker>:` button prefix. A card without a verified ID waits
-  for the history scan, which lands separately.
+- When the lease ends, the alarm deletes the card with that identity's token.
+  A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  button. A recorded ID is deleted only after reading it back as the card.
+  Then every copy found in history from the create boundary is deleted. The
+  record is retired only after two separate passes that the bot could read
+  before their first page and after their last (for an ambiguous create,
+  passes begun an hour after its latest `cardBegin`), or when Discord answers
+  Unknown Channel (10003). Any other 404, and any page entry that is not a
+  whole message in the channel, is retried.
+- Caller contract: report a create's message ID with `cardSettled` only once
+  every create attempt for that marker has an outcome; while any attempt is
+  ambiguous, leave the record unresolved.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
   After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
   deploy config must route it to ops before music is enabled.
+- Guild settings: favorites autoplay (default off) and card accent (`state` or
+  `cover`, default `state`). two-bot checks Manage Server first.

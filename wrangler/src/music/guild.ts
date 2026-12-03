@@ -20,7 +20,7 @@ export interface MusicEnv {
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 type Card = {
   marker: string; identity: number; epoch: number; channel: string; started: number; begun: number | null; state: "unresolved" | "created" | "failed";
-  message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number;
+  message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; proofs: number;
 };
 
 /** A cleanup failure with a fixed reason code, safe to log. */
@@ -28,15 +28,22 @@ class CleanupError extends Error {}
 function fail(reason: string): never {
   throw new CleanupError(reason);
 }
+export type MusicSettings = { autoplay: boolean; accent: "state" | "cover" };
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+// Discord finishes or abandons a create long before this; a later empty scan proves absence.
+export const SETTLED_MS = HOUR;
 // Ended cards cleaned per alarm; the rest stay due for the next one.
 const CLEANUPS_PER_ALARM = 10;
 // A session makes one card (a few if creates fail); past these, no card is begun.
 const CARDS_PER_LEASE = 4;
 const CARD_RECORDS = 256;
+const ADMINISTRATOR = 1n << 3n;
+const VIEW_CHANNEL = 1n << 10n;
+const READ_MESSAGE_HISTORY = 1n << 16n;
+const DISCORD_EPOCH = 1_420_070_400_000n;
 // music-core card_message.rs: 20 lowercase letters and digits.
 const MARKER = /^[a-z0-9]{20}$/;
 // A stop claim older than this was abandoned by a reset and is retried. A failed
@@ -53,6 +60,11 @@ export const UNAVAILABLE = "The player couldn't take that right now. Try again."
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
+}
+
+/** The first snowflake at or after `time`. */
+function snowflakeAt(time: number): string {
+  return String((BigInt(Math.max(time, Number(DISCORD_EPOCH))) - DISCORD_EPOCH) << 22n);
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
@@ -75,15 +87,35 @@ async function discord(token: string, path: string, method = "GET"): Promise<Res
   });
 }
 
+/** Distinct from any JSON body, including `null`, so only Discord's own answer can prove a target gone. */
+const GONE = Symbol("gone");
+// Discord JSON error codes that prove a target no longer exists.
+const UNKNOWN_CHANNEL = 10003;
+const UNKNOWN_MESSAGE = 10008;
+
+/** True for a 404 whose Discord error code is one of `codes`. Consumes or cancels the body. */
+async function gone(response: Response, ...codes: number[]): Promise<boolean> {
+  if (response.status !== 404 || !codes.length) {
+    await response.body?.cancel();
+    return false;
+  }
+  try {
+    const { code } = await response.json() as { code?: unknown };
+    return typeof code === "number" && codes.includes(code);
+  } catch {
+    return false;
+  }
+}
+
 /** Retry delay after `failures` cleanup failures: doubling from 2 min to 4 h, then daily once 24 h have passed. */
 export function retryDelay(failures: number, sinceEnd: number): number {
   return sinceEnd >= DAY ? DAY : Math.min(MINUTE * 2 ** Math.min(failures, 10), 4 * HOUR);
 }
 
 /**
- * One per guild: the single writer for bot-identity leases and epochs and card
- * cleanup records. Holds no member data. An identity is reassigned only after
- * its old container's exit is confirmed.
+ * One per guild: the single writer for bot-identity leases and epochs, card
+ * cleanup records and the guild's music settings. Holds no member data. An
+ * identity is reassigned only after its old container's exit is confirmed.
  */
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
@@ -98,8 +130,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // One row per session card: routing, create state and scan cursor only.
       `CREATE TABLE IF NOT EXISTS cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL,
         channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
-        failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`,
+        failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0, proofs INTEGER NOT NULL DEFAULT 0)`,
+      "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
+      "INSERT OR IGNORE INTO settings VALUES (1, 0, 'state')",
     ]) this.sql.exec(ddl);
+    // Card tables from earlier revisions gain later columns in place.
+    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!this.rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
+        this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
+      }
+    }
   }
 
   protected rows<T>(query: string, ...args: (string | number | null)[]): T[] {
@@ -261,6 +301,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return current ? this.bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
+  async settings(): Promise<MusicSettings> {
+    const row = this.sql.exec<{ autoplay: number; accent: "state" | "cover" }>("SELECT autoplay, accent FROM settings").one();
+    return { autoplay: row.autoplay === 1, accent: row.accent };
+  }
+
+  /** A staff change; two-bot checks Manage Server first. No actor is stored. */
+  async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
+    this.bind(guild);
+    const { autoplay, accent } = change;
+    if (autoplay !== undefined && typeof autoplay !== "boolean") throw RangeError("invalid autoplay");
+    if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
+    this.sql.exec("UPDATE settings SET autoplay = coalesce(?, autoplay), accent = coalesce(?, accent)",
+      autoplay === undefined ? null : Number(autoplay), accent ?? null);
+    return this.settings();
+  }
+
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
   private async reap(slot: Slot): Promise<boolean> {
     const now = Date.now();
@@ -323,8 +379,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /**
-   * Deletes the card by its ID once verified as this identity's bot user's
-   * message in the channel carrying the exact marker.
+   * Deletes the card by its verified ID, or every message from this identity's bot
+   * user in the channel carrying the exact marker, scanning history from the
+   * create boundary to the scan's start.
    */
   private async cleanCard(card: Card, now: number) {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
@@ -335,23 +392,56 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         && message.channel_id === card.channel && SNOWFLAKE.test(String(message.id)) && carries(message.components, card.marker);
       const remove = async (id: string) => {
         const response = await discord(token, `/channels/${card.channel}/messages/${id}`, "DELETE");
-        await response.body?.cancel();
-        // 404: already gone (deleted by the worker, a member or with its channel).
-        if (response.status !== 204 && response.status !== 404) fail(`delete_${response.status}`);
+        if (response.status === 204) return;
+        // Already gone only on Discord's Unknown Message or Unknown Channel; any other 404 is retried.
+        if (!await gone(response, UNKNOWN_MESSAGE, UNKNOWN_CHANNEL)) fail(`delete_${response.status}`);
       };
       if (card.message) {
-        const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", true);
-        if (message !== null && ours(message as Record<string, unknown>)) {
-          await remove(card.message);
-          return this.retire(card.marker);
-        }
-        // Missing (404) or not this card: the ID proves nothing. Never delete it;
-        // forget it and find the card by marker.
+        const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", UNKNOWN_MESSAGE, UNKNOWN_CHANNEL);
+        if (message !== GONE && ours(message as Record<string, unknown>)) await remove(card.message);
+        // Deleted, gone or not this card: never delete anything else. Forget the ID and
+        // finish with a marker scan, which also finds a duplicate from a retried create.
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
         return;
       }
-      // Finding an unsaved card by its marker in channel history lands separately.
-      fail("history_scan_unavailable");
+      const scan = card.cursor === null ? now : card.scan!;
+      const after = card.cursor ?? snowflakeAt(card.started - MINUTE);
+      // A pass counts only if the bot could read history before its first page and after its last:
+      // without Read Message History, Discord answers with an empty page.
+      const proven = async () => {
+        const readable = await this.canReadHistory(token, self, card.channel);
+        if (readable === false) fail("history_unreadable");
+        return readable === true;
+      };
+      // A deleted channel took its messages with it.
+      if (card.cursor === null && !await proven()) return this.retire(card.marker);
+      const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", UNKNOWN_CHANNEL);
+      if (page === GONE) return this.retire(card.marker);
+      if (!Array.isArray(page) || page.length > 100) fail("history_shape");
+      const ids = page.map((message) => String(message?.id));
+      // Every entry must be a whole message in this channel after the cursor, so a malformed page can
+      // neither stall nor end the pass, nor hide a card by omitting its author or components.
+      if (page.some((message, index) => !SNOWFLAKE.test(ids[index]!) || BigInt(ids[index]!) <= BigInt(after)
+        || message?.channel_id !== card.channel || typeof message?.author?.id !== "string" || !SNOWFLAKE.test(message.author.id)
+        || (message.author.id === self && !Array.isArray(message.components)))) fail("history_shape");
+      // Delete every copy: a create retried past its nonce window can leave two.
+      for (const message of page.filter(ours)) await remove(String(message.id));
+      const cursor = ids.reduce((max, id) => (BigInt(id) > BigInt(max) ? id : max), after);
+      // Messages after the pass began need no reading: a later pass covers them.
+      if (page.length === 100 && BigInt(cursor) < BigInt(snowflakeAt(scan))) {
+        this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", cursor, scan, now, card.marker);
+        return;
+      }
+      if (!await proven()) return this.retire(card.marker);
+      // A pass counts once the create had settled before it began: even an ambiguous create that
+      // already had a copy deleted may still land another until then.
+      const begun = card.begun ?? card.started;
+      const settled = card.state !== "unresolved" || scan >= begun + SETTLED_MS;
+      // A permission revoked for exactly one page and restored before the check can fake one
+      // readable pass, so two separate passes must agree.
+      if (settled && card.proofs >= 1) return this.retire(card.marker);
+      this.sql.exec("UPDATE cards SET cursor = NULL, scan = NULL, proofs = ?, due = ? WHERE marker = ?",
+        settled ? card.proofs + 1 : 0, settled ? now + MINUTE : Math.max(now + MINUTE, begun + SETTLED_MS), card.marker);
     } catch (error) {
       const failures = card.failures + 1;
       const exhausted = now - card.ended >= DAY;
@@ -365,18 +455,55 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  /** A Discord JSON read; any other status fails with `<label>_<status>`, except 404 when `missing` allows it. */
-  private async read(token: string, path: string, label: string, missing = false): Promise<unknown> {
+  /** A Discord JSON read: GONE when Discord says the target is gone with one of `gones`, else `<label>_<status>` fails. */
+  private async read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
-      await response.body?.cancel();
-      if (missing && response.status === 404) return null;
+      if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
     try {
       return await response.json();
     } catch {
       fail(`${label}_json`);
+    }
+  }
+
+  /** Whether this bot has View Channel and Read Message History in `channel`, computed as Discord does; null if the channel is gone. */
+  private async canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
+    const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
+    // The channel first: once it (or its guild) is gone, nothing else needs reading.
+    const read = await this.read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
+    if (read === GONE) return null;
+    const target = read as Record<string, unknown>;
+    const [server, member] = await Promise.all([
+      this.read(token, `/guilds/${guild}`, "guild"), this.read(token, `/guilds/${guild}/members/${self}`, "member"),
+    ]) as [Record<string, unknown>, Record<string, unknown>];
+    try {
+      if (target.guild_id !== guild) return false;
+      if (server.owner_id === self) return true;
+      const held = new Set([guild, ...(member.roles as string[])]);
+      let permissions = 0n;
+      for (const role of server.roles as { id: string; permissions: string }[]) {
+        if (held.has(role.id)) permissions |= BigInt(role.permissions);
+      }
+      if (permissions & ADMINISTRATOR) return true;
+      const overwrites = target.permission_overwrites as { id: string; type: number; allow: string; deny: string }[];
+      const apply = (list: typeof overwrites) => {
+        let allow = 0n;
+        let deny = 0n;
+        for (const overwrite of list) {
+          allow |= BigInt(overwrite.allow);
+          deny |= BigInt(overwrite.deny);
+        }
+        permissions = (permissions & ~deny) | allow;
+      };
+      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id === guild));
+      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id !== guild && held.has(overwrite.id)));
+      apply(overwrites.filter((overwrite) => overwrite.type === 1 && overwrite.id === self));
+      return (permissions & VIEW_CHANNEL) !== 0n && (permissions & READ_MESSAGE_HISTORY) !== 0n;
+    } catch {
+      fail("permissions_shape");
     }
   }
 
