@@ -232,7 +232,8 @@ test("only Discord's Unknown Channel retires a card's record; any other 404 is a
 test("a history page that does not advance or is malformed is a failure, not an endless or finished scan", async (t) => {
   const stripped = { id: sf(1), channel_id: CHANNEL, author: { id: BOT } }; // the card without its components
   const elsewhere = card(sf(1), BOT, MARKER, "200000000000000002");
-  for (const page of [Array.from({ length: 100 }, () => card(ID, BOT, NEWER)), [{}], [stripped], [elsewhere]]) {
+  const listed = { ...card(sf(1), BOT, MARKER), author: { id: [BOT] } }; // an author ID that is not a string
+  for (const page of [Array.from({ length: 100 }, () => card(ID, BOT, NEWER)), [{}], [stripped], [elsewhere], [listed], null]) {
     const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
     await ended(null);
     await fire();
@@ -302,14 +303,16 @@ test("an identity without a token keeps its card record and retries", async (t) 
   assert.deepEqual(cards().map((row) => row.failures), [1]);
 });
 
-test("a cards table from before readable-pass counting gains its column", async (t) => {
+test("a cards table from an earlier revision gains its later columns and keeps working", async (t) => {
   const db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, channel TEXT NOT NULL,
     started INTEGER NOT NULL, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER, failures INTEGER NOT NULL DEFAULT 0,
     cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`);
-  const { make } = setup(t, discord(() => undefined), db);
-  make();
-  assert.deepEqual(db.prepare("SELECT name FROM pragma_table_info('cards') WHERE name = 'proofs'").all().map((row) => row.name), ["proofs"]);
+  const { music } = setup(t, discord(() => undefined), db);
+  assert.deepEqual(db.prepare("SELECT name FROM pragma_table_info('cards') WHERE name IN ('begun', 'proofs') ORDER BY name").all()
+    .map((row) => row.name), ["begun", "proofs"]);
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
 });
 
 test("the settle window follows the latest begin of a create retried late in a session", async (t) => {

@@ -87,6 +87,8 @@ async function discord(token: string, path: string, method = "GET"): Promise<Res
   });
 }
 
+/** Distinct from any JSON body, including `null`, so only Discord's own answer can prove a target gone. */
+const GONE = Symbol("gone");
 // Discord JSON error codes that prove a target no longer exists.
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
@@ -132,9 +134,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
       "INSERT OR IGNORE INTO settings VALUES (1, 0, 'state')",
     ]) this.sql.exec(ddl);
-    // Card tables created before readable-pass counting gain the column in place.
-    if (!this.rows("SELECT name FROM pragma_table_info('cards') WHERE name = 'proofs'").length) {
-      this.sql.exec("ALTER TABLE cards ADD COLUMN proofs INTEGER NOT NULL DEFAULT 0");
+    // Card tables from earlier revisions gain later columns in place.
+    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!this.rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
+        this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
+      }
     }
   }
 
@@ -394,7 +398,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       };
       if (card.message) {
         const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", UNKNOWN_MESSAGE, UNKNOWN_CHANNEL);
-        if (message !== null && ours(message as Record<string, unknown>)) await remove(card.message);
+        if (message !== GONE && ours(message as Record<string, unknown>)) await remove(card.message);
         // Deleted, gone or not this card: never delete anything else. Forget the ID and
         // finish with a marker scan, which also finds a duplicate from a retried create.
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
@@ -412,13 +416,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // A deleted channel took its messages with it.
       if (card.cursor === null && !await proven()) return this.retire(card.marker);
       const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", UNKNOWN_CHANNEL);
-      if (page === null) return this.retire(card.marker);
+      if (page === GONE) return this.retire(card.marker);
       if (!Array.isArray(page) || page.length > 100) fail("history_shape");
       const ids = page.map((message) => String(message?.id));
       // Every entry must be a whole message in this channel after the cursor, so a malformed page can
       // neither stall nor end the pass, nor hide a card by omitting its author or components.
       if (page.some((message, index) => !SNOWFLAKE.test(ids[index]!) || BigInt(ids[index]!) <= BigInt(after)
-        || message?.channel_id !== card.channel || !SNOWFLAKE.test(String(message?.author?.id))
+        || message?.channel_id !== card.channel || typeof message?.author?.id !== "string" || !SNOWFLAKE.test(message.author.id)
         || (message.author.id === self && !Array.isArray(message.components)))) fail("history_shape");
       // Delete every copy: a create retried past its nonce window can leave two.
       for (const message of page.filter(ours)) await remove(String(message.id));
@@ -451,11 +455,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  /** A Discord JSON read: null when Discord says the target is gone with one of `gones`, else `<label>_<status>` fails. */
+  /** A Discord JSON read: GONE when Discord says the target is gone with one of `gones`, else `<label>_<status>` fails. */
   private async read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
-      if (await gone(response, ...gones)) return null;
+      if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
     try {
@@ -469,8 +473,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   private async canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
     const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
     // The channel first: once it (or its guild) is gone, nothing else needs reading.
-    const target = await this.read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL) as Record<string, unknown> | null;
-    if (target === null) return null;
+    const read = await this.read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
+    if (read === GONE) return null;
+    const target = read as Record<string, unknown>;
     const [server, member] = await Promise.all([
       this.read(token, `/guilds/${guild}`, "guild"), this.read(token, `/guilds/${guild}/members/${self}`, "member"),
     ]) as [Record<string, unknown>, Record<string, unknown>];
