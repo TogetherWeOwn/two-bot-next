@@ -650,3 +650,66 @@ async fn gateway_refuses_an_invalid_target_before_connecting() {
     let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
     assert!(accepted.is_err(), "no connection is opened");
 }
+
+#[tokio::test]
+async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
+    use gateway_server::{After, Gateway, CHANNEL, GUILD};
+    use voice_server::{Step::*, VoiceServer, MODE};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let url = gateway.url.clone();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
+    let key = json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1});
+    let script = vec![
+        Accept,
+        Expect(0),
+        Send(2, voice.ready()),
+        Discover,
+        Expect(1),
+        Send(4, key),
+        Expect(26),
+        // The external sender, then a welcome with transition 0.
+        Binary(vec![0, 1, 25, 4]),
+        Binary(vec![0, 2, 30, 0, 0, 1]),
+        // 55 tone frames and five trailing silence frames, then the worker closes.
+        Until,
+    ];
+    let voice = tokio::spawn(voice.run(script));
+    let env = |key: &str| match key {
+        "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
+        "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
+        _ => Some("token".into()),
+    };
+    let played =
+        playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
+            let config = gateway::config(token).proxy_url(url).build();
+            gateway::play_with(config, guild, channel, opus, stats).await
+        })
+        .await;
+    assert!(matches!(played.0, Ok(55)), "{played:?}");
+    assert_eq!(voice.await.unwrap().frames, 60);
+    let stats = played.1.unwrap();
+    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
+    assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
+}
+
+#[test]
+fn synthetic_flac_yields_bounded_opus_frames() {
+    let frames = playback::synthetic_opus().unwrap();
+    assert_eq!(frames.len(), 55);
+    assert!(frames
+        .iter()
+        .all(|frame| (1..=two_bot_music_audio::MAX_PACKET_BYTES).contains(&frame.len())));
+}
+
+#[tokio::test]
+async fn fixture_reports_a_missing_setting_as_a_zero_measurement() {
+    // Nothing connected, so the zero counters are a measurement.
+    let missing = playback::play_fixture(|_| None).await;
+    assert!(matches!(missing, (Err(Failure::Config), Some(_))));
+    // The gateway refused the target after setup: no measurement.
+    let invalid = playback::play_fixture(|_| Some("0".into())).await;
+    assert!(matches!(invalid, (Err(Failure::Config), None)));
+}
