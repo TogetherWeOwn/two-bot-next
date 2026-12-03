@@ -83,9 +83,11 @@ const sf = (offset: number) => String(((BigInt(1_800_000_000_000) - 1_420_070_40
 const history = (call: Call) => call.method === "GET" && call.path.startsWith(`/channels/${CHANNEL}/messages?`);
 const deletes = (calls: Call[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path.split("/").at(-1));
 
-test("a card is recorded before its create and deleted by its verified ID when the lease ends", async (t) => {
-  const { music, calls, state, fire, cards, time } = setup(t, discord((call) =>
-    call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}` ? Response.json(card(ID, BOT, MARKER)) : undefined));
+test("a card is recorded before its create, deleted by its verified ID when the lease ends, and a duplicate found by marker", async (t) => {
+  const { music, calls, state, fire, cards, time } = setup(t, discord((call) => {
+    if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
+    if (history(call)) return Response.json([card(sf(9), BOT, MARKER)]); // a retried create's second copy
+  }));
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
   await assert.rejects(music.cardBegin(1, 1, "ABCDEFGHIJ0123456789"), /invalid marker/);
   await assert.rejects(music.cardBegin(1, 1, "twm:abcdefghij012345"), /invalid marker/);
@@ -104,11 +106,14 @@ test("a card is recorded before its create and deleted by its verified ID when t
   assert.deepEqual(calls.map((call) => `${call.method} ${call.path}`), [
     "GET /users/@me", `GET /channels/${CHANNEL}/messages/${ID}`, `DELETE /channels/${CHANNEL}/messages/${ID}`,
   ]);
+  await fire(); // the record finishes with a readable marker scan
+  assert.deepEqual(deletes(calls), [ID, sf(9)]);
   assert.ok(calls.every((call) => call.auth === "Bot token-one"));
   assert.deepEqual(cards(), []);
+  const count = calls.length;
   time.now = state.alarm!; // the pre-claimed retry wakes once and finds nothing
   await fire();
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, count);
   assert.equal(state.alarm, null);
 });
 
@@ -200,6 +205,14 @@ test("a scan without permission to read history, before or after its pages, is a
   assert.deepEqual(cards().map((row) => [row.state, row.failures]), [["failed", 2]]);
 });
 
+test("a card in a deleted channel is retired: the channel took its messages with it", async (t) => {
+  const { fire, cards, ended } = setup(t, (call) => (call.path === "/users/@me" ? Response.json({ id: BOT })
+    : call.path.startsWith(`/guilds/`) ? Response.json({ owner_id: OTHER_BOT, roles: [] }) : new Response(null, { status: 404 })));
+  await ended(null);
+  await fire();
+  assert.deepEqual(cards(), []);
+});
+
 test("a history page that does not advance or is malformed is a failure, not an endless or finished scan", async (t) => {
   for (const page of [Array.from({ length: 100 }, () => card(ID, BOT, NEWER)), [{}]]) {
     const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
@@ -216,6 +229,7 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   const reply = discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
     if (call.method === "DELETE") return new Response(null, { status });
+    if (history(call)) return Response.json([]);
   });
   const { fire, cards, state, time, ended } = setup(t, async (call) => {
     await hold;
@@ -254,6 +268,7 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   status = 404; // deleted by someone else meanwhile
   time.now += DAY;
   await fire();
+  await fire(); // then a readable marker scan finds no other copy
   assert.deepEqual(cards(), []);
 });
 

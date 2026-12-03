@@ -372,12 +372,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       };
       if (card.message) {
         const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", true);
-        if (message !== null && ours(message as Record<string, unknown>)) {
-          await remove(card.message);
-          return this.retire(card.marker);
-        }
-        // Missing (404) or not this card: the ID proves nothing. Never delete it;
-        // forget it and find the card by marker.
+        if (message !== null && ours(message as Record<string, unknown>)) await remove(card.message);
+        // Deleted, missing (404) or not this card: never delete anything else. Forget the ID and
+        // finish with a marker scan, which also finds a duplicate from a retried create.
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
         return;
       }
@@ -385,8 +382,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const after = card.cursor ?? snowflakeAt(card.started - MINUTE);
       // A pass counts only if the bot could read history before its first page and after its last:
       // without Read Message History, Discord answers with an empty page.
-      if (card.cursor === null && !await this.canReadHistory(token, self, card.channel)) fail("history_unreadable");
-      const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history");
+      const proven = async () => {
+        const readable = await this.canReadHistory(token, self, card.channel);
+        if (readable === false) fail("history_unreadable");
+        return readable === true;
+      };
+      // A deleted channel took its messages with it.
+      if (card.cursor === null && !await proven()) return this.retire(card.marker);
+      const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", true);
+      if (page === null) return this.retire(card.marker);
       if (!Array.isArray(page) || page.length > 100) fail("history_shape");
       const ids = page.map((message) => String(message?.id));
       // Every entry must be a message after the cursor, so a malformed page can neither stall nor end the pass.
@@ -399,7 +403,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", cursor, scan, now, card.marker);
         return;
       }
-      if (!await this.canReadHistory(token, self, card.channel)) fail("history_unreadable");
+      if (!await proven()) return this.retire(card.marker);
       // No copy is left once a readable pass ends after the create settled: even an ambiguous
       // create that already had a copy deleted may still land another until then.
       if (card.state !== "unresolved" || scan >= card.started + SETTLED_MS) return this.retire(card.marker);
@@ -433,13 +437,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  /** Whether this bot has View Channel and Read Message History in `channel`, computed as Discord does. */
-  private async canReadHistory(token: string, self: string, channel: string): Promise<boolean> {
+  /** Whether this bot has View Channel and Read Message History in `channel`, computed as Discord does; null if the channel is gone. */
+  private async canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
     const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
     const [server, member, target] = await Promise.all([
       this.read(token, `/guilds/${guild}`, "guild"), this.read(token, `/guilds/${guild}/members/${self}`, "member"),
-      this.read(token, `/channels/${channel}`, "channel"),
-    ]) as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown>];
+      this.read(token, `/channels/${channel}`, "channel", true),
+    ]) as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown> | null];
+    if (target === null) return null; // the channel was deleted
     try {
       if (target.guild_id !== guild) return false;
       if (server.owner_id === self) return true;

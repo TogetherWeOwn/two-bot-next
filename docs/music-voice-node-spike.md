@@ -279,11 +279,11 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   a definitive failure (`cardSettled`). Records hold no member data.
 - When the lease ends, the alarm deletes the card with that identity's token.
   A card is this bot's message with a `twm:<marker>:<revision>:<action>`
-  button. A recorded ID is deleted only after reading it back as the card; a
-  missing or different message drops the ID. Otherwise every copy found in
-  history from the create boundary is deleted. The record is retired only
-  after a pass that the bot could read before its first page and after its
-  last, and for an ambiguous create only a pass begun an hour after the create.
+  button. A recorded ID is deleted only after reading it back as the card.
+  Then every copy found in history from the create boundary is deleted. The
+  record is retired only after a pass that the bot could read before its
+  first page and after its last (for an ambiguous create, one begun an hour
+  after the create), or when the channel is gone.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
   After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
   deploy config must route it to ops before music is enabled.
