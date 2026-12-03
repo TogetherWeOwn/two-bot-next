@@ -236,11 +236,11 @@ pub struct MusicCommands<R> {
     busy: Busy,
 }
 
-/// Members with an answer in flight; each holds at most one slot.
-type Busy = Arc<Mutex<HashSet<u64>>>;
+/// In-flight `(member, is a command)` pairs: one autocomplete and one command each.
+type Busy = Arc<Mutex<HashSet<(u64, bool)>>>;
 
 /// Clears a member's in-flight mark when their answer ends, even on panic.
-struct InFlight(Busy, u64);
+struct InFlight(Busy, (u64, bool));
 
 impl Drop for InFlight {
     fn drop(&mut self) {
@@ -275,16 +275,18 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                 two
             }),
         };
-        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(permit) = permit.filter(|_| busy.insert(member.get())) {
-            let flight = InFlight(Arc::clone(&self.busy), member.get());
-            let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
-            let run = Self::run(music, replies, interaction.0.clone(), job);
-            tokio::spawn(async move {
-                run.await;
-                drop((permit, flight))
-            });
-        }
+        let key = (member.get(), matches!(job, Job::Run(..)));
+        let busy = || self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(permit) = permit.filter(|_| busy().insert(key)) else {
+            return;
+        };
+        let flight = InFlight(Arc::clone(&self.busy), key);
+        let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
+        let run = Self::run(music, replies, interaction.0.clone(), job);
+        tokio::spawn(async move {
+            run.await;
+            drop((permit, flight))
+        });
     }
 
     fn accept(&self, interaction: &Interaction, cache: &DefaultInMemoryCache) -> Option<Job> {
@@ -294,7 +296,8 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
             return None;
         };
-        let sub = data.options.first().filter(|_| (self.owns)(interaction))?;
+        let one = data.options.len() == 1 && (self.owns)(interaction);
+        let sub = data.options.first().filter(|_| one)?;
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
@@ -478,7 +481,7 @@ fn line(song: &Song, units: usize) -> String {
 fn window_left(id: u64, now: SystemTime) -> Duration {
     let created = UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS);
     let left = (created + Duration::from_secs(3)).duration_since(now);
-    left.unwrap_or_default()
+    left.unwrap_or_default().min(Duration::from_secs(3))
 }
 
 /// Autocomplete time kept for the reply after a search.
