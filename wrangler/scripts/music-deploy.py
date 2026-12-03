@@ -122,23 +122,35 @@ def wrangler(env: str, *args: str) -> dict:
         raise Refused(f"could not read the {env} music Worker from Cloudflare") from error
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the bearer token elsewhere; it surfaces as an HTTPError instead."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _open(request: urllib.request.Request):
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=30)
+
+
 def production_absent() -> bool:
     """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
-    if not re.fullmatch(r"[0-9a-f]{32}", account) or not token:
+    # A malformed token could echo into a header error; only a plain token is used.
+    if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
         raise Refused("Cloudflare account and token are required to prove production absent")
     def script(name: str) -> urllib.request.Request:
         return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
                                       headers={"Authorization": f"Bearer {token}"})
     # A 404 proves nothing in the wrong account: this one must host production two-bot.
     try:
-        with urllib.request.urlopen(script("two-bot-next-production"), timeout=30):
+        with _open(script("two-bot-next-production")):
             pass
     except OSError as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
-        with urllib.request.urlopen(script("two-music-production"), timeout=30):
+        with _open(script("two-music-production")):
             return False  # it exists
     except urllib.error.HTTPError as error:
         if error.code != 404:

@@ -255,7 +255,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "e2e40ba67fe065f3492c046bcd795f9c9f526b6117362a9ba06001cd02aa3241",
+    "deploy-music-staging.yml": "52e665e3eb08527cf09cec106ea76518c8107cd5892c2c8f2f18c023ba790307",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9967,6 +9967,7 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("--pool 0", deploys[1]["run"])
         self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
+        self.assertLess(deploys[0]["run"].index("deploy-music-production.yml/runs"), deploys[0]["run"].index("wrangler deploy"))
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
         changed = deepcopy(self.workflows)
@@ -13110,7 +13111,8 @@ for (const optIn of ["false", "true"]) {
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
                     elif (name, job_id) == ("deploy-music-staging.yml", "qualify"):
-                        expected = {"contents": "read"}
+                        # deploy-music-production's run history: production never deployed.
+                        expected = {"contents": "read", "actions": "read"}
                     elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
                         # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}

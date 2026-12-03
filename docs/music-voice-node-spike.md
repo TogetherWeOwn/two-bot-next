@@ -212,8 +212,9 @@ Run log: link the staging run record here when the Operator card completes.
 50; 50 is the gate) and a TWO Staging voice `channel_id`. S1 and S2 must already
 be members of TWO Staging. The run:
 
-1. refuses unless `two-music-production` was never uploaded (Cloudflare's
-   structured 404/10007): the apps are shared, and a production pool of 0
+1. refuses unless `deploy-music-production.yml` never ran a production or
+   drain action and, in the account that serves `two-bot-next-production`,
+   `two-music-production` does not exist (Cloudflare's structured 404/10007): the apps are shared, and a production pool of 0
    does not prove its containers exited. It then uploads the commit armed: S1/S2 tokens, `MUSIC_POOL_SIZE = 2`, and a fresh
    `MUSIC_SMOKE_AUTH` that expires at the run's deadline;
 2. sends one keyed `POST /smoke` per join (`wrangler/src/music/staging.ts`). Each

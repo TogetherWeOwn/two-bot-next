@@ -36,6 +36,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
     permissions:
       contents: read
+      actions: read # deploy-music-production's run history
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 150
@@ -62,6 +63,7 @@ jobs:
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
           MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
           JOINS: ${{ inputs.joins }}
+          GH_TOKEN: ${{ github.token }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
         run: |
           set -euo pipefail
@@ -72,6 +74,11 @@ jobs:
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
           # The Discord apps are shared: never arm while production may hold them.
+          # Durable evidence first: production music deploys only through
+          # deploy-music-production, which has never run a production or drain action.
+          held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-music-production.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id' | wc -l)
+          if (( held != 0 )); then echo "::error::deploy-music-production has run a production or drain action"; exit 1; fi
           python3 scripts/music-deploy.py qualify
           umask 077
           scratch=$(mktemp -d)
