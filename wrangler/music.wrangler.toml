@@ -13,9 +13,10 @@ preview_urls = false
 
 [env.staging]
 name = "two-music-staging"
-# The workers.dev origin serves the Interactions Endpoint and, only while a
-# deploy-music-staging run holds its key, the qualification smoke (staging.ts).
-workers_dev = true
+# Off, so release uploads keep staging routing disabled for the app handoff.
+# deploy-music-staging.yml turns workers.dev on only for its armed upload, to
+# reach the keyed qualification smoke (staging.ts); its disarm upload turns it off.
+workers_dev = false
 preview_urls = false
 
 [env.staging.observability]
