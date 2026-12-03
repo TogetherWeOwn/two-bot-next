@@ -56,6 +56,9 @@ class MusicDeployTest(unittest.TestCase):
             music.uploader("music staging run 42", {"production", "drain"})
         music.require_run(run(), "staging", "42", SHA, REPO)
         music.require_run(run(display_title=f"music drain {SHA}"), "drain", "42", SHA, REPO)
+        music.require_run(run(display_title=f"music production {SHA}", conclusion="failure"), "production", "42", SHA, REPO)
+        with self.assertRaises(music.Refused):
+            music.require_run(run(display_title=f"music production {SHA}", conclusion="skipped"), "production", "42", SHA, REPO)
         for change in ({"id": 43}, {"path": ".github/workflows/other.yml"}, {"event": "push"},
                        {"head_branch": "feat/x"}, {"head_repository": {"full_name": "fork/two-bot-next"}},
                        {"display_title": f"music production {SHA}"}, {"display_title": f"music staging {'b' * 40}"},

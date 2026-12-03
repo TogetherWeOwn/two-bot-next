@@ -65,15 +65,20 @@ def uploader(message: str, actions: set[str]) -> tuple[str, str]:
 
 
 def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> None:
-    """The uploading run: this workflow, from main, the named action on `sha`, success."""
+    """The uploading run: this workflow, from main, the named action on `sha`, finished.
+
+    Staging qualification needs success. A production or drain upload passed
+    every pre-upload gate, so a later failure or cancellation must not block a drain.
+    """
+    finished = ("success",) if action == "staging" else ("success", "failure", "cancelled", "timed_out")
     if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
             or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
             or (run.get("repository") or {}).get("full_name") != repo
             or (run.get("head_repository") or {}).get("full_name") != repo
             or run.get("display_title") != f"music {action} {sha}"
             or run.get("run_attempt") != 1
-            or run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise Refused(f"run {run_id} attempt 1 is not a successful {action} deploy of {sha} from main")
+            or run.get("status") != "completed" or run.get("conclusion") not in finished):
+        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main")
 
 
 def live_pool(version: dict) -> int | None:
