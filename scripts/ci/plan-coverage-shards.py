@@ -54,7 +54,6 @@ FULL_LEGS = [
             "cargo llvm-cov --workspace --lib --bins --tests "
             "--features two-bot-core/db --locked --no-fail-fast "
             "--no-report -- --ignored --test-threads=1 --skip regenerate_reference_docs "
-            "--skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals "
             "--skip flags_are_guild_scoped_half_open_deduplicated_and_activity_protected "
             "--skip list_is_guild_scoped_selector_shaped_and_read_only "
             "--skip claim_is_owned_once_then_in_flight "
@@ -101,7 +100,8 @@ FULL_LEGS = [
             "--skip pins_list_through_rate_limit_client_persists_metadata_only "
             "--skip blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting "
             "--skip persisted_rows_hold_ids_timestamps_enums_only "
-            "--skip resume_continues_from_persisted_cursors_per_family"
+            "--skip resume_continues_from_persisted_cursors_per_family "
+            "--skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals"
         ),
         "crates": list(ALL_CRATES),
     },
