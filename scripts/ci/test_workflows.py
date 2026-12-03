@@ -6818,6 +6818,8 @@ class WorkflowTests(unittest.TestCase):
                 'then exit 23; fi\n'
                 'if [ "$FAIL_SWEEP" = 1 ] && [[ " $* " == *" --no-fail-fast "* ]]; '
                 'then exit 101; fi\n'
+                'if [[ " $* " == *" --exact "* ]]; then echo "test $(printf %s "$*" '
+                '| sed -E \'s/.* -- ([^ ]+) --exact.*/\\1/\') ... ok"; fi\n'
             )
             stub.chmod(0o755)
             for legs, fail_ops, fail_sweep, expected_count in cases:
@@ -6897,6 +6899,9 @@ class WorkflowTests(unittest.TestCase):
                              (paired[:2] + [["core-feeds_store"]], 1),
                              (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
                              (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
+                             (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
+                             ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
+                               ["core-feeds_store"]], 1),
                              ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
                                ["sweep-ignored:0/2", "core-feeds_store"]], 1),
                              ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1), ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"]], 1)):
@@ -6904,7 +6909,8 @@ class WorkflowTests(unittest.TestCase):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
-                                        env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out"), timeout=15)
+                                        env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
+                                                 SWEEP_PARTITIONS="2"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
         # Once-per-run steps run on the sweep-extras shard; the generated
         # lifecycle test is prepared on every shard that builds the sweep's
@@ -7850,7 +7856,8 @@ class WorkflowTests(unittest.TestCase):
                          "github.event.before || 'origin/main' }}")
         self.assertEqual(step["env"]["PLAN_HEAD"], "${{ github.sha }}")
         self.assertIn("scripts/ci/plan-coverage-shards.py", step["run"])
-        self.assertIn("--shards 2 --sweep-partitions 8", step["run"])
+        self.assertIn('--shards 2 --sweep-partitions "$SWEEP_PARTITIONS"', step["run"])
+        self.assertEqual(step["env"]["SWEEP_PARTITIONS"], "8")
         self.assertIn("--output plan.json", step["run"])
         self.assertIn('"shard_index"', step["run"])
         self.assertIn('"legs"', step["run"])

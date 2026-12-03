@@ -251,7 +251,7 @@ class LegsStepTests(unittest.TestCase):
                   if step.get("id") == "legs"]
         cls.script = step["run"]
 
-    def run_step(self, legs, planned=""):
+    def run_step(self, legs, planned="", **extra_env):
         with tempfile.TemporaryDirectory() as temp:
             calls = Path(temp, "calls")
             stubs = {
@@ -260,6 +260,8 @@ class LegsStepTests(unittest.TestCase):
                 "uname": "echo x86_64",
                 "cov": ('[[ "$*" == *--output-path* ]] && { echo SF:x > "${@: -1}"; exit 0; }\n'
                         '[[ "$*" == report* ]] && exit 0\n'
+                        '[[ "$*" == *" --exact "* && -z "${NO_RECEIPT:-}" ]] && echo "test '
+                        'self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals ... ok"\n'
                         'echo "${TWO_COV_PARTITION-unset}|'
                         '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"'),
             }
@@ -268,7 +270,8 @@ class LegsStepTests(unittest.TestCase):
                 Path(temp, name).chmod(0o755)
             env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", COV_STUB=f"{temp}/cov",
                        RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp, SHARD_LEGS=legs, SHARD_INDEX="0",
-                       CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch", PLANNED_LEGS=planned)
+                       CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch", PLANNED_LEGS=planned,
+                       **extra_env)
             env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", None)
             run = subprocess.run(["bash", "-c", self.script], env=env, capture_output=True,
                                  text=True, timeout=60)
@@ -322,6 +325,18 @@ class LegsStepTests(unittest.TestCase):
         self.assertEqual(sum(invite in args for _, _, args in calls), 1)
         _, planned = self.run_step("sweep-extras", "store-invite_uses_saturation_acceptance")
         self.assertFalse(any(invite in args for _, _, args in planned))
+
+    def test_extras_shard_fails_when_the_exact_fixture_does_not_run(self):
+        # An --exact filter that matches no test exits 0; the receipt check
+        # still fails the step after every other run and the report.
+        run, calls = self.run_step("sweep-extras", NO_RECEIPT="1")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("self-role fixture did not run and pass exactly once", run.stderr)
+        self.assertTrue(any("-- property_" in args for _, _, args in calls))
+
+    def test_merge_rejects_a_partitioned_extras_shard(self):
+        with self.assertRaisesRegex(ValueError, "cannot be partitioned"):
+            merge.check_leg_tokens(["sweep-extras:0/1"])
 
     def test_unpartitioned_sweeps_run_whole(self):
         run, calls = self.run_step("sweep-nonignored sweep-ignored")
