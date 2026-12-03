@@ -1222,6 +1222,25 @@ fn hold_cursor_on_facts_poison(
 /// guild is live and the insert must be skipped, per the privacy.md ordering
 /// check.
 async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Option<sqlx::Error> {
+    lifecycle_write(store, event, *MUSIC_LEAVE_PURGE).await
+}
+
+/// Music leave purge runs only with exact `TWO_MUSIC=1`, the gate
+/// `music_commands::from_vars` uses. With music off it writes nothing, so no
+/// `left_at` or fence row commits outside the checkpoint transaction (#3030).
+static MUSIC_LEAVE_PURGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    music_leave_purge_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
+});
+
+fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
+    two_music == Some("1")
+}
+
+async fn lifecycle_write(
+    store: &GatewaySessionStore,
+    event: &Event,
+    music_enabled: bool,
+) -> Option<sqlx::Error> {
     let pool = store.pool();
     let write = match event {
         Event::GuildDelete(deleted) => {
@@ -1243,8 +1262,9 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
                 Ok(())
             }
         }
-        // Music leave purge; any failure, even a missing grant, holds the cursor.
-        Event::MemberRemove(removed) if !removed.user.bot => {
+        // Music leave purge, only with music on; any failure, even a missing
+        // grant, holds the cursor.
+        Event::MemberRemove(removed) if music_enabled && !removed.user.bot => {
             two_bot_cutover::music_member::erase_departed_member(
                 pool,
                 &removed.guild_id.get().to_string(),
@@ -4697,6 +4717,48 @@ mod tests {
     /// checkpoint commit. This feeds a failing dispatch through the blocking
     /// worker's per-dispatch step, so restoring a `panic!` at the completion
     /// site fails here instead of slipping through constructor-only coverage.
+    #[test]
+    fn music_leave_purge_needs_exact_two_music_one() {
+        assert!(music_leave_purge_enabled(Some("1")));
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some(" 1"),
+            Some("1 "),
+        ] {
+            assert!(!music_leave_purge_enabled(off), "TWO_MUSIC={off:?}");
+        }
+    }
+
+    /// #3030: with music off, a human member leave writes nothing before the
+    /// checkpoint. The lazy pool can never connect, so any write attempt
+    /// returns an error; with music on the same leave reaches the database.
+    #[tokio::test]
+    async fn member_leave_with_music_off_writes_nothing_before_checkpoint() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .expect("lazy pool");
+        let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
+        let leave = Event::MemberRemove(
+            serde_json::from_value(serde_json::json!({
+                "guild_id": "22",
+                "user": {"id": "33", "username": "member", "discriminator": "0", "avatar": null},
+            }))
+            .expect("real MemberRemove payload"),
+        );
+        assert!(
+            lifecycle_write(&store, &leave, false).await.is_none(),
+            "music off: the leave must not touch the database"
+        );
+        assert!(
+            lifecycle_write(&store, &leave, true).await.is_some(),
+            "music on: the leave purge must reach the database"
+        );
+    }
+
     /// A `RESUMED` event keeps the funnel drain empty, isolating the
     /// completion site; the lazy pool below can never connect, so any commit
     /// attempt surfaces as a different error and fails this test outright.

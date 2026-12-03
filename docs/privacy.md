@@ -12,7 +12,9 @@ are outside this implementation's scope.
   (`music_member_settings`) is whether to show the member's name when their
   favorite is picked. It defaults to off. Both tables are covered by
   guild-scoped member erasure. `/privacy delete`, operator erasure and a
-  received leave delete both and advance `music_member_erasure_fences`. Writes
+  leave received while music is on (`TWO_MUSIC=1`) delete both and advance
+  `music_member_erasure_fences`. With music off, a leave writes no music rows;
+  the gateway projection still records the leave. Writes
   need a current join, a fresh interaction after it and the cutoff, and no
   deletion request.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
