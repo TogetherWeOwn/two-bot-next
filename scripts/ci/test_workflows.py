@@ -111,6 +111,8 @@ JOB_INVENTORY = {
     # Manual read-only authenticated MCP prove-out (TOG-23456); pinned shape below.
     "staging-mcp-proveout.yml": {"proveout"},
     "staging-voice-move.yml": {"verify-lease"},
+    # Manual Web Jobs receiver qualification; pinned to its reviewed fixture.
+    "staging-web-jobs-qualify.yml": {"qualify"},
     "staging-automod-preview.yml": {"dry-run"},
     PRE_REAPER: {"sweep"},
     # Manual read-only staging ownership status read; pinned shape below.
@@ -5313,6 +5315,14 @@ def workflow_policy_errors(workflows):
             # above; the generic environment scan below would flag its
             # staging Environment binding.
             errors.extend(staging_mcp_proveout_errors(workflow))
+            continue
+        if name == "staging-web-jobs-qualify.yml":
+            # Manual Web Jobs qualification inside a finite staging window:
+            # pinned to the reviewed fixture; the generic environment scan
+            # below would flag its staging Environment binding.
+            contract = Path(__file__).parent / "fixtures/staging_web_jobs_qualify_workflow.json"
+            if workflow != json.loads(contract.read_text()):
+                errors.append(f"{name}: expected the reviewed dispatch, window, signed checks and cleanup steps")
             continue
         if name == "staging-voice-move.yml":
             contract = Path(__file__).parent / "fixtures/staging_voice_move_workflow.json"

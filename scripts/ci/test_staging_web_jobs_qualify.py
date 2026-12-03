@@ -1,0 +1,114 @@
+"""Offline tests for scripts/staging_web_jobs_qualify.py."""
+
+import datetime
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import staging_web_jobs_qualify as qualify  # noqa: E402
+
+SECRET = "ab" * 32
+NOW = datetime.datetime(2026, 12, 3, 18, 30, tzinfo=datetime.timezone.utc)
+
+
+class FakeReceiver:
+    """Mimics the receiver: verifies HMAC, refuses unmapped cancels, burns nonces."""
+
+    def __init__(self, upsert_status=200):
+        self.seen = set()
+        self.calls = []
+        self.upsert_status = upsert_status
+
+    def __call__(self, secret, body, timestamp, nonce, key):
+        self.calls.append((secret, body, timestamp, nonce, key))
+        expected = "sha256=" + hmac.new(SECRET.encode(), qualify.canonical(timestamp, nonce, body).encode(),
+                                        hashlib.sha256).hexdigest()
+        if qualify.sign(secret, timestamp, nonce, body) != expected:
+            return 401, {"ok": False, "request_id": "r1", "error": {"code": "unauthorized"}}
+        if nonce in self.seen:
+            return 409, {"ok": False, "request_id": "r4", "error": {"code": "replayed"}}
+        self.seen.add(nonce)
+        action = json.loads(body)["action"]
+        if action == "event.cancel":
+            return 403, {"ok": False, "request_id": "r2", "error": {"code": "action_not_allowed"}}
+        if self.upsert_status != 200:
+            return self.upsert_status, {"ok": False, "request_id": "r3", "error": {"code": "unavailable"}}
+        return 200, {"ok": True, "request_id": "r3", "result": {"event_id": "1"}}
+
+
+class SigningTest(unittest.TestCase):
+    def test_canonical_string_matches_the_receiver_contract(self):
+        body = b'{"a":1}'
+        self.assertEqual(qualify.canonical("1700000000", "0" * 32, body),
+                         "POST\n/internal/actions\n1700000000\n" + "0" * 32 + "\n"
+                         + hashlib.sha256(body).hexdigest())
+
+    def test_signature_uses_the_hex_secret_as_is(self):
+        body = b"{}"
+        mac = hmac.new(SECRET.encode(), qualify.canonical("1", "f" * 32, body).encode(), hashlib.sha256)
+        self.assertEqual(qualify.sign(SECRET, "1", "f" * 32, body), "sha256=" + mac.hexdigest())
+        self.assertEqual(len(qualify.sign(SECRET, "1", "f" * 32, body)), 71)
+
+    def test_upsert_is_run_scoped_and_in_the_future(self):
+        body = json.loads(qualify.upsert_body("123", NOW))
+        self.assertEqual(body["action"], "event.upsert")
+        self.assertEqual(body["event_key"], "web-jobs-qualify-123")
+        self.assertLessEqual(len(body["event_key"]), 64)
+        self.assertEqual(body["starts_at"], "2026-12-10T18:00:00Z")
+        self.assertEqual(body["ends_at"], "2026-12-10T19:00:00Z")
+
+
+class QualifyTest(unittest.TestCase):
+    def test_all_four_checks_pass_against_a_conforming_receiver(self):
+        receiver = FakeReceiver()
+        report = qualify.qualify(SECRET, "123", send=receiver, now=NOW, clock=lambda: 1700000000)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual([c["check"] for c in report["checks"]],
+                         ["wrong_secret", "unmapped_cancel", "upsert", "replay"])
+        self.assertNotEqual(receiver.calls[0][0], SECRET)
+        self.assertEqual(receiver.calls[2][1:], receiver.calls[3][1:], "replay resends identical bytes")
+
+    def test_failed_upsert_fails_the_run(self):
+        report = qualify.qualify(SECRET, "123", send=FakeReceiver(upsert_status=503), now=NOW)
+        self.assertFalse(report["passed"])
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, False])
+
+    def test_an_unauthenticated_receiver_never_passes(self):
+        def refuse(*_):
+            return 401, {"ok": False, "error": {"code": "unauthorized"}}
+        report = qualify.qualify(SECRET, "123", send=refuse, now=NOW)
+        self.assertFalse(report["passed"])
+
+    def test_non_json_answers_fail_closed(self):
+        report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)
+        self.assertFalse(report["passed"])
+
+    def test_the_secret_never_enters_the_report(self):
+        report = qualify.qualify(SECRET, "123", send=FakeReceiver(), now=NOW)
+        self.assertNotIn(SECRET, json.dumps(report))
+
+
+class ConfigTest(unittest.TestCase):
+    def test_rejects_malformed_secret_and_run_id(self):
+        for env in ({"TWO_WEB_JOBS_SECRET": "AB" * 32, "RUN_ID": "1"},
+                    {"TWO_WEB_JOBS_SECRET": "ab" * 31, "RUN_ID": "1"},
+                    {"TWO_WEB_JOBS_SECRET": SECRET, "RUN_ID": "0"},
+                    {"RUN_ID": "1"}):
+            with self.subTest(env=env), self.assertRaises(qualify.QualifyError):
+                qualify.configured(env)
+
+    def test_main_refuses_misconfiguration_without_sending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out.json"
+            self.assertEqual(qualify.main(["--output", str(out)], env={"RUN_ID": "1"}), 2)
+            self.assertFalse(out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

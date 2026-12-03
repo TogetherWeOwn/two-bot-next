@@ -75,6 +75,7 @@ USER_FLOW = "synthetic-user-flow.yml"
 CONTAINER = "staging-container-drill.yml"
 ROLLBACK = "staging-rollback-drill.yml"
 MCP = "staging-mcp-proveout.yml"
+WEB_JOBS = "staging-web-jobs-qualify.yml"
 VOICE_MOVE = "staging-voice-move.yml"
 AUTOMOD = "staging-automod-preview.yml"
 PRODUCTION = "deploy-production.yml"
@@ -118,6 +119,7 @@ STANDALONE_HOLDERS = {(VOICE, "synthetic"): False,
                       (CONTAINER, "container-drill"): False,
                       (ROLLBACK, "drill"): True,
                       (MCP, "proveout"): False,
+                      (WEB_JOBS, "qualify"): False,
                       (PRODUCTION, SOAK): True}
 # Periodic read-only observers of the staging window. They hold their own
 # exclusive job-level queue, never the lifecycle group: a */5 holder must
