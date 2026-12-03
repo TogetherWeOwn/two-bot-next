@@ -200,8 +200,9 @@ class PlannerExecutionTests(unittest.TestCase):
         shards = planner.execution_shards(result, 6)
         self.assertEqual(shards[0], ["sweep-nonignored:0/6", "sweep-ignored:5/6"])
         self.assertEqual(shards[5], ["sweep-nonignored:5/6", "sweep-ignored:0/6"])
-        dedicated = [leg for shard in shards[6:] for leg in shard]
-        self.assertEqual(len(shards), 8)
+        self.assertEqual(shards[6], ["sweep-extras"])
+        dedicated = [leg for shard in shards[7:] for leg in shard]
+        self.assertEqual(len(shards), 9)
         self.assertEqual(sorted(dedicated),
                          sorted(leg for leg in result["legs"] if not leg.startswith("sweep-")))
         merge.check_leg_tokens(" ".join(shard) for shard in shards)
@@ -224,6 +225,7 @@ class PlannerExecutionTests(unittest.TestCase):
         shards = planner.execution_shards(result, 2)
         self.assertEqual(shards, [["sweep-nonignored:0/2", "sweep-ignored:1/2"],
                                   ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
+                                  ["sweep-extras"],
                                   ["core-feeds_store"]])
 
     def test_cli_writes_the_execution_layout(self):
@@ -287,24 +289,38 @@ class LegsStepTests(unittest.TestCase):
                          {"nonignored": "1/6", "ignored": "4/6"})
         for _, runner_cmd in sweeps.values():
             self.assertTrue(runner_cmd.endswith("/scripts/ci/coverage_partition.py"), runner_cmd)
-        # Serial re-runs and the starboard replay belong to the base partitions.
+        # Serial re-runs belong to the sweep-extras shard and the starboard
+        # replay to the ignored base partition.
         joined = "\n".join(args for _, _, args in calls)
         self.assertNotIn("-- property_", joined)
         self.assertNotIn("ops_overrides_acceptance_tests:: --test-threads=1", joined)
         self.assertNotIn("starboard_store", joined)
 
-    def test_base_partitions_run_the_extra_steps_unpartitioned(self):
+    def test_base_partitions_run_no_serial_reruns(self):
         run, calls = self.run_step("sweep-nonignored:0/6 sweep-ignored:0/6")
         self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(self.sweeps(calls)), 2)
+        extras = [(part, args) for part, _, args in calls if "--workspace --lib --bins --tests" not in args
+                  or "-- property_" in args or "--exact --ignored" in args]
+        self.assertEqual(len(extras), 1, calls)
+        self.assertIn("starboard_store", extras[0][1])
+
+    def test_extras_shard_runs_the_serial_reruns_unpartitioned(self):
+        run, calls = self.run_step("sweep-extras")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.sweeps(calls), {})
         extras = [(part, args) for part, _, args in calls
-                  if "-- property_" in args or "starboard_store" in args
+                  if "-- property_" in args or "--exact --ignored" in args
                   or "ops_overrides_acceptance_tests:: --test-threads=1" in args]
         self.assertEqual(len(extras), 3, calls)
         self.assertTrue(all(part == "" for part, _ in extras), extras)
+        # The first run builds every sweep target before the property budget.
+        self.assertIn("--exact --ignored", calls[0][2])
+        self.assertNotIn("starboard_store", "\n".join(args for _, _, args in calls))
         # Invite saturation falls back here only when no shard plans its leg.
         invite = "--test invite_uses_saturation_acceptance"
         self.assertEqual(sum(invite in args for _, _, args in calls), 1)
-        _, planned = self.run_step("sweep-nonignored:0/6", "store-invite_uses_saturation_acceptance")
+        _, planned = self.run_step("sweep-extras", "store-invite_uses_saturation_acceptance")
         self.assertFalse(any(invite in args for _, _, args in planned))
 
     def test_unpartitioned_sweeps_run_whole(self):

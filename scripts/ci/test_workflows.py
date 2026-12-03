@@ -6767,13 +6767,16 @@ class WorkflowTests(unittest.TestCase):
                             f'{suite} --test-threads=1 --skip regenerate_reference_docs'
                         ),
                     )
-                    [block] = re.findall(
-                        r"if selected sweep-nonignored; then\n(.*?)\nfi",
-                        step["run"], re.DOTALL,
-                    )
-                    block_runs = [line for line in shell_logical_lines(block)
-                                  if line.startswith(("cov_run ", "test_run "))]
-                    self.assertEqual(block_runs[:2], [broad[0], command])
+                    blocks = {leg: [line for line in shell_logical_lines(block)
+                                    if line.startswith(("cov_run ", "test_run "))]
+                              for leg in ("sweep-nonignored", "sweep-extras")
+                              for [block] in [re.findall(rf"if selected {leg}; then\n(.*?)\nfi",
+                                                         step["run"], re.DOTALL)]}
+                    # The sweep shards never run it; the sweep-extras shard
+                    # runs it alone, after one exact serial fixture.
+                    self.assertEqual(blocks["sweep-nonignored"], [broad[0]])
+                    self.assertIn(" --exact --ignored --test-threads=1", blocks["sweep-extras"][0])
+                    self.assertEqual(blocks["sweep-extras"][1], command)
                     self.assertTrue(broad[0].startswith("test_run "), broad[0])
                     self.assertLess(
                         step["run"].index(command),
@@ -6791,18 +6794,21 @@ class WorkflowTests(unittest.TestCase):
         sweeps = run[run.index("if selected sweep-nonignored; then"):
                      run.index("if selected_any core-stream_live_store")]
         bootstrap = "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
+        # (legs, fail_ops, fail_sweep, invocations): the non-ignored sweep and
+        # the sweep-extras shard's serial re-runs are separate blocks.
         cases = (
             ("", False, False, 0),
             ("sweep-ignored", False, False, 1),
             ("core-stream_live_store", False, False, 0),
-            ("sweep-nonignored", False, False, 6),
-            ("sweep-nonignored sweep-ignored", False, False, 7),
-            ("sweep-nonignored store-invite_uses_saturation_acceptance", False, False, 5),
-            ("sweep-nonignored", True, False, 6),
-            ("sweep-nonignored sweep-ignored", True, False, 7),
-            ("sweep-ignored", True, False, 1),
-            ("sweep-nonignored", False, True, 6),
-            ("sweep-nonignored sweep-ignored", False, True, 7),
+            ("sweep-nonignored", False, False, 1),
+            ("sweep-nonignored sweep-ignored", False, False, 2),
+            ("sweep-extras", False, False, 6),
+            ("sweep-extras store-invite_uses_saturation_acceptance", False, False, 5),
+            ("sweep-extras", True, False, 6),
+            ("sweep-nonignored", True, False, 1),
+            ("sweep-nonignored", False, True, 1),
+            ("sweep-nonignored sweep-ignored", False, True, 2),
+            ("sweep-extras", False, True, 6),
         )
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
@@ -6825,8 +6831,9 @@ class WorkflowTests(unittest.TestCase):
                                  FAIL_SWEEP="1" if fail_sweep else "0"),
                         capture_output=True, text=True, check=False, timeout=15,
                     )
-                    selected = "sweep-nonignored" in legs.split()
-                    tests_failed = selected and (fail_sweep or fail_ops)
+                    swept = "sweep-nonignored" in legs.split()
+                    extras = "sweep-extras" in legs.split()
+                    tests_failed = (swept and fail_sweep) or (extras and fail_ops)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     if tests_failed:
                         self.assertIn("tests failed in a gating coverage run", result.stderr)
@@ -6836,8 +6843,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("tests_failed=0", result.stdout.splitlines())
                     invocations = [line for line in result.stdout.splitlines() if "\t" in line]
                     self.assertEqual(len(invocations), expected_count, result.stdout)
-                    if selected:
-                        self.assertIn("Property suite: ", result.stdout)
+                    self.assertEqual("Property suite: " in result.stdout, extras)
                     commands = []
                     for invocation in invocations:
                         url, command = invocation.split("\t", 1)
@@ -6845,10 +6851,11 @@ class WorkflowTests(unittest.TestCase):
                         commands.append(command)
                     isolated = [command for command in commands
                                 if suite in command and f"--skip {suite}" not in command]
-                    self.assertEqual(len(isolated), int(selected))
-                    if selected:
+                    self.assertEqual(len(isolated), int(extras))
+                    if swept:
                         self.assertIn("--workspace --lib --bins --tests", commands[0])
                         self.assertIn(f"--skip {suite}", commands[0])
+                    if extras:
                         self.assertEqual(commands[1], isolated[0])
                         self.assertEqual(shlex.split(isolated[0]), shlex.split(
                             "llvm-cov --no-report --workspace --bin two-bot "
@@ -6882,10 +6889,14 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
-        paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"]]
+        paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
+                  ["sweep-extras"]]
         for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
-                             (paired[:1] + [["core-feeds_store"]], 1),
+                             (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
                              (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+                             (paired[:2] + [["core-feeds_store"]], 1),
+                             (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
+                             (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
                              ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
                                ["sweep-ignored:0/2", "core-feeds_store"]], 1),
                              ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1), ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"]], 1)):
@@ -6895,15 +6906,15 @@ class WorkflowTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
-        # Once-per-run steps follow the unpartitioned sweep or partition 0;
-        # the generated lifecycle test is prepared on every sweep shard so
-        # every partition lists the same test binaries.
-        once = ("${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
-                "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}")
+        # Once-per-run steps run on the sweep-extras shard; the generated
+        # lifecycle test is prepared on every shard that builds the sweep's
+        # test targets, so every partition lists the same test binaries.
+        once = "${{ contains(format(' {0} ', matrix.legs), ' sweep-extras ') }}"
         every = ("${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
-                 "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') }}")
+                 "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') || "
+                 "contains(format(' {0} ', matrix.legs), ' sweep-extras ') }}")
         sweep_only = {step["name"]: (step["if"], step["run"].strip()) for step in steps
-                      if "sweep-nonignored" in step.get("if", "")}
+                      if "sweep-" in step.get("if", "")}
         self.assertEqual(sweep_only, {
             "Generate command reference and verify isolated lifecycle":
                 (once, "python3 scripts/generate_command_reference.py --verify-lifecycle"),
@@ -7075,8 +7086,10 @@ class WorkflowTests(unittest.TestCase):
             'echo "::error::tests failed in a gating coverage run: $*" >&2',
             step["run"],
         )
+        # The sweep-extras shard's filtered runs (property suite, one exact
+        # ignored fixture) also span every target; they are not sweeps.
         sweeps = [run for run in cov_runs if "--workspace --lib --bins --tests" in run
-                  and "-- property_" not in run]
+                  and "-- property_" not in run and " --exact " not in run]
         self.assertEqual(len(sweeps), 2)
         for sweep in sweeps:
             with self.subTest(sweep=sweep):
@@ -7324,8 +7337,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(plain[0]["run"],
                          "cargo test --workspace --doc --features two-bot-core/db --locked")
         self.assertEqual(plain[0]["if"],
-                         "${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || "
-                         "contains(format(' {0} ', matrix.legs), ' sweep-nonignored:0/') }}")
+                         "${{ contains(format(' {0} ', matrix.legs), ' sweep-extras ') }}")
         self.assertEqual(
             next(candidate for candidate in job["steps"]
                  if candidate.get("name") == "Prepare isolated test databases")["id"],
@@ -7473,6 +7485,19 @@ class WorkflowTests(unittest.TestCase):
         # coverage contract above keeps the narrower filter.
         expected.discard("actions_persist_rows_and_preserve_other_events_and_guilds")
         expected.add("database::actions_persist_rows_and_preserve_other_events_and_guilds")
+        # The slow self-role fixture moves to the sweep-extras shard, which
+        # runs exactly that ignored test, gating, in the same bootstrap env.
+        moved = "self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals"
+        source = (ROOT / "crates/bot/src/self_role_runtime_tests.rs").read_text(encoding="utf-8")
+        self.assertRegex(source, r'#\[ignore = [^\]]*\]\s*async fn admission_fresh_reads_recovery_and_both_lease_renewals\(')
+        self.assertIn('#[path = "self_role_runtime_tests.rs"]\nmod tests;',
+                      (ROOT / "crates/bot/src/self_role_runtime.rs").read_text(encoding="utf-8"))
+        lines = shell_logical_lines(step["run"])
+        extras = lines.index("if selected sweep-extras; then")
+        self.assertIn(f"test_run \"$COV\" llvm-cov --no-report --workspace --lib --bins --tests "
+                      f"--features two-bot-core/db --locked -- {moved} --exact --ignored --test-threads=1",
+                      lines[extras:lines.index("fi", extras)])
+        expected.add(moved)
         self.assertEqual(len(sweep_skips), len(set(sweep_skips)))
         self.assertEqual(set(sweep_skips) - {"regenerate_reference_docs"}, expected)
 
@@ -7825,7 +7850,7 @@ class WorkflowTests(unittest.TestCase):
                          "github.event.before || 'origin/main' }}")
         self.assertEqual(step["env"]["PLAN_HEAD"], "${{ github.sha }}")
         self.assertIn("scripts/ci/plan-coverage-shards.py", step["run"])
-        self.assertIn("--shards 2 --sweep-partitions 10", step["run"])
+        self.assertIn("--shards 2 --sweep-partitions 8", step["run"])
         self.assertIn("--output plan.json", step["run"])
         self.assertIn('"shard_index"', step["run"])
         self.assertIn('"legs"', step["run"])
@@ -7893,10 +7918,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(
                     run.count(f"if selected {leg_id}; then"), 1,
                     f"leg {leg_id} must guard exactly one block")
+        # The sweep-extras shard is execution layout, not a planned leg.
+        self.assertEqual(run.count(f"if selected {planner.EXTRAS_LEG}; then"), 1)
         guards = set(re.findall(r"if selected ([a-z0-9_-]+); then", run))
-        self.assertEqual(guards, set(expected))
+        self.assertEqual(guards, {*expected, planner.EXTRAS_LEG})
         validated = re.search(r'case " ([a-z0-9_ -]+) " in', run)[1].split()
-        self.assertEqual(validated, expected)
+        self.assertEqual(validated, [*expected[:2], planner.EXTRAS_LEG, *expected[2:]])
 
     def test_coverage_planner_sweep_commands_match_executed_commands_with_every_skip(self):
         spec = importlib.util.spec_from_file_location(
@@ -7910,6 +7937,8 @@ class WorkflowTests(unittest.TestCase):
         sweeps = [leg for leg in planner.FULL_LEGS
                   if leg["id"] in ("sweep-nonignored", "sweep-ignored")]
         self.assertEqual([leg["id"] for leg in sweeps], ["sweep-nonignored", "sweep-ignored"])
+        sweeps.append({"id": planner.EXTRAS_LEG, "command": planner.EXTRAS_COMMANDS[0],
+                       "supplemental_commands": planner.EXTRAS_COMMANDS[1:]})
         for leg in sweeps:
             with self.subTest(leg=leg["id"]):
                 [block] = re.findall(
@@ -7930,6 +7959,8 @@ class WorkflowTests(unittest.TestCase):
                 if leg["id"] == "sweep-nonignored":
                     self.assertIn("--no-fail-fast", leg["command"])
                     self.assertNotIn("--ignore-run-fail", leg["command"])
+                    self.assertEqual(supplemental, [])
+                elif leg["id"] == planner.EXTRAS_LEG:
                     self.assertEqual(supplemental, [
                         "cargo llvm-cov --no-report --workspace --bin two-bot "
                         "--features two-bot-core/db --locked -- "
