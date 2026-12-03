@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Phase 4c join gate (deploy-music-staging.yml): JSON receipts on stdin, one per line.
-Passes (exit 0) only if every join is recorded and measured, >=98% are delivered,
-and close 4017 and inbound media are both zero."""
+"""Phase 4c join gate (deploy-music-staging.yml): JSON receipts on stdin, one per line. Passes (exit 0)
+only if every join is recorded and measured, >=98% are delivered, and close 4017 and inbound media are 0."""
 import json
 import sys
 from pathlib import Path
