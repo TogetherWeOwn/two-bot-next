@@ -359,9 +359,10 @@ and public records.
    To run it, set these `staging` environment secrets:
    `STAGING_VOICE_MOVE_FIXTURE` (the fixture JSON),
    `STAGING_VOICE_MOVE_WEB_SESSION` (the member's signed session cookie value),
-   `STAGING_VOICE_MOVE_OBSERVER_TOKEN` (a bot other than the staging bot, which
-   can already read both rooms through its roles, so the room overwrites stay
-   unchanged), `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
+   `STAGING_VOICE_MOVE_OBSERVER_TOKEN` (a bot other than the staging bot whose
+   existing roles give it effective View Channel and Connect in both rooms,
+   which Discord requires to read a member's voice state, so the room
+   overwrites stay unchanged), `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
    `STAGING_VOICE_MOVE_WEB_QUALIFICATION` and
    `STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT`. Then dispatch the
    [workflow](../.github/workflows/staging-voice-move.yml) from main twice.
