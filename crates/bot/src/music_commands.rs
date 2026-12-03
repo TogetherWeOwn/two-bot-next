@@ -208,16 +208,17 @@ impl MusicControl for SignedMusic {
             if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
                 return Err(ControlError::Unavailable);
             }
-            // The wait left, sampled with the wall clock, so the signed expiry
-            // never outlasts the caller's own deadline however late this runs.
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(TIMEOUT);
-            let expires =
-                expires_at_ms(SystemTime::now(), wait).ok_or(ControlError::Unavailable)?;
+            // Wall clock first: any pause before the monotonic read only shortens
+            // the wait, so the signed expiry never outlasts the caller's deadline.
+            let wall = SystemTime::now();
+            let now = Instant::now();
+            let cutoff = deadline.min(now + TIMEOUT);
+            let wait = cutoff.saturating_duration_since(now);
+            let expires = expires_at_ms(wall, wait).ok_or(ControlError::Unavailable)?;
             let request = serde_json::json!({ "q": query, "expires_at_ms": expires });
             let request = serde_json::to_vec(&request).map_err(|_| ControlError::Unavailable)?;
-            let body = tokio::time::timeout(wait, self.post("/internal/search", request)).await;
+            let body =
+                tokio::time::timeout_at(cutoff, self.post("/internal/search", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
             let Rows(songs) =
                 serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;

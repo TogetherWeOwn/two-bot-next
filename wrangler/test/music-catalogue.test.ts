@@ -39,6 +39,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           return fetch("https://gate.fixture/arrived").then(() => new MusicControl(ctx, env).fetch(request));
         },
       };
+      const realNow = Date.now;
       export class FixtureCatalogue extends Catalogue {
         delay = null;
         ranks = 0;
@@ -66,6 +67,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
             case "/fixture-ranks": return Response.json(this.ranks);
+            case "/fixture-freeze": { // stops this isolate's clock at the current millisecond
+              const frozen = Date.now();
+              Date.now = () => frozen;
+              return Response.json(frozen);
+            }
+            case "/fixture-thaw":
+              Date.now = realNow;
+              return Response.json(null);
             case "/fixture-block": // holds the input gate until the test releases it
               await this.ctx.blockConcurrencyWhile(() => fetch("https://gate.fixture/hold"));
               return Response.json(null);
@@ -170,6 +179,15 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   }
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "rain", expires_at_ms: Date.now() + 5_000, x: 1 })))).status, 400);
   assert.equal((await expiring(Date.now() + 5_000)).status, 200);
+  // The expiry is the first refused millisecond: on a frozen clock, a search
+  // expiring now is refused unranked and one expiring a millisecond later ranks.
+  const beforeEdge = await fixture("ranks");
+  const frozen = await fixture("freeze");
+  assert.equal((await expiring(frozen)).status, 408);
+  assert.equal(await fixture("ranks"), beforeEdge);
+  assert.equal((await expiring(frozen + 1)).status, 200);
+  assert.equal(await fixture("ranks"), beforeEdge + 1);
+  await fixture("thaw");
   // Searches queued behind a held input gate: the one that lapses while it
   // waits is refused without ranking; the one still live is ranked. The gate
   // opens only after both reached the Worker live and the short one lapsed.

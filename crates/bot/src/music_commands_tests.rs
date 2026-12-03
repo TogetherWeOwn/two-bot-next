@@ -615,13 +615,14 @@ async fn the_signed_search_body_expires_at_the_callers_deadline() {
     let (body, expires) = signed_expiry(deadline, Duration::from_millis(300)).await;
     assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
     assert_eq!(body["q"], "rain");
-    // One millisecond of slack for flooring each clock sample.
-    let window = before + 1_499..=after + 1_501;
+    // Never after the deadline (1 ms for flooring); a stall between the bot's
+    // two clock reads may only make it earlier, so the lower bound is loose.
+    let window = before + 1_450..=after + 1_501;
     assert!(window.contains(&expires), "{expires} not in {window:?}");
     let before = wall_ms();
     let (_, expires) =
         signed_expiry(Instant::now() + Duration::from_secs(60), Duration::ZERO).await;
-    let window = before + 1_999..=wall_ms() + 2_001;
+    let window = before + 1_950..=wall_ms() + 2_001;
     assert!(window.contains(&expires), "{expires} not in {window:?}");
 }
 
