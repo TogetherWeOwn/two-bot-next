@@ -60,6 +60,19 @@
           }
         },
         {
+          "name": "Pin the staging Worker origin",
+          "run": "[ \"$STAGING_WORKER_URL\" = \"https://two-bot-next-staging.5150.workers.dev\" ] \\\n  || { echo \"::error::staging_worker_origin_unpinned\"; exit 1; }\n"
+        },
+        {
+          "name": "Verify the prior rehearsal run",
+          "if": "env.STAGING_VOICE_MOVE_PROOF == 'true'",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}",
+            "PREVIOUS_RUN_ID": "${{ inputs.previous_run_id }}"
+          },
+          "run": "set -euo pipefail\n[[ \"$PREVIOUS_RUN_ID\" =~ ^[1-9][0-9]{0,19}$ ]] || { echo \"::error::previous_run_invalid\"; exit 1; }\nactual=$(gh api \"repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS_RUN_ID\" --jq '[.path, .head_branch,\n  .head_sha, .event, .status, .conclusion, (.run_attempt | tostring), .head_repository.full_name] | join(\" \")')\nexpected=\".github/workflows/staging-voice-move.yml main $GITHUB_SHA workflow_dispatch completed success 1 $GITHUB_REPOSITORY\"\n[ \"$actual\" = \"$expected\" ] || { echo \"::error::previous_run_unverified\"; exit 1; }\n"
+        },
+        {
           "name": "Fetch the prior rehearsal lease receipts",
           "if": "env.STAGING_VOICE_MOVE_PROOF == 'true'",
           "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",

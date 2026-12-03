@@ -365,7 +365,7 @@ and public records.
    overwrites stay unchanged), `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
    `STAGING_VOICE_MOVE_WEB_QUALIFICATION` and
    `STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT`. Then dispatch the
-   [workflow](../.github/workflows/staging-voice-move.yml) from main twice.
+   [workflow](../.github/workflows/staging-voice-move.yml) from main twice, at the same commit; the proof refuses any other rehearsal run.
    First dispatch it with `verify_lease=true` as the rehearsal. Then, within
    15 minutes of that rehearsal's final status, dispatch it with
    `verify_lease=true`, `prove_move=true` and `previous_run_id` set to the
