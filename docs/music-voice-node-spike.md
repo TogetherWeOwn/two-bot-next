@@ -226,6 +226,11 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   before forwarding, and the music Worker never routes one. Callers must keep
   member text in the body, because Workers invocation logs record the URL a
   caller sends even when it is refused.
+- A search may carry `"expires_at_ms"` (Unix milliseconds, at most 10 s
+  ahead) in the same signed body. The Catalogue refuses it with 408 just
+  before ranking once that time has passed, so a search queued behind the
+  Durable Object's input gate after its caller gave up costs no ranking.
+  The field is optional until the bot sends it on every search (#3027).
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.

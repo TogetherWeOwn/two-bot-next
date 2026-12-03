@@ -26,7 +26,7 @@ function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1
   } };
 }
 
-test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 5000 }, async (t) => {
+test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 10_000 }, async (t) => {
   const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
   const bundle = await build({
     stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
@@ -36,12 +36,27 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       export default {
         fetch(request, env, ctx) {
           if (new URL(request.url).hostname === "public") return worker.fetch(request);
-          return new MusicControl(ctx, env).fetch(request);
+          return fetch("https://gate.fixture/arrived").then(() => new MusicControl(ctx, env).fetch(request));
         },
       };
       export class FixtureCatalogue extends Catalogue {
         delay = null;
+        ranks = 0;
+        constructor(ctx, env) {
+          super(ctx, env);
+          // Count ranking queries without giving Catalogue an RPC-visible hook.
+          const sql = this.sql;
+          this.sql = { exec: (query, ...bindings) => {
+            if (/ MATCH \?/.test(query)) this.ranks++;
+            return sql.exec(query, ...bindings);
+          } };
+        }
+        holdSchedule = false;
         async schedule(delay) {
+          if (this.holdSchedule) { // the bootstrap's storage wait, stretched by the test
+            this.holdSchedule = false;
+            await fetch("https://gate.fixture/hold");
+          }
           this.delay = delay;
           if (delay === 0) return super.schedule(60_000);
           return super.schedule(delay);
@@ -50,6 +65,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         async fetch(request) {
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
+            case "/fixture-ranks": return Response.json(this.ranks);
+            case "/fixture-block": // holds the input gate until the test releases it
+              await this.ctx.blockConcurrencyWhile(() => fetch("https://gate.fixture/hold"));
+              return Response.json(null);
+            case "/fixture-unschedule": // the next search bootstraps the alarm, held by the test
+              await this.ctx.storage.deleteAlarm();
+              this.holdSchedule = true;
+              return Response.json(null);
             case "/fixture-step":
               await super.alarm();
               return Response.json(this.delay);
@@ -63,6 +86,10 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const calls: string[] = [];
   let redirect = false;
   let holdPage: (() => Promise<void>) | undefined;
+  const newGate = () => ({ entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() });
+  let gate = newGate();
+  const arrivals: number[] = []; // when each control call reached the Worker, before its Durable Object
+  let gateEnteredAt = 0; // when the Durable Object last reached a held gate
   let pages = [fixtures.first, fixtures.last];
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
@@ -72,6 +99,13 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only",
     },
     outboundService: async (request: Request) => {
+      if (new URL(request.url).hostname === "gate.fixture") {
+        if (new URL(request.url).pathname === "/arrived") return (arrivals.push(Date.now()), new Response(null));
+        gateEnteredAt = Date.now();
+        gate.entered.resolve();
+        await gate.release.promise;
+        return new Response(null);
+      }
       assert.equal(request.method, "GET");
       assert.deepEqual([...request.headers].filter(([name]) => name === "authorization"), [["authorization", "Bearer ntk_fixture_only"]]);
       assert.equal(await request.text(), "");
@@ -125,6 +159,43 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(await (await search("𝄞".repeat(80))).json(), []);
   assert.equal((await search("語".repeat(161))).status, 400);
   assert.deepEqual(await (await search(canary)).json(), []);
+  // A search its caller stopped waiting for is refused before ranking; the
+  // expiry rides in the signed body and may not outlast the relay window.
+  const expiring = (expires: unknown) => mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "night rain", expires_at_ms: expires })));
+  assert.equal((await expiring(Date.now() - 1)).status, 408);
+  for (const expires of [Date.now() + 60_000, String(Date.now() + 5_000), 1.5, 0, null]) {
+    assert.equal((await expiring(expires)).status, 400, String(expires));
+  }
+  assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "rain", expires_at_ms: Date.now() + 5_000, x: 1 })))).status, 400);
+  assert.equal((await expiring(Date.now() + 5_000)).status, 200);
+  // Searches queued behind a held input gate: the one that lapses while it
+  // waits is refused without ranking; the one still live is ranked. The gate
+  // opens only after both reached the Worker live and the short one lapsed.
+  const until = async (time: number) => { while (Date.now() <= time) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  const ranked = await fixture("ranks");
+  const held = fixture("block");
+  await gate.entered.promise;
+  const mark = arrivals.length;
+  const lapsing = Date.now() + 500;
+  const queued = [expiring(lapsing), expiring(Date.now() + 5_000)];
+  while (arrivals.length < mark + 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(arrivals.slice(mark).every((time) => time < lapsing), "both searches arrived live");
+  await until(lapsing);
+  gate.release.resolve();
+  await held;
+  assert.deepEqual(await Promise.all(queued.map(async (response) => (await response).status)), [408, 200]);
+  assert.equal(await fixture("ranks"), ranked + 1);
+  // A search that reaches its own alarm bootstrap live and lapses there is not ranked.
+  gate = newGate();
+  await fixture("unschedule");
+  const bootstrapExpiry = Date.now() + 500;
+  const bootstrapping = expiring(bootstrapExpiry);
+  await gate.entered.promise;
+  assert.ok(gateEnteredAt < bootstrapExpiry, "the search reached the bootstrap live");
+  await until(bootstrapExpiry);
+  gate.release.resolve();
+  assert.equal((await bootstrapping).status, 408);
+  assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
   assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
