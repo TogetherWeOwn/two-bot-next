@@ -89,6 +89,9 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
       import { MusicBot } from ${JSON.stringify(new URL("../src/music/bot.ts", import.meta.url).pathname)};
       // Miniflare runs no container; a stopped one is enough to construct the class.
       export class Bot extends MusicBot {
+        // Non-empty, so the SDK's host getters would answer if they were reachable.
+        allowedHosts = ["allowed.example"];
+        deniedHosts = ["denied.example"];
         constructor(ctx, env) {
           Object.defineProperty(ctx, "container", { value: { running: false } });
           super(ctx, env);
@@ -112,6 +115,13 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
             }
           }
           const stub = env.MUSIC_BOT.getByName("100000000000000001:1");
+          for (const name of ["effectiveAllowedHosts", "effectiveDeniedHosts"]) {
+            try {
+              outcomes[name + " (read)"] = JSON.stringify(await stub[name]);
+            } catch (error) {
+              outcomes[name + " (read)"] = String(error);
+            }
+          }
           // The intended surface still answers, and the SDK's fetch no longer forwards.
           const control = [await stub.heartbeat(1, "0".repeat(32)), (await stub.fetch("https://music/")).status];
           return Response.json({ members: [...members], outcomes, control });
@@ -133,8 +143,10 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
     "setAllowedHosts", "setOutboundHandler", "renewActivityTimeout", "onActivityExpired", "getState"]) {
     assert.ok(members.includes(name), name);
   }
-  assert.deepEqual(Object.keys(outcomes).sort(), members.filter((name) => !BOT_RPC.includes(name)).sort());
-  for (const [member, outcome] of Object.entries(outcomes)) {
+  const reads = ["effectiveAllowedHosts (read)", "effectiveDeniedHosts (read)"];
+  assert.deepEqual(Object.keys(outcomes).sort(), [...members.filter((name) => !BOT_RPC.includes(name)), ...reads].sort());
+  for (const [probe, outcome] of Object.entries(outcomes)) {
+    const member = probe.split(" ")[0];
     assert.equal(outcome, `TypeError: The RPC receiver does not implement the method "${member}".`, member);
   }
 });
