@@ -16,12 +16,15 @@ fn native_abi_handles_welcome_and_encryption_failures() {
     assert!(session.external_sender(&[]).is_err());
     session.external_sender(&[4]).unwrap();
     assert_eq!(session.package().unwrap(), [5, 1, 0]);
+    // Before a group exists or proposals queue, an ignored commit (also flagged
+    // through the callback) installs nothing.
+    assert!(!session.advance(false, &[3]).unwrap());
+    assert!(!session.ready());
     assert!(session.proposals(&[0]).unwrap().is_empty());
     assert_eq!(session.proposals(&[1]).unwrap(), [5, 1, 0]);
     assert!(session.advance(false, &[2]).is_err());
-    // Before a group exists, an ignored commit (also flagged through the callback) installs nothing.
-    assert!(!session.advance(false, &[3]).unwrap());
-    assert!(!session.ready());
+    // A failed commit keeps the proposals queued, so a stray commit still fails.
+    assert!(session.advance(false, &[3]).is_err());
     session.welcome(&[1]).unwrap();
     assert!(session.ready());
     assert!(session.protect(&[0]).is_err());

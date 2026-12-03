@@ -58,8 +58,8 @@ void *daveSessionProcessCommit(void *session, const uint8_t *input, size_t size)
     *result = (input[0] == 1 && !s->queued) || stray ? 2 : input[0];
     /* libdave may also report an ignored commit through the failure callback. */
     if (*result == 3) s->report("fixture", "ignored", s->context);
-    if (*result == 1) s->established = true;
-    s->queued = false;
+    /* A failed commit keeps the queued proposals; only an applied one consumes them. */
+    if (*result == 1) s->established = true, s->queued = false;
     return result;
 }
 bool daveCommitResultIsFailed(void *result) { return *(uint8_t *)result == 2; }
@@ -67,6 +67,7 @@ bool daveCommitResultIsIgnored(void *result) { return *(uint8_t *)result == 3; }
 void *daveSessionProcessWelcome(void *session, const uint8_t *input, size_t size) {
     assert(session && size == 1 && input[0] == 1);
     ((Session *)session)->established = true;
+    ((Session *)session)->queued = false;
     return malloc(1);
 }
 void *daveSessionGetKeyRatchet(void *session, const char *user) {

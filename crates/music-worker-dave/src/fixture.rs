@@ -48,7 +48,17 @@ fn load() -> Result<Api, Error> {
         .elapsed()
         .map_err(|_| Error)?
         .as_nanos();
-    let dir = env::temp_dir().join(format!("music-worker-dave-{}-{now}", process::id()));
+    // Others may not rename entries in the temp parent: unless it is sticky (as
+    // /tmp is), only this process's user and own group may write to it, so the
+    // directory created below stays this process's.
+    let parent = env::temp_dir();
+    let (temp, me) = (fs::metadata(&parent), fs::metadata("/proc/self"));
+    let (temp, me) = (temp.map_err(|_| Error)?, me.map_err(|_| Error)?);
+    let shared = temp.mode() & 0o002 != 0 || (temp.mode() & 0o020 != 0 && temp.gid() != me.gid());
+    if temp.mode() & 0o1000 == 0 && (shared || ![0, me.uid()].contains(&temp.uid())) {
+        return Err(Error);
+    }
+    let dir = parent.join(format!("music-worker-dave-{}-{now}", process::id()));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
