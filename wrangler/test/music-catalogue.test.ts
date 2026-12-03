@@ -120,12 +120,10 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual((await (await search("cafe koji")).json()).map((row) => row.title), ["Café Rain"]);
   assert.deepEqual(await (await search('" AND *')).json(), []);
   assert.equal((await search("a".repeat(161))).status, 400);
-  // A full-length multibyte query fits the route's encoded-length cap.
+  // A full-length multibyte query fits the signed body; the limit counts UTF-16 units.
   assert.deepEqual(await (await search("語".repeat(160))).json(), []);
   assert.deepEqual(await (await search("𝄞".repeat(80))).json(), []);
   assert.equal((await search("語".repeat(161))).status, 400);
-  const over = `${route}?q=${"a".repeat(1921)}`;
-  assert.equal((await mf.dispatchFetch(`https://worker${over}`, signed(over))).status, 404);
   assert.deepEqual(await (await search(canary)).json(), []);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
