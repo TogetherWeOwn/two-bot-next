@@ -67,7 +67,7 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
         assert_eq!(body, opus);
     };
     let sender = async {
-        let (mut udp, _) = udp::VoiceUdp::discover(address, 29).await.unwrap();
+        let (mut udp, _) = udp::VoiceUdp::discover(address, 29, &mut 0).await.unwrap();
         udp.install_key(&key.into()).unwrap();
         assert!(udp.install_key(&key.into()).is_err());
         udp.keepalive().await.unwrap();
@@ -78,4 +78,48 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn ingress_counts_an_injected_media_datagram_only() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let server = async {
+        let mut buf = [0; 128];
+        let (_, worker) = peer.recv_from(&mut buf).await.unwrap();
+        let reply = encode_response(29, worker);
+        let media = &[0x80, 0x78, 0, 1, 0, 0, 0, 0];
+        // Media and an echo before the reply, then a late duplicate, an echo and media.
+        for datagram in [
+            &media[..],
+            &29_u32.to_be_bytes(),
+            &reply[..],
+            &reply[..],
+            &29_u32.to_be_bytes(),
+            media,
+        ] {
+            peer.send_to(datagram, worker).await.unwrap();
+        }
+    };
+    let worker = async {
+        let mut media = 0;
+        let (udp, _) = udp::VoiceUdp::discover(address, 29, &mut media)
+            .await
+            .unwrap();
+        assert_eq!(media, 1);
+        for _ in 0..3 {
+            media += u64::from(udp.ingress().await.unwrap());
+        }
+        media
+    };
+    let ((), media) = timeout(Duration::from_secs(5), async {
+        tokio::join!(server, worker)
+    })
+    .await
+    .unwrap();
+    assert_eq!(media, 2);
 }
