@@ -141,8 +141,8 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   permissions = apply(permissions, overwrites.find((entry) => entry.type === 1 && entry.id === discordId));
   // A timed-out member keeps only view and history. Discord sends null for no timeout; refuse anything unreadable.
   const until = member.communication_disabled_until;
-  const timeout = until === null ? 0 : Date.parse(until);
-  if (until !== null && !(typeof until === "string" && DISCORD_TIME.test(until) && timeout > 0)) throw unconfirmed();
+  const timeout = typeof until === "string" && DISCORD_TIME.test(until) ? Date.parse(until) : until === null ? 0 : NaN;
+  if (until !== null && !(timeout > 0)) throw unconfirmed();
   if (timeout > now) permissions &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
   return { admin: false, permissions };
 }

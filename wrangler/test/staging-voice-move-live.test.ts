@@ -117,7 +117,8 @@ test("effective Connect follows owner, administrator, overwrites and timeout", (
   assert.equal(can({ discordId: "21" }), true, "role allow beats @everyone deny");
   assert.equal(can({ discordId: "11" }), true, "owner");
   assert.equal(can({ member: { roles: ["12"], communication_disabled_until: null } }), true, "administrator");
-  for (const member of [{ roles: ["13"] }, { roles: ["13"], communication_disabled_until: "0" }]) {
+  for (const member of [{ roles: ["13"] }, { roles: ["13"], communication_disabled_until: "0" },
+    { roles: ["13"], communication_disabled_until: { toString: null, valueOf: null } }]) {
     assert.throws(() => can({ discordId: "21", member }), /unconfirmed/, "unreadable timeout evidence");
   }
   assert.equal(can({ discordId: "21", member: { roles: ["13"], communication_disabled_until: new Date(10).toISOString() } }),
