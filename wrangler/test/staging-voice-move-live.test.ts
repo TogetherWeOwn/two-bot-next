@@ -143,3 +143,23 @@ test("the observer reads occupancy and Connect and waits for the custodian's dep
   }
   assert.throws(() => stagingVoiceDiscordObserver({ fixture, token: "short" }), /unconfirmed/);
 });
+
+test("a failed Discord read cancels its sibling reads and the companion never follows redirects", async () => {
+  const fixture = { environment: "staging", guildId: "4".repeat(18), discordId: "5".repeat(18),
+    channelIds: ["6".repeat(18), "7".repeat(18)] };
+  const pending: AbortSignal[] = [];
+  const observer = stagingVoiceDiscordObserver({ fixture, token, fetch: async (url: string, init: RequestInit) => {
+    if (url.endsWith(`/guilds/${fixture.guildId}`)) return Response.json({ message: "rate limited" }, { status: 429 });
+    pending.push(init.signal!);
+    return new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+  } });
+  await assert.rejects(observer.readChannels({ signal: new AbortController().signal }), /unconfirmed/);
+  assert.ok(pending.length > 0);
+  assert.ok(pending.every((signal) => signal.aborted));
+
+  let redirect: RequestRedirect | undefined;
+  const session = stagingVoiceWebSession({ discordId: "1".repeat(18), cookie,
+    fetch: async (url: string, init: RequestInit) => { redirect = init.redirect; return withUrl(new Response(), url); } });
+  await session.request(`${origin}/__probe/voice-move/session`, { method: "POST", redirect: "follow" });
+  assert.equal(redirect, "error");
+});

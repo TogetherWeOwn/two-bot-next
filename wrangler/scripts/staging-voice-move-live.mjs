@@ -13,6 +13,7 @@ const MAX_DISCORD_BYTES = 256 * 1024;
 const UNKNOWN_VOICE_STATE = 10065;
 const ADMINISTRATOR = 1n << 3n;
 const VIEW_CHANNEL = 1n << 10n;
+const READ_MESSAGE_HISTORY = 1n << 16n;
 const CONNECT = 1n << 20n;
 const DEPARTURE_POLL_MS = 1000;
 
@@ -73,7 +74,8 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
   const send = (url, init) => {
     const headers = new Headers(init.headers);
     headers.set("cookie", header);
-    return fetch(url, { ...init, headers });
+    // Never follow a redirect with the member's cookie, whatever the caller asked.
+    return fetch(url, { ...init, headers, redirect: "error" });
   };
   return Object.freeze({
     environment: "staging",
@@ -143,7 +145,7 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   permissions = apply(permissions, overwrites.find((entry) => entry.type === 1 && entry.id === discordId));
   // A timed-out member keeps only view and history, so it cannot connect.
   const timeout = Date.parse(member.communication_disabled_until ?? "");
-  if (timeout > now) permissions &= VIEW_CHANNEL;
+  if (timeout > now) permissions &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
   return { admin: false, permissions };
 }
 
@@ -185,15 +187,26 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
     return state.channel_id;
   }
 
-  async function read(channelId, signal) {
+  async function read(channelId, outer) {
     if (!channelIds.includes(channelId)) throw unconfirmed();
-    const [guild, member, channel, connectedChannelId] = await Promise.all([
-      get(`/guilds/${guildId}`, signal),
-      get(`/guilds/${guildId}/members/${discordId}`, signal),
-      get(`/channels/${channelId}`, signal),
-      connectedChannel(signal),
-    ]);
-    signal?.throwIfAborted();
+    // One failed read cancels its siblings so none outlives the checkpoint.
+    const controller = new AbortController();
+    const signal = outer ? AbortSignal.any([outer, controller.signal]) : controller.signal;
+    let guild;
+    let member;
+    let channel;
+    let connectedChannelId;
+    try {
+      [guild, member, channel, connectedChannelId] = await Promise.all([
+        get(`/guilds/${guildId}`, signal),
+        get(`/guilds/${guildId}/members/${discordId}`, signal),
+        get(`/channels/${channelId}`, signal),
+        connectedChannel(signal),
+      ]);
+    } finally {
+      controller.abort();
+    }
+    outer?.throwIfAborted();
     const at = now();
     if (guild.id !== guildId || !Array.isArray(guild.roles) || member.user?.id !== discordId
       || !Array.isArray(member.roles) || channel.id !== channelId || channel.guild_id !== guildId
@@ -210,8 +223,14 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
 
   return Object.freeze({
     async readChannels({ signal } = {}) {
-      const [source, destination] = await Promise.all(channelIds.map((id) => read(id, signal)));
-      return { source, destination };
+      const controller = new AbortController();
+      const both = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      try {
+        const [source, destination] = await Promise.all(channelIds.map((id) => read(id, both)));
+        return { source, destination };
+      } finally {
+        controller.abort();
+      }
     },
     async observe({ checkpoint, channelId, signal } = {}) {
       announce(checkpoint);
