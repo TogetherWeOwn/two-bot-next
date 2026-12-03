@@ -493,10 +493,30 @@ once per bot production release, after deploying the candidate to staging.
 
 ## Shared Bot and Web production window
 
-Bot and Web take turns making production changes. In the private release
-coordination record, both teams acknowledge who has custody and which team
-is holding its own production changes. The team with custody records its
-actual start and expected end when the run is admitted under the existing
+Bot and Web share one production database, so they take turns on steps that
+change it. The shared window covers only those steps:
+
+- schema or data migrations;
+- a database backup, restore or branch;
+- a change to database roles or database secrets;
+- database recovery.
+
+**Worker-only releases skip the window.** A Bot or Web release that applies no
+migration and changes nothing in the shared database deploys on its own
+schedule. It runs its own [post-deploy watch](#post-deploy-watch) for at least
+30 minutes and records one line in both the Bot and Web release logs in the
+private coordination record. It neither waits for the window nor holds it, and
+it still follows the
+[production release gate](../CONTRIBUTING.md#production-release-gate). If a
+Worker-only release turns into a database step, for example a recovery that
+needs a restore, stop and take the window first. While the other team holds
+the window, automatic promotion stays held, so a Worker-only release goes out
+by manual dispatch (see the readback rule below).
+
+For a database step, both teams acknowledge in the private release
+coordination record who has custody and which team is holding its own
+database steps. The team with custody records its actual start and expected
+end when the run is admitted under the existing
 [production release gate](../CONTRIBUTING.md#production-release-gate).
 
 - **Abort before dispatch.** Verify that no production run was dispatched and
@@ -512,8 +532,12 @@ Before admitting its run, the receiving team reads back the current custody
 agreement and both teams' production run status. Verify that automatic
 promotion for the team standing down is held. When Web takes custody, read
 back Bot's existing [automatic promotion disable](#automatic-promotion).
-Confirm there is no conflicting queued, approval-pending or active run,
-watch, recovery or cleanup. If the readback is unclear, keep production
+Automatic promotion stays held for the whole window because a promoted
+commit could carry a migration. During that hold the standing-down team ships
+a Worker-only release by manual dispatch of its exact SHA after confirming it
+carries no migration or database change; that run is not a conflict.
+Confirm there is no conflicting database step queued, approval-pending or
+active, and no conflicting watch, recovery or cleanup. If the readback is unclear, keep production
 changes on hold and reconcile with the other team. A later attempt uses
 fresh coordination.
 
