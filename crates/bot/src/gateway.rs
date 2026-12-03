@@ -1214,6 +1214,15 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
                 Ok(())
             }
         }
+        // Music leave purge; any failure, even a missing grant, holds the cursor.
+        Event::MemberRemove(removed) if !removed.user.bot => {
+            two_bot_cutover::music_member::erase_departed_member(
+                pool,
+                &removed.guild_id.get().to_string(),
+                &removed.user.id.get().to_string(),
+            )
+            .await
+        }
         _ => Ok(()),
     };
     match write {
@@ -1222,7 +1231,7 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
             let code = crate::db_log::error_code(&error);
             let code = code.as_deref().unwrap_or("unknown");
             let permission_gap_on_rejoin =
-                code == "42501" && matches!(event, Event::GuildCreate(_));
+                code == "42501" && matches!(event, Event::GuildCreate(_) | Event::MemberRemove(_));
             if crate::gateway_failure::is_schema_gap(&error) && !permission_gap_on_rejoin {
                 if is_real_guild_removal(event) {
                     tracing::error!(

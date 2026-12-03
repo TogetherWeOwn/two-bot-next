@@ -421,7 +421,9 @@ pub async fn erase_member(
             .map(|entry| entry.table.as_str())
             .collect();
         tables.push("member_erasure_audit");
+        tables.extend(crate::music_member::LOCK_TABLES);
         tables.sort_unstable();
+        tables.dedup();
         let lock = format!(
             "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
             tables.join(", ")
@@ -474,6 +476,7 @@ pub async fn erase_member(
             }
         }
         crate::privacy::steam_import::fence_erased_link(&mut tx, guild, member).await?;
+        crate::music_member::fence_erased_member(&mut tx, guild, member).await?;
         sqlx::query(
             "INSERT INTO member_erasure_audit (actor, erased_at) VALUES ($1, clock_timestamp())",
         )

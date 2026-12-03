@@ -662,6 +662,7 @@ async fn run_retention_core(
                 .map(|entry| entry.table.as_str())
                 .collect();
             lock_tables.push("presence_probe");
+            lock_tables.extend(crate::music_member::LOCK_TABLES);
             lock_tables.extend(EVENT_INSTANCE_GUILD_PURGE_TABLES);
             lock_tables.push("retention_guild_purge_queue");
             lock_tables.sort_unstable();
@@ -1313,7 +1314,9 @@ pub async fn fulfill_user_deletion(
         .iter()
         .map(|entry| entry.table.as_str())
         .collect();
+    tables.extend(crate::music_member::LOCK_TABLES);
     tables.sort_unstable();
+    tables.dedup();
     let lock_sql = format!(
         "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
         tables.join(", ")
@@ -1415,6 +1418,7 @@ async fn complete_request(
             .await?;
     }
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
+    crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \
