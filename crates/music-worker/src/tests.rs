@@ -598,11 +598,11 @@ async fn gateway_retries_one_failed_voice_session_then_leaves() {
 #[tokio::test]
 async fn gateway_leaves_after_a_join_that_fails_before_playback() {
     use voice_server::Step::*;
-    // An unanswered join times out, leaves, and is retried once.
+    // An unanswered join times out and leaves; without both credentials there is no retry.
     let run = gateway_server::session(|_| vec![Accept, Until], After::Ignore, 1).await;
     assert_eq!(format!("{:?}", run.played), "Err(Timeout)");
     assert!(run.stats.unobserved);
-    assert_eq!(run.joins, [Some(7), None, Some(7), None]);
+    assert_eq!(run.joins, [Some(7), None]);
     // A voice state that is not self-deafened fails at once, and the bot leaves.
     let run = gateway_server::session(|_| vec![Accept, Until], After::Undeafen, 1).await;
     assert_eq!(format!("{:?}", run.played), "Err(Gateway)");
@@ -622,6 +622,13 @@ async fn gateway_ends_the_session_when_the_bot_is_moved() {
     assert!((1..40).contains(&frames), "{frames}");
     assert!(run.stats.unobserved);
     assert_eq!(run.joins, [Some(7), None]);
+    // Losing the main gateway also stops playback; the leave goes out after the resume.
+    let run = gateway_server::session(script, After::Drop, 100).await;
+    assert_eq!(format!("{:?}", run.played), "Err(Gateway)");
+    let frames = run.seen.unwrap().frames;
+    assert!((1..40).contains(&frames), "{frames}");
+    assert_eq!(run.joins[..2], [Some(7), None]);
+    assert!(!run.joins[1..].contains(&Some(7)), "{:?}", run.joins);
 }
 
 #[tokio::test]

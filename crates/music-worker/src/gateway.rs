@@ -113,11 +113,16 @@ pub(crate) async fn play_with(
     loop {
         // Every attempt starts with one join and fresh credentials.
         link.shard.command(&voice_state(guild, Some(channel)));
-        let (result, confirmed) =
+        // Only an attempt whose credentials both arrived may be retried: after a
+        // partial exchange, a late server update could pair with the next join.
+        let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
-                Ok(Ok(join)) => session(&mut link, &target, &join, opus, stats).await,
-                Ok(Err(failure)) => (Err(failure), false),
-                Err(_) => (Err(Failure::Timeout), false),
+                Ok(Ok(join)) => {
+                    let (result, confirmed) = session(&mut link, &target, &join, opus, stats).await;
+                    (result, confirmed, true)
+                }
+                Ok(Err(failure)) => (Err(failure), false, false),
+                Err(_) => (Err(Failure::Timeout), false, false),
             };
         // Every exit after a join leaves; only a confirmed leave is evidence.
         let confirmed = confirmed || leave(&mut link, &target).await;
@@ -127,7 +132,7 @@ pub(crate) async fn play_with(
             result,
             Err(Failure::Socket | Failure::Dave | Failure::Timeout)
         );
-        if retryable && confirmed && !retried {
+        if retryable && paired && confirmed && !retried {
             retried = true;
             continue;
         }
@@ -203,6 +208,9 @@ async fn session(
                 }
                 // A resumed session keeps its voice state; only a pending leave is repeated.
                 Ok(Event::Resumed) if leaving.get() => link.shard.command(&voice_state(target.guild, None)),
+                // Without the gateway a move or undeafen would go unseen, so stop sending.
+                // While leaving, no audio is sent and a resume repeats the leave.
+                Ok(Event::GatewayClose(_)) if !leaving.get() => break Err(Failure::Gateway),
                 Ok(Event::Ready(_)) | Err(_) => break Err(Failure::Gateway),
                 Ok(_) => {}
             },

@@ -38,6 +38,8 @@ pub enum After {
     ResumeOnLeave,
     /// Never confirm a leave.
     SilentLeave,
+    /// Drop the connection shortly after the join, then accept the resume.
+    Drop,
 }
 
 impl Gateway {
@@ -61,7 +63,12 @@ impl Gateway {
                 message = ws.next() => message,
                 () = &mut moved => {
                     moved.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86_400));
-                    dispatch(&mut ws, &mut sequence, "VOICE_STATE_UPDATE", state(Some(CHANNEL + 1))).await;
+                    if after == After::Drop {
+                        let _ = ws.send(Message::close(Some(CloseCode::try_from(4000).unwrap()), "")).await;
+                        ws = self.accept().await;
+                    } else {
+                        dispatch(&mut ws, &mut sequence, "VOICE_STATE_UPDATE", state(Some(CHANNEL + 1))).await;
+                    }
                     continue;
                 }
             };
@@ -109,7 +116,7 @@ impl Gateway {
                             "token": format!("voice-token-{}", joins.len()),
                         });
                         dispatch(&mut ws, &mut sequence, "VOICE_SERVER_UPDATE", server).await;
-                        if let After::Move = after {
+                        if let After::Move | After::Drop = after {
                             let at = tokio::time::Instant::now() + Duration::from_millis(300);
                             moved.as_mut().reset(at);
                         }
