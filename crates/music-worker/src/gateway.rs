@@ -79,16 +79,22 @@ pub async fn play(
                 token,
             };
             let sender = shard.sender();
-            let mut play = Box::pin(voice::play(&join, opus, stats, || {
+            let leaving = std::cell::Cell::new(false);
+            let (left, departure) = tokio::sync::watch::channel(false);
+            let mut play = Box::pin(voice::play(&join, opus, stats, departure, |join| {
+                leaving.set(!join);
                 sender
-                    .command(&voice_state(guild_id, Some(channel_id)))
+                    .command(&voice_state(guild_id, join.then_some(channel_id)))
                     .map_err(|_| Failure::Gateway)
             }));
-            let mut observed = false;
             let result = loop {
                 tokio::select! {
                     biased;
                     event = shard.next_event(events) => match event {
+                        Some(Ok(Event::VoiceStateUpdate(update))) if leaving.get() && update.user_id == user
+                            && update.guild_id == Some(guild_id) && update.channel_id.is_none() => {
+                            let _ = left.send(true);
+                        }
                         Some(Ok(Event::VoiceStateUpdate(update))) if update.user_id == user
                             && update.guild_id == Some(guild_id)
                             && (update.channel_id != Some(channel_id) || !update.self_deaf) => break Err(Failure::Gateway),
@@ -97,15 +103,12 @@ pub async fn play(
                         Some(Ok(Event::GatewayClose(_)) | Err(_)) | None => break Err(Failure::Gateway),
                         _ => {}
                     },
-                    result = play.as_mut() => {
-                        observed = true;
-                        break result;
-                    }
+                    result = play.as_mut() => break result,
                 }
             };
             drop(play);
-            // A voice session cut off by the main gateway may hold unread closes or media.
-            stats.unobserved |= !observed;
+            // Only a drained, confirmed exit is evidence; a failed attempt stays unobserved after a retry.
+            stats.unobserved |= result.is_err();
             shard.command(&voice_state(guild_id, None));
             if matches!(
                 result,
@@ -116,18 +119,20 @@ pub async fn play(
                 continue;
             }
             // Poll the shard so the leave command is written before releasing the gateway.
-            let _ = timeout(Duration::from_secs(2), async {
-                while let Some(Ok(event)) =
-                    shard.next_event(EventTypeFlags::VOICE_STATE_UPDATE).await
-                {
-                    if matches!(event, Event::VoiceStateUpdate(update) if update.user_id == user
-                        && update.guild_id == Some(guild_id) && update.channel_id.is_none())
+            if !*left.borrow() {
+                let _ = timeout(Duration::from_secs(2), async {
+                    while let Some(Ok(event)) =
+                        shard.next_event(EventTypeFlags::VOICE_STATE_UPDATE).await
                     {
-                        break;
+                        if matches!(event, Event::VoiceStateUpdate(update) if update.user_id == user
+                        && update.guild_id == Some(guild_id) && update.channel_id.is_none())
+                        {
+                            break;
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+            }
             return result;
         }
     }

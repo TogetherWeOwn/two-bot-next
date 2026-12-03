@@ -101,7 +101,10 @@ async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Played {
                     .map_err(|_| Failure::Timeout)?
                 })
             });
-        (result, (!stats.unobserved).then_some(stats))
+        (
+            result,
+            (result.is_ok() && !stats.unobserved).then_some(stats),
+        )
     })
     .await
     .unwrap_or((Err(Failure::Gateway), None))
@@ -132,6 +135,7 @@ fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[tokio::test]
     async fn receipt_reports_counters_for_success_and_failure() {
@@ -144,37 +148,17 @@ mod tests {
         let epoch = HeaderValue::from_static("7");
         let invalid = play_fixture(|_| Some("0".into())).await;
         assert!(matches!(invalid, (Err(Failure::Config), _)));
-        let counted = Stats {
+        let counted = Some(Stats {
             close_4017: 1,
             media_datagrams: 2,
             unobserved: false,
-        };
-        let unavailable = serde_json::Value::Null;
+        });
+        #[rustfmt::skip]
         let cases = [
-            (
-                (Ok(55), Some(Stats::default())),
-                StatusCode::OK,
-                55,
-                0.into(),
-                0.into(),
-            ),
-            (
-                (Err(Failure::Socket), Some(counted)),
-                StatusCode::SERVICE_UNAVAILABLE,
-                0,
-                1.into(),
-                2.into(),
-            ),
-            (
-                (Err(Failure::Gateway), None),
-                StatusCode::SERVICE_UNAVAILABLE,
-                0,
-                unavailable.clone(),
-                unavailable,
-            ),
+            ((Ok(55), counted), StatusCode::OK, 55, json!(1), json!(2)),
+            ((Err(Failure::Gateway), None), StatusCode::SERVICE_UNAVAILABLE, 0, json!(null), json!(null)),
         ];
         for (played, status, frames, closes, media) in cases {
-            let (closes, media): (serde_json::Value, serde_json::Value) = (closes, media);
             let request = Request::get("/receipt").body(Body::empty()).unwrap();
             let app = receipt_app(epoch.clone(), async move { played });
             let response = app.oneshot(request).await.unwrap();

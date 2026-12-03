@@ -81,7 +81,9 @@ pub async fn play(
     join: &Join,
     opus: &[Vec<u8>],
     stats: &mut Stats,
-    reaffirm_deafened: impl Fn() -> Result<(), Failure>,
+    mut left: tokio::sync::watch::Receiver<bool>,
+    // Self-deafened voice state: true rejoins this channel, false leaves it.
+    voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
     let uri = voice_url(&join.endpoint)?;
     let mut socket = connect(&uri).await?;
@@ -102,7 +104,7 @@ pub async fn play(
     let mut nonce = 0_u64;
     let mut acknowledged = true;
     let mut sent = 0;
-    // After the last frame, keep counting ingress briefly before the socket closes.
+    // After the last frame, leave and keep counting ingress until Discord confirms it.
     let drain = time::sleep(Duration::from_secs(86_400));
     tokio::pin!(drain);
     let mut draining = false;
@@ -116,6 +118,7 @@ pub async fn play(
                         let code = closed.as_ref().and_then(|result| result.as_ref().ok())
                             .and_then(Message::as_close).map(|(code, _)| u16::from(code));
                         if code == Some(4017) { stats.close_4017 += 1; }
+                        if draining { return Ok(opus.len()); } // Discord closed it after the leave.
                         if code == Some(4014) { return Err(Failure::Gateway); }
                         let resumable = code.is_none_or(|code| matches!(code, 4009 | 4015));
                         if resumed_once || !resumable || !keyed {
@@ -123,7 +126,7 @@ pub async fn play(
                         }
                         resumed_once = true;
                         resuming = true;
-                        reaffirm_deafened()?;
+                        voice_state(true)?;
                         socket = connect(&uri).await?;
                         send(&mut socket, json_message(7, json!({"server_id": join.server.to_string(),
                             "session_id": join.session.expose(), "token": join.token.expose(), "seq_ack": seq,
@@ -199,7 +202,11 @@ pub async fn play(
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
             }
-            () = &mut drain, if draining => return Ok(opus.len()),
+            _ = left.wait_for(|left| *left), if draining => return Ok(opus.len()),
+            () = &mut drain, if draining => {
+                stats.unobserved = true;
+                return Ok(opus.len());
+            }
             _ = frame.tick(), if !resuming && !draining && dave.ready() => {
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
                 if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
@@ -208,7 +215,8 @@ pub async fn play(
                 sent += 1;
                 if sent == opus.len() + 5 {
                     draining = true;
-                    drain.as_mut().reset(time::Instant::now() + Duration::from_secs(2));
+                    voice_state(false)?;
+                    drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
                 }
             }
         }
