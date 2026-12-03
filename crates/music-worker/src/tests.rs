@@ -329,6 +329,9 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
 fn voice_urls_stay_on_discord_media() {
     let url = endpoint::voice_url("c-1.discord.media:443").unwrap();
     assert_eq!(url, "wss://c-1.discord.media/?v=8");
+    // Discord's documented form carries its own port.
+    let url = endpoint::voice_url("sweetwater-12345.discord.media:2048").unwrap();
+    assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
     // Unit-test builds also reach the scripted local voice server.
     let local = endpoint::voice_url("127.0.0.1:9").unwrap();
     assert_eq!(local, "ws://127.0.0.1:9/?v=8");
@@ -338,6 +341,14 @@ fn voice_urls_stay_on_discord_media() {
         "a.b.discord.media",
         "a_b.discord.media",
         "voice.example",
+        "c-1.discord.media:",
+        "c-1.discord.media:0",
+        "c-1.discord.media:+443",
+        "c-1.discord.media:65536",
+        "c-1.discord.media:443:443",
+        "c-1.discord.media:443/x",
+        "C-1.discord.media.",
+        "user@c-1.discord.media",
     ] {
         assert!(endpoint::voice_url(host).is_err(), "{host}");
     }

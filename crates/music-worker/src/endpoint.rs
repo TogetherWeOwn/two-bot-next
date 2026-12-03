@@ -4,22 +4,33 @@ use std::net::IpAddr;
 
 use crate::Failure;
 
-/// The voice WebSocket URL for a Discord voice server endpoint. Only a
-/// single-label `discord.media` host is accepted, always over TLS.
+/// The voice WebSocket URL for a Discord voice server endpoint, such as
+/// `sweetwater-12345.discord.media:2048`. Only a single-label `discord.media`
+/// host with an optional nonzero port is accepted, always over TLS.
 pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
     // Unit tests point the session at a scripted local voice server.
     #[cfg(test)]
     if let Some(port) = endpoint.strip_prefix("127.0.0.1:") {
         return Ok(format!("ws://127.0.0.1:{port}/?v=8"));
     }
-    let host = endpoint.strip_suffix(":443").unwrap_or(endpoint);
+    let (host, port) = match endpoint.split_once(':') {
+        Some((host, port)) => {
+            let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+            let port = port.parse::<u16>().ok().filter(|port| digits && *port != 0);
+            (host, Some(port.ok_or(Failure::Protocol)?))
+        }
+        None => (endpoint, None),
+    };
     let name = host
         .strip_suffix(".discord.media")
         .ok_or(Failure::Protocol)?;
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(Failure::Protocol);
     }
-    Ok(format!("wss://{host}/?v=8"))
+    Ok(match port {
+        Some(port) if port != 443 => format!("wss://{host}:{port}/?v=8"),
+        _ => format!("wss://{host}/?v=8"),
+    })
 }
 
 /// Refuse media destinations a voice server should never name: loopback,
