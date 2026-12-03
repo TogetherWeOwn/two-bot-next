@@ -1,6 +1,5 @@
-use std::sync::Mutex;
-
 use serde_json::{json, Value as Json};
+use std::sync::Mutex;
 use twilight_model::gateway::payload::incoming::InteractionCreate;
 use twilight_model::http::interaction::InteractionResponseType::ApplicationCommandAutocompleteResult;
 use two_bot_discord::voice_rooms::RoomHttpError;
@@ -88,6 +87,7 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         guild_id: 10,
         music,
         replies,
+        jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
     }
 }
 
@@ -107,41 +107,42 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
         assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
     }
     let np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
-    commands.observe(
-        &Event::InteractionCreate(Box::new(InteractionCreate(np))),
-        &cache(None),
-    );
-    while commands.replies.0.lock().unwrap().is_empty() {
+    let event = Event::InteractionCreate(Box::new(InteractionCreate(np)));
+    let jobs = Arc::clone(&commands.jobs);
+    let busy = Arc::clone(&jobs).try_acquire_many_owned(8).unwrap();
+    commands.observe(&event, &cache(None));
+    tokio::task::yield_now().await;
+    assert!(commands.replies.0.lock().unwrap().is_empty());
+    drop(busy);
+    commands.observe(&event, &cache(None));
+    while jobs.available_permits() < JOBS || commands.replies.0.lock().unwrap().is_empty() {
         tokio::task::yield_now().await;
     }
 }
 
 #[tokio::test]
 async fn play_text_resolves_the_top_local_match_for_the_member_channel() {
-    let fake = Fake(
-        vec![song("bad", "Bad"), song(MBID, "Good")],
-        None,
-        Mutex::default(),
-    );
+    let songs = vec![song("bad", "Bad"), song(MBID, "Good")];
+    let fake = Fake(songs, None, Mutex::default());
     let option = json!({"name": "song", "type": 3, "value": "good song"});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let (sent, calls) = reply(fake, Some(20), 2, sub).await;
     assert_eq!(text(&sent), "Added to the queue.");
     let (at, control) = &calls[0];
     assert_eq!((at.guild_id, at.channel_id, at.member_id), (10, 20, 7));
-    assert_eq!(
-        (&at.roles[..], control),
-        (&[5][..], &Control::Play(MBID.into()))
-    );
+    assert_eq!(at.roles, [5]);
+    assert_eq!(control, &Control::Play(MBID.into()));
 }
 
 #[tokio::test]
 async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     let songs = vec![song("nope", "Bad"), song(MBID, &"x".repeat(150))];
-    let fake = Fake(songs, None, Mutex::default());
     let option = json!({"name": "song", "type": 3, "value": "xx", "focused": true});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
-    let (sent, _) = reply(fake, None, 4, sub).await;
+    let fake = || Fake(songs.clone(), None, Mutex::default());
+    let (away, _) = reply(fake(), None, 4, sub.clone()).await;
+    assert_eq!(away.data.unwrap().choices.unwrap().len(), 0);
+    let (sent, _) = reply(fake(), Some(20), 4, sub).await;
     let choices = sent.data.unwrap().choices.unwrap();
     let id = CommandOptionChoiceValue::String(MBID.to_owned());
     assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 100));

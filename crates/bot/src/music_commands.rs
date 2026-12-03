@@ -22,8 +22,9 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
+use two_bot_core::commands::MUSIC_QUERY_MAX;
 use two_bot_core::custom_commands::escape_inspect_text as escape;
-use two_bot_core::{commands::MUSIC_QUERY_MAX, Secret};
+use two_bot_core::Secret;
 
 use crate::voice_rooms::InteractionReplies;
 
@@ -209,7 +210,7 @@ impl MusicControl for SignedMusic {
 }
 
 enum Job {
-    Suggest(String),
+    Suggest(Option<String>),
     Run(Option<Invocation>, Control),
 }
 
@@ -218,15 +219,25 @@ pub struct MusicCommands<R> {
     guild_id: u64,
     music: Arc<dyn MusicControl>,
     replies: Arc<R>,
+    jobs: Arc<tokio::sync::Semaphore>,
 }
+
+/// Interactions answered at once; extras are dropped rather than queued.
+pub const JOBS: usize = 8;
 
 impl<R: InteractionReplies + 'static> MusicCommands<R> {
     /// Read the member's voice channel now, then answer off the gateway path.
     pub fn observe(&self, event: &Event, cache: &DefaultInMemoryCache) {
         if let Event::InteractionCreate(interaction) = event {
-            if let Some(job) = self.accept(&interaction.0, cache) {
+            let job = self.accept(&interaction.0, cache);
+            let permit = Arc::clone(&self.jobs).try_acquire_owned();
+            if let (Some(job), Ok(permit)) = (job, permit) {
                 let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
-                tokio::spawn(Self::run(music, replies, interaction.0.clone(), job));
+                let run = Self::run(music, replies, interaction.0.clone(), job);
+                tokio::spawn(async move {
+                    run.await;
+                    drop(permit)
+                });
             }
         }
     }
@@ -243,10 +254,13 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             return None;
         };
         let value = options.first().map(|option| &option.value);
+        let in_voice = interaction
+            .author_id()
+            .is_some_and(|id| cache.voice_state(id, guild).is_some());
         if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
             return match value {
                 Some(Value::Focused(text, _)) if sub.name == "play" => {
-                    Some(Job::Suggest(text.clone()))
+                    Some(Job::Suggest(in_voice.then(|| text.clone())))
                 }
                 _ => None,
             };
@@ -281,7 +295,10 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
     ) {
         let (at, control) = match job {
             Job::Suggest(text) => {
-                let songs = music.search(&text).await.unwrap_or_default();
+                let songs = match text {
+                    Some(text) => music.search(&text).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 let choices = songs.into_iter().filter_map(choice).collect();
                 let response = InteractionResponse {
                     kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
