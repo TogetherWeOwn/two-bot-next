@@ -1954,6 +1954,22 @@ mod tests {
     }
 
     #[test]
+    fn cargo_lockfiles_only_resolve_the_postgres_sqlx_driver() {
+        for lock in [
+            include_str!("../../../Cargo.lock"),
+            include_str!("../../../fuzz/Cargo.lock"),
+        ] {
+            for package in ["sqlx-mysql", "sqlx-sqlite", "libsqlite3-sys"] {
+                let entry = format!("name = \"{package}\"");
+                assert!(
+                    !lock.lines().any(|line| line == entry),
+                    "unused database dependency in lockfile {package}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reconcile_cases() {
         let all = rows();
         assert_eq!(reconcile(&[], &MIGRATOR).unwrap().len(), all.len());
