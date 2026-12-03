@@ -15,10 +15,8 @@ const READ_MS = 2_000;
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 
 /** A verified card button press, everything the session needs to apply or refuse it. */
-export type Press = {
-  identity: number; guild: string; channel: string; message: string; user: string;
-  roles: string[]; permissions: string; customId: string;
-};
+export type Press = { id: string; identity: number; guild: string; channel: string; message: string; user: string;
+  roles: string[]; permissions: string; customId: string };
 
 export function control(customId: unknown): { marker: string; revision: string; action: string } | undefined {
   const match = typeof customId === "string" ? CONTROL.exec(customId) : null;
@@ -32,15 +30,10 @@ function bytes(hex: string | null, length: number): Uint8Array | undefined {
 }
 
 /** Discord's Ed25519 signature over timestamp + raw body, under this identity's application key. */
-export async function signed(publicKey: string | undefined, request: Request, body: Uint8Array, now: number): Promise<boolean> {
-  const key = bytes(publicKey ?? null, 32);
-  const signature = bytes(request.headers.get("x-signature-ed25519"), 64);
-  const timestamp = request.headers.get("x-signature-timestamp") ?? "";
-  if (!key || !signature || !/^[1-9]\d{0,11}$/.test(timestamp) || Math.abs(now / 1000 - Number(timestamp)) > SKEW_S) return false;
-  const message = new Uint8Array([...new TextEncoder().encode(timestamp), ...body]);
+async function verified(key: Uint8Array, signature: Uint8Array, timestamp: string, body: Uint8Array): Promise<boolean> {
   try {
     const verifier = await crypto.subtle.importKey("raw", key, { name: "Ed25519" }, false, ["verify"]);
-    return await crypto.subtle.verify({ name: "Ed25519" }, verifier, signature, message);
+    return await crypto.subtle.verify("Ed25519", verifier, signature, new Uint8Array([...new TextEncoder().encode(timestamp), ...body]));
   } catch {
     return false;
   }
@@ -51,20 +44,14 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   const { member, data, message } = payload;
   const roles: unknown = member?.roles;
   if (payload.type !== 3 || data?.component_type !== 2 || !control(data.custom_id)) return;
-  if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.channel_id) || !SNOWFLAKE.test(message?.id)) return;
+  if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(payload.channel_id) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
   if (!Array.isArray(roles) || roles.length > 250 || !roles.every((role) => SNOWFLAKE.test(role))) return;
-  return {
-    identity, guild, channel: payload.channel_id, message: message.id, user: member.user.id,
-    roles: roles as string[], permissions: member.permissions, customId: data.custom_id,
-  };
+  return { id: payload.id, identity, guild, channel: payload.channel_id, message: message.id, user: member.user.id,
+    roles: roles as string[], permissions: member.permissions, customId: data.custom_id };
 }
 
-/**
- * An ephemeral reply through the interaction token; mentions never ping. A fast refusal can
- * reach Discord before it has processed the inline ACK, which it answers with 404, so that
- * is retried briefly.
- */
+/** An ephemeral, never-pinging reply; a 404 (Discord has not yet seen the inline ACK) is retried briefly. */
 export async function followUp(application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS): Promise<void> {
   for (const delay of [0, ...delays]) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -78,30 +65,28 @@ export async function followUp(application: string, token: string, content: stri
   }
 }
 
-/**
- * Each identity's Interactions Endpoint: `POST /interactions/<identity>`. A valid press is
- * ACKed with a deferred update before anything touches the session or its container; the
- * outcome then arrives as a card edit or an ephemeral follow-up.
- */
+/** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
   const identity = Number(route?.[1]);
   if (request.method !== "POST" || !route || identity > poolSize(env)) return new Response(null, { status: 404 });
+  const key = bytes(env[`MUSIC_BOT_PUBKEY_${identity}`] ?? null, 32);
+  const signature = bytes(request.headers.get("x-signature-ed25519"), 64);
+  const timestamp = request.headers.get("x-signature-timestamp") ?? "";
+  // An unsigned or stale request is refused before any of its body is read.
+  const fresh = /^[1-9]\d{0,11}$/.test(timestamp) && Math.abs(Date.now() / 1000 - Number(timestamp)) <= SKEW_S;
+  if (!key || !signature || !fresh) return new Response(null, { status: 401 });
   const body = await boundedBody(request, BODY_LIMIT, AbortSignal.timeout(READ_MS));
   if (!body) return new Response(null, { status: 413 });
-  if (!await signed(env[`MUSIC_BOT_PUBKEY_${identity}`], request, body, Date.now())) return new Response(null, { status: 401 });
+  if (!await verified(key, signature, timestamp, body)) return new Response(null, { status: 401 });
   let payload: Record<string, any>;
-  try {
-    payload = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
-  } catch {
-    return new Response(null, { status: 400 });
-  }
-  if (payload?.type === 1) return Response.json({ type: 1 });
+  try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body)); } catch { return new Response(null, { status: 400 }); }
+  // The signed application must be this route's identity, even if keys were swapped in config.
   const application: unknown = payload?.application_id;
-  const token: unknown = payload?.token;
-  if (typeof application !== "string" || !SNOWFLAKE.test(application) || typeof token !== "string" || !TOKEN.test(token)) {
-    return new Response(null, { status: 400 });
-  }
+  if (!SNOWFLAKE.test(String(application)) || application !== env[`MUSIC_BOT_APP_${identity}`]) return new Response(null, { status: 401 });
+  if (payload.type === 1) return Response.json({ type: 1 });
+  const token: unknown = payload.token;
+  if (typeof token !== "string" || !TOKEN.test(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID);
   if (!pressed) return Response.json({ type: 4, data: { content: ENDED, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
@@ -111,7 +96,7 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
     } catch {
       refusal = UNAVAILABLE;
     }
-    if (refusal) await followUp(application, token, refusal).catch(() => {});
+    if (refusal) await followUp(application as string, token, refusal).catch(() => {});
   })());
   return Response.json({ type: 6 });
 }

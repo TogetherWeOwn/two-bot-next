@@ -61,18 +61,9 @@ fn markers_are_random_and_controls_round_trip() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/controls.json")).unwrap();
     for case in fixture["valid"].as_array().unwrap() {
         let id = case[0].as_str().unwrap();
-        let control = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
-        assert_eq!(control.marker, case[1], "{id}");
-        assert_eq!(
-            control.revision.to_string(),
-            case[2].as_str().unwrap(),
-            "{id}"
-        );
-        assert_eq!(
-            format!("{:?}", control.action).to_lowercase(),
-            case[3].as_str().unwrap(),
-            "{id}"
-        );
+        let c = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
+        let action = format!("{:?}", c.action).to_lowercase();
+        assert_eq!(&json!([id, c.marker, c.revision.to_string(), action]), case);
     }
     for id in fixture["invalid"].as_array().unwrap() {
         let id = id.as_str().unwrap();

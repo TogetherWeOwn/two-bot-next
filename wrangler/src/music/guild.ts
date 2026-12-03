@@ -14,6 +14,7 @@ export interface MusicEnv {
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
   /** Each identity's application public key (hex), for its Interactions Endpoint. */
   [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
+  [app: `MUSIC_BOT_APP_${number}`]: string | undefined;
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
@@ -48,6 +49,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
+      // Interaction IDs already handled, kept while their signature could still be accepted.
+      "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
     ]) this.sql.exec(ddl);
   }
 
@@ -154,6 +157,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   async press(press: Press): Promise<string | null> {
     this.bind(press.guild);
+    const now = Date.now();
+    this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
+    // A replayed signed press does nothing; the signature window is 5 min either side.
+    if (!this.rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, now + 10 * MINUTE).length) return null;
     const live = (epoch?: number) => this.rows<Slot>(
       "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
       press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];

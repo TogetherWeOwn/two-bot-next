@@ -2,8 +2,14 @@ import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
 import { ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
+import { boundedBody } from "./control.ts";
 
 const SESSION = "session";
+const REFUSALS = new Map<unknown, string>([
+  ["stale", "This card is out of date. Use the newest one."],
+  ["dj", "Only a DJ can do that."],
+  ["vote", "Your vote to skip is counted."],
+]);
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
 
@@ -111,7 +117,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   /**
    * Hands a voice-checked press to this epoch's running process. 204 means it applied and
-   * the card edit shows the result; 200 carries `{refusal}` text to show the clicker.
+   * the card edit shows the result; 200 carries a `{refusal}` code to show the clicker.
    */
   async press(epoch: number, press: Press): Promise<string | null> {
     const session = await this.session();
@@ -125,11 +131,9 @@ export class MusicBot extends Container<MusicEnv> {
         body: JSON.stringify(press),
       });
       if (response.status === 204) return (await response.body?.cancel(), null);
-      const answer: { refusal?: unknown } | null = response.status === 200 ? await response.json<{ refusal?: unknown }>().catch(() => null) : null;
-      if (response.status !== 200) await response.body?.cancel();
-      const refusal = answer?.refusal;
-      // Plain text the container chose, bounded to one short line.
-      return typeof refusal === "string" && /^[^\p{Cc}]{1,200}$/u.test(refusal) ? refusal : UNAVAILABLE;
+      const body = response.status === 200 ? await boundedBody(response, 256) : (await response.body?.cancel(), undefined);
+      // The container names a refusal; only Worker-owned text reaches the clicker.
+      return REFUSALS.get(JSON.parse(new TextDecoder().decode(body))?.refusal) ?? UNAVAILABLE;
     } catch {
       return UNAVAILABLE;
     }
