@@ -68,21 +68,20 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
-          # The key opens nothing after this run's budget; joins=0 deploys it disarmed.
-          expires=0
-          (( JOINS == 0 )) || expires=$(( ($(date +%s) + (JOINS * 4 + 20) * 60) * 1000 ))
+          # One deadline, inside the 2 h investigation cap, bounds the key and every join.
+          deadline=$(( $(date +%s) + (JOINS == 0 ? 0 : 115 * 60) ))
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2}' > "$scratch/secrets.json"
           unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var "MUSIC_GUILD_ID:$MUSIC_GUILD_ID" \
-            --var "MUSIC_SMOKE_CHANNEL_ID:$MUSIC_SMOKE_CHANNEL_ID" --var "MUSIC_SMOKE_EXPIRES_AT:$expires"
+            --var "MUSIC_SMOKE_CHANNEL_ID:$MUSIC_SMOKE_CHANNEL_ID" --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))"
           echo "deployed=true" >> "$GITHUB_OUTPUT"
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
           [[ "$worker" =~ ^(https://)?two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
-          for (( join = 1; join <= JOINS; join++ )); do
+          for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
             : > "$scratch/receipt"
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
-              curl --config - --silent --show-error --max-time 180 --output "$scratch/receipt" \
+              curl --config - --silent --show-error --max-time $(( deadline - $(date +%s) < 180 ? deadline - $(date +%s) : 180 )) --output "$scratch/receipt" \
                 --write-out '%{http_code}' --request POST "https://${worker#https://}/smoke") || status=000
             body=$(jq -c 'objects' "$scratch/receipt" 2>/dev/null) || body=
             jq -nc --arg status "$status" --argjson body "${body:-null}" '($body // {}) + {status: $status}' | \
