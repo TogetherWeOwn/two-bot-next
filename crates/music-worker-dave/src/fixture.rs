@@ -9,7 +9,10 @@ use std::{
     },
     process,
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::SystemTime,
 };
 
@@ -19,15 +22,20 @@ use super::{quiet, Api, Error, API};
 
 /// Whether the process-wide library slot holds the fixture.
 static LOADED: AtomicBool = AtomicBool::new(false);
+/// Serializes installs, so a concurrent caller sees the winner's result.
+static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Build and load the fake library so every later [`super::Session::new`]
-/// uses it. Fails if the process already chose any other library.
+/// uses it. Fails if the process already chose any other library; a failed
+/// build leaves the slot empty for a later attempt.
 pub fn use_fixture() -> Result<(), Error> {
-    API.get_or_init(|| {
-        let api = load().ok();
-        LOADED.store(api.is_some(), Ordering::Release);
-        api
-    });
+    let _install = INSTALL.lock().map_err(|_| Error)?;
+    if !LOADED.load(Ordering::Acquire) && API.get().is_none() {
+        let api = load()?;
+        if API.set(Some(api)).is_ok() {
+            LOADED.store(true, Ordering::Release);
+        }
+    }
     if LOADED.load(Ordering::Acquire) {
         Ok(())
     } else {

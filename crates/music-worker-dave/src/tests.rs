@@ -5,7 +5,11 @@ use super::*;
 fn native_abi_handles_welcome_and_encryption_failures() {
     fixture::use_fixture().unwrap();
     let mut session = Session::new(5, 7, 9).unwrap();
+    // Recognition is a set: repeats do not change it.
     session.recognize(6, true).unwrap();
+    session.recognize(6, true).unwrap();
+    assert_eq!(session.package().unwrap(), [5, 0, 1]);
+    session.recognize(6, false).unwrap();
     session.recognize(6, false).unwrap();
     assert!(!session.ready());
     assert!(session.protect(&[1]).is_err());

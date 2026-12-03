@@ -6,7 +6,7 @@
 #include <string.h>
 
 typedef void (*failure)(const char *, const char *, void *);
-/* The key package reports whether a sender is set and how many users are recognized. */
+/* The key package reports whether a sender is set and whether user 6 is recognized (a set, as in libdave). */
 typedef struct { failure report; void *context; bool queued; uint8_t sender, members; } Session;
 
 void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char *)) {
@@ -23,11 +23,11 @@ void daveSessionInit(void *session, uint16_t version, uint64_t channel, const ch
 }
 void daveSessionAddRecognizedUser(void *session, const char *user) {
     assert(session && !strcmp(user, "6"));
-    ((Session *)session)->members++;
+    ((Session *)session)->members = 1;
 }
 void daveSessionRemoveRecognizedUser(void *session, const char *user) {
     assert(session && !strcmp(user, "6"));
-    ((Session *)session)->members--;
+    ((Session *)session)->members = 0;
 }
 void daveSessionSetExternalSender(void *handle, const uint8_t *input, size_t size) {
     Session *session = handle;
