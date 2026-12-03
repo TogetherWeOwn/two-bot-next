@@ -881,6 +881,10 @@ struct CheckpointLiveness {
     /// Newest skipped presence cursor with no activity row or sequence gap
     /// before it. A cooperative shutdown commits it once the writer drained.
     shutdown_cursor: std::sync::Mutex<Option<GatewaySession>>,
+    /// Session and sequence of the newest presence update the ordered writer
+    /// fed to voice. Writer intake stops at Draining, so a presence still
+    /// queued at shutdown is never applied and must not be flushed past.
+    applied_presence: std::sync::Mutex<Option<(String, u64)>>,
 }
 
 impl CheckpointLiveness {
@@ -899,6 +903,7 @@ impl CheckpointLiveness {
                 -two_bot_core::gateway_session::CHECKPOINT_ADVANCE_AFTER_MS,
             ),
             shutdown_cursor: std::sync::Mutex::new(None),
+            applied_presence: std::sync::Mutex::new(None),
         })
     }
 
@@ -924,11 +929,29 @@ impl CheckpointLiveness {
         }
     }
 
+    /// The ordered writer applied the presence update at this cursor.
+    fn presence_applied(&self, session_id: String, sequence: u64) {
+        *self
+            .applied_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, sequence));
+    }
+
+    /// The shutdown cursor, only when the writer applied that very presence
+    /// update; one it skipped (Draining, or a stale transport generation)
+    /// must replay after the restart.
     fn take_shutdown_cursor(&self) -> Option<GatewaySession> {
-        self.shutdown_cursor
+        let cursor = self
+            .shutdown_cursor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take()?;
+        let applied = self
+            .applied_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (applied.as_ref() == Some(&(cursor.session_id.clone(), cursor.sequence))).then_some(cursor)
     }
 
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
@@ -1938,6 +1961,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref());
     let shutdown_liveness = Arc::clone(&receive_liveness);
+    let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -2540,30 +2564,48 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     generation: observed_generation,
                     acknowledgement,
                     committed,
-                } => apply_dispatch(
-                    &handle,
-                    &worker_state,
-                    &generation,
-                    &checkpoint_failures,
-                    &pipeline,
-                    &store,
-                    automod.clone(),
-                    command_runtime.clone(),
-                    worker_voice.clone(),
-                    writer_onboarding.clone(),
-                    Arc::clone(&writer_live),
-                    Arc::clone(&writer_signal),
-                    dispatch,
-                    edit,
-                    lifecycle_message,
-                    extra_capture,
-                    checkpoint,
-                    deadline,
-                    observed_generation,
-                    acknowledgement,
-                    committed,
-                    group,
-                ),
+                } => {
+                    let presence = dispatch
+                        .as_deref()
+                        .is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))
+                        .then(|| (checkpoint.session_id.clone(), checkpoint.sequence));
+                    let applied = apply_dispatch(
+                        &handle,
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        &pipeline,
+                        &store,
+                        automod.clone(),
+                        command_runtime.clone(),
+                        worker_voice.clone(),
+                        writer_onboarding.clone(),
+                        Arc::clone(&writer_live),
+                        Arc::clone(&writer_signal),
+                        dispatch,
+                        edit,
+                        lifecycle_message,
+                        extra_capture,
+                        checkpoint,
+                        deadline,
+                        observed_generation,
+                        acknowledgement,
+                        committed,
+                        group,
+                    );
+                    // Draining is sticky and the generation only grows, so a
+                    // presence the writer fed to voice still sees both
+                    // unchanged here; without voice there is nothing to skip.
+                    if let (Ok(()), Some((session_id, sequence))) = (&applied, presence) {
+                        if worker_voice.is_none()
+                            || (*worker_state.blocking_read() != GatewayState::Draining
+                                && generation.load(Ordering::Acquire) == observed_generation)
+                        {
+                            writer_liveness.presence_applied(session_id, sequence);
+                        }
+                    }
+                    applied
+                }
             };
 
             let operation = (|| {

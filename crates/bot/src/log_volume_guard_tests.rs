@@ -356,11 +356,12 @@ const LOG_SCOPED_SOURCES: [(&str, &str); 6] = [
     ("voice_rooms.rs", include_str!("voice_rooms.rs")),
 ];
 
-/// (file, message) for the 33 catalog session-path rows: the 31 traced
+/// (file, message) for the 34 catalog session-path rows: the 32 traced
 /// messages plus the 2 drain outcomes that surface as error text. Every row
 /// is class `session` in the guard doc, so the table records presence, not
 /// a second class column. A cataloged line without a row here fails closed.
-const SESSION_LOG_CAPS: [(&str, &str); 33] = [
+const SESSION_LOG_CAPS: [(&str, &str); 34] = [
+    ("gateway.rs", "gateway shutdown cursor flushed"),
     (
         "gateway.rs",
         "cold resume committed; requesting voice snapshot via identify",

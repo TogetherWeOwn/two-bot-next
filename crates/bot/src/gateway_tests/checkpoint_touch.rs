@@ -409,6 +409,18 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     db.close().await;
 }
 
+/// Process-wide count of received PRESENCE_UPDATE dispatches. Concurrent
+/// tests can raise it early; the 1.5 s poll after the wait covers that case.
+fn presence_updates_received() -> u64 {
+    const SERIES: &str = "two_bot_gateway_events_total{event=\"PRESENCE_UPDATE\"} ";
+    two_bot_core::metrics::global()
+        .render(None)
+        .lines()
+        .find_map(|line| line.strip_prefix(SERIES))
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// RESUME a checkpoint at 42, let `frames` arrive with the heartbeat ACK held
 /// back (so no ACK advance runs), then stop the runner cooperatively and
 /// return the checkpoint the next process would offer.
@@ -416,6 +428,7 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
     let (_held_ack, ack_wait) = tokio::sync::oneshot::channel::<()>();
+    let expected = frames.len() as u64;
     let (url, mut auth, mock) = quiet_gateway(wait, frames, Some(ack_wait), Vec::new()).await;
     db.store
         .commit_dispatch(
@@ -434,7 +447,17 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
         .expect("auth deadline")
         .expect("auth");
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
+    let before = presence_updates_received();
     go.send(()).expect("mock waiting");
+    // Stop only after reception saw every frame; the poll below then gives
+    // the writer time to apply them before shutdown.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while presence_updates_received() < before + expected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reception must see every presence frame before shutdown");
     stays_at(&db, 42, "presence updates alone skip the commit").await;
     stop.send(()).expect("runner waiting for shutdown");
     tokio::time::timeout(Duration::from_secs(20), runner)
