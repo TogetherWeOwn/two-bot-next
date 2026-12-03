@@ -208,30 +208,21 @@ Run log: link the staging run record here when the Operator card completes.
 ## Phase 4c qualification run (send-only worker)
 
 `deploy-music-staging.yml` runs the transport half of the Phase 4c gate on
-`two-music-staging` only. Dispatch it from protected `main` with `joins` (1 to
-50; 50 is the gate) and a TWO Staging voice `channel_id`. S1 and S2 must already
-be members of TWO Staging. The run:
-
-1. refuses unless `deploy-music-production.yml` never ran a production or
-   drain action and, in the account that serves `two-bot-next-production`,
-   `two-music-production` does not exist (Cloudflare's structured 404/10007): the apps are shared, and a production pool of 0
-   does not prove its containers exited. It then uploads the commit armed: S1/S2 tokens, `MUSIC_POOL_SIZE = 2`, and a fresh
-   `MUSIC_SMOKE_AUTH` that expires at the run's deadline;
-2. sends one keyed `POST /smoke` per join (`wrangler/src/music/staging.ts`). Each
-   join is lease, `MusicBot.launch`, the container's epoch-checked `/receipt`,
-   then stop-and-confirm before release;
-3. applies `scripts/ci/music_gate.py`: every join recorded, at least 98 %
-   delivered (HTTP 200, self-deafened, Opus frames sent), and every receipt
-   reporting zero close 4017 and zero inbound media datagrams with a confirmed
-   stop. A join that fails after connecting reports no counters, so its 4017
-   and media are unknown and the gate fails: diagnose the driver before retry;
-4. always re-uploads disarmed from the committed config: pool 0, key expired
-   and replaced, S1/S2 token bindings overwritten, workers.dev off (only the armed upload turns it on). `joins`
-   0 runs only this disarm, the recovery when a run lost its cleanup.
-
-Its uploads carry `music qualify run <id>`, which the staging-first check in
-`deploy-music-production.yml` never accepts. Audibility, the two-human rekeys
-and sustained playback still need a person in the channel.
+`two-music-staging` only, from protected `main`, with `joins` (1 to 50) and a
+TWO Staging voice `channel_id`; S1 and S2 must be TWO Staging members. It refuses
+unless `deploy-music-production.yml` never ran a production or drain action and
+`two-music-production` does not exist in the account serving
+`two-bot-next-production` (the apps are shared). It uploads staging armed (S1/S2
+tokens, pool 2, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on), sends one keyed
+`POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
+release) and applies `scripts/ci/music_gate.py`: every join recorded, at least
+98 % delivered, zero close 4017, zero inbound media, every stop confirmed. A join
+that fails after connecting has no counters, so the gate fails: diagnose the
+driver before retry. It always re-uploads disarmed from the committed config
+(pool 0, key replaced, tokens overwritten, workers.dev off) and verifies pool 0;
+`joins` 0 runs only that disarm. `music qualify run` uploads never satisfy the
+release staging-first check. Audibility, rekeys and sustained playback still
+need a person in the channel.
 
 ## TWO Music control path (Phase 5a)
 
