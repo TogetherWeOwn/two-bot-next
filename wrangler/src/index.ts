@@ -1033,6 +1033,8 @@ export class TwoBotContainer extends Container<Env> {
       if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
       if (!this.boundedStaging()) return operation();
       const use = await this.requireStagingUse();
+      // No operation runs after a lapse, so there is nothing to re-check in `finally`.
+      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
       try { return await operation(use); }
       finally { await this.requireStagingUse(); }
     });

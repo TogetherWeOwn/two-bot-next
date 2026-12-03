@@ -124,6 +124,18 @@ test("a callback that expires at the real gate takes no ownership check and leav
     assert.equal((await late).status, 503);
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.deepEqual([checks, staging, unhandled], [["d"], [], []]);
+    // Staging admission itself outlives the deadline: no second staging check follows.
+    const admission = Object.assign(Object.create(slow), {
+      ownership: { require: async (id: string) => { checks.push(id); } },
+      requireStagingUse: async () => { staging.push("use"); await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const admittedLate = admission.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await admittedLate).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual([checks, staging, unhandled], [["d", "d"], ["use"], []]);
+    checks.length = 0;
+    staging.length = 0;
     // The gate resumes after the deadline but before the abort timer fires: the clock still refuses.
     const stalled = Object.assign(Object.create(container), {
       ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => {
@@ -135,7 +147,7 @@ test("a callback that expires at the real gate takes no ownership check and leav
       { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
     assert.equal((await resumed).status, 503);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual([checks, staging, unhandled], [["d"], [], []]);
+    assert.deepEqual([checks, staging, unhandled], [[], [], []]);
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
