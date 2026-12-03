@@ -1,6 +1,7 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { type MusicEnv, SNOWFLAKE } from "./guild.ts";
+import { ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import type { Press } from "./interactions.ts";
 
 const SESSION = "session";
 // The highest epoch ever launched or stopped here; older launches are refused.
@@ -106,6 +107,30 @@ export class MusicBot extends Container<MusicEnv> {
     // Only if this launch is still the current one after the await.
     if ((await this.session())?.key === key) await this.destroy();
     return false;
+  }
+
+  /**
+   * Hands a voice-checked press to this epoch's running process. 204 means it applied and
+   * the card edit shows the result; 200 carries `{refusal}` text to show the clicker.
+   */
+  async press(epoch: number, press: Press): Promise<string | null> {
+    const session = await this.session();
+    if (session?.epoch !== epoch || session.phase !== "running" || !this.ctx.container?.running) return ENDED;
+    try {
+      const response = await this.containerFetch("http://music/control", {
+        method: "POST", signal: AbortSignal.timeout(10_000),
+        headers: { "content-type": "application/json", "x-music-session": session.key },
+        body: JSON.stringify(press),
+      });
+      if (response.status === 204) return (await response.body?.cancel(), null);
+      const answer: { refusal?: unknown } | null = response.status === 200 ? await response.json<{ refusal?: unknown }>().catch(() => null) : null;
+      if (response.status !== 200) await response.body?.cancel();
+      const refusal = answer?.refusal;
+      // Plain text the container chose, bounded to one short line.
+      return typeof refusal === "string" && /^[^\p{Cc}]{1,200}$/u.test(refusal) ? refusal : UNAVAILABLE;
+    } catch {
+      return UNAVAILABLE;
+    }
   }
 
   /** Stops this identity's container and reports whether its exit is confirmed. */

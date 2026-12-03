@@ -1,5 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
+import type { MusicEnv } from "./guild.ts";
+import { interaction } from "./interactions.ts";
 
 export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";
@@ -29,8 +31,11 @@ function route({ url, method }: Request) {
 }
 
 // Internal control routes are reachable only through the MusicControl
-// service-binding entrypoint, never this Worker's public origin.
-export default { fetch: () => new Response(null, { status: 404 }) };
+// service-binding entrypoint, never this Worker's public origin, which serves
+// only each identity's signed Interactions Endpoint.
+export default {
+  fetch: (request: Request, env: MusicEnv, ctx: ExecutionContext) => interaction(request, env, ctx),
+} satisfies ExportedHandler<MusicEnv>;
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {

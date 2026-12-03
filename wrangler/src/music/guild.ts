@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Press } from "./interactions.ts";
 
 export interface MusicEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
@@ -11,6 +12,8 @@ export interface MusicEnv {
   NNTUNE_API_BASE?: string;
   NNTUNE_API_KEY?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
+  /** Each identity's application public key (hex), for its Interactions Endpoint. */
+  [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
@@ -23,6 +26,10 @@ const STOP_CLAIM_MS = 2 * MINUTE;
 const STOP_TIMEOUT_MS = 30_000;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
 export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
+// Ephemeral refusals for a card press.
+export const ENDED = "This player has ended.";
+export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
+export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
@@ -138,6 +145,29 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** Vacates the slot. Subclass hooks run in the same synchronous step. */
   protected ended(identity: number, epoch: number) {
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
+  }
+
+  /**
+   * A verified card press: the identity's live session must own the card's channel and the
+   * clicker must be in that voice channel now. The container checks the card's marker,
+   * revision and the DJ and vote rules. Returns the refusal to show, or null.
+   */
+  async press(press: Press): Promise<string | null> {
+    this.bind(press.guild);
+    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ?",
+      press.identity, press.channel, Date.now(), poolSize(this.env));
+    const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
+    if (!slot) return ENDED;
+    if (!token) return UNAVAILABLE;
+    // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
+    const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status === 404) return (await response.body?.cancel(), NOT_LISTENING);
+    if (response.status !== 200) return (await response.body?.cancel(), UNAVAILABLE);
+    const state = await response.json<{ channel_id?: unknown }>().catch(() => null);
+    if (state?.channel_id !== slot.channel) return NOT_LISTENING;
+    return this.bot(press.identity).press(slot.epoch, press);
   }
 
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
