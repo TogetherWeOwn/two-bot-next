@@ -525,5 +525,9 @@ test("the music signing key reaches the container only with the flag and the MUS
   // A plain var of that name is not a service binding.
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: "two-music" as never }), undefined);
   assert.equal(music({ TWO_MUSIC_ENABLED: "0", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), undefined);
+  // A JSON var is not a key, even one whose string form looks like one.
+  for (const json of [[key], { toString: null }]) {
+    assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: json as never, MUSIC_CONTROL: binding }), undefined);
+  }
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), key);
 });

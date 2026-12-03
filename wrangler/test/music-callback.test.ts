@@ -20,6 +20,8 @@ test("the two-bot container reaches music only through the gated outbound host",
   assert.equal((await import(`../src/index.ts?unbound`)).TwoBotContainer.outboundByHost, undefined);
   worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: "two-music" };
   assert.equal((await import(`../src/index.ts?plain`)).TwoBotContainer.outboundByHost, undefined);
+  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: [HMAC], MUSIC_CONTROL: recorder() };
+  assert.equal((await import(`../src/index.ts?json`)).TwoBotContainer.outboundByHost, undefined);
   worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() };
   const enabled = await import(`../src/index.ts?enabled`);
   assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
