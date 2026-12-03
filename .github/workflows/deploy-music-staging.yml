@@ -1,0 +1,145 @@
+# Phase 4c voice qualification for TWO Music (docs/music-voice-node-spike.md).
+# Uploads this main commit to two-music-staging only, armed with a per-run smoke
+# key, S1/S2 tokens and a pool of 2, runs the synthetic joins, then always
+# re-uploads disarmed (pool 0, key expired and replaced, tokens overwritten,
+# workers.dev off) and verifies it.
+# joins 0 only disarms: the recovery when an earlier run lost its cleanup. Its uploads carry the
+# message "music qualify run <id>", which deploy-music-production's staging-first
+# check never accepts, so production promotion still needs that workflow's own
+# staging upload.
+name: deploy-music-staging
+run-name: music qualify ${{ github.sha }} (${{ inputs.joins }} joins)
+
+on:
+  workflow_dispatch:
+    inputs:
+      joins:
+        description: Qualification joins (1 to 50; 50 is the Phase 4c gate; 0 only disarms staging)
+        type: string
+        default: "1"
+        required: true
+      channel_id:
+        description: TWO Staging voice channel ID for the synthetic joins
+        type: string
+        required: true
+
+permissions: {}
+
+# Shares deploy-music-production's FIFO queue: one music upload at a time.
+concurrency:
+  group: deploy-music
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    permissions:
+      contents: read
+      actions: read # deploy-music-production's run history
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # Cloudflare secrets reach only the steps below; install scripts never run.
+      - run: npm ci --ignore-scripts
+      - name: Upload armed and run the qualification joins
+        id: armed
+        if: inputs.joins != '0'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_BOT_TOKEN_1: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
+          MUSIC_BOT_TOKEN_2: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
+          JOINS: ${{ inputs.joins }}
+          GH_TOKEN: ${{ github.token }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
+        run: |
+          set -euo pipefail
+          # Explicit exits: a failed test on the left of && would not stop set -e,
+          # and JOINS must be proven decimal before any arithmetic reads it.
+          if ! [[ "$JOINS" =~ ^[1-9][0-9]?$ ]]; then echo "::error::joins must be 1 to 50"; exit 1; fi
+          if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
+          if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
+          if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
+          # The Discord apps are shared: never arm while production may hold them.
+          # Durable evidence first: production music deploys only through
+          # deploy-music-production, which has never run a production or drain action.
+          held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-music-production.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id' | wc -l)
+          if (( held != 0 )); then echo "::error::deploy-music-production has run a production or drain action"; exit 1; fi
+          python3 scripts/music-deploy.py qualify
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          export MUSIC_SMOKE_AUTH
+          # One deadline, inside the job's timeout, bounds the key and every join.
+          deadline=$(( $(date +%s) + 115 * 60 ))
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2, MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
+          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          # workers.dev is on only for this armed upload; the disarm upload uses
+          # the committed config, which turns it off again.
+          python3 - <<'PY'
+          from pathlib import Path
+          head, staging = Path("music.wrangler.toml").read_text().split("\n[env.staging]\n")
+          section, rest = staging.split("\n[env.production]\n")
+          assert section.count("\nworkers_dev = false\n") == 1, "staging workers_dev line moved"
+          section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
+          Path("music.qualify.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
+          PY
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:2 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
+            --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
+          rm -- "$scratch/secrets.json"
+          worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
+          worker=${worker#https://}
+          [[ "$worker" =~ ^two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
+          for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
+            : > "$scratch/receipt"
+            left=$(( deadline - $(date +%s) ))
+            status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
+              curl --config - --silent --show-error --max-time $(( left < 180 ? left : 180 )) --output "$scratch/receipt" \
+                --write-out '%{http_code}' --request POST "https://$worker/smoke") || status=000
+            body=$(jq -c 'objects' "$scratch/receipt" 2>/dev/null) || body=
+            jq -nc --argjson join "$join" --arg status "$status" --argjson body "${body:-null}" \
+              '($body // {}) + {join: $join, status: $status, at: (now | todate)}' | tee -a "$scratch/receipts"
+          done
+          { echo '```'; cat "$scratch/receipts"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Phase 4c transport gate; a person listening in the channel confirms audibility.
+          python3 ../scripts/ci/music_gate.py "$JOINS" < "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Re-upload disarmed and verify the served pool
+        if: always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          export MUSIC_SMOKE_AUTH
+          # --keep-vars keeps operator-set staging vars; the pool and expiry are explicit.
+          # Secret bindings survive uploads, so overwrite the S1/S2 tokens too: later
+          # staging code never inherits them (launch then fails at Discord login).
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"}' > "$scratch/secrets.json"
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars --containers-rollout=immediate \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
+            --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"
+          python3 scripts/music-deploy.py live --env staging --sha "$GITHUB_SHA" \
+            --run "music qualify run $GITHUB_RUN_ID disarmed" --pool 0
