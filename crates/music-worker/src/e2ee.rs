@@ -8,15 +8,21 @@ use crate::{json_message, Failure};
 
 /// More than any voice channel holds; bounds the recognized-user set.
 const MAX_MEMBERS: usize = 1024;
+/// Proposal batches libdave may queue before an update applies: bounds its native work.
+const MAX_PROPOSALS: usize = 256;
 
 #[derive(Default)]
 pub struct Dave {
     session: Option<Session>,
     transition: Option<u16>,
+    /// Whether the pending transition already applied its one MLS update.
+    applied: bool,
+    proposals: usize,
     members: HashSet<NonZeroU64>,
     /// User, channel and SSRC, kept so a sole-member reset can start a new group.
     identity: Option<(u64, u64, u32)>,
     /// The external sender package, which may arrive before the session exists.
+    /// The first one is pinned for the connection.
     sender: Option<Vec<u8>>,
 }
 
@@ -35,6 +41,8 @@ impl Dave {
         let package = session.package().map_err(|_| Failure::Dave)?;
         self.session = Some(session);
         self.transition = None;
+        self.applied = false;
+        self.proposals = 0;
         Ok(Message::binary([&[26], package.as_slice()].concat()))
     }
 
@@ -72,8 +80,8 @@ impl Dave {
                 let id = data["transition_id"].as_u64().ok_or(Failure::Protocol)?;
                 let id = u16::try_from(id).map_err(|_| Failure::Protocol)?;
                 // Transition 0 (a sole-member reset) executes immediately. Any
-                // other is acknowledged only once a local session exists.
-                if id != 0 && self.session.is_none() {
+                // other keeps the current key, so it is acknowledged only once one exists.
+                if id != 0 && !self.session.as_ref().is_some_and(Session::ready) {
                     return Err(Failure::Dave);
                 }
                 if id != 0 {
@@ -86,12 +94,18 @@ impl Dave {
                     return Err(Failure::Dave);
                 }
                 self.transition = None;
+                self.applied = false;
             }
-            // Epoch 1 starts a new group: discard the old one and offer a fresh key package.
-            24 if data["epoch"] == 1 && data["protocol_version"] != 1 => return Err(Failure::Dave),
-            24 if data["epoch"] == 1 => {
-                let (user, channel, ssrc) = self.identity.ok_or(Failure::Protocol)?;
-                return self.start(user, channel, ssrc).map(Some);
+            24 => {
+                let epoch = data["epoch"].as_u64().ok_or(Failure::Protocol)?;
+                if data["protocol_version"] != 1 {
+                    return Err(Failure::Dave);
+                }
+                // Epoch 1 starts a new group: discard the old one and offer a fresh key package.
+                if epoch == 1 {
+                    let (user, channel, ssrc) = self.identity.ok_or(Failure::Protocol)?;
+                    return self.start(user, channel, ssrc).map(Some);
+                }
             }
             _ => {}
         }
@@ -100,11 +114,19 @@ impl Dave {
 
     pub fn binary(&mut self, op: u8, data: &[u8]) -> Result<Option<Message>, Failure> {
         if op == 25 {
-            // Discord may send this before op 4 creates the session.
-            self.sender = Some(data.to_vec());
+            // Discord may send this before op 4 creates the session. A repeat is
+            // ignored; a different sender would rebuild the group around it.
+            if let Some(pinned) = &self.sender {
+                return if pinned == data {
+                    Ok(None)
+                } else {
+                    Err(Failure::Dave)
+                };
+            }
             if let Some(session) = self.session.as_mut() {
                 session.external_sender(data).map_err(|_| Failure::Dave)?;
             }
+            self.sender = Some(data.to_vec());
             return Ok(None);
         }
         let session = self.session.as_mut().filter(|_| self.sender.is_some());
@@ -119,6 +141,10 @@ impl Dave {
         };
         match (op, data) {
             (27, [0 | 1, ..]) => {
+                self.proposals += 1;
+                if self.proposals > MAX_PROPOSALS {
+                    return Err(Failure::Dave);
+                }
                 let output = session.proposals(data).map_err(|_| Failure::Dave)?;
                 if !output.is_empty() {
                     return Ok(Some(Message::binary([&[28], output.as_slice()].concat())));
@@ -126,12 +152,21 @@ impl Dave {
             }
             (29 | 30, [high, low, mls @ ..]) => {
                 let id = u16::from_be_bytes([*high, *low]);
-                if self.transition.is_some_and(|pending| pending != id) {
+                // One update per pending transition, and transition 0 only before
+                // the first key: either would otherwise switch keys without a hold.
+                if self.transition.is_some_and(|pending| pending != id)
+                    || self.applied
+                    || (id == 0 && session.ready())
+                {
                     return Err(Failure::Dave);
                 }
-                let applied = session.advance(op == 30, mls).map_err(|_| Failure::Dave)?;
-                if applied && id != 0 {
-                    return self.prepare(id).map(Some);
+                if session.advance(op == 30, mls).map_err(|_| Failure::Dave)? {
+                    self.proposals = 0;
+                    if id != 0 {
+                        let ready = self.prepare(id)?;
+                        self.applied = true;
+                        return Ok(Some(ready));
+                    }
                 }
             }
             _ => return Err(Failure::Protocol),

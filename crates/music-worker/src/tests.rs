@@ -178,7 +178,15 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.control(21, &downgrade), Err(Failure::Dave)));
     assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
     // A sole-member reset: epoch 1 restarts the group, transition 0 executes at once.
-    assert!(matches!(dave.control(24, &json!({"epoch": 2})), Ok(None)));
+    // Every epoch announcement must be DAVE v1 with an epoch.
+    assert!(matches!(
+        dave.control(24, &json!({"epoch": 2})),
+        Err(Failure::Dave)
+    ));
+    let later = json!({"protocol_version": 1, "epoch": 2});
+    assert!(matches!(dave.control(24, &later), Ok(None)));
+    let missing = json!({"protocol_version": 1});
+    assert!(matches!(dave.control(24, &missing), Err(Failure::Protocol)));
     let reset = json!({"protocol_version": 1, "epoch": 1});
     assert!(matches!(dave.control(24, &reset), Err(Failure::Protocol)));
     // The recognized-user set is bounded.
@@ -224,18 +232,25 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     let commit = dave.binary(27, &[1]).unwrap().unwrap();
     assert_eq!(&commit.as_payload()[..], [28, 5, 1, 1]);
     assert!(matches!(dave.binary(27, &[2]), Err(Failure::Protocol)));
-    // Transition 0 executes at once and keys the encryptor.
+    // Before a key exists, op 21 is not acknowledged.
+    let rekey = json!({"protocol_version": 1, "transition_id": 7});
+    assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
+    // Transition 0 executes at once and keys the encryptor, once.
     assert!(matches!(dave.binary(29, &[0, 0, 1]), Ok(None)));
     assert!(dave.ready());
     assert!(dave.active_session().is_ok());
+    assert!(matches!(dave.binary(29, &[0, 0, 1]), Err(Failure::Dave)));
     // An ignored commit keeps the key and starts no transition; a failed or
     // truncated one is refused.
     assert!(matches!(dave.binary(29, &[0, 9, 3]), Ok(None)));
     assert!(dave.ready());
-    assert!(matches!(dave.binary(29, &[0, 0, 2]), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
     assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
+    // An established group refuses a welcome.
+    assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
     // A nonzero transition pauses audio until op 22 names the same transition.
-    let ready = dave.binary(30, &[0, 7, 1]).unwrap().unwrap();
+    assert!(dave.binary(27, &[1]).unwrap().is_some());
+    let ready = dave.binary(29, &[0, 7, 1]).unwrap().unwrap();
     assert_eq!(
         ready.as_text(),
         Some(r#"{"op":23,"d":{"transition_id":7}}"#)
@@ -244,8 +259,10 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     let wrong = json!({"transition_id": 8});
     assert!(matches!(dave.control(22, &wrong), Err(Failure::Dave)));
     assert!(!dave.ready());
+    // A second update for the pending transition is refused.
+    assert!(dave.binary(27, &[1]).unwrap().is_some());
+    assert!(matches!(dave.binary(29, &[0, 7, 1]), Err(Failure::Dave)));
     // Op 21 for the pending transition is acknowledged again.
-    let rekey = json!({"protocol_version": 1, "transition_id": 7});
     let again = dave.control(21, &rekey).unwrap().unwrap();
     assert_eq!(again.as_text(), ready.as_text());
     // Another transition cannot replace the pending one.
@@ -255,13 +272,30 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     let execute = json!({"transition_id": 7});
     assert!(matches!(dave.control(22, &execute), Ok(None)));
     assert!(dave.ready());
-    // Membership and sender changes reach the live session.
+    // Op 21 keeps the current key: acknowledged, then executed.
+    let keep = json!({"protocol_version": 1, "transition_id": 8});
+    assert!(dave.control(21, &keep).unwrap().is_some());
+    assert!(matches!(
+        dave.control(22, &json!({"transition_id": 8})),
+        Ok(None)
+    ));
+    assert!(dave.ready());
+    // A later epoch announcement for another protocol version ends the session.
+    let downgrade = json!({"protocol_version": 0, "epoch": 3});
+    assert!(matches!(dave.control(24, &downgrade), Err(Failure::Dave)));
+    // Membership changes reach the live session; the sender is pinned, so
+    // only a repeat of it is accepted.
     assert!(matches!(
         dave.control(13, &json!({"user_id": "6"})),
         Ok(None)
     ));
     assert!(matches!(dave.binary(25, &[9]), Err(Failure::Dave)));
     assert!(matches!(dave.binary(25, &[4]), Ok(None)));
+    // Proposal batches without an applied update are bounded; one is already pending.
+    for _ in 1..256 {
+        dave.binary(27, &[0]).unwrap();
+    }
+    assert!(matches!(dave.binary(27, &[0]), Err(Failure::Dave)));
     // Epoch 1 discards the group and offers a fresh key package.
     let unsupported = json!({"protocol_version": 0, "epoch": 1});
     assert!(matches!(dave.control(24, &unsupported), Err(Failure::Dave)));
@@ -270,4 +304,16 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     // A fresh group: the sender is replayed, the departed user is not.
     assert_eq!(&restart.as_payload()[..], [26, 5, 1, 0]);
     assert!(!dave.ready());
+
+    // A joining member keys from a welcome, which also holds audio for its transition.
+    let mut joiner = e2ee::Dave::default();
+    assert!(matches!(joiner.binary(25, &[4]), Ok(None)));
+    joiner.start(5, 7, 9).unwrap();
+    let welcomed = joiner.binary(30, &[0, 7, 1]).unwrap().unwrap();
+    assert_eq!(
+        welcomed.as_text(),
+        Some(r#"{"op":23,"d":{"transition_id":7}}"#)
+    );
+    assert!(!joiner.ready());
+    assert!(matches!(joiner.binary(30, &[0, 7, 1]), Err(Failure::Dave)));
 }

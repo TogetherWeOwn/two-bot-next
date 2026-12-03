@@ -7,6 +7,7 @@
 
 typedef void (*failure)(const char *, const char *, void *);
 /* The key package reports whether a sender is set and whether user 6 is recognized (a set, as in libdave). */
+/* Like libdave, an established group refuses a welcome or a new external sender. */
 typedef struct { failure report; void *context; bool queued, established; uint8_t sender, members; } Session;
 
 void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char *)) {
@@ -31,7 +32,7 @@ void daveSessionRemoveRecognizedUser(void *session, const char *user) {
 }
 void daveSessionSetExternalSender(void *handle, const uint8_t *input, size_t size) {
     Session *session = handle;
-    if (size != 1 || input[0] != 4) session->report("fixture", "discarded", session->context);
+    if (size != 1 || input[0] != 4 || session->established) session->report("fixture", "discarded", session->context);
     else session->sender = 1;
 }
 void daveSessionGetMarshalledKeyPackage(void *handle, uint8_t **out, size_t *len) {
@@ -66,6 +67,7 @@ bool daveCommitResultIsFailed(void *result) { return *(uint8_t *)result == 2; }
 bool daveCommitResultIsIgnored(void *result) { return *(uint8_t *)result == 3; }
 void *daveSessionProcessWelcome(void *session, const uint8_t *input, size_t size) {
     assert(session && size == 1 && input[0] == 1);
+    if (((Session *)session)->established) return NULL;
     ((Session *)session)->established = true;
     ((Session *)session)->queued = false;
     return malloc(1);
