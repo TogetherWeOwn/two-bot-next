@@ -197,6 +197,11 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.music_workspace()
         self.assert_blocked("DaveSession>::decrypt", "--music-worker-binary", self.compile_elf("dave_decrypt.c"))
 
+    def test_binary_with_the_fixture_hook_fails(self):
+        self.music_workspace()
+        self.assert_blocked("disallowed symbol music_worker_dave::fixture::",
+                            "--music-worker-binary", self.compile_elf("fixture_hook.c"))
+
     def test_synthetic_dave_peer_requires_compiler_gated_test_module(self):
         test_module = self.music_workspace() / "src/tests.rs"
         artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))

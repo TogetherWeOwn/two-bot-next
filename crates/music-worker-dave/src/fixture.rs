@@ -3,7 +3,10 @@
 
 use std::{
     env, fs,
-    os::unix::fs::DirBuilderExt,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
     process,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -44,6 +47,7 @@ fn load() -> Result<Api, Error> {
         .map_err(|_| Error)?;
     let path = dir.join("libdave.so");
     let built = Command::new("cc")
+        .env("TMPDIR", &dir)
         .args(["-shared", "-fPIC", "-o"])
         .arg(&path)
         .arg(concat!(
@@ -52,11 +56,22 @@ fn load() -> Result<Api, Error> {
         ))
         .status()
         .is_ok_and(|status| status.success());
-    // SAFETY: this function just built the trusted fixture with the expected ABI.
-    let api = built.then(|| unsafe {
-        Library::new(&path)
+    // Load through a descriptor to the file this process built and only it can
+    // write, so a renamed or swapped directory cannot change what loads.
+    let api = built.then(|| {
+        let file = fs::File::open(&path).map_err(|_| Error)?;
+        file.set_permissions(fs::Permissions::from_mode(0o500))
+            .map_err(|_| Error)?;
+        let built = file.metadata().map_err(|_| Error)?;
+        let owner = fs::metadata("/proc/self").map_err(|_| Error)?.uid();
+        if built.uid() != owner || built.mode() & 0o022 != 0 {
+            return Err(Error);
+        }
+        let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+        // SAFETY: the descriptor holds the trusted fixture just built with the expected ABI.
+        unsafe { Library::new(pinned) }
             .map_err(|_| Error)
-            .and_then(|library| Api::bind(library))
+            .and_then(|library| unsafe { Api::bind(library) })
     });
     let _ = fs::remove_dir_all(&dir);
     api.ok_or(Error)?.map(quiet)
