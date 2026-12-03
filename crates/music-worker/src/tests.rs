@@ -324,3 +324,88 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     assert!(!joiner.ready());
     assert!(matches!(joiner.binary(30, &[0, 7, 1]), Err(Failure::Dave)));
 }
+
+#[test]
+fn voice_urls_stay_on_discord_media() {
+    let url = endpoint::voice_url("c-1.discord.media:443").unwrap();
+    assert_eq!(url, "wss://c-1.discord.media/?v=8");
+    // Discord's documented form carries its own port.
+    let url = endpoint::voice_url("sweetwater-12345.discord.media:2048").unwrap();
+    assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
+    // Unit-test builds also reach the scripted local voice server.
+    let local = endpoint::voice_url("127.0.0.1:9").unwrap();
+    assert_eq!(local, "ws://127.0.0.1:9/?v=8");
+    for host in [
+        "discord.media",
+        ".discord.media",
+        "a.b.discord.media",
+        "a_b.discord.media",
+        "voice.example",
+        "c-1.discord.media:",
+        "c-1.discord.media:0",
+        "c-1.discord.media:+443",
+        "c-1.discord.media:65536",
+        "c-1.discord.media:443:443",
+        "c-1.discord.media:443/x",
+        "127.0.0.1:9@evil.example",
+        "127.0.0.1",
+        "C-1.discord.media.",
+        "user@c-1.discord.media",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.discord.media",
+    ] {
+        assert!(endpoint::voice_url(host).is_err(), "{host}");
+    }
+}
+
+#[test]
+fn voice_media_goes_only_to_public_addresses() {
+    use std::net::IpAddr;
+    for ip in [
+        "162.159.130.234",
+        "2606:4700::1111",
+        "::ffff:162.159.130.234",
+        "198.20.0.1",
+    ] {
+        assert!(endpoint::public(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "240.0.0.1",
+        "192.0.2.1",
+        "::1",
+        "::",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:10.0.0.1",
+        "::ffff:127.0.0.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "::ffff:198.18.0.1",
+        "192.0.0.8",
+        "192.88.99.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "::ffff:192.175.48.1",
+        "fec0::1",
+        "100::1",
+        "2001::1",
+        "2001:1ff::1",
+        "2001:db8::1",
+        "2002:a00:1::1",
+        "3fff::1",
+        "64:ff9b::a00:1",
+        "::a00:1",
+    ] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(!endpoint::public(ip), "{ip}");
+    }
+}
