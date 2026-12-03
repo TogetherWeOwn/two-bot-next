@@ -28,15 +28,22 @@ class CleanupError extends Error {}
 function fail(reason: string): never {
   throw new CleanupError(reason);
 }
+export type MusicSettings = { autoplay: boolean; accent: "state" | "cover" };
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+// Discord finishes or abandons a create long before this; a later empty scan proves absence.
+export const SETTLED_MS = HOUR;
 // Ended cards cleaned per alarm; the rest stay due for the next one.
 const CLEANUPS_PER_ALARM = 10;
 // A session makes one card (a few if creates fail); past these, no card is begun.
 const CARDS_PER_LEASE = 4;
 const CARD_RECORDS = 256;
+const ADMINISTRATOR = 1n << 3n;
+const VIEW_CHANNEL = 1n << 10n;
+const READ_MESSAGE_HISTORY = 1n << 16n;
+const DISCORD_EPOCH = 1_420_070_400_000n;
 // music-core card_message.rs: 20 lowercase letters and digits.
 const MARKER = /^[a-z0-9]{20}$/;
 // A stop claim older than this was abandoned by a reset and is retried. A failed
@@ -53,6 +60,11 @@ export const UNAVAILABLE = "The player couldn't take that right now. Try again."
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
+}
+
+/** The first snowflake at or after `time`. */
+function snowflakeAt(time: number): string {
+  return String((BigInt(Math.max(time, Number(DISCORD_EPOCH))) - DISCORD_EPOCH) << 22n);
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
@@ -81,9 +93,9 @@ export function retryDelay(failures: number, sinceEnd: number): number {
 }
 
 /**
- * One per guild: the single writer for bot-identity leases and epochs and card
- * cleanup records. Holds no member data. An identity is reassigned only after
- * its old container's exit is confirmed.
+ * One per guild: the single writer for bot-identity leases and epochs, card
+ * cleanup records and the guild's music settings. Holds no member data. An
+ * identity is reassigned only after its old container's exit is confirmed.
  */
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
@@ -99,6 +111,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       `CREATE TABLE IF NOT EXISTS cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL,
         channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
         failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`,
+      "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
+      "INSERT OR IGNORE INTO settings VALUES (1, 0, 'state')",
     ]) this.sql.exec(ddl);
   }
 
@@ -261,6 +275,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return current ? this.bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
+  async settings(): Promise<MusicSettings> {
+    const row = this.sql.exec<{ autoplay: number; accent: "state" | "cover" }>("SELECT autoplay, accent FROM settings").one();
+    return { autoplay: row.autoplay === 1, accent: row.accent };
+  }
+
+  /** A staff change; two-bot checks Manage Server first. No actor is stored. */
+  async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
+    this.bind(guild);
+    const { autoplay, accent } = change;
+    if (autoplay !== undefined && typeof autoplay !== "boolean") throw RangeError("invalid autoplay");
+    if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
+    this.sql.exec("UPDATE settings SET autoplay = coalesce(?, autoplay), accent = coalesce(?, accent)",
+      autoplay === undefined ? null : Number(autoplay), accent ?? null);
+    return this.settings();
+  }
+
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
   private async reap(slot: Slot): Promise<boolean> {
     const now = Date.now();
@@ -323,8 +353,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /**
-   * Deletes the card by its ID once verified as this identity's bot user's
-   * message in the channel carrying the exact marker.
+   * Deletes the card by its verified ID, or every message from this identity's bot
+   * user in the channel carrying the exact marker, scanning history from the
+   * create boundary to the scan's start.
    */
   private async cleanCard(card: Card, now: number) {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
@@ -350,8 +381,30 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
         return;
       }
-      // Finding an unsaved card by its marker in channel history lands separately.
-      fail("history_scan_unavailable");
+      const scan = card.cursor === null ? now : card.scan!;
+      const after = card.cursor ?? snowflakeAt(card.started - MINUTE);
+      // A pass counts only if the bot could read history before its first page and after its last:
+      // without Read Message History, Discord answers with an empty page.
+      if (card.cursor === null && !await this.canReadHistory(token, self, card.channel)) fail("history_unreadable");
+      const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history");
+      if (!Array.isArray(page) || page.length > 100) fail("history_shape");
+      const ids = page.map((message) => String(message?.id));
+      // Every entry must be a message after the cursor, so a malformed page can neither stall nor end the pass.
+      if (ids.some((id) => !SNOWFLAKE.test(id) || BigInt(id) <= BigInt(after))) fail("history_shape");
+      // Delete every copy: a create retried past its nonce window can leave two.
+      for (const message of page.filter(ours)) await remove(String(message.id));
+      const cursor = ids.reduce((max, id) => (BigInt(id) > BigInt(max) ? id : max), after);
+      // Messages after the pass began need no reading: a later pass covers them.
+      if (page.length === 100 && BigInt(cursor) < BigInt(snowflakeAt(scan))) {
+        this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", cursor, scan, now, card.marker);
+        return;
+      }
+      if (!await this.canReadHistory(token, self, card.channel)) fail("history_unreadable");
+      // No copy is left once a readable pass ends after the create settled: even an ambiguous
+      // create that already had a copy deleted may still land another until then.
+      if (card.state !== "unresolved" || scan >= card.started + SETTLED_MS) return this.retire(card.marker);
+      this.sql.exec("UPDATE cards SET cursor = NULL, scan = NULL, due = ? WHERE marker = ?",
+        Math.max(now + MINUTE, card.started + SETTLED_MS), card.marker);
     } catch (error) {
       const failures = card.failures + 1;
       const exhausted = now - card.ended >= DAY;
@@ -377,6 +430,41 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       return await response.json();
     } catch {
       fail(`${label}_json`);
+    }
+  }
+
+  /** Whether this bot has View Channel and Read Message History in `channel`, computed as Discord does. */
+  private async canReadHistory(token: string, self: string, channel: string): Promise<boolean> {
+    const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
+    const [server, member, target] = await Promise.all([
+      this.read(token, `/guilds/${guild}`, "guild"), this.read(token, `/guilds/${guild}/members/${self}`, "member"),
+      this.read(token, `/channels/${channel}`, "channel"),
+    ]) as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown>];
+    try {
+      if (target.guild_id !== guild) return false;
+      if (server.owner_id === self) return true;
+      const held = new Set([guild, ...(member.roles as string[])]);
+      let permissions = 0n;
+      for (const role of server.roles as { id: string; permissions: string }[]) {
+        if (held.has(role.id)) permissions |= BigInt(role.permissions);
+      }
+      if (permissions & ADMINISTRATOR) return true;
+      const overwrites = target.permission_overwrites as { id: string; type: number; allow: string; deny: string }[];
+      const apply = (list: typeof overwrites) => {
+        let allow = 0n;
+        let deny = 0n;
+        for (const overwrite of list) {
+          allow |= BigInt(overwrite.allow);
+          deny |= BigInt(overwrite.deny);
+        }
+        permissions = (permissions & ~deny) | allow;
+      };
+      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id === guild));
+      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id !== guild && held.has(overwrite.id)));
+      apply(overwrites.filter((overwrite) => overwrite.type === 1 && overwrite.id === self));
+      return (permissions & VIEW_CHANNEL) !== 0n && (permissions & READ_MESSAGE_HISTORY) !== 0n;
+    } catch {
+      fail("permissions_shape");
     }
   }
 
