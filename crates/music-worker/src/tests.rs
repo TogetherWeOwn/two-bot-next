@@ -304,6 +304,13 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     // A fresh group: the sender is replayed, the departed user is not.
     assert_eq!(&restart.as_payload()[..], [26, 5, 1, 0]);
     assert!(!dave.ready());
+    // A commit still in flight from the old group is ignored: no acknowledgment,
+    // audio stays held, and the fresh group then forms.
+    assert!(matches!(dave.binary(29, &[0, 9, 3]), Ok(None)));
+    assert!(!dave.ready());
+    assert!(dave.binary(27, &[1]).unwrap().is_some());
+    assert!(matches!(dave.binary(29, &[0, 0, 1]), Ok(None)));
+    assert!(dave.ready());
 
     // A joining member keys from a welcome, which also holds audio for its transition.
     let mut joiner = e2ee::Dave::default();
