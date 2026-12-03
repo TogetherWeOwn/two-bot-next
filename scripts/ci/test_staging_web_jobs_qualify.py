@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import staging_web_jobs_qualify as qualify  # noqa: E402
+import staging_web_jobs_qualify as qualify
 
 SECRET = "ab" * 32
 NOW = datetime.datetime(2026, 12, 3, 18, 30, tzinfo=datetime.timezone.utc)
