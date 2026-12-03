@@ -509,7 +509,9 @@ private coordination record. It neither waits for the window nor holds it, and
 it still follows the
 [production release gate](../CONTRIBUTING.md#production-release-gate). If a
 Worker-only release turns into a database step, for example a recovery that
-needs a restore, stop and take the window first.
+needs a restore, stop and take the window first. While the other team holds
+the window, automatic promotion stays held, so a Worker-only release goes out
+by manual dispatch (see the readback rule below).
 
 For a database step, both teams acknowledge in the private release
 coordination record who has custody and which team is holding its own
@@ -530,8 +532,12 @@ Before admitting its run, the receiving team reads back the current custody
 agreement and both teams' production run status. Verify that automatic
 promotion for the team standing down is held. When Web takes custody, read
 back Bot's existing [automatic promotion disable](#automatic-promotion).
-Confirm there is no conflicting queued, approval-pending or active run,
-watch, recovery or cleanup. If the readback is unclear, keep production
+Automatic promotion stays held for the whole window because a promoted
+commit could carry a migration. During that hold the standing-down team ships
+a Worker-only release by manual dispatch of its exact SHA after confirming it
+carries no migration or database change; that run is not a conflict.
+Confirm there is no conflicting database step queued, approval-pending or
+active, and no conflicting watch, recovery or cleanup. If the readback is unclear, keep production
 changes on hold and reconcile with the other team. A later attempt uses
 fresh coordination.
 
