@@ -39,7 +39,7 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
     const live = env({ identity: 2, epoch: 4 });
     const response = await smoke(post(), live.value);
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { opus_frames_sent: 55, media_datagrams: 0 });
+    assert.deepEqual(await response.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: true });
     assert.deepEqual(live.calls, [
       `lease ${GUILD} ${GUILD} ${CHANNEL}`,
       `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4}`,
@@ -47,18 +47,18 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
     ]);
     // A receipt from another launch is refused; an unconfirmed stop keeps the lease.
     const stale = env({ identity: 1, epoch: 4 }, "3", false);
-    assert.equal((await smoke(post(), stale.value)).status, 409);
+    const refusedReceipt = await smoke(post(), stale.value);
+    assert.deepEqual([refusedReceipt.status, await refusedReceipt.json()], [409, { stop_confirmed: false }]);
     assert.deepEqual(stale.calls.slice(-1), ["stop 4"]);
     const lingering = env({ identity: 1, epoch: 4 }, "4", false);
     const kept = await smoke(post(), lingering.value);
     assert.equal(kept.status, 502);
-    assert.deepEqual(await kept.json(), { opus_frames_sent: 55, media_datagrams: 0 });
+    assert.deepEqual(await kept.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: false });
     const refused = env({ identity: 1, epoch: 4 }, "4", true, false);
     await assert.rejects(smoke(post(), refused.value));
     assert.deepEqual(refused.calls.map((call) => call.split(" ")[0]), ["lease", "launch"]);
     const busy = env({ busy: [CHANNEL] });
-    assert.equal((await smoke(post(), busy.value)).status, 409);
-    assert.equal(busy.calls.length, 1);
+    assert.deepEqual([(await smoke(post(), busy.value)).status, busy.calls.length], [409, 1]);
   } finally {
     Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
   }
@@ -90,17 +90,16 @@ test("a slow cold start keeps its lease renewed until the stop", async () => {
     const slow = env({ identity: 1, epoch: 9 }, "9");
     let started!: () => void;
     const { fetch, stopAndConfirm } = slow.value.MUSIC_BOT.getByName(`${GUILD}:1`);
-    Object.assign(slow.value.MUSIC_BOT, { getByName: () => ({
-      launch: () => new Promise<void>((resolve) => { started = resolve; }), fetch, stopAndConfirm,
-    }) });
+    const launch = () => new Promise<void>((resolve) => { started = resolve; });
+    Object.assign(slow.value.MUSIC_BOT, { getByName: () => ({ launch, fetch, stopAndConfirm }) });
     const pending = smoke(post(), slow.value);
     await Promise.resolve();
     mock.timers.tick(RENEW_MS * 3); // past the 90 s lease while the container starts
     started();
     assert.equal((await pending).status, 200);
     assert.deepEqual(slow.calls.filter((call) => call.startsWith("renew")), ["renew 1 9", "renew 1 9", "renew 1 9"]);
-    mock.timers.tick(RENEW_MS * 2);
-    assert.equal(slow.calls.filter((call) => call.startsWith("renew")).length, 3); // stopped renewing
+    mock.timers.tick(RENEW_MS * 2); // after the stop, no further renewals
+    assert.equal(slow.calls.filter((call) => call.startsWith("renew")).length, 3);
   } finally {
     mock.timers.reset();
     Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");

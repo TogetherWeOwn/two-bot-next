@@ -17,8 +17,7 @@ const utf8 = new TextEncoder();
  * One staging qualification join through the real lease path: lease, launch,
  * the container's playback receipt, then stop-and-confirm before release.
  * Without a live MUSIC_SMOKE_AUTH the Worker's public origin answers 404 to everything.
- * Only a launch this request made is stopped; a receipt counts as delivered only
- * once its container's exit is confirmed.
+ * Only this request's own launch is stopped; every receipt reports `stop_confirmed`.
  */
 export async function smoke(request: Request, env: SmokeEnv): Promise<Response> {
   const expected = env.MUSIC_SMOKE_AUTH ?? "";
@@ -38,8 +37,8 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   if ("busy" in grant) return new Response(null, { status: 409 });
   const bot = env.MUSIC_BOT.getByName(`${guild}:${grant.identity}`);
   const renewal = setInterval(() => void leases.renew(grant.identity, grant.epoch).catch(() => {}), RENEW_MS);
-  let body: string | null = null;
-  let status = 409;
+  let body = "{}";
+  let [status, stopped] = [409, false];
   try {
     // A failed launch retires itself; one refused because the epoch is already
     // launched belongs to another request, whose container this one must not stop.
@@ -57,9 +56,11 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
     }
   } finally {
     clearInterval(renewal);
-    const stopped = await bot.stopAndConfirm(grant.epoch);
+    stopped = await bot.stopAndConfirm(grant.epoch);
     if (stopped) await leases.release(grant.identity, grant.epoch);
     else if (status === 200) status = 502;
   }
-  return new Response(body, { status, headers: body ? { "content-type": "application/json" } : {} });
+  let fields: object = {};
+  try { fields = JSON.parse(body); } catch { /* reported below as a receipt without counters */ }
+  return Response.json({ ...fields, stop_confirmed: stopped }, { status });
 }

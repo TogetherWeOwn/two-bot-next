@@ -182,8 +182,8 @@ Run the join gate from protected `main` with `gh workflow run deploy-music-stagi
 --ref main -f joins=50 -f channel_id=<staging voice channel>`. It deploys
 `two-music-staging` and drives each join through the real lease, launch and
 stop-and-confirm path. `scripts/ci/music_gate.jq` fails the run unless at least
-49 joins deliver frames and every attempt measures zero 4017 closes and inbound
-media. A person listening confirms audibility. The other rows need their own evidence.
+49 joins deliver frames and every attempt confirms its stop and measures zero 4017
+closes and inbound media. A person listening confirms audibility.
 
 ## Decision record: Container vs VPS
 

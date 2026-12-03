@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 
 GATE = Path(__file__).with_name("music_gate.jq")
-DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0}
+DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0,
+             "stop_confirmed": True}
 FAILED = {**DELIVERED, "status": "503", "opus_frames_sent": 0}
 
 
@@ -30,7 +31,7 @@ class MusicGateTests(unittest.TestCase):
 
     def test_missing_or_invalid_evidence_fails(self):
         for evidence in [{"status": "000"}, {**FAILED, "close_4017": None}, {**FAILED, "media_datagrams": -1},
-                         {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}]:
+                         {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}, {**FAILED, "stop_confirmed": False}]:
             with self.subTest(evidence=evidence):
                 self.assertFalse(gate([DELIVERED] * 49 + [evidence]))
 
