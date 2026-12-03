@@ -1,4 +1,4 @@
-import { type MusicEnv, SNOWFLAKE } from "./guild.ts";
+import { LEASE_MS, type MusicEnv, SNOWFLAKE } from "./guild.ts";
 
 export interface SmokeEnv extends MusicEnv {
   /** Set only by deploy-music-staging, fresh per run; absent everywhere else. */
@@ -9,6 +9,8 @@ export interface SmokeEnv extends MusicEnv {
 }
 
 const KEY = /^[a-f0-9]{64}$/;
+// The synthetic player sends no heartbeats, so this request renews its own lease.
+export const RENEW_MS = LEASE_MS / 3;
 const utf8 = new TextEncoder();
 
 /**
@@ -35,11 +37,17 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   const grant = await leases.lease(guild, channel);
   if ("busy" in grant) return new Response(null, { status: 409 });
   const bot = env.MUSIC_BOT.getByName(`${guild}:${grant.identity}`);
-  // A failed launch retires itself; one refused because the epoch is already
-  // launched belongs to another request, whose container this one must not stop.
-  await bot.launch({ guild, channel, ...grant });
+  const renewal = setInterval(() => void leases.renew(grant.identity, grant.epoch).catch(() => {}), RENEW_MS);
   let body: string | null = null;
   let status = 409;
+  try {
+    // A failed launch retires itself; one refused because the epoch is already
+    // launched belongs to another request, whose container this one must not stop.
+    await bot.launch({ guild, channel, ...grant });
+  } catch (error) {
+    clearInterval(renewal);
+    throw error;
+  }
   try {
     const receipt = await bot.fetch("http://container/receipt");
     if (receipt.headers.get("x-music-epoch") === String(grant.epoch)) {
@@ -48,6 +56,7 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
       await receipt.body?.cancel();
     }
   } finally {
+    clearInterval(renewal);
     const stopped = await bot.stopAndConfirm(grant.epoch);
     if (stopped) await leases.release(grant.identity, grant.epoch);
     else if (status === 200) status = 502;

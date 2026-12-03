@@ -181,12 +181,9 @@ Pass criteria (all must hold):
 Run the join gate from protected `main` with `gh workflow run deploy-music-staging.yml
 --ref main -f joins=50 -f channel_id=<staging voice channel>`. It deploys
 `two-music-staging` and drives each join through the real lease, launch and
-stop-and-confirm path. The run fails unless at least 49 joins deliver frames
-and every attempt reports zero `close_4017` and zero `media_datagrams`; an
-attempt without both counters fails the run. A person listening in the channel
-confirms the joins are audible. The smoke key expires with the run's budget and
-is rotated when the job ends; `joins=0` deploys it disarmed. The rekey,
-sustained-playback and footprint rows still need their own evidence.
+stop-and-confirm path. `scripts/ci/music_gate.jq` fails the run unless at least
+49 joins deliver frames and every attempt measures zero 4017 closes and inbound
+media. A person listening confirms audibility. The other rows need their own evidence.
 
 ## Decision record: Container vs VPS
 

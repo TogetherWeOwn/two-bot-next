@@ -89,18 +89,8 @@ jobs:
               tee -a "$scratch/receipts"
           done
           (( JOINS == 0 )) && exit 0
-          # Phase 4c transport gate: at least 98% delivered, and every attempt measured
-          # zero 4017 closes and zero inbound media. A missing counter fails the run.
-          # Audibility is confirmed by a person listening in the channel, not here.
-          jq -se --argjson joins "$JOINS" '
-            def count: type == "number" and . >= 0 and . == floor;
-            { joins: $joins,
-              delivered: map(select(.status == "200" and .self_deaf == true and (.opus_frames_sent | type == "number" and . > 0))) | length,
-              unmeasured: map(select((.close_4017 | count | not) or (.media_datagrams | count | not))) | length,
-              close_4017: map(.close_4017 | numbers) | add,
-              media_datagrams: map(.media_datagrams | numbers) | add }
-            | ., (.delivered * 50 >= .joins * 49 and .unmeasured == 0 and .close_4017 == 0 and .media_datagrams == 0)' \
-            "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Phase 4c transport gate; a person listening in the channel confirms audibility.
+          jq -se --argjson joins "$JOINS" -f ../scripts/ci/music_gate.jq "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Rotate the smoke key out of reach
         if: always() && steps.deploy.outputs.deployed == 'true'
         env:
