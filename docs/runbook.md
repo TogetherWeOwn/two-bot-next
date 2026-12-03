@@ -193,8 +193,8 @@ npm --prefix wrangler run containers -- instances "${CONTAINER_APPLICATION_ID}" 
 ```
 
 Workers Observability retains unsampled Logs for staging and production and
-unsampled Traces for staging. The configuration removes query strings before
-storage. See [the observability runbook](runbook-observability.md).
+Traces for both: every staging invocation and a 10% sample of production
+invocations. The configuration removes query strings before storage. See [the observability runbook](runbook-observability.md).
 
 `logs` is **Worker/DO tail**, not Rust stdout. Stop it when the bounded incident
 observation is complete. For Rust stdout/stderr, use the affected container's

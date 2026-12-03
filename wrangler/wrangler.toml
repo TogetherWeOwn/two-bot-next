@@ -255,10 +255,11 @@ enabled = true
 head_sampling_rate = 1
 invocation_logs = true
 
-# Keep production dark until privacy policy V12 is live.
+# Privacy policy V12 covers traces. Sample 10% to keep trace volume and cost
+# low; logs above stay unsampled, so errors are never dropped.
 [env.production.observability.traces]
-enabled = false
-head_sampling_rate = 1
+enabled = true
+head_sampling_rate = 0.1
 
 [env.staging.observability.logs]
 enabled = true

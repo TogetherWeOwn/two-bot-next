@@ -14,7 +14,8 @@ No Gatus or third-party monitor is used.
   and DO logs only; it is not a Rust container log command.
 - **Worker and Durable Object traces:** Select the staging or production
   Worker in Workers Observability and open **Traces**. Staging records every
-  invocation. Production traces are held until privacy policy V12 is live.
+  invocation. Production records a 10% head sample of invocations; its logs
+  stay unsampled.
   Wrangler removes query strings from stored logs and traces. Use the Ray ID
   to find a request from its report.
 - **Container logs:** Workers Observability's `containers` dataset, or the
