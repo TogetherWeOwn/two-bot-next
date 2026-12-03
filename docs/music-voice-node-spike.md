@@ -221,16 +221,21 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
   until then the transport must stay dark.
 - Member-typed search text travels only in the signed body of
-  `POST /internal/search` (`{"q": "..."}`, at most 160 characters). No control
+  `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
+  characters). No control
   route takes a query string: the two-bot relay refuses any URL with `?`
   before forwarding, and the music Worker never routes one. Callers must keep
   member text in the body, because Workers invocation logs record the URL a
   caller sends even when it is refused.
-- A search may carry `"expires_at_ms"` (Unix milliseconds, at most 10 s
-  ahead) in the same signed body. The Catalogue refuses it with 408 just
-  before ranking once that time has passed, so a search queued behind the
-  Durable Object's input gate after its caller gave up costs no ranking.
-  The field is optional until the bot sends it on every search (#3027).
+- Every search carries `"expires_at_ms"` (Unix milliseconds, at most 10 s
+  ahead) in the same signed body; one without it gets 400. The bot sets it
+  to its own wait: autocomplete's share of Discord's window, at most 1 s, or
+  the 2 s command search timeout. The Catalogue refuses the search with 408
+  just before ranking once that time has passed, so a search queued behind
+  the Durable Object's input gate after its caller gave up costs no ranking.
+  The expiry is the first refused millisecond. Both clocks are the host's: a
+  bot clock behind the Worker's by more than the wait fails the search closed,
+  and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.

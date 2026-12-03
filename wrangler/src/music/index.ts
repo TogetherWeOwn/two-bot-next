@@ -50,17 +50,16 @@ export const MAX_SEARCH_TTL_MS = 10_000;
 /**
  * A `{"q": "...", "expires_at_ms": <unix ms>}` search body: at most
  * MAX_QUERY_CHARS characters, and an expiry no further out than
- * MAX_SEARCH_TTL_MS. The expiry is optional until every client sends it.
+ * MAX_SEARCH_TTL_MS. A search with no expiry is refused.
  */
-function searchBody(body: Uint8Array, now: number): { q: string; expires?: number } | undefined {
+function searchBody(body: Uint8Array, now: number): { q: string; expires: number } | undefined {
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const keys = Object.keys(parsed).sort().join();
-    if (keys !== "q" && keys !== "expires_at_ms,q") return;
-    const { q, expires_at_ms: expires } = parsed as { q: unknown; expires_at_ms?: unknown };
+    if (keys !== "expires_at_ms,q") return;
+    const { q, expires_at_ms: expires } = parsed as { q: unknown; expires_at_ms: unknown };
     if (typeof q !== "string" || q.length > MAX_QUERY_CHARS) return;
-    if (expires === undefined) return { q };
     if (Number.isSafeInteger(expires) && (expires as number) > 0 && (expires as number) <= now + MAX_SEARCH_TTL_MS) {
       return { q, expires: expires as number };
     }
@@ -154,16 +153,17 @@ export class Catalogue extends DurableObject<Env> {
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
     const claimed = signed && claimNonce(this.ctx.storage, signed);
     if (!claimed) return new Response(null, { status: 401 });
-    const search = action === "search" ? searchBody(signed.body, Date.now()) : signed.body.length ? undefined : { q: "" };
-    if (search === undefined) return new Response(null, { status: 400 });
     if (action === "sync") {
+      if (signed.body.length) return new Response(null, { status: 400 });
       if (!this.syncing) await this.schedule(0);
       return new Response(null, { status: 202 });
     }
+    const search = searchBody(signed.body, Date.now());
+    if (search === undefined) return new Response(null, { status: 400 });
     if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
     // Checked last before ranking, so work queued behind the input gate after
     // its caller stopped waiting costs no ranking.
-    if (search.expires !== undefined && Date.now() > search.expires) return new Response(null, { status: 408 });
+    if (Date.now() >= search.expires) return new Response(null, { status: 408 });
     const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
     const table = this.#state().published === 0 ? "tracks0" : "tracks1";
     const results = tokens.length ? this.sql.exec(
