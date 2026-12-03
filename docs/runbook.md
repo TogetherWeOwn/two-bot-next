@@ -3278,10 +3278,14 @@ two bindings and activate the result with `wrangler versions deploy`. A
 Worker-only version skips the protected rollout and ownership handoff, and
 the running container keeps the sender it registered at startup.
 
-- **Stop Page posts now.** Deactivate the n8n receiver workflow above. The
-  bot gets a non-2xx answer and retries the same stored body until the
-  event's start time, then clears the copy without posting. Reactivate the
-  workflow to resume delivery.
+- **Stop new deliveries now.** Deactivate the n8n receiver workflow above.
+  The bot gets a non-2xx answer and retries the same stored body until the
+  event's start time, then clears the copy without posting. Deactivation
+  does not stop an execution that already accepted an event: let queued and
+  running executions finish or stop them, and check each one for an
+  uncertain Postiz submission. Keep the deduplication ledger intact and
+  recover uncertain submissions by event key, as above, before you
+  reactivate the workflow.
 - **Stop the sender itself.** Use the protected
   [production deploy workflow](production-deploy.md#production-worker-deploy)
   in the shared production window: its **Roll back** dispatch to a verified
