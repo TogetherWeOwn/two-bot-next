@@ -274,8 +274,11 @@ impl VoiceEventSink for MusicVoiceTap {
         }
     }
 
+    /// `/music` reads members' voice states, so a cold resume needs READY too.
     fn needs_bootstrap(&self, cache: &DefaultInMemoryCache) -> bool {
-        self.inner
+        let cold = self.commands.is_some() && cache.current_user().is_none();
+        cold || self
+            .inner
             .as_ref()
             .is_some_and(|inner| inner.needs_bootstrap(cache))
     }
@@ -886,5 +889,9 @@ mod tests {
         let sink = MusicVoiceTap::wrap(None, Some(STAGING), Some(commands)).expect("wired");
         sink.handle(&Event::GatewayHeartbeatAck, &DefaultInMemoryCache::new());
         assert_eq!(seen.load(Ordering::Relaxed), 1);
+        assert!(
+            sink.needs_bootstrap(&DefaultInMemoryCache::new()),
+            "a cold resume reloads voice"
+        );
     }
 }
