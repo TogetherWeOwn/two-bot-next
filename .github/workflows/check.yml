@@ -3821,6 +3821,7 @@ jobs:
         run: |
           python3 scripts/check-env-bindings.py wrangler.toml
           python3 scripts/test-env-bindings.py
+          python3 scripts/test-music-deploy.py
       - name: Verify frozen legacy registry export preconditions
         if: needs.job-inputs.outputs.worker != 'false'
         run: node --test ../scripts/test-export-legacy-registry.mjs

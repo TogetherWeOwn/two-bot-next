@@ -243,6 +243,9 @@ TWO_RETENTION_MODE = "execute"
 V12_EFFECTIVE_AT = "2026-12-02T10:21:42Z"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
+# TWO Music control routing stays dark until the reviewed activation
+# change (docs/production-deploy.md, "TWO Music"); the checker requires it.
+TWO_MUSIC_ENABLED = "0"
 
 # Nothing deploys the env-less Worker. Keep each named environment explicit.
 [env.production.observability]
