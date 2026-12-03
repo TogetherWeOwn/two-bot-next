@@ -53,6 +53,7 @@ fn load() -> Result<Api, Error> {
         .mode(0o700)
         .create(&dir)
         .map_err(|_| Error)?;
+    let created = fs::symlink_metadata(&dir).map_err(|_| Error)?;
     let path = dir.join("libdave.so");
     let built = Command::new("cc")
         .env("TMPDIR", &dir)
@@ -69,12 +70,17 @@ fn load() -> Result<Api, Error> {
     let api = built.then(|| {
         let file = fs::File::open(&path).map_err(|_| Error)?;
         // The descriptor must be this process's regular file at that very entry,
-        // not a symlink's target, before anything changes its mode.
+        // not a symlink's target, in the directory created above rather than a
+        // swapped one, before anything changes its mode.
         let owner = fs::metadata("/proc/self").map_err(|_| Error)?.uid();
+        let parent = fs::symlink_metadata(&dir).map_err(|_| Error)?;
         let entry = fs::symlink_metadata(&path).map_err(|_| Error)?;
         let opened = file.metadata().map_err(|_| Error)?;
-        if !entry.is_file()
-            || (entry.dev(), entry.ino()) != (opened.dev(), opened.ino())
+        let same = |a: &fs::Metadata, b: &fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+        if !parent.is_dir()
+            || !same(&parent, &created)
+            || !entry.is_file()
+            || !same(&entry, &opened)
             || opened.uid() != owner
         {
             return Err(Error);

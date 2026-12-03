@@ -45,7 +45,8 @@ FORBIDDEN_SYMBOL = re.compile(
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
     # The test fixture hook loads an unpinned library; even a forced debug release must not ship it.
-    r"|\bmusic_worker_dave(?:\[[0-9a-f]+\])?::fixture::"
+    # Only the crate root: a nested `other::music_worker_dave::fixture` module is not the hook.
+    r"|(?<![\w:])music_worker_dave(?:\[[0-9a-f]+\])?::fixture::"
 )
 # The worker may load a library at run time only through music-worker-dave:
 # one loader call site in the ELF, and no shared object named besides the pinned
