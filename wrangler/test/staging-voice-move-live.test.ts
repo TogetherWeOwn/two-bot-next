@@ -63,7 +63,9 @@ test("the Web session sends the member cookie only to the companion and move rou
     },
   });
   assert.throws(() => session.request(`${origin}/elsewhere`, {}), /unconfirmed/);
-  await session.request(`${origin}/__probe/voice-move/session`, { method: "POST", headers: { origin }, redirect: "follow" });
+  await session.request(`${origin}/__probe/voice-move/session`,
+    { method: "POST", headers: { origin }, redirect: "follow", dispatcher: {} } as RequestInit);
+  assert.equal("dispatcher" in sent[0].init, false, "the caller cannot pick where the cookie goes");
   const signal = new AbortController().signal;
   const moved = await session.move({ channelId: "3".repeat(18), signal });
   assert.deepEqual(moved, { status: 200, body: { ok: true, request_id: "r", result: { outcome: "moved" } } });
@@ -115,7 +117,9 @@ test("effective Connect follows owner, administrator, overwrites and timeout", (
   assert.equal(can({ discordId: "21" }), true, "role allow beats @everyone deny");
   assert.equal(can({ discordId: "11" }), true, "owner");
   assert.equal(can({ member: { roles: ["12"], communication_disabled_until: null } }), true, "administrator");
-  assert.throws(() => can({ discordId: "21", member: { roles: ["13"] } }), /unconfirmed/, "missing timeout evidence");
+  for (const member of [{ roles: ["13"] }, { roles: ["13"], communication_disabled_until: "0" }]) {
+    assert.throws(() => can({ discordId: "21", member }), /unconfirmed/, "unreadable timeout evidence");
+  }
   assert.equal(can({ discordId: "21", member: { roles: ["13"], communication_disabled_until: new Date(10).toISOString() } }),
     false, "timed out");
 });

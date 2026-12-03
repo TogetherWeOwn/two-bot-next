@@ -16,6 +16,8 @@ const VIEW_CHANNEL = 1n << 10n;
 const READ_MESSAGE_HISTORY = 1n << 16n;
 const CONNECT = 1n << 20n;
 const DEPARTURE_POLL_MS = 1000;
+const CHECKPOINT_MS = 20_000;
+const DISCORD_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const snowflake = (value) => typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value)
   && BigInt(value) < 2n ** 64n;
@@ -24,6 +26,7 @@ const bits = (value) => {
   return BigInt(value);
 };
 const unconfirmed = () => new Error("staging_voice_move_live_unconfirmed");
+const refuse = () => { throw unconfirmed(); };
 
 async function readBounded(response, limit, signal) {
   const reader = response.body?.getReader();
@@ -31,14 +34,12 @@ async function readBounded(response, limit, signal) {
   const chunks = [];
   let bytes = 0;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
       signal?.throwIfAborted();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > limit) throw unconfirmed();
-      chunks.push(value);
+      if ((bytes += next.value.byteLength) > limit) throw unconfirmed();
+      chunks.push(next.value);
     }
+    signal?.throwIfAborted();
   } finally {
     void reader.cancel().catch(() => {});
   }
@@ -66,11 +67,11 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
   if (!snowflake(discordId) || typeof cookie !== "string" || !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{16,4096}$/.test(cookie)
     || typeof fetch !== "function") throw unconfirmed();
   const header = `${SESSION_COOKIE}=${cookie}`;
-  const send = (url, init) => {
-    const headers = new Headers(init.headers);
+  const send = (url, { method, headers: given, body, signal, cache, duplex }) => {
+    const headers = new Headers(given);
     headers.set("cookie", header);
-    // Never follow a redirect with the member's cookie, whatever the caller asked.
-    return fetch(url, { ...init, headers, redirect: "error" });
+    // Allowlisted options only (no caller dispatcher), and never follow a redirect with the cookie.
+    return fetch(url, { method, headers, body, signal, cache, duplex, redirect: "error" });
   };
   return Object.freeze({
     environment: "staging",
@@ -141,7 +142,7 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   // A timed-out member keeps only view and history. Discord sends null for no timeout; refuse anything unreadable.
   const until = member.communication_disabled_until;
   const timeout = until === null ? 0 : Date.parse(until);
-  if ((typeof until !== "string" && until !== null) || Number.isNaN(timeout)) throw unconfirmed();
+  if (until !== null && !(typeof until === "string" && DISCORD_TIME.test(until) && timeout > 0)) throw unconfirmed();
   if (timeout > now) permissions &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
   return { admin: false, permissions };
 }
@@ -150,22 +151,17 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
  * test. `announce` receives fixed checkpoint names only, for the member's custodian. */
 export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis.fetch, now = Date.now,
   announce = () => {}, pause = (ms, signal) => sleep(ms, undefined, { signal }) }) {
-  const { guildId, discordId, channelIds } = fixture ?? {};
-  if (fixture?.environment !== "staging" || ![guildId, discordId, ...(channelIds ?? [])].every(snowflake)
+  const { guildId, discordId } = fixture ?? {};
+  const channelIds = Object.freeze([...(fixture?.channelIds ?? [])]);
+  if (fixture?.environment !== "staging" || ![guildId, discordId, ...channelIds].every(snowflake)
     || channelIds.length !== 2 || typeof token !== "string" || !/^[\x21-\x7e]{50,200}$/.test(token)) throw unconfirmed();
 
   async function get(path, signal, { allowUnknownVoiceState = false } = {}) {
-    let response;
-    let body;
-    try {
-      response = await fetch(`${DISCORD_API}${path}`, { redirect: "error", cache: "no-store", signal,
-        headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" } });
-      // A collapsed duplicate key (for example two error codes) is not evidence.
-      body = parseStrict(await readBounded(response, MAX_DISCORD_BYTES, signal));
-    } catch {
-      // Transport and parser errors can echo private values. Report only the fixed refusal.
-      throw unconfirmed();
-    }
+    // Transport and parser errors can echo private values. Report only the fixed refusal.
+    const response = await fetch(`${DISCORD_API}${path}`, { redirect: "error", cache: "no-store", signal,
+      headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" } }).catch(refuse);
+    // A collapsed duplicate key (for example two error codes) is not evidence.
+    const body = await readBounded(response, MAX_DISCORD_BYTES, signal).then(parseStrict).catch(refuse);
     if (response.status === 404 && allowUnknownVoiceState && body?.code === UNKNOWN_VOICE_STATE) return null;
     if (response.status !== 200 || body === null || typeof body !== "object") throw unconfirmed();
     return body;
@@ -208,15 +204,14 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
       const [source, destination] = await together(signal, (both) => channelIds.map((id) => read(id, both)));
       return { source, destination };
     },
-    async observe({ checkpoint, channelId, signal } = {}) {
-      // The caller's deadline bounds the departure poll and every read.
-      if (!(signal instanceof AbortSignal)) throw unconfirmed();
+    async observe({ checkpoint, channelId, signal: given } = {}) {
+      // The caller's deadline bounds every read; the adapter caps a checkpoint at 20 seconds too.
+      if (!(given instanceof AbortSignal)) throw unconfirmed();
+      const signal = AbortSignal.any([given, AbortSignal.timeout(CHECKPOINT_MS)]);
       announce(checkpoint);
-      if (checkpoint === "before:not_connected") {
-        // The custodian disconnects the member now. Wait within this checkpoint's budget.
-        while (await connectedChannel(signal) !== null) {
-          await pause(DEPARTURE_POLL_MS, signal);
-        }
+      // At before:not_connected the custodian disconnects the member. Wait within this checkpoint's budget.
+      while (checkpoint === "before:not_connected" && await connectedChannel(signal) !== null) {
+        await pause(DEPARTURE_POLL_MS, signal);
       }
       return read(channelId, signal);
     },
