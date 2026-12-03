@@ -221,6 +221,8 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         loader = "runtime loader may name only /opt/dave/lib/libdave.so"
         self.assert_blocked(loader, "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
+        argv = self.compile_elf("pinned_and_argv_loader.c", "-ldl")
+        self.assert_blocked("expected one runtime loader call site, found 2", "--music-worker-binary", argv)
         extra = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="libopus.so.0"')
         self.assert_blocked(loader + ", found ['libopus.so.0']", "--music-worker-binary", extra)
         (self.music_workspace() / "src/load.rs").write_text("use libloading::Library;\n")

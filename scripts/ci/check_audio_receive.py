@@ -44,9 +44,11 @@ FORBIDDEN_SYMBOL = re.compile(
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
 )
-# The worker may load a library at run time only through music-worker-dave,
-# and its ELF may name no shared object besides the pinned libdave.
+# The worker may load a library at run time only through music-worker-dave:
+# one loader call site in the ELF, and no shared object named besides the pinned
+# libdave. A second call site could load a path chosen at run time.
 LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
+LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+)?>")
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b")
 PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
 # Rust string literals are not NUL-terminated, so a name may run into the next literal.
@@ -193,6 +195,18 @@ def check_binary(binary: Path) -> list[str]:
         allowed = [PINNED_LIBRARY, *(name.encode() for name in needed + interpreter)]
         unpinned = sorted({name.decode("ascii", "replace") for name in SHARED_OBJECT.findall(content)
                            if (b"/" in name or b"lib" in name) and not name.endswith(tuple(allowed))})
+        code = subprocess.run(["objdump", "--disassemble", "--no-show-raw-insn", str(binary.resolve())],
+                              check=True, capture_output=True, text=True, errors="replace", timeout=300,
+                              env={**os.environ, "LC_ALL": "C"}).stdout
+        # Count references from code, not the loader's own PLT stub or its label.
+        sites, section = 0, ""
+        for line in code.splitlines():
+            if line.startswith("Disassembly of section "):
+                section = line.removeprefix("Disassembly of section ").rstrip(":")
+            elif not section.startswith(".plt") and line.startswith(" ") and LOADER_REFERENCE.search(line):
+                sites += 1
+        if sites != 1:
+            violations.add(f"music-worker ELF: expected one runtime loader call site, found {sites}")
         if PINNED_LIBRARY not in content or unpinned:
             violations.add(f"music-worker ELF: runtime loader may name only {PINNED_LIBRARY.decode()}, found {unpinned}")
     return sorted(violations)

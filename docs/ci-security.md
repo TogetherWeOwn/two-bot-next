@@ -174,7 +174,7 @@ on the unstripped executable before copying the same bytes into the runtime imag
 The worker's `#![cfg(test)]` module in `src/tests.rs` decrypts only synthetic RTP packets.
 The worker sets `self_deaf=true` on every Discord voice-state update.
 Launch requires a staging test with two people speaking and zero incoming frames received or decoded.
-The worker's ELF may use the runtime loader only through `music-worker-dave`, and it may name no shared object besides
+The worker's ELF may use the runtime loader only through `music-worker-dave`, from one call site, and it may name no shared object besides
 the pinned `/opt/dave/lib/libdave.so` and its own dynamic dependencies.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".
 
