@@ -80,7 +80,7 @@ test("music Durable Object helpers are not callable over RPC", { timeout: 20_000
 
 // MusicBot inherits the Containers SDK's public methods. Every member on its
 // prototype chain is called over real workerd RPC; only the intended surface
-// and the runtime's `alarm` handler may be found.
+// may be found. `alarm` stays inherited for the runtime, which refuses it over RPC.
 const BOT_RPC = ["alarm", "fetch", "heartbeat", "launch", "onStop", "press", "stopAndConfirm"];
 
 test("MusicBot's inherited Containers SDK members are not callable over RPC", { timeout: 20_000 }, async (t) => {
@@ -115,6 +115,18 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
             }
           }
           const stub = env.MUSIC_BOT.getByName("100000000000000001:1");
+          const reserved = {};
+          // workerd reserves alarm for its own dispatch; a stub holder cannot run it.
+          try {
+            reserved.alarm = String(await stub.alarm());
+          } catch (error) {
+            reserved.alarm = String(error);
+          }
+          try {
+            reserved.pipelined = JSON.stringify(await stub.effectiveAllowedHosts.length);
+          } catch (error) {
+            reserved.pipelined = String(error);
+          }
           for (const name of ["effectiveAllowedHosts", "effectiveDeniedHosts"]) {
             try {
               outcomes[name + " (read)"] = JSON.stringify(await stub[name]);
@@ -124,7 +136,7 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
           }
           // The intended surface still answers, and the SDK's fetch no longer forwards.
           const control = [await stub.heartbeat(1, "0".repeat(32)), (await stub.fetch("https://music/")).status];
-          return Response.json({ members: [...members], outcomes, control });
+          return Response.json({ members: [...members], outcomes, reserved, control });
         },
       };`,
     },
@@ -135,8 +147,12 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
     durableObjects: { MUSIC_BOT: { className: "Bot", useSQLite: true } },
   }));
   t.after(() => mf.dispose());
-  const { members, outcomes, control } = await (await mf.dispatchFetch("https://worker/")).json() as
-    { members: string[]; outcomes: Record<string, string>; control: unknown };
+  const { members, outcomes, reserved, control } = await (await mf.dispatchFetch("https://worker/")).json() as
+    { members: string[]; outcomes: Record<string, string>; reserved: unknown; control: unknown };
+  assert.deepEqual(reserved, {
+    alarm: "TypeError: 'alarm' is a reserved method and cannot be called over RPC.",
+    pipelined: `TypeError: The RPC receiver does not implement the method "effectiveAllowedHosts".`,
+  });
   assert.deepEqual(control, [false, 404]);
   // The chain really includes the SDK: the probe is not vacuous.
   for (const name of ["destroy", "start", "startAndWaitForPorts", "stop", "schedule", "sql", "containerFetch", "allowHost",
