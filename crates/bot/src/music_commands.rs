@@ -175,11 +175,13 @@ impl<'de> serde::Deserialize<'de> for Rows {
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
                 let mut songs = Vec::new();
-                while let Some(song) = seq.next_element()? {
+                // Rows must be objects: a positional array would decode into mislabeled fields.
+                while let Some(row) = seq.next_element::<serde_json::Map<_, _>>()? {
                     if songs.len() == MAX_ROWS {
                         return Err(serde::de::Error::invalid_length(MAX_ROWS + 1, &self));
                     }
-                    songs.push(song);
+                    let row = serde_json::Value::Object(row);
+                    songs.push(serde_json::from_value(row).map_err(serde::de::Error::custom)?);
                 }
                 Ok(Rows(songs))
             }

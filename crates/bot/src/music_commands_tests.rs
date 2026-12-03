@@ -243,20 +243,28 @@ fn search_requests_carry_a_to_music_envelope_over_the_exact_target() {
 
 /// Serve one canned HTTP response and return the request it received.
 async fn serve(status: &str, body: String) -> (SignedMusic, tokio::task::JoinHandle<String>) {
+    let length = body.len();
+    let reply =
+        format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}");
+    serve_raw(reply, Duration::ZERO).await
+}
+
+/// Write `reply`, then hold the connection open for `hold` before closing it.
+async fn serve_raw(
+    reply: String,
+    hold: Duration,
+) -> (SignedMusic, tokio::task::JoinHandle<String>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hex::encode(rand::random::<[u8; 32]>());
     let mut music = SignedMusic::new(&key).unwrap();
     music.origin = format!("http://{}", listener.local_addr().unwrap());
-    let reply = format!(
-        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
     let served = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = vec![0; 4096];
         let read = socket.read(&mut request).await.unwrap();
-        socket.write_all(reply.as_bytes()).await.unwrap();
+        let _ = socket.write_all(reply.as_bytes()).await;
+        tokio::time::sleep(hold).await;
         String::from_utf8_lossy(&request[..read]).into_owned()
     });
     (music, served)
@@ -298,4 +306,23 @@ fn search_text_is_cut_to_whole_characters_within_the_worker_query_limit() {
     let query = bounded_query(&"あ".repeat(160));
     assert!(query.len() < MAX_QUERY);
     assert_eq!(query, format!("q={}", "%E3%81%82".repeat(113)));
+}
+
+#[tokio::test]
+async fn search_refuses_positional_oversized_and_stalled_answers() {
+    let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A","R"]]"#.to_owned();
+    let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
+    let oversized = format!("[{}]", vec![row; 2000].join(","));
+    for body in [positional, oversized] {
+        let (music, _served) = serve("200 OK", body).await;
+        assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
+    }
+    let stalled = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n[".to_owned();
+    let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the deadline covers the body read"
+    );
 }
