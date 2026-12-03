@@ -255,7 +255,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "4c99e1430dfba6e94978dd871a55025eb0c8bcc63376003f196820f65efa98b7",
+    "deploy-music-staging.yml": "2e9913eda0167e4d19a9b530d9039d823c85ca4ce7578feccd400efd4e0b4c3f",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
