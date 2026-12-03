@@ -115,9 +115,11 @@ export class MusicBot extends Container<MusicEnv> {
    */
   async press(epoch: number, press: Press): Promise<string | null> {
     const session = await this.session();
-    if (session?.epoch !== epoch || session.phase !== "running" || !this.ctx.container?.running) return ENDED;
+    const container = this.ctx.container;
+    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return ENDED;
     try {
-      const response = await this.containerFetch("http://music/control", {
+      // Straight to the running process's port: containerFetch would start a stopped container.
+      const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
         method: "POST", signal: AbortSignal.timeout(10_000),
         headers: { "content-type": "application/json", "x-music-session": session.key },
         body: JSON.stringify(press),

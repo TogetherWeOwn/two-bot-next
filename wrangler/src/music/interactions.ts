@@ -10,6 +10,9 @@ const BODY_LIMIT = 64 * 1024;
 const TOKEN = /^[A-Za-z0-9._-]{1,512}$/;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
+// Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
+const READ_MS = 2_000;
+const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 
 /** A verified card button press, everything the session needs to apply or refuse it. */
 export type Press = {
@@ -57,18 +60,22 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   };
 }
 
-/** An ephemeral reply through the interaction token; mentions never ping. */
-export async function followUp(application: string, token: string, content: string): Promise<void> {
-  const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}`, {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ content, flags: EPHEMERAL, allowed_mentions: { parse: [] } }),
-  });
-  await response.body?.cancel();
-}
-
-function reply(body: object): Response {
-  return Response.json(body);
+/**
+ * An ephemeral reply through the interaction token; mentions never ping. A fast refusal can
+ * reach Discord before it has processed the inline ACK, which it answers with 404, so that
+ * is retried briefly.
+ */
+export async function followUp(application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS): Promise<void> {
+  for (const delay of [0, ...delays]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}`, {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content, flags: EPHEMERAL, allowed_mentions: { parse: [] } }),
+    });
+    await response.body?.cancel();
+    if (response.status !== 404) return;
+  }
 }
 
 /**
@@ -80,7 +87,7 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
   const identity = Number(route?.[1]);
   if (request.method !== "POST" || !route || identity > poolSize(env)) return new Response(null, { status: 404 });
-  const body = await boundedBody(request, BODY_LIMIT);
+  const body = await boundedBody(request, BODY_LIMIT, AbortSignal.timeout(READ_MS));
   if (!body) return new Response(null, { status: 413 });
   if (!await signed(env[`MUSIC_BOT_PUBKEY_${identity}`], request, body, Date.now())) return new Response(null, { status: 401 });
   let payload: Record<string, any>;
@@ -89,14 +96,14 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
   } catch {
     return new Response(null, { status: 400 });
   }
-  if (payload?.type === 1) return reply({ type: 1 });
+  if (payload?.type === 1) return Response.json({ type: 1 });
   const application: unknown = payload?.application_id;
   const token: unknown = payload?.token;
   if (typeof application !== "string" || !SNOWFLAKE.test(application) || typeof token !== "string" || !TOKEN.test(token)) {
     return new Response(null, { status: 400 });
   }
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID);
-  if (!pressed) return reply({ type: 4, data: { content: ENDED, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  if (!pressed) return Response.json({ type: 4, data: { content: ENDED, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let refusal: string | null;
     try {
@@ -106,5 +113,5 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
     }
     if (refusal) await followUp(application, token, refusal).catch(() => {});
   })());
-  return reply({ type: 6 });
+  return Response.json({ type: 6 });
 }

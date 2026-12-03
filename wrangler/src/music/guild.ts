@@ -154,8 +154,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   async press(press: Press): Promise<string | null> {
     this.bind(press.guild);
-    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ?",
-      press.identity, press.channel, Date.now(), poolSize(this.env));
+    const live = (epoch?: number) => this.rows<Slot>(
+      "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
+      press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
+    const slot = live();
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
     if (!token) return UNAVAILABLE;
@@ -167,6 +169,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (response.status !== 200) return (await response.body?.cancel(), UNAVAILABLE);
     const state = await response.json<{ channel_id?: unknown }>().catch(() => null);
     if (state?.channel_id !== slot.channel) return NOT_LISTENING;
+    // The lease may have expired or begun stopping during the lookup.
+    if (!live(slot.epoch)) return ENDED;
     return this.bot(press.identity).press(slot.epoch, press);
   }
 
