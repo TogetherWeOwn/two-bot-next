@@ -140,7 +140,10 @@ not authentication, and a Cloudflare public route is not private merely because
 its upstream Container socket is private. Production/staging signing secrets,
 Discord guilds and database bindings must be disjoint. Staging and production
 [observability](../wrangler/wrangler.toml) retains invocation URLs with query
-strings removed. Staging fetch traces can capture the Discord channel ID.
+strings removed. Staging and sampled production fetch traces can capture the
+Discord channel ID. Cloudflare's fetch-handler spans also record the request
+path, User-Agent and Cloudflare-derived location (city, region) for seven days,
+including redirect visits that return 404; Privacy Policy V12 discloses this.
 Discord authorization stays in the header that fetch spans omit. No
 deployed isolation, TLS setting, key custody or Cloudflare WAF configuration
 was verified here.

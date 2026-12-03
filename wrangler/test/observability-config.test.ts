@@ -15,6 +15,7 @@ const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const REQUIRED_ENVS = ["staging", "production"];
 
 const MISSING = "missing (an inherited top-level block does not count)";
+const MAX_TRACE_RATE = 0.1;
 
 type Toggle = { enabled?: unknown; head_sampling_rate?: unknown; invocation_logs?: unknown };
 type Observability = Toggle & { redact_query_string?: unknown; logs?: Toggle; traces?: Toggle };
@@ -47,12 +48,13 @@ function observabilityErrors(raw: RawConfig): string[] {
       errors.push(`${prefix}: logs and invocation logs must stay on`);
     }
     if (o.redact_query_string !== true) errors.push(`${prefix}: query redaction must be enabled`);
-    const expectedTraces = name === "staging";
-    if (o.traces?.enabled !== expectedTraces) {
-      errors.push(`${prefix}: traces must stay ${expectedTraces ? "on" : "off"}`);
-    }
-    if (expectedTraces && (o.traces?.head_sampling_rate ?? rate) !== 1) {
-      errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
+    if (o.traces?.enabled !== true) errors.push(`${prefix}: traces must stay on`);
+    const traceRate = o.traces?.head_sampling_rate;
+    if (name === "staging") {
+      if ((traceRate ?? rate) !== 1) errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
+    } else if (typeof traceRate !== "number" || !(traceRate > 0 && traceRate <= MAX_TRACE_RATE)) {
+      // Trace volume drives cost; logs stay unsampled, so errors are kept.
+      errors.push(`${prefix}: traces.head_sampling_rate must be a number in (0, ${MAX_TRACE_RATE}]`);
     }
   }
   return errors;
@@ -77,7 +79,7 @@ test("every environment explicitly defaults ops alert forwarding to off", () => 
   }
 });
 
-test("named envs deploy full Logs, full staging Traces and query redaction", () => {
+test("named envs deploy full Logs, sampled Traces and query redaction", () => {
   const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
   // What wrangler deploys per env is exactly the declared block.
@@ -85,7 +87,8 @@ test("named envs deploy full Logs, full staging Traces and query redaction", () 
     const resolved = unstable_readConfig({ config: CONFIG, env }).observability;
     assert.deepEqual(resolved, raw.env?.[env]?.observability, env);
     assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
-    assert.deepEqual({ ...resolved?.traces }, { enabled: env === "staging", head_sampling_rate: 1 });
+    // observabilityErrors above bounds each env's trace sample rate.
+    assert.equal(resolved?.traces?.enabled, true, env);
   }
 });
 
@@ -98,6 +101,8 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     removedMainBlock: real.replace(block, ""),
     disabled: real.replace(block, (b) => b.replace(/^enabled = true$/m, "enabled = false")),
     sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
+    tracesOff: real.replace(/^(\[env\.production\.observability\.traces\]\n)enabled = true$/m, "$1enabled = false"),
+    tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = \S+$/m, "$1head_sampling_rate = 1"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
@@ -109,7 +114,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
 
 test("fixture TOML strings reject each unsafe per-env shape", () => {
   const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 1 }\n";
-  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = false }\n";
+  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 0.1 }\n";
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
   assert.deepEqual(observabilityErrors(parseFixture(production(valid))), []);
   for (const [body, error] of [
@@ -126,8 +131,11 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { head_sampling_rate = 0.1 }\n", "logs must not be head-sampled (rate 1)"],
     ["[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nlogs = { invocation_logs = false }\n", "logs and invocation logs must stay on"],
     [valid.replace("redact_query_string = true", "redact_query_string = false"), "query redaction must be enabled"],
-    [valid.replace("traces = { enabled = false }", "traces = { enabled = true }"), "traces must stay off"],
-    [valid.replace("traces = { enabled = false }", ""), "traces must stay off"],
+    [valid.replace("traces = { enabled = true, head_sampling_rate = 0.1 }", "traces = { enabled = false, head_sampling_rate = 0.1 }"), "traces must stay on"],
+    [valid.replace("traces = { enabled = true, head_sampling_rate = 0.1 }", ""), "traces must stay on"],
+    [valid.replace("traces = { enabled = true, head_sampling_rate = 0.1 }", "traces = { enabled = true }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
+    [valid.replace("head_sampling_rate = 0.1 }", "head_sampling_rate = 0.5 }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
+    [valid.replace("head_sampling_rate = 0.1 }", "head_sampling_rate = 0 }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
   ]) {
     assert.ok(
       observabilityErrors(parseFixture(production(body!))).includes(`[env.production.observability]: ${error}`),
