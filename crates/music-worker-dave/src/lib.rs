@@ -134,16 +134,22 @@ pub struct Session {
     keyed: bool,
 }
 
+/// The process-wide library. The first session or fixture load decides it.
+static API: OnceLock<Option<Api>> = OnceLock::new();
+
+/// Install the discarding log sink once, before any session exists.
+fn quiet(api: Api) -> Api {
+    // SAFETY: the sink matches the callback ABI and outlives the library.
+    unsafe { (api.log_sink)(discard_log) };
+    api
+}
+
 impl Session {
     pub fn new(user: u64, channel: u64, ssrc: u32) -> Result<Self, Error> {
-        static API: OnceLock<Option<Api>> = OnceLock::new();
         let api = API
             .get_or_init(|| {
                 // SAFETY: only the pinned image build installs this absolute path.
-                let api = unsafe { Api::load() }.ok()?;
-                // SAFETY: the process-wide sink is installed once, before sessions.
-                unsafe { (api.log_sink)(discard_log) };
-                Some(api)
+                unsafe { Api::load() }.ok().map(quiet)
             })
             .as_ref()
             .ok_or(Error)?;
@@ -239,9 +245,11 @@ impl Session {
         out.copy()
     }
 
-    pub fn advance(&mut self, welcome: bool, contents: &[u8]) -> Result<(), Error> {
+    /// Apply a commit or welcome. `Ok(false)` means libdave ignored the
+    /// commit: the installed key and any pending transition stay as they are.
+    pub fn advance(&mut self, welcome: bool, contents: &[u8]) -> Result<bool, Error> {
         if welcome {
-            return self.welcome(contents);
+            return self.welcome(contents).map(|()| true);
         }
         let api = self.api;
         // SAFETY: the live session reads the slice synchronously. The result
@@ -251,15 +259,16 @@ impl Session {
                 (api.commit)(self.session.ptr(), contents.as_ptr(), contents.len()),
                 api.commit_free,
             )?;
-            self.check()?;
-            if (api.commit_failed)(commit.ptr()) {
+            // libdave may report an ignored commit through the failure callback too.
+            let reported = self.failed.replace(false);
+            if (api.commit_ignored)(commit.ptr()) {
+                return if self.keyed { Ok(false) } else { Err(Error) };
+            }
+            if reported || (api.commit_failed)(commit.ptr()) {
                 return Err(Error);
             }
-            if (api.commit_ignored)(commit.ptr()) {
-                return if self.keyed { Ok(()) } else { Err(Error) };
-            }
         }
-        self.install_ratchet()
+        self.install_ratchet().map(|()| true)
     }
 
     pub fn welcome(&mut self, contents: &[u8]) -> Result<(), Error> {
@@ -329,5 +338,11 @@ impl Session {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// Release builds never contain the fixture loader, even with every feature on.
+#[cfg(all(any(test, feature = "fixture"), debug_assertions, target_os = "linux"))]
+mod fixture;
+#[cfg(all(feature = "fixture", debug_assertions, target_os = "linux"))]
+pub use fixture::use_fixture;
+
+#[cfg(all(test, debug_assertions, target_os = "linux"))]
 mod tests;

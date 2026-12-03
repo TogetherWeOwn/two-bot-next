@@ -6,7 +6,8 @@
 #include <string.h>
 
 typedef void (*failure)(const char *, const char *, void *);
-typedef struct { failure report; void *context; bool queued; } Session;
+/* The key package reports whether a sender is set and how many users are recognized. */
+typedef struct { failure report; void *context; bool queued; uint8_t sender, members; } Session;
 
 void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char *)) {
     sink(1, "fixture", 0, "discarded");
@@ -14,7 +15,7 @@ void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char
 void *daveSessionCreate(void *context, const char *key, failure report, void *data) {
     assert(!context && !key);
     Session *session = malloc(sizeof(*session));
-    *session = (Session){report, data, false};
+    *session = (Session){report, data, false, 0, 0};
     return session;
 }
 void daveSessionInit(void *session, uint16_t version, uint64_t channel, const char *user) {
@@ -22,19 +23,24 @@ void daveSessionInit(void *session, uint16_t version, uint64_t channel, const ch
 }
 void daveSessionAddRecognizedUser(void *session, const char *user) {
     assert(session && !strcmp(user, "6"));
+    ((Session *)session)->members++;
 }
 void daveSessionRemoveRecognizedUser(void *session, const char *user) {
-    daveSessionAddRecognizedUser(session, user);
+    assert(session && !strcmp(user, "6"));
+    ((Session *)session)->members--;
 }
 void daveSessionSetExternalSender(void *handle, const uint8_t *input, size_t size) {
     Session *session = handle;
     if (size != 1 || input[0] != 4) session->report("fixture", "discarded", session->context);
+    else session->sender = 1;
 }
-void daveSessionGetMarshalledKeyPackage(void *session, uint8_t **out, size_t *len) {
-    assert(session);
-    *out = malloc(1);
-    **out = 5;
-    *len = 1;
+void daveSessionGetMarshalledKeyPackage(void *handle, uint8_t **out, size_t *len) {
+    Session *session = handle;
+    *out = malloc(3);
+    (*out)[0] = 5;
+    (*out)[1] = session->sender;
+    (*out)[2] = session->members;
+    *len = 3;
 }
 void daveSessionProcessProposals(void *session, const uint8_t *input, size_t size,
                                uint8_t **out, size_t *len) {
@@ -47,6 +53,8 @@ void *daveSessionProcessCommit(void *session, const uint8_t *input, size_t size)
     assert(session && size == 1);
     uint8_t *result = malloc(1);
     *result = input[0] == 1 && !((Session *)session)->queued ? 2 : input[0];
+    /* libdave may also report an ignored commit through the failure callback. */
+    if (input[0] == 3) ((Session *)session)->report("fixture", "ignored", ((Session *)session)->context);
     ((Session *)session)->queued = false;
     return result;
 }
