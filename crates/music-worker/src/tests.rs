@@ -79,3 +79,66 @@ async fn outbound_rtp_preserves_the_single_encoded_packet() {
     .await
     .unwrap();
 }
+
+#[test]
+fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
+    let mut dave = e2ee::Dave::default();
+    assert!(!dave.ready());
+    assert!(matches!(dave.active_session(), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(25, &[2]), Err(Failure::Dave)));
+    assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
+    assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
+    assert!(dave.control(0, &Value::Null).is_ok());
+    assert!(matches!(
+        dave.control(11, &Value::Null),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(
+        dave.control(13, &json!({"user_id": "x"})),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(
+        dave.control(11, &json!({"user_ids": ["0"]})),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(dave.control(21, &Value::Null), Err(Failure::Dave)));
+    assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
+}
+
+#[tokio::test]
+async fn ingress_counts_an_injected_media_datagram_only() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let server = async {
+        let mut buf = [0; 128];
+        let (_, worker) = peer.recv_from(&mut buf).await.unwrap();
+        let reply = encode_response(29, worker);
+        // The reply discovery consumes, then a late duplicate, an echo and fake media.
+        for datagram in [
+            &reply[..],
+            &reply[..],
+            &29_u32.to_be_bytes(),
+            &[0x80, 0x78, 0, 1, 0, 0, 0, 0],
+        ] {
+            peer.send_to(datagram, worker).await.unwrap();
+        }
+    };
+    let worker = async {
+        let (udp, _) = udp::VoiceUdp::discover(address, 29).await.unwrap();
+        let mut media = 0;
+        for _ in 0..3 {
+            media += u32::from(udp.ingress().await.unwrap());
+        }
+        media
+    };
+    let ((), media) = timeout(Duration::from_secs(5), async {
+        tokio::join!(server, worker)
+    })
+    .await
+    .unwrap();
+    assert_eq!(media, 1);
+}

@@ -1192,10 +1192,14 @@ name = "music-worker"
 version = "0.4.0"
 dependencies = [
  "chacha20poly1305",
+ "futures-util",
  "music-worker-dave",
+ "serde",
  "serde_json",
  "tokio",
+ "tokio-websockets",
  "twilight-model",
+ "two-bot-core",
  "two-bot-music-audio",
  "two-bot-voice-probe",
 ]

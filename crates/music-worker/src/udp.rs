@@ -53,6 +53,15 @@ impl VoiceUdp {
         Ok(())
     }
 
+    /// Reads one inbound datagram without decrypting or buffering it. True
+    /// when it is neither a keepalive echo nor an IP-discovery reply: media.
+    pub async fn ingress(&self) -> Result<bool, Failure> {
+        let mut datagram = [0; 1500];
+        let size = self.socket.recv(&mut datagram).await?;
+        let datagram = &datagram[..size];
+        Ok(datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err())
+    }
+
     pub async fn keepalive(&self) -> Result<(), Failure> {
         self.socket.send(&self.ssrc.to_be_bytes()).await?;
         Ok(())
