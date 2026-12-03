@@ -6895,6 +6895,8 @@ class WorkflowTests(unittest.TestCase):
                   ["sweep-extras"]]
         for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
                              (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
+                             (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
+                              + [["core-feeds_store"]], 1),
                              (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
                              (paired[:2] + [["core-feeds_store"]], 1),
                              (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
@@ -6902,9 +6904,13 @@ class WorkflowTests(unittest.TestCase):
                              (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
                              ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
                                ["core-feeds_store"]], 1),
+                             # Each invalid sweep layout keeps a valid extras
+                             # shard, so only its own defect can fail it.
                              ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
-                               ["sweep-ignored:0/2", "core-feeds_store"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"]], 1), ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"]], 1)):
+                               ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
+                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
+                             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
+                               ["sweep-extras"]], 1)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
