@@ -48,9 +48,12 @@ impl Timers {
     }
 
     /// Playback started or stopped. A pause, the grace hold and an empty queue are all idle.
+    /// Playback after the idle deadline does not cancel it; the next `tick` leaves.
     pub fn playing(&mut self, now: u64, playing: bool) {
         if playing {
-            self.idle_since = None;
+            if !self.idle_due(now) {
+                self.idle_since = None;
+            }
         } else {
             self.idle_since.get_or_insert(now);
         }
@@ -77,10 +80,7 @@ impl Timers {
         if self.ended {
             return Vec::new();
         }
-        if self
-            .idle_since
-            .is_some_and(|since| now >= since.saturating_add(self.idle_timeout))
-        {
+        if self.idle_due(now) {
             self.ended = true;
             return vec![Action::Idle];
         }
@@ -108,6 +108,11 @@ impl Timers {
             .map_or(u64::MAX, |since| since.saturating_add(self.idle_timeout));
         let occupancy = self.occupancy.next_wake()?;
         (!self.ended).then_some(keepalive.min(idle).min(occupancy))
+    }
+
+    fn idle_due(&self, now: u64) -> bool {
+        self.idle_since
+            .is_some_and(|since| now >= since.saturating_add(self.idle_timeout))
     }
 
     fn occupancy_action(&mut self, action: Option<occupancy::Action>) -> Option<Action> {

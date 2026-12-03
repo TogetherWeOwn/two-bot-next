@@ -186,6 +186,16 @@ fn a_late_timer_keeps_the_reconcile_on_its_fixed_slots() {
         (Tick(121_000), check(3)),
         (Wake(Some(150_000)), NONE),
     ]);
+    // A request still in flight at a slot is replaced once it has had a full interval.
+    run(&[
+        (Tick(35_000), check(1)),
+        (Tick(60_000), NONE),
+        (Wake(Some(65_000)), NONE),
+        (Tick(65_000), check(2)),
+        (Wake(Some(90_000)), NONE),
+        (Answer(65_000, req(2), Occupied), NONE),
+        (Tick(90_000), check(3)),
+    ]);
     // The slot arithmetic saturates at the end of the clock.
     let mut late = Occupancy::start(EPOCH, u64::MAX - RECONCILE - 1);
     assert_eq!(late.tick(u64::MAX - 1), check(1));

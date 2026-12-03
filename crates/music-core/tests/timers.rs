@@ -109,3 +109,14 @@ fn a_signal_after_the_idle_end_is_ignored() {
     };
     assert_eq!(timers.answer(1_000, request, Empty), None);
 }
+
+#[test]
+fn playback_after_the_idle_deadline_still_leaves() {
+    let mut timers = Timers::start(EPOCH, 0, 45_000);
+    // The idle wake is late, and playback starts before it runs.
+    timers.playing(46_000, true);
+    assert_eq!(timers.tick(46_000), [Idle]);
+    let mut timers = Timers::start(EPOCH, 0, 45_000);
+    timers.playing(44_999, true);
+    assert_eq!(timers.tick(46_000), [Keepalive, check(1)]);
+}
