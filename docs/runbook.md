@@ -3273,15 +3273,21 @@ The production sender is on. The receiver is the n8n workflow
 **TWO event published: Facebook Page post via Postiz, else staff paste kit (no AI)**
 (`4LlQS1uN0geEfgPS`).
 
-To turn the sender off in the shared production window, confirm the newest
-Worker version is serving and record its full build SHA. Stage removal of both bindings with
-`wrangler versions secret delete --env production TWO_EVENT_SOCIAL_WEBHOOK_URL --message <sha>`
-and
-`wrangler versions secret delete --env production TWO_EVENT_SOCIAL_WEBHOOK_SECRET --message <sha>`.
-Deploy the resulting SHA-stamped Worker version with
-`wrangler versions deploy --env production` after confirming both names
-are absent. Verify that `/readyz` still reports the expected build SHA and
-the `event_social` job is absent.
+There is no protected sender-off path yet. Do not stage removal of the
+two bindings and activate the result with `wrangler versions deploy`. A
+Worker-only version skips the protected rollout and ownership handoff, and
+the running container keeps the sender it registered at startup.
+
+- **Stop Page posts now.** Deactivate the n8n receiver workflow above. The
+  bot gets a non-2xx answer and retries the same stored body until the
+  event's start time, then clears the copy without posting. Reactivate the
+  workflow to resume delivery.
+- **Stop the sender itself.** Use the protected
+  [production deploy workflow](production-deploy.md#production-worker-deploy)
+  in the shared production window: its **Roll back** dispatch to a verified
+  snapshot whose Worker version has neither binding, or a reviewed change
+  that adds a protected off path. Verify that `/readyz` reports the expected build SHA and that the
+  `event_social` job is absent.
 
 In n8n, use the configured Page integration ID for one text/link `now` post with `event.url` and use the website key for recovery. Persist the Postiz post ID and verify `PUBLISHED` with a Facebook release URL. Track the operator notification independently by the same event key so a notification retry cannot submit another Page post. Leave native event automation paused.
 
