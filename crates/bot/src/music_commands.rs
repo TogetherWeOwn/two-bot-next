@@ -4,8 +4,10 @@
 //! with the shared control envelope and sent over the two-bot Worker's
 //! outbound route. It never goes to NNTune or the public internet.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, Request};
@@ -231,6 +233,20 @@ pub struct MusicCommands<R> {
     replies: Arc<R>,
     jobs: Arc<tokio::sync::Semaphore>,
     owns: Owns,
+    busy: Busy,
+}
+
+/// Members with an answer in flight; each holds at most one slot.
+type Busy = Arc<Mutex<HashSet<u64>>>;
+
+/// Clears a member's in-flight mark when their answer ends, even on panic.
+struct InFlight(Busy, u64);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut busy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.remove(&self.1);
+    }
 }
 
 /// Whether the command dispatcher yields this interaction to `/music`.
@@ -245,7 +261,9 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Event::InteractionCreate(interaction) = event else {
             return;
         };
-        let Some(job) = self.accept(&interaction.0, cache) else {
+        let (Some(job), Some(member)) =
+            (self.accept(&interaction.0, cache), interaction.author_id())
+        else {
             return;
         };
         let jobs = Arc::clone(&self.jobs);
@@ -257,12 +275,14 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                 two
             }),
         };
-        if let Some(permit) = permit {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(permit) = permit.filter(|_| busy.insert(member.get())) {
+            let flight = InFlight(Arc::clone(&self.busy), member.get());
             let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
             let run = Self::run(music, replies, interaction.0.clone(), job);
             tokio::spawn(async move {
                 run.await;
-                drop(permit)
+                drop((permit, flight))
             });
         }
     }
@@ -278,6 +298,10 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
+        let known = |name: &str| ["song", "page"].contains(&name);
+        if options.len() > 1 || options.iter().any(|option| !known(&option.name)) {
+            return None;
+        }
         let option = |name| options.iter().find(|option| option.name == name);
         let value = |name| option(name).map(|option| &option.value);
         let in_voice = interaction
@@ -292,11 +316,12 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             };
         }
         let control = match (sub.name.as_str(), value("song"), value("page")) {
-            ("play", Some(Value::String(song)), _) => Control::Play(song.clone()),
-            ("queue", _, Some(&Value::Integer(page))) => {
+            ("play", Some(Value::String(song)), None) => Control::Play(song.clone()),
+            ("queue", None, Some(&Value::Integer(page))) => {
                 Control::Queue(u32::try_from(page).unwrap_or(0))
             }
-            ("queue", _, None) => Control::Queue(1),
+            (_, Some(_), _) | (_, _, Some(_)) => return None,
+            ("queue", ..) => Control::Queue(1),
             ("np", ..) => Control::NowPlaying,
             ("pause", ..) => Control::Pause,
             ("resume", ..) => Control::Resume,
@@ -323,10 +348,15 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
     ) {
         let (at, control) = match job {
             Job::Suggest(text) => {
-                let budget = suggest_budget(interaction.id.get(), SystemTime::now());
+                let now = tokio::time::Instant::now();
+                let deadline = now + window_left(interaction.id.get(), SystemTime::now());
+                let search = deadline
+                    .checked_sub(REPLY)
+                    .unwrap_or(now)
+                    .min(now + SUGGEST);
                 let songs = match text {
-                    Some(text) if !budget.is_zero() => {
-                        tokio::time::timeout(budget, music.search(&text))
+                    Some(text) if search > now => {
+                        tokio::time::timeout_at(search, music.search(&text))
                             .await
                             .map_or_else(|_| Vec::new(), Result::unwrap_or_default)
                     }
@@ -340,7 +370,8 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                         ..Default::default()
                     }),
                 };
-                let _ = replies.respond(&interaction, response).await;
+                let reply = replies.respond(&interaction, response);
+                let _ = tokio::time::timeout_at(deadline, reply).await;
                 return;
             }
             Job::Run(at, control) => (at, control),
@@ -442,14 +473,16 @@ fn line(song: &Song, units: usize) -> String {
     fit + "…"
 }
 
-/// Search time left in Discord's three-second autocomplete window, timed from
-/// the interaction ID's creation so gateway delay counts, with a second kept
-/// for the reply.
-fn suggest_budget(id: u64, now: SystemTime) -> Duration {
+/// Time left in Discord's three-second autocomplete window, timed from the
+/// interaction ID's creation so gateway delay counts.
+fn window_left(id: u64, now: SystemTime) -> Duration {
     let created = UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS);
-    let left = (created + Duration::from_secs(2)).duration_since(now);
-    left.unwrap_or_default().min(SUGGEST)
+    let left = (created + Duration::from_secs(3)).duration_since(now);
+    left.unwrap_or_default()
 }
+
+/// Autocomplete time kept for the reply after a search.
+const REPLY: Duration = Duration::from_secs(1);
 
 /// Milliseconds from the Unix epoch to the first second of 2015.
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
@@ -494,6 +527,7 @@ fn from_vars(
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        busy: Arc::default(),
         owns,
     };
     Some(Arc::new(move |event, cache| commands.observe(event, cache)))

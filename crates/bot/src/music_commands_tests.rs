@@ -54,6 +54,9 @@ impl InteractionReplies for Replies {
     }
     async fn respond(&self, _: &Interaction, sent: Sent) -> Done {
         self.1.lock().unwrap().push("respond");
+        if let Some(gate) = &self.3 {
+            gate.notified().await;
+        }
         self.0.lock().unwrap().push(sent);
         Ok(())
     }
@@ -145,6 +148,7 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        busy: Arc::default(),
         owns: music_only(),
     }
 }
@@ -547,7 +551,7 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     assert_eq!(choices, Some(Vec::new()));
     let fake = Arc::new(Fake::default());
     let commands = commands(Arc::clone(&fake) as _);
-    let mut queued = interaction(4, "10", "music", sub);
+    let mut queued = interaction(4, "10", "music", sub.clone());
     queued.id = twilight_model::id::Id::new(1);
     let job = commands.accept(&queued, &cache(Some(20))).unwrap();
     let replies = Arc::clone(&commands.replies);
@@ -564,16 +568,71 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     );
     let at = |ms| UNIX_EPOCH + Duration::from_millis(DISCORD_EPOCH_MS + ms);
     assert_eq!(
-        suggest_budget(5_000 << 22, at(6_500)),
-        Duration::from_millis(500)
+        window_left(5_000 << 22, at(6_500)),
+        Duration::from_millis(1_500)
+    );
+    let start = tokio::time::Instant::now();
+    let gated = Replies(
+        Mutex::default(),
+        Mutex::default(),
+        false,
+        Some(Default::default()),
+    );
+    let slow = answer(Arc::new(Stalled), gated, (Some(20), 4), sub).await;
+    assert!(
+        start.elapsed() <= Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        slow.0.lock().unwrap().is_empty(),
+        "the reply gives up at the deadline"
     );
     let sent = replies.0.lock().unwrap().pop().unwrap();
     assert_eq!(sent.data.unwrap().choices, Some(Vec::new()));
     let other = json!({"name": "other", "type": 3, "value": "x"});
     let number = json!({"name": "song", "type": 4, "value": "1", "focused": true});
-    for (kind, option) in [(2, other.clone()), (4, other), (4, number)] {
-        let sub = json!({"name": "play", "type": 1, "options": [option]});
+    let page = json!({"name": "page", "type": 4, "value": 2});
+    let song = json!({"name": "song", "type": 3, "value": "x"});
+    for (kind, name, options) in [
+        (2, "play", json!([other])),
+        (4, "play", json!([other])),
+        (4, "play", json!([number])),
+        (2, "queue", json!([other])),
+        (2, "np", json!([page])),
+        (2, "play", json!([song, page])),
+    ] {
+        let sub = json!({"name": name, "type": 1, "options": options});
         let interaction = interaction(kind, "10", "music", sub);
         assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
     }
+}
+
+#[tokio::test]
+async fn one_member_holds_one_slot_and_another_member_still_answers() {
+    let gated = Replies(
+        Mutex::default(),
+        Mutex::default(),
+        false,
+        Some(Default::default()),
+    );
+    let commands = MusicCommands {
+        replies: Arc::new(gated),
+        ..commands(Arc::new(Fake::default()))
+    };
+    let np = |member| {
+        let mut np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
+        np.member.as_mut().unwrap().user.as_mut().unwrap().id = twilight_model::id::Id::new(member);
+        Event::InteractionCreate(Box::new(InteractionCreate(np)))
+    };
+    for _ in 0..3 {
+        commands.observe(&np(7), &cache(None));
+    }
+    assert_eq!(
+        commands.jobs.available_permits(),
+        JOBS - 1,
+        "one slot per member"
+    );
+    commands.observe(&np(8), &cache(None));
+    assert_eq!(commands.jobs.available_permits(), JOBS - 2);
 }
