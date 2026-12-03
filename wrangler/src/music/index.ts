@@ -17,10 +17,13 @@ interface Env {
 const HOUR = 60 * 60 * 1000;
 const RETRY = 60 * 1000;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const MAX_QUERY_CHARS = 160;
+// `?q=` plus 160 characters of up to four UTF-8 bytes, each percent-encoded as `%XX`.
+const MAX_SEARCH = "?q=".length + MAX_QUERY_CHARS * 4 * 3;
 
 function route({ url, method }: Request) {
   const target = new URL(url);
-  if (target.search.length > 1024) return;
+  if (target.search.length > MAX_SEARCH) return;
   if (method === "GET" && target.pathname === "/internal/search") return "search";
   if (method === "POST" && target.pathname === "/internal/catalogue/sync" && !target.search) return "sync";
 }
@@ -124,7 +127,7 @@ export class Catalogue extends DurableObject<Env> {
     if (!action) return new Response(null, { status: 404 });
     const target = new URL(request.url);
     const query = target.searchParams.get("q") ?? "";
-    if (query.length > 160) return new Response(null, { status: 400 });
+    if (query.length > MAX_QUERY_CHARS) return new Response(null, { status: 400 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
     if (signed?.body.length) return new Response(null, { status: 400 });
     const claimed = signed && claimNonce(this.ctx.storage, signed);
