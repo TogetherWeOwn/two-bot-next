@@ -15,17 +15,8 @@ async fn main() -> Result<(), Failure> {
         .init();
     // The qualification listener runs on the CI runner, not behind MusicBot: no receipt server.
     if std::env::var("MUSIC_ROLE").as_deref() == Ok("listen") {
-        let (result, stats) = listen(|key| std::env::var(key).ok()).await;
-        // The workflow's gate reads this one line from the container's stdout.
-        let line = serde_json::json!({"listener": {
-            "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
-            "media_datagrams": stats.map(|stats| stats.media_datagrams),
-            "close_4017": stats.map(|stats| stats.close_4017),
-        }});
-        std::io::Write::write_all(
-            &mut std::io::stdout().lock(),
-            format!("{line}\n").as_bytes(),
-        )?;
+        let line = listener_line(listen(|key| std::env::var(key).ok()).await);
+        std::io::Write::write_all(&mut std::io::stdout().lock(), line.as_bytes())?;
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
@@ -35,6 +26,16 @@ async fn main() -> Result<(), Failure> {
     let playback = play_fixture(|key| std::env::var(key).ok());
     axum::serve(listener, receipt_app(epoch, playback)).await?;
     Ok(())
+}
+
+/// The one line the workflow's gate reads from the listener's stdout.
+fn listener_line((result, stats): Played) -> String {
+    let line = serde_json::json!({"listener": {
+        "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
+        "media_datagrams": stats.map(|stats| stats.media_datagrams),
+        "close_4017": stats.map(|stats| stats.close_4017),
+    }});
+    format!("{line}\n")
 }
 
 /// A positive decimal of at most 16 digits, as `MusicBot`'s heartbeat accepts.
@@ -126,6 +127,23 @@ mod tests {
             assert_eq!(receipt.get("close_4017"), Some(&closes));
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
         }
+    }
+
+    #[test]
+    fn listener_line_is_one_json_line_with_its_counters() {
+        let stats = Stats {
+            media_datagrams: 3,
+            ..Stats::default()
+        };
+        let heard: serde_json::Value =
+            serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
+        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0});
+        assert_eq!(heard, json!({"listener": expected}));
+        let lost = listener_line((Err(Failure::Gateway), None));
+        assert!(lost.ends_with("}\n") && lost.matches('\n').count() == 1);
+        let lost: serde_json::Value = serde_json::from_str(&lost).unwrap();
+        assert_eq!(lost["listener"]["failure"], "Gateway");
+        assert!(lost["listener"]["media_datagrams"].is_null());
     }
 
     #[test]

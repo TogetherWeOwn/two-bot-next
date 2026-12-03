@@ -85,6 +85,25 @@ pub(crate) async fn play_fixture_with(
 /// member so each player join has a group to key with. It leaves after
 /// `MUSIC_LISTEN_SECONDS` or on SIGTERM, whichever comes first.
 pub async fn listen(env: impl Fn(&str) -> Option<String>) -> Played {
+    listen_with(env, async |token, guild, channel, stop, stats| {
+        gateway::listen(token, guild, channel, stop, stats).await
+    })
+    .await
+}
+
+/// `listen` stands in for `gateway::listen`; only tests pass anything else.
+pub(crate) async fn listen_with(
+    env: impl Fn(&str) -> Option<String>,
+    listen: impl AsyncFnOnce(
+            &Secret<String>,
+            u64,
+            u64,
+            tokio::sync::watch::Receiver<bool>,
+            &mut Stats,
+        ) -> Result<usize, Failure>
+        + Send
+        + 'static,
+) -> Played {
     let number = |key| {
         env(key)
             .and_then(|value| value.parse::<u64>().ok())
@@ -124,7 +143,7 @@ pub async fn listen(env: impl Fn(&str) -> Option<String>) -> Played {
                         // Keep the sender alive: a dropped one would also read as stop.
                         std::future::pending::<()>().await;
                     });
-                    gateway::listen(&token, guild, channel, stop, &mut stats).await
+                    listen(&token, guild, channel, stop, &mut stats).await
                 })
             });
         (

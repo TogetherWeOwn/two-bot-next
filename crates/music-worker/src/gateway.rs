@@ -56,14 +56,17 @@ pub async fn listen(
     stop: watch::Receiver<bool>,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    run_with(
-        config(token).build(),
-        guild,
-        channel,
-        Role::Listen(stop),
-        stats,
-    )
-    .await
+    listen_with(config(token).build(), guild, channel, stop, stats).await
+}
+
+pub(crate) async fn listen_with(
+    config: Config,
+    guild: u64,
+    channel: u64,
+    stop: watch::Receiver<bool>,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    run_with(config, guild, channel, Role::Listen(stop), stats).await
 }
 
 /// The shard, which must not be polled again once it has ended.

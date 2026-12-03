@@ -508,7 +508,7 @@ async fn voice_session_failures_end_with_their_cause() {
         (|ready| unkeyed(ready, []), "Alone"),
         // With another member listed, the player waits for the group instead.
         (
-            |ready| unkeyed(ready, [Send(11, json!({"user_ids": ["5"]}))]),
+            |ready| unkeyed(ready, [Send(11, json!({"user_ids": ["6"]}))]),
             "Timeout",
         ),
     ];
@@ -717,6 +717,39 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
+}
+
+#[tokio::test]
+async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
+    use gateway_server::{After, Gateway, CHANNEL, GUILD};
+    use voice_server::{keyed, Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let url = gateway.url.clone();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
+    // Keyed, one inbound datagram, then nothing sent until the deadline's leave closes it.
+    let voice = tokio::spawn(voice.run(keyed(voice.ready(), [Media, Until])));
+    let env = |key: &str| match key {
+        "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
+        "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
+        "MUSIC_LISTEN_SECONDS" => Some("1".into()),
+        _ => Some("token".into()),
+    };
+    let heard = playback::listen_with(env, async move |token, guild, channel, stop, stats| {
+        let config = gateway::config(token).proxy_url(url).build();
+        gateway::listen_with(config, guild, channel, stop, stats).await
+    })
+    .await;
+    assert!(matches!(heard.0, Ok(0)), "{heard:?}");
+    let stats = heard.1.unwrap();
+    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
+    assert_eq!(voice.await.unwrap().frames, 0);
+    assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
+    // A missing setting connects nothing: a zero measurement.
+    let missing = playback::listen(|_| None).await;
+    assert!(matches!(missing, (Err(Failure::Config), Some(_))));
 }
 
 #[test]
