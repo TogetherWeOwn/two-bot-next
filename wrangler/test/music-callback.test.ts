@@ -111,6 +111,8 @@ test("a callback that expires at the real gate takes no ownership check and leav
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => unhandled.push(reason);
   process.on("unhandledRejection", onUnhandled);
+  // AbortSignal.timeout's timer is unref'd on Node 22; keep the loop alive while a call waits only on it.
+  const keepAlive = setInterval(() => {}, 1_000);
   try {
     const queued = container.musicCallback(new Request("http://c/internal/music/confirm",
       { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 30) } }));
@@ -164,6 +166,7 @@ test("a callback that expires at the real gate takes no ownership check and leav
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual([checks, sends, unhandled], [["d", "d"], [], []]);
   } finally {
+    clearInterval(keepAlive);
     process.off("unhandledRejection", onUnhandled);
   }
 });
