@@ -141,6 +141,7 @@ FREE_JOBS = {(USER_FLOW, "prod-passive"): "production passive probe",
 # touch staging at all (promotion_soak_errors), so neither is exempt.
 EXEMPT = {
     ("deploy-production.yml", "production"): "production deploy; staging origin is evidence input only",
+    ("deploy-music-production.yml", "staging"): "separate two-music-staging Worker; never the two-bot container",
     ("gradual-promote-proof.yml", "proof"): "passive: target lock refuses before any Cloudflare call",
     ("slow-burn-tracker.yml", "tracker"): "read-only /ops/metrics scrape",
     ("staging-ownership-status.yml", "status"): "read-only ownership GET; never starts a container",

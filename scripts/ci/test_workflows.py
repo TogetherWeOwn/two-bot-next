@@ -75,6 +75,7 @@ JOB_INVENTORY = {
     "deploy-production.yml": {"guard", "schema-gate", "roles-gate", "soak", "staging-soak-evidence", "recheck",
                               "promotion-skipped", "production", "release-plan", "release-prepare", "release-apply", "release-recover",
                               "release-reconcile"},
+    "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-staging.yml": {"deploy", "schema-gate", "roles-gate", "soak-hold", "voice-synthetic", "help-embed-synthetic",
                            "user-flow-synthetic", "pinned-history-guard", "certify-promotion",
                            "staging-use-release"},
@@ -248,6 +249,9 @@ DEPLOY_MARKERS = (
 )
 # Canonical parsed graph for the protected recovery callee. This pins the
 # caller guard, Environment split, exact commands, permissions, and handoffs.
+# The TWO Music deploy route (docs/production-deploy.md, "TWO Music"): any
+# edit is a reviewed policy change; its invariants are asserted separately.
+MUSIC_DEPLOY_GRAPH = "f2e73aa514a7219ed6e0b4a8d44c697199ca84515f8b2699d63a8a677b5328d9"
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
@@ -938,7 +942,7 @@ def staging_pinned_sha_errors(workflows):
     """
     errors = []
     for name, workflow in workflows.items():
-        if name in ("deploy-staging.yml", "deploy-production.yml"):
+        if name in ("deploy-staging.yml", "deploy-production.yml", "deploy-music-production.yml"):
             continue
         if name == "staging-rollback-drill.yml":
             steps = ((workflow.get("jobs") or {}).get("proof") or {}).get("steps") or []
@@ -5347,6 +5351,10 @@ def workflow_policy_errors(workflows):
             # staging-deploy policy. The generic environment/marker scan
             # below would flag its production-migrate Environment binding.
             errors.extend(production_migrate_errors(workflow))
+            continue
+        if name == "deploy-music-production.yml":
+            if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_DEPLOY_GRAPH:
+                errors.append(f"{name}: reviewed music deploy graph changed")
             continue
         if name in ("deploy-production-recovery.yml", "deploy-production-interrupted.yml"):
             expected = (PRODUCTION_RECOVERY_GRAPH if name == "deploy-production-recovery.yml"
@@ -9894,6 +9902,45 @@ for (const optIn of ["false", "true"]) {
             step["if"] = STATIC_FALSE
         self.assertTrue(workflow_policy_errors(workflows))
 
+    def test_music_deploy_is_exact_sha_staging_first_and_environment_split(self):
+        name = "deploy-music-production.yml"
+        workflow, jobs = self.workflows[name], self.workflows[name]["jobs"]
+        self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["action"]["options"],
+                         ["staging", "production", "drain"])
+        self.assertEqual(workflow["permissions"], {})
+        # The raw input is read only by the run title and the guard; jobs use its verified output.
+        self.assertEqual(str(workflow).count("inputs.sha"), 2)
+        self.assertEqual(jobs["guard"]["steps"][0]["env"]["SHA"], "${{ inputs.sha }}")
+        self.assertEqual({job_id: (job.get("environment"), job.get("needs"), job.get("if")) for job_id, job in jobs.items()}, {
+            "guard": (None, None, None),
+            "staging": ("staging", "guard", "inputs.action == 'staging'"),
+            "production": ("production", "guard", "inputs.action == 'production' || inputs.action == 'drain'"),
+        })
+        for job_id in ("staging", "production"):
+            steps = jobs[job_id]["steps"]
+            self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
+            deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
+            self.assertEqual(len(deploys), 1)
+            self.assertIn("--config music.wrangler.toml", deploys[0])
+            self.assertIn('--tag "$SHA"', deploys[0])
+            self.assertTrue(all("CLOUDFLARE_API_TOKEN" not in str(step) for step in steps[:3]))
+        names = [step.get("name") for step in jobs["production"]["steps"]]
+        gates = {step["name"]: step for step in jobs["production"]["steps"] if step.get("name")}
+        for gate, action in (("Staging first and single-deployment handoff", "production"),
+                             ("Drain only the SHA a successful production run uploaded", "drain")):
+            self.assertLess(names.index(gate), names.index("Deploy"))
+            self.assertEqual(gates[gate]["if"], f"inputs.action == '{action}'")
+        for job_id in ("staging", "production"):
+            deploy = next(step for step in jobs[job_id]["steps"] if step.get("name") == "Deploy")
+            self.assertIn('test "$GITHUB_RUN_ATTEMPT" = 1', deploy["run"])
+            recheck = jobs[job_id]["steps"][jobs[job_id]["steps"].index(deploy) - 1]
+            self.assertEqual(recheck["name"], "Recheck that the admitted CI attempt is still current and green")
+            self.assertIn({"run": "npm ci --ignore-scripts"}, jobs[job_id]["steps"])
+        changed = deepcopy(self.workflows)
+        del changed[name]["jobs"]["production"]["steps"][4]
+        self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
+
     def test_new_job_or_workflow_is_not_an_unapproved_deploy_route(self):
         for name in self.workflows:
             with self.subTest(name=name):
@@ -13027,6 +13074,12 @@ for (const optIn of ["false", "true"]) {
                         expected = {"contents": "read", "actions": "read", "checks": "read", "deployments": "write"}
                     elif (name, job_id) == ("deploy-production.yml", "guard"):
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif (name, job_id) == ("deploy-music-production.yml", "guard"):
+                        # SHA on main, its check.yml verdict and the Environment protection.
+                        expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
+                        # Pre-upload CI recheck; production also reads the run that uploaded staging.
+                        expected = {"contents": "read", "actions": "read"}
                     elif name == "production-ownership-status.yml" or (name, job_id) == (
                         "staging-ownership-status.yml", "inventory"
                     ):
