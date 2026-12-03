@@ -15,3 +15,8 @@ dbg_macro = "deny"
 
 [dependencies]
 libloading = "=0.8.9"
+
+[features]
+# Test support only: `use_fixture` loads the fake C ABI from tests/fixtures/dave.c.
+# Release builds never enable it, so the worker keeps one pinned load site.
+fixture = []
