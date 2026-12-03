@@ -74,11 +74,13 @@ def post(secret, body, timestamp, nonce, idempotency_key):
         "Content-Type": "application/json", "User-Agent": USER_AGENT, "Idempotency-Key": idempotency_key,
         "X-TWO-Key-Id": KEY_ID, "X-TWO-Timestamp": timestamp, "X-TWO-Nonce": nonce,
         "X-TWO-Signature": sign(secret, timestamp, nonce, body)})
-    try:
+    try:  # A lost answer never stops the run before its cleanup cancel.
         with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
             status, raw = response.status, read_with_overflow(response, MAX_ANSWER_BYTES)
     except urllib.error.HTTPError as error:
         status, raw = error.code, read_with_overflow(error, MAX_ANSWER_BYTES)
+    except OSError:
+        return None, None
     if len(raw) > MAX_ANSWER_BYTES:
         return status, None
     try:
@@ -101,15 +103,9 @@ def observe(name, status, answer, want_status, want_code):
     else:
         passed = status == want_status and ok is False and code == want_code
     request_id = (answer or {}).get("request_id")
-    return {
-        "check": name,
-        "status": status,
-        "code": code if isinstance(code, str) else None,
-        "request_id": request_id if isinstance(request_id, str) and len(request_id) <= 64 else None,
-        "expected_status": want_status,
-        "expected_code": want_code,
-        "passed": passed,
-    }
+    return {"check": name, "status": status, "code": code if isinstance(code, str) else None,
+            "request_id": request_id if isinstance(request_id, str) and len(request_id) <= 64 else None,
+            "expected_status": want_status, "expected_code": want_code, "passed": passed}
 
 
 def qualify(secret, run_id, send=post, now=None, clock=time.time):
@@ -125,8 +121,9 @@ def qualify(secret, run_id, send=post, now=None, clock=time.time):
     upsert = (secret, upsert_body(run_id, now), stamp(), nonce(), f"web-jobs-qualify-{run_id}-upsert")
     checks.append(observe("upsert", *send(*upsert), 200, None))
     checks.append(observe("replay", *send(*upsert), 409, "replayed"))
-    # A mapped cancel proves the Web Jobs cancel verb is enabled and removes the event.
-    mapped = (secret, cancel_body(f"web-jobs-qualify-{run_id}"), stamp(), nonce(), f"web-jobs-qualify-{run_id}-cancel")
+    # A mapped cancel proves the Web Jobs cancel verb and removes the event. Its
+    # key is fresh per attempt so a stored refusal (e.g. Discord 429) never sticks.
+    mapped = (secret, cancel_body(f"web-jobs-qualify-{run_id}"), stamp(), nonce(), str(uuid.uuid4()))
     checks.append(observe("cancel", *send(*mapped), 200, None))
     return {"schema": "two-bot-staging-web-jobs-qualify.v1", "key_id": KEY_ID, "run_id": run_id,
             "checks": checks, "passed": all(check["passed"] for check in checks)}

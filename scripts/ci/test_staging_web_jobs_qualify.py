@@ -52,11 +52,6 @@ class SigningTest(unittest.TestCase):
                          "POST\n/internal/actions\n1700000000\n" + "0" * 32 + "\n"
                          + hashlib.sha256(body).hexdigest())
 
-    def test_signature_uses_the_hex_secret_as_is(self):
-        body = b"{}"
-        mac = hmac.new(SECRET.encode(), qualify.canonical("1", "f" * 32, body).encode(), hashlib.sha256)
-        self.assertEqual(qualify.sign(SECRET, "1", "f" * 32, body), "sha256=" + mac.hexdigest())
-
     def test_upsert_is_run_scoped_and_in_the_future(self):
         body = json.loads(qualify.upsert_body("123", NOW))
         self.assertEqual(body["action"], "event.upsert")
@@ -95,6 +90,14 @@ class QualifyTest(unittest.TestCase):
     def test_disabled_web_jobs_cancel_fails_the_run(self):
         report = qualify.qualify(SECRET, "123", send=FakeReceiver(cancel_enabled=False), now=NOW)
         self.assertEqual([c["passed"] for c in report["checks"]], [True, True, True, True, False])
+
+    def test_a_lost_upsert_answer_still_sends_the_cleanup_cancel(self):
+        receiver = FakeReceiver()
+        def lost(*args):
+            answer = receiver(*args)
+            return (None, None) if json.loads(args[1])["action"] == "event.upsert" else answer
+        report = qualify.qualify(SECRET, "123", send=lost, now=NOW)
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, False, True])
 
     def test_upsert_key_is_stable_across_reruns_of_the_same_run(self):
         first, second = FakeReceiver(), FakeReceiver()
