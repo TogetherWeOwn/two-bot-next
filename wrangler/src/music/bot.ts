@@ -46,6 +46,26 @@ export class MusicBot extends Container<MusicEnv> {
     this.outboundByHost = { [MUSIC_HOST]: heartbeat };
   }
 
+  /**
+   * workerd serves every prototype method on the chain over RPC, including the SDK's
+   * `destroy`, `start`, `allowHost`, `schedule` and `containerFetch`. It refuses own
+   * instance properties, so each inherited SDK member is copied onto the instance:
+   * the SDK and this class still call it, and a stub holder cannot. Only `alarm`,
+   * the runtime's alarm handler, stays inherited.
+   */
+  constructor(ctx: DurableObjectState<{}>, env: MusicEnv) {
+    super(ctx, env);
+    for (const name of Object.getOwnPropertyNames(Container.prototype)) {
+      if (name === "constructor" || name === "alarm" || Object.hasOwn(MusicBot.prototype, name)) continue;
+      Object.defineProperty(this, name, Object.getOwnPropertyDescriptor(Container.prototype, name)!);
+    }
+  }
+
+  /** The SDK's fetch would start a container with no lease; nothing routes requests here. */
+  override async fetch(): Promise<Response> {
+    return new Response(null, { status: 404 });
+  }
+
   // Helpers are static #private: off the RPC surface, and usable on instances
   // the tests build without the SDK constructor.
   static #session(bot: MusicBot) {
