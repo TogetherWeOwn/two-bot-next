@@ -37,7 +37,7 @@ class ReleaseBindingTests(unittest.TestCase):
         self.assertEqual(staging["TWO_VOICE_LOBBY_BEACON_P0"], "1")
         self.assertEqual(staging["TWO_RETENTION_MODE"], "execute")
         self.assertEqual(production["TWO_RETENTION_MODE"], "execute")
-        self.assertEqual(production["V12_EFFECTIVE_AT"], "2026-12-02T09:33:03Z")
+        self.assertEqual(production["V12_EFFECTIVE_AT"], "2026-12-02T10:21:42Z")
         self.assertNotIn("V12_EFFECTIVE_AT", staging)
         for flag in (
             "TWO_VOICE_LOBBY_BEACON_P0",
