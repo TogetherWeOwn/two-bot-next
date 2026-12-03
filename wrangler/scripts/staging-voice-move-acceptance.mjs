@@ -159,8 +159,8 @@ async function withinLease(lease, now, operation) {
  * including during finish. caller binds its one staging session and returns
  * {status, body} for the Bot envelope. observe reads independent staging
  * account/channel facts at each named checkpoint.
- * Both probe adapters must honor the supplied signal. This source ships only
- * mock evidence and no transport.
+ * Both probe adapters must honor the supplied signal. The live transports
+ * live in staging-voice-move-live.mjs; these entry points stay mock by default.
  */
 export function runVoiceMoveAcceptance(options) {
   return runAcceptance(options);
@@ -168,11 +168,12 @@ export function runVoiceMoveAcceptance(options) {
 
 async function runAcceptance({
   enabled = false, lease, ready, fixture, evidence, caller, observe, control, now = Date.now,
-} = {}, bindReaders) {
+} = {}, bindReaders, live = false) {
   const receipt = {
     schema: "two-bot-staging-voice-move-acceptance.v1",
     environment: "staging",
-    mode: "mock",
+    // Only the protected live provider binds real Discord and Web transports.
+    mode: live === true ? "live" : "mock",
     verdict: "disabled",
     lease: null,
     cases: [],
@@ -282,10 +283,11 @@ export function runProtectedVoiceMoveAcceptance({
 /**
  * Compose the protected proof with the staging Web session binder and the
  * independent, fixture-scoped Discord observer. The job still owns its finish fallback.
+ * `live` marks the receipt as live evidence and is set only by the live provider.
  */
 export function runStagingVoiceMoveProof({
   enabled = false, lease, ready, fixture, previousReady, previousOff,
-  bindSession, webSession, expectedRevision, observer, control, now = Date.now,
+  bindSession, webSession, expectedRevision, observer, control, now = Date.now, live = false,
 } = {}) {
   return runAcceptance({ enabled, lease, ready, fixture, control, now }, () => ({
     // Binding can refuse. Do it inside the runner's same-window finish path.
@@ -300,5 +302,5 @@ export function runStagingVoiceMoveProof({
       require(state?.channelType === GUILD_VOICE && captured >= startedAt && captured <= now(), "discord_unconfirmed");
       return state;
     },
-  }));
+  }), live);
 }

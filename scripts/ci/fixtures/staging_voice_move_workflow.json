@@ -7,6 +7,16 @@
           "description": "Exercise the staging self-move lease and prove it returns to OFF",
           "type": "boolean",
           "default": "false"
+        },
+        "prove_move": {
+          "description": "With verify_lease, run the live A to B self-move proof inside the same lease",
+          "type": "boolean",
+          "default": "false"
+        },
+        "previous_run_id": {
+          "description": "Run ID of the released verify_lease rehearsal whose lease artifact supplies the prior cleanup receipts",
+          "type": "string",
+          "default": ""
         }
       }
     }
@@ -22,14 +32,15 @@
       "if": "inputs.verify_lease && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1",
       "environment": "staging",
       "permissions": {
-        "contents": "read"
+        "contents": "read",
+        "actions": "read"
       },
       "runs-on": "ubuntu-latest",
       "timeout-minutes": "10",
       "env": {
         "STAGING_WORKER_URL": "${{ vars.STAGING_WORKER_URL }}",
         "STAGING_USE_VOICE_MOVE": "1",
-        "STAGING_VOICE_MOVE_PROOF": "false"
+        "STAGING_VOICE_MOVE_PROOF": "${{ inputs.prove_move && 'true' || 'false' }}"
       },
       "steps": [
         {
@@ -38,7 +49,7 @@
             "persist-credentials": "false",
             "fetch-depth": "1",
             "sparse-checkout-cone-mode": "false",
-            "sparse-checkout": "/wrangler/package.json\n/wrangler/scripts/is-direct-invocation.mjs\n/wrangler/scripts/ownership-control-response.mjs\n/wrangler/scripts/staging-use-pipeline.mjs\n/wrangler/scripts/staging-use.mjs\n/wrangler/scripts/staging-voice-move-acceptance.mjs\n/wrangler/scripts/staging-voice-move-caller.mjs\n/wrangler/scripts/staging-voice-move-entry.mjs\n/wrangler/scripts/staging-voice-move-job.mjs\n/wrangler/scripts/staging-voice-session.mjs\n/wrangler/scripts/staging-voice-web-handoff.mjs\n/wrangler/src/request-id.ts\n"
+            "sparse-checkout": "/wrangler/package.json\n/wrangler/scripts/is-direct-invocation.mjs\n/wrangler/scripts/ownership-control-response.mjs\n/wrangler/scripts/staging-use-pipeline.mjs\n/wrangler/scripts/staging-use.mjs\n/wrangler/scripts/staging-voice-move-acceptance.mjs\n/wrangler/scripts/staging-voice-move-caller.mjs\n/wrangler/scripts/staging-voice-move-entry.mjs\n/wrangler/scripts/staging-voice-move-job.mjs\n/wrangler/scripts/staging-voice-move-live.mjs\n/wrangler/scripts/staging-voice-session.mjs\n/wrangler/scripts/staging-voice-web-handoff.mjs\n/wrangler/src/request-id.ts\n"
           }
         },
         {
@@ -46,6 +57,17 @@
           "with": {
             "node-version": "22",
             "package-manager-cache": "false"
+          }
+        },
+        {
+          "name": "Fetch the prior rehearsal lease receipts",
+          "if": "env.STAGING_VOICE_MOVE_PROOF == 'true'",
+          "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+          "with": {
+            "name": "staging-voice-move-lease-${{ inputs.previous_run_id }}-1",
+            "path": "${{ runner.temp }}/previous",
+            "run-id": "${{ inputs.previous_run_id }}",
+            "github-token": "${{ github.token }}"
           }
         },
         {
@@ -66,7 +88,15 @@
             "STAGING_USE_EXPIRES_AT": "${{ steps.use.outputs.expires_at }}",
             "STAGING_USE_SHA": "${{ steps.use.outputs.sha }}",
             "STAGING_USE_DEPLOYMENT": "${{ steps.use.outputs.deployment_id }}",
-            "STAGING_USE_RECEIPT": "${{ runner.temp }}/staging-voice-move-start.jsonl"
+            "STAGING_USE_RECEIPT": "${{ runner.temp }}/staging-voice-move-start.jsonl",
+            "OWNERSHIP_CONTROL_TOKEN": "${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}",
+            "STAGING_VOICE_MOVE_PREVIOUS_DIR": "${{ runner.temp }}/previous",
+            "STAGING_VOICE_MOVE_FIXTURE": "${{ secrets.STAGING_VOICE_MOVE_FIXTURE }}",
+            "STAGING_VOICE_MOVE_WEB_SESSION": "${{ secrets.STAGING_VOICE_MOVE_WEB_SESSION }}",
+            "STAGING_VOICE_MOVE_OBSERVER_TOKEN": "${{ secrets.STAGING_VOICE_MOVE_OBSERVER_TOKEN }}",
+            "STAGING_VOICE_MOVE_WEB_REVISION": "${{ secrets.STAGING_VOICE_MOVE_WEB_REVISION }}",
+            "STAGING_VOICE_MOVE_WEB_QUALIFICATION": "${{ secrets.STAGING_VOICE_MOVE_WEB_QUALIFICATION }}",
+            "STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT": "${{ secrets.STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT }}"
           },
           "run": "node wrangler/scripts/staging-voice-move-entry.mjs"
         },

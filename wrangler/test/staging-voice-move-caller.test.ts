@@ -40,7 +40,8 @@ test("protected caller forwards one pinned invocation and returns the proof rece
     return receipt;
   });
   const { window, ...inputs } = options;
-  assert.deepEqual(calls, [{ ...inputs, lease: { ...window, epoch: options.ready.epoch }, bindSession: bindStagingVoiceSession }]);
+  assert.deepEqual(calls, [{ ...inputs, lease: { ...window, epoch: options.ready.epoch }, bindSession: bindStagingVoiceSession,
+    live: false }]);
   assert.equal(calls[0].ready, options.ready);
   assert.equal(calls[0].previousReady, options.previousReady);
   assert.equal(calls[0].previousOff, options.previousOff);

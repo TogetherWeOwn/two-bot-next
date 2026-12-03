@@ -339,9 +339,40 @@ and public records.
    qualification and handoff. Preserve the same installed session and ordered
    fixture. The eventual live run still needs its own cleanup readbacks.
    The entry uses the current job's lease, and the bound provider uses the
-   job's clock. The workflow keeps the proof selector off and its CLI has
-   no live input provider. The in-process job returns `disabled`, `failed`
-   or `passed`. A pass is mock evidence.
+   job's clock. The in-process job returns `disabled`, `failed`,
+   `passed` (mock evidence) or `passed_live`.
+   The [live provider](../wrangler/scripts/staging-voice-move-live.mjs)
+   `bindLiveStagingVoiceMoveProvider(env)` binds the real transports from
+   protected environment secrets: the fixture, the member's signed Web session
+   cookie for the companion and `POST /__probe/voice-move`, a separate
+   read-only observer bot token for Discord REST occupancy and effective
+   Connect, the Web revision pin, and the `qualification` and `soakReceipt`
+   records. The prior rehearsal's retained lease artifact supplies
+   `previousReady` and `previousOff`. Only that provider, over its real
+   transports and the pinned staging Worker, can yield `passed_live`.
+   The live run does not repeat the in-process disabled-baseline handoff:
+   Web Operations' `qualification` for the pinned Worker version, the
+   unmodified soak receipt and a fresh authenticated companion match on the
+   same session admit it instead. A different Worker version still needs its
+   own qualification record before the run.
+
+   To run it, set these `staging` environment secrets:
+   `STAGING_VOICE_MOVE_FIXTURE` (the fixture JSON),
+   `STAGING_VOICE_MOVE_WEB_SESSION` (the member's signed session cookie value),
+   `STAGING_VOICE_MOVE_OBSERVER_TOKEN` (a bot other than the staging bot, which
+   can already read both rooms through its roles, so the room overwrites stay
+   unchanged), `STAGING_VOICE_MOVE_WEB_REVISION` (`{ version_id, commit }`),
+   `STAGING_VOICE_MOVE_WEB_QUALIFICATION` and
+   `STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT`. Then dispatch the
+   [workflow](../.github/workflows/staging-voice-move.yml) from main twice.
+   First dispatch it with `verify_lease=true` as the rehearsal. Then, within
+   15 minutes of that rehearsal's final status, dispatch it with
+   `verify_lease=true`, `prove_move=true` and `previous_run_id` set to the
+   rehearsal run. The job fetches that run's lease artifact before it acquires
+   the window. It logs each fixed checkpoint name and emits the notice
+   `staging_voice_move_member_leave_now` when the ordinary member must leave B.
+   On success it prints `staging_voice_move_live_proof_passed`. On failure
+   it repeats the leave notice, because a move may already have landed.
 
    For a protected live invocation, coordinate the ordinary-member custodian
    with the [proof runner](../wrangler/scripts/staging-voice-move-acceptance.mjs)
