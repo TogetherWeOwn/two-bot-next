@@ -8,7 +8,10 @@ from pathlib import Path
 GATE = Path(__file__).with_name("music_gate.jq")
 DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0,
              "stop_confirmed": True}
+# The worker's failure receipts: a join that failed before connecting still
+# measures zero; one that failed after connecting carries null counters.
 FAILED = {**DELIVERED, "status": "503", "opus_frames_sent": 0}
+UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
 
 def gate(receipts, joins=50):
@@ -34,6 +37,9 @@ class MusicGateTests(unittest.TestCase):
                          {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}, {**FAILED, "stop_confirmed": False}]:
             with self.subTest(evidence=evidence):
                 self.assertFalse(gate([DELIVERED] * 49 + [evidence]))
+
+    def test_a_miss_without_counters_fails_because_4017_and_media_are_unknown(self):
+        self.assertFalse(gate([DELIVERED] * 49 + [UNMEASURED]))
 
     def test_every_attempt_must_be_recorded(self):
         self.assertFalse(gate([DELIVERED] * 49))

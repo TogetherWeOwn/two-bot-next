@@ -1,7 +1,8 @@
 # Phase 4c voice qualification for TWO Music (docs/music-voice-node-spike.md).
 # Uploads this main commit to two-music-staging only, armed with a per-run smoke
 # key, S1/S2 tokens and a pool of 2, runs the synthetic joins, then always
-# re-uploads disarmed (pool 0, key expired and replaced) and verifies it.
+# re-uploads disarmed (pool 0, key expired and replaced, workers.dev off) and
+# verifies it.
 # joins 0 only disarms: the recovery when an earlier run lost its cleanup. Its uploads carry the
 # message "music qualify run <id>", which deploy-music-production's staging-first
 # check never accepts, so production promotion still needs that workflow's own
@@ -82,8 +83,18 @@ jobs:
           deadline=$(( $(date +%s) + 115 * 60 ))
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2, MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
           unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          # workers.dev is on only for this armed upload; the disarm upload uses
+          # the committed config, which turns it off again.
+          python3 - <<'PY'
+          from pathlib import Path
+          head, staging = Path("music.wrangler.toml").read_text().split("\n[env.staging]\n")
+          section, rest = staging.split("\n[env.production]\n")
+          assert section.count("\nworkers_dev = false\n") == 1, "staging workers_dev line moved"
+          section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
+          Path("music.qualify.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
+          PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
-          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
+          npx --no-install wrangler deploy --config music.qualify.toml --env staging --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:2 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
           rm -- "$scratch/secrets.json"

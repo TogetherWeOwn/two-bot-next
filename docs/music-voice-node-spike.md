@@ -220,8 +220,11 @@ be members of TWO Staging. The run:
 3. applies `scripts/ci/music_gate.jq`: every join recorded, at least 98 %
    delivered (HTTP 200, self-deafened, Opus frames sent), and every receipt
    reporting zero close 4017 and zero inbound media datagrams with a confirmed
-   stop;
-4. always re-uploads disarmed: pool 0, key expired and replaced.
+   stop. A join that fails after connecting reports no counters, so its 4017
+   and media are unknown and the gate fails: diagnose the driver before retry;
+4. always re-uploads disarmed from the committed config: pool 0, key expired
+   and replaced, workers.dev off (only the armed upload turns it on). `joins`
+   0 runs only this disarm, the recovery when a run lost its cleanup.
 
 Its uploads carry `music qualify run <id>`, which the staging-first check in
 `deploy-music-production.yml` never accepts. Audibility, the two-human rekeys
