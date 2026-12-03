@@ -14063,15 +14063,22 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
     assert!(!runtime.voice_owns_interaction(&slash_music));
     assert!(!runtime.voice_owns_interaction(&autocomplete));
     runtime.enable_music();
-    assert!(runtime.voice_owns_interaction(&slash_music));
-    assert!(runtime.voice_owns_interaction(&autocomplete));
+    // Without a confirmed guild registration, the payload name claims nothing.
+    assert!(!runtime.voice_owns_interaction(&slash_music));
+    assert!(!runtime.voice_owns_interaction(&autocomplete));
     // Once registered, the command ID decides, never the payload name.
     let mut published =
         two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
     published[0].id = Some(Id::new(9002));
     let identities = runtime.executor().command_identities();
     identities.replace_guild(1111, GUILD, &published).unwrap();
-    for (id, name, owned) in [(9002, "stale", true), (9003, "music", false)] {
+    // A global command (no registration guild) never reaches the handler.
+    let cases = [
+        (9002, "stale", Some(GUILD), true),
+        (9003, "music", Some(GUILD), false),
+        (9002, "music", None, false),
+    ];
+    for (id, name, guild, owned) in cases {
         for kind in [
             InteractionType::ApplicationCommand,
             InteractionType::ApplicationCommandAutocomplete,
@@ -14082,7 +14089,7 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
             else {
                 unreachable!();
             };
-            (command.id, command.guild_id) = (Id::new(id), Some(Id::new(GUILD)));
+            (command.id, command.guild_id) = (Id::new(id), guild.map(Id::new));
             assert_eq!(
                 runtime.music_owns_interaction(&invocation),
                 owned,

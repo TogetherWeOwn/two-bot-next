@@ -32,6 +32,10 @@ pub enum ServiceError {
     Storage(#[from] sqlx::Error),
 }
 
+/// Reserved names a saved row keeps for editing, pausing and resuming. Later
+/// built-ins (`/myroom`, `/music`) must not strand it; new rows stay refused.
+const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
+
 /// The caller uses the interaction ID as an audit ID and supplies one timestamp.
 /// Holding the lock across reads closes capacity and trigger ownership races.
 #[allow(clippy::too_many_arguments)]
@@ -52,8 +56,8 @@ pub async fn put(
     // The additive voice surface must not strand a pre-existing saved myroom.
     // Same-name maintenance cannot create a collision; voice slash dispatch
     // still takes precedence when enabled. Fresh writes stay reserved.
-    if existing.is_some() && input.name == "myroom" {
-        builtins.remove("myroom");
+    if existing.is_some() && KEPT_ON_MAINTENANCE.contains(&input.name.as_str()) {
+        builtins.remove(input.name.as_str());
     }
     let rows = store::list_commands(&mut *tx, guild).await?;
     // Capacity counts publication slots, not the wider write-reservation set:
@@ -250,8 +254,8 @@ pub async fn set_enabled(
         // pass the write rules. Pausing only removes it from the set and
         // needs no content check. Refusals stay zero-write: no audit fact.
         let mut reserved = reserved_command_names();
-        if row.name == "myroom" {
-            reserved.remove("myroom");
+        if KEPT_ON_MAINTENANCE.contains(&row.name.as_str()) {
+            reserved.remove(row.name.as_str());
         }
         validate_toggle_enable(row, &reserved, &builtin_command_names())?;
     }
@@ -316,8 +320,8 @@ pub async fn edit(
     // Same-name maintenance cannot create a collision; voice slash dispatch
     // still takes precedence when enabled. Fresh writes stay reserved.
     let mut reserved = reserved_command_names();
-    if existing.is_some() && request.name == "myroom" {
-        reserved.remove("myroom");
+    if existing.is_some() && KEPT_ON_MAINTENANCE.contains(&request.name) {
+        reserved.remove(request.name);
     }
     if reserved.contains(request.name) {
         return Err(CommandError::ReservedName(request.name.to_owned()).into());

@@ -88,6 +88,24 @@ impl CommandIdentities {
         Some(Cow::Owned(resolved))
     }
 
+    /// The confirmed registered name of this exact guild command ID, for slash
+    /// and autocomplete alike, with no fallback to the payload name.
+    #[must_use]
+    pub fn confirmed_name(&self, interaction: &Interaction) -> Option<String> {
+        let InteractionData::ApplicationCommand(command) = interaction.data.as_ref()? else {
+            return None;
+        };
+        let guild = command
+            .guild_id
+            .filter(|guild| Some(*guild) == interaction.guild_id)?;
+        let guilds = self.guilds.read().ok()?;
+        let scope = guilds.get(&(interaction.application_id.get(), guild.get()))?;
+        let entry = scope
+            .iter()
+            .find(|entry| entry.id == Some(command.id.get()))?;
+        (entry.kind == command.kind).then(|| entry.name.clone())
+    }
+
     /// Resolve slash identity before either admission or voice parsing.
     /// Discord sends the invoked command's ID and registration guild separately
     /// from the invocation guild; a global command has no registration guild.

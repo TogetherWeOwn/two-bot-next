@@ -1117,34 +1117,25 @@ impl CommandRuntime {
     }
 
     pub(crate) fn voice_owns_interaction(&self, interaction: &Interaction) -> bool {
-        let router = &self.interactions.router;
-        self.registered_name(interaction)
-            .is_some_and(|(name, suggest)| {
-                router.music_owns_command(&name) || !suggest && router.voice_owns_command(&name)
-            })
-    }
-
-    /// The music handler answers exactly what this dispatcher yields to it.
-    pub(crate) fn music_owns_interaction(&self, interaction: &Interaction) -> bool {
-        self.registered_name(interaction)
-            .is_some_and(|(name, _)| self.interactions.router.music_owns_command(&name))
-    }
-
-    /// The registered command name for a slash or autocomplete interaction,
-    /// resolved by command ID, and whether it is autocomplete.
-    fn registered_name(&self, interaction: &Interaction) -> Option<(String, bool)> {
-        use twilight_model::application::interaction::InteractionType;
+        if self.music_owns_interaction(interaction) {
+            return true;
+        }
         let application_id = self.application_id.load(Ordering::Relaxed);
         if application_id != 0 && interaction.application_id.get() != application_id {
-            return None;
+            return false;
         }
+        self.executor
+            .command_identities()
+            .slash_name(interaction)
+            .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
+    }
+
+    /// The music handler answers exactly what this dispatcher yields to it: a
+    /// `/music` ID confirmed in this application's guild receipt, never a name.
+    pub(crate) fn music_owns_interaction(&self, interaction: &Interaction) -> bool {
         let identities = self.executor.command_identities();
-        if interaction.kind != InteractionType::ApplicationCommandAutocomplete {
-            return identities.slash_name(interaction).map(|name| (name, false));
-        }
-        let mut command = interaction.clone();
-        command.kind = InteractionType::ApplicationCommand;
-        identities.slash_name(&command).map(|name| (name, true))
+        let name = identities.confirmed_name(interaction);
+        name.is_some_and(|name| self.interactions.router.music_owns_command(&name))
     }
 
     /// Admit before spawning, without waiting on SQL/REST in the shard loop.
