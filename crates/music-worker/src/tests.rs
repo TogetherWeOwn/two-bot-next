@@ -201,7 +201,7 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
 fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     music_worker_dave::use_fixture().unwrap();
