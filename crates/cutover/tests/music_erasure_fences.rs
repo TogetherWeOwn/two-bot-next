@@ -1,6 +1,5 @@
-//! Music erasure-fence race proofs (PR9) on the guarded disposable test
-//! service, through real `/privacy delete` fulfillment, operator erasure and
-//! the `GUILD_MEMBER_REMOVE` purge.
+//! Music erasure-fence race proofs (PR9) on the disposable test service, via
+//! real `/privacy delete`, operator erasure and `GUILD_MEMBER_REMOVE` purges.
 
 use sqlx::PgPool;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -76,10 +75,12 @@ async fn state(pool: &PgPool, member: &str) -> (Vec<String>, bool) {
 }
 
 async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRefusal> {
+    let mut verdicts = vec![];
     for change in [MusicWrite::Favorite(SONG), MusicWrite::ShowName(true)] {
-        write(pool, GUILD, member, at, change).await.unwrap()?;
+        verdicts.push(write(pool, GUILD, member, at, change).await.unwrap());
     }
-    Ok(())
+    assert_eq!(verdicts[0], verdicts[1]);
+    verdicts[0]
 }
 
 async fn remove(pool: &PgPool, removal: Removal, member: &str) {
@@ -94,7 +95,6 @@ async fn remove(pool: &PgPool, removal: Removal, member: &str) {
             };
             erase_member(pool, GUILD, member, mode).await.unwrap();
         }
-        // The purge itself records the leave; the gateway projects it later.
         Removal::MemberRemove => erase_departed_member(pool, GUILD, member).await.unwrap(),
     }
 }
@@ -197,6 +197,9 @@ async fn accepted_deletion_request_refuses_writes_until_fulfilled() {
     let pool = db.pool();
     join(pool, A).await;
     let early = interaction(pool).await;
+    for at in [early - ((16 * 60_000) << 22), early + (60_000 << 22)] {
+        assert_eq!(write_both(pool, A, at).await, Err(WriteRefusal::Fenced));
+    }
     let id = request_user_deletion(pool, GUILD, A).await.unwrap();
     for at in [early, interaction(pool).await] {
         let refused = write_both(pool, A, at).await;

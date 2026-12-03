@@ -11,10 +11,10 @@ are outside this implementation's scope.
   IDs and an internal row ID for ordering. The only member music preference
   (`music_member_settings`) is whether to show the member's name when their
   favorite is picked. It defaults to off. Both tables are covered by
-  guild-scoped member erasure. `/privacy delete`, operator erasure and leaving
-  each delete both and advance the `music_member_erasure_fences` cutoff. A
-  music write needs a current member, a fresh interaction after that cutoff
-  and the current join, and no pending or later deletion request.
+  guild-scoped member erasure. `/privacy delete`, operator erasure and a
+  received leave delete both and advance `music_member_erasure_fences`. Writes
+  need a current join, a fresh interaction after it and the cutoff, and no
+  deletion request.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -401,7 +401,7 @@ the gateway acks dispatches whose queue write hits the schema gap instead of
 crash-looping, with one exception: a missing grant (`42501`) on an available
 rejoin holds the cursor (the gateway fails the dispatch and replays it) until
 the ACL plan is applied, because the queue may hold a pending purge for that
-guild. A missing queue table (`42P01`) on a rejoin is still skipped — an absent
+guild (a human member removal holds it too, for its music purge). A missing queue table (`42P01`) on a rejoin is still skipped — an absent
 table holds nothing to cancel — and
 a skipped true guild removal is logged at error level with the guild id
 (`retention purge skipped; schema gap, operator replay required`), increments

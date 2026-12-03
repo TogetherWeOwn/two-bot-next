@@ -1,11 +1,7 @@
-//! Fenced music member writes and the music side of every member removal.
-//!
-//! `/privacy delete` fulfillment and operator erasure purge favorites and the
-//! naming preference through the member erasure plan; [`erase_departed_member`]
-//! does the same on `GUILD_MEMBER_REMOVE`. Each also advances the member's
-//! cutoff in `music_member_erasure_fences`. [`write()`] takes the same sorted
-//! `SHARE ROW EXCLUSIVE` locks, so it commits wholly before a removal (which
-//! then deletes its row) or wholly after one, when its own checks refuse it.
+//! Fenced music member writes. `/privacy delete`, operator erasure and
+//! [`erase_departed_member`] purge music rows and advance the member's cutoff;
+//! [`write()`] takes the same sorted locks, so it commits wholly before a
+//! removal (which deletes its row) or wholly after one (which refuses it).
 
 use sqlx::{PgConnection, PgPool};
 
@@ -99,9 +95,8 @@ pub async fn erase_departed_member(
     tx.commit().await
 }
 
-/// Apply `change` for the member, caused by Discord interaction
-/// `interaction_id`, unless the fence, a deletion request or membership
-/// refuses it under the music locks.
+/// Apply `change` for Discord interaction `interaction_id` unless the fence,
+/// a deletion request or membership refuses it under the music locks.
 pub async fn write(
     pool: &PgPool,
     guild: &str,
@@ -120,7 +115,7 @@ pub async fn write(
            OR EXISTS (SELECT FROM public.music_member_erasure_fences, interaction
                    WHERE guild_id = $1
                      AND member_key = sha256(convert_to($1 || ':' || $2::text, 'UTF8'))
-                     AND fenced_at + interval '1 second' >= interaction.at),
+                     AND fenced_at + interval '1 second' > interaction.at),
            EXISTS (SELECT FROM public.retention_deletion_requests, interaction
                    WHERE guild_id = $1 AND user_id = $2
                      AND (status = 'pending' OR completed_at >= interaction.at)),
