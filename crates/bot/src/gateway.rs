@@ -878,6 +878,17 @@ struct CheckpointLiveness {
     clock: std::time::Instant,
     /// `clock` milliseconds at the last queued cursor advance.
     last_advance_ms: std::sync::atomic::AtomicI64,
+    /// Newest skipped presence cursor with no activity row or sequence gap
+    /// before it. A cooperative shutdown commits it once the writer drained.
+    shutdown_cursor: std::sync::Mutex<Option<GatewaySession>>,
+    /// Session and sequence of the newest presence update the ordered writer
+    /// fed to voice. Writer intake stops at Draining, so a presence still
+    /// queued at shutdown is never applied and must not be flushed past.
+    applied_presence: std::sync::Mutex<Option<(String, u64)>>,
+    /// Session and lowest sequence of a presence update the writer skipped
+    /// (Draining or a stale transport generation). A shutdown flush must not
+    /// pass it: the old cursor still lets a RESUME replay it.
+    skipped_presence: std::sync::Mutex<Option<(String, u64)>>,
 }
 
 impl CheckpointLiveness {
@@ -895,6 +906,9 @@ impl CheckpointLiveness {
             last_advance_ms: std::sync::atomic::AtomicI64::new(
                 -two_bot_core::gateway_session::CHECKPOINT_ADVANCE_AFTER_MS,
             ),
+            shutdown_cursor: std::sync::Mutex::new(None),
+            applied_presence: std::sync::Mutex::new(None),
+            skipped_presence: std::sync::Mutex::new(None),
         })
     }
 
@@ -902,6 +916,74 @@ impl CheckpointLiveness {
     fn covered(&self) {
         self.trailing.store(false, Ordering::Release);
         self.gapped.store(false, Ordering::Release);
+        *self
+            .shutdown_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Reception passed a presence update the writer applies without a commit.
+    /// Only a cursor with nothing uncommitted below it may be saved at shutdown.
+    fn skipped(&self, cursor: &GatewaySession, activity_pending: bool) {
+        self.trailing.store(true, Ordering::Release);
+        if !activity_pending && !self.gapped.load(Ordering::Acquire) {
+            *self
+                .shutdown_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cursor.clone());
+        }
+    }
+
+    /// The ordered writer applied the presence update at this cursor.
+    fn presence_applied(&self, session_id: String, sequence: u64) {
+        *self
+            .applied_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, sequence));
+    }
+
+    /// The ordered writer skipped the presence update at this cursor. Keep
+    /// the lowest skipped sequence of the newest session.
+    fn presence_skipped(&self, session_id: String, sequence: u64) {
+        let mut skipped = self
+            .skipped_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match skipped.as_mut() {
+            Some((session, lowest)) if *session == session_id => {
+                *lowest = (*lowest).min(sequence);
+            }
+            _ => *skipped = Some((session_id, sequence)),
+        }
+    }
+
+    /// The writer skipped a presence update of this session at or below `sequence`.
+    fn skipped_at_or_below(&self, session_id: &str, sequence: u64) -> bool {
+        self.skipped_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(session, lowest)| session == session_id && *lowest <= sequence)
+    }
+
+    /// The shutdown cursor, only when the writer applied that very presence
+    /// update and skipped none at or below it in the same session; a skipped
+    /// one (Draining, or a stale transport generation) must replay after the
+    /// restart.
+    fn take_shutdown_cursor(&self) -> Option<GatewaySession> {
+        let cursor = self
+            .shutdown_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        let applied = self
+            .applied_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let skipped_below = self.skipped_at_or_below(&cursor.session_id, cursor.sequence);
+        (!skipped_below && applied.as_ref() == Some(&(cursor.session_id.clone(), cursor.sequence)))
+            .then_some(cursor)
     }
 
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
@@ -1248,6 +1330,7 @@ fn apply_dispatch<I: InviteSource>(
     acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
     committed: Option<tokio::sync::oneshot::Sender<()>>,
     group: Option<&mut Option<PendingGatewayCommit>>,
+    presence_outcome: Option<&CheckpointLiveness>,
 ) -> Result<(), sqlx::Error> {
     // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
     // and lobby-card enrichment. They stay in gateway
@@ -1260,13 +1343,26 @@ fn apply_dispatch<I: InviteSource>(
         ..
     }) = dispatch.as_deref()
     {
-        if let Some(voice) = worker_voice.as_ref() {
-            // Serialize intake with the receiver's transport generation bump.
-            let transport = worker_state.blocking_read();
-            if *transport != GatewayState::Draining
-                && generation.load(Ordering::Acquire) == observed_generation
-            {
-                voice.presence(update);
+        let applied = match worker_voice.as_ref() {
+            Some(voice) => {
+                // Serialize intake with the receiver's transport generation bump.
+                let transport = worker_state.blocking_read();
+                let intake = *transport != GatewayState::Draining
+                    && generation.load(Ordering::Acquire) == observed_generation;
+                if intake {
+                    voice.presence(update);
+                }
+                intake
+            }
+            None => true,
+        };
+        // Recorded where intake is decided, so a later Draining or generation
+        // change cannot reclassify an applied update.
+        if let Some(liveness) = presence_outcome {
+            if applied {
+                liveness.presence_applied(checkpoint.session_id.clone(), checkpoint.sequence);
+            } else {
+                liveness.presence_skipped(checkpoint.session_id.clone(), checkpoint.sequence);
             }
         }
         return Ok(());
@@ -1910,6 +2006,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref());
+    let shutdown_liveness = Arc::clone(&receive_liveness);
+    let writer_liveness = Arc::clone(&receive_liveness);
+    let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2363,7 +2462,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // Any other dispatch commits this cursor, covering the
                         // presence updates and any gap before it.
                         if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
-                            liveness.trailing.store(true, Ordering::Release);
+                            liveness.skipped(&checkpoint, !activity.is_empty());
                         } else {
                             liveness.covered();
                         }
@@ -2457,6 +2556,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     ))
                 }
                 ReceivedWork::Advance(deadline, cursor) => {
+                    // Writer intake skips presence updates once Draining
+                    // starts or the transport generation moves; an ACK
+                    // advance queued behind one must not commit past it.
+                    if *worker_state.blocking_read() == GatewayState::Draining
+                        || writer_liveness.skipped_at_or_below(&cursor.session_id, cursor.sequence)
+                    {
+                        return Ok(());
+                    }
                     let advanced = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
@@ -2534,6 +2641,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     acknowledgement,
                     committed,
                     group,
+                    Some(&*writer_liveness),
                 ),
             };
 
@@ -2608,6 +2716,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
         crate::dispatch::DISPATCH_IO_MAX,
         crate::dispatch::DISPATCH_DRAIN_MAX,
     );
+    // Set only when the writer applied everything reception queued.
+    let mut writer_drained_cleanly = false;
     let result: Result<(), sqlx::Error> = match queue_worker {
         // The durable queue worker returns on a fatal error, or once the
         // writer drain below observes it quiescent. Fail the runner
@@ -2627,6 +2737,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // restart-recovery path, as a dropped worker would.
                         writer_drained.store(true, Ordering::Release);
                         drain_signal.notify_one();
+                        writer_drained_cleanly = true;
                         match tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
                             &mut queue_worker,
@@ -2649,8 +2760,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 }
             }
         }
-        None => dispatch.await.map_err(bounded_runner_reason),
+        None => {
+            let result = dispatch.await.map_err(bounded_runner_reason);
+            writer_drained_cleanly = result.is_ok();
+            result
+        }
     };
+    if writer_drained_cleanly
+        && result.is_ok()
+        && error.lock().expect("gateway error lock").is_none()
+    {
+        commit_shutdown_cursor(&shutdown_store, &shutdown_liveness).await;
+    }
     // Reception does not restart in this runner. Keep Draining sticky through
     // both successful shutdown and fatal exit, including any remaining writer.
     drop(rsvp_sender);
@@ -2674,6 +2795,34 @@ pub async fn run_shard<I: InviteSource + 'static>(
         return Err(error);
     }
     Ok(())
+}
+
+/// Bound for the best-effort cursor write after a cooperative drain.
+const SHUTDOWN_CURSOR_IO_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Commit the newest skipped presence cursor after the writer drained, so the
+/// next process RESUMEs from the sequence this one last received. Production
+/// sees almost only presence updates, which skip the per-dispatch commit, so
+/// the saved sequence could trail by up to a heartbeat plus the restart gap.
+/// Best effort: a failure keeps the older, still valid, checkpoint.
+async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &CheckpointLiveness) {
+    let Some(cursor) = liveness.take_shutdown_cursor() else {
+        return;
+    };
+    // Keep the reception stamp: `advance` never moves `updated_at` back, and
+    // a shutdown must not make a long-disconnected session look fresh.
+    let outcome = match tokio::time::timeout(SHUTDOWN_CURSOR_IO_MAX, store.advance(&cursor)).await {
+        Ok(Ok(true)) => "committed",
+        Ok(Ok(false)) => "unchanged",
+        Ok(Err(_)) => "database",
+        Err(_) => "deadline",
+    };
+    info!(
+        msg = "gateway_shutdown_cursor",
+        sequence = cursor.sequence,
+        outcome,
+        "gateway shutdown cursor flushed"
+    );
 }
 
 /// Durable onboarding job worker: claims committed jobs, runs them through the
@@ -4544,6 +4693,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -4637,6 +4787,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let outcome =
@@ -4721,6 +4872,7 @@ mod tests {
                     // times out; nothing under test waits on it.
                     std::time::Duration::from_millis(100),
                     observed,
+                    None,
                     None,
                     None,
                     None,
@@ -4839,6 +4991,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -5387,6 +5540,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -5522,6 +5676,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -5670,5 +5825,64 @@ mod tests {
             ),
             "oversized reason must stay typed, got {emoji_error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_cursor_tests {
+    use super::*;
+
+    fn cursor(session_id: &str, sequence: u64) -> GatewaySession {
+        GatewaySession {
+            session_id: session_id.into(),
+            sequence,
+            resume_url: "wss://gateway.discord.gg".into(),
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn only_an_applied_presence_cursor_with_nothing_skipped_below_is_flushed() {
+        let liveness = CheckpointLiveness::new(None);
+        liveness.skipped(&cursor("a", 44), false);
+        assert!(liveness.take_shutdown_cursor().is_none(), "never applied");
+
+        // Writer skipped 43 (stale transport generation), then applied a
+        // replayed 44: flushing 44 would lose 43 on the next RESUME.
+        liveness.skipped(&cursor("a", 44), false);
+        liveness.presence_skipped("a".into(), 43);
+        liveness.presence_applied("a".into(), 44);
+        assert!(liveness.take_shutdown_cursor().is_none(), "skipped below");
+
+        // A skip in another session or above the cursor does not block it.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_skipped("old".into(), 3);
+        liveness.skipped(&cursor("a", 44), false);
+        liveness.presence_applied("a".into(), 44);
+        liveness.presence_skipped("a".into(), 45);
+        assert_eq!(
+            liveness.take_shutdown_cursor().map(|c| c.sequence),
+            Some(44)
+        );
+
+        // Pending activity rows or a reception gap never record a cursor.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.skipped(&cursor("a", 44), true);
+        liveness.presence_applied("a".into(), 44);
+        assert!(
+            liveness.take_shutdown_cursor().is_none(),
+            "activity pending"
+        );
+        liveness.gapped.store(true, Ordering::Release);
+        liveness.skipped(&cursor("a", 45), false);
+        liveness.presence_applied("a".into(), 45);
+        assert!(liveness.take_shutdown_cursor().is_none(), "gapped");
+
+        // Committing work clears the candidate.
+        liveness.covered();
+        liveness.skipped(&cursor("a", 46), false);
+        liveness.presence_applied("a".into(), 46);
+        liveness.covered();
+        assert!(liveness.take_shutdown_cursor().is_none(), "covered");
     }
 }

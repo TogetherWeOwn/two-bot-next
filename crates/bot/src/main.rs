@@ -1104,6 +1104,13 @@ async fn run(cli_args: &[String]) {
                     info!(
                         msg = "gateway_connecting",
                         resume = saved.is_some(),
+                        // Which cursor the RESUME offers, and how old its
+                        // stamp is, so a refused cold RESUME is diagnosable.
+                        sequence = saved.as_ref().map(|saved| saved.sequence),
+                        checkpoint_age_ms = saved.as_ref().map(|saved| {
+                            two_bot_core::funnel::now_millis_for_test()
+                                .saturating_sub(saved.updated_at_ms)
+                        }),
                         "durable gateway initialized; shard connecting"
                     );
                     let result = run_shard(
