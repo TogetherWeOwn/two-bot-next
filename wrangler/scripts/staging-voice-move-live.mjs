@@ -25,6 +25,9 @@ const MAX_RECEIPT_FILE_BYTES = 64 * 1024;
 // The control bearer goes only to the staging Worker the Web transport also pins.
 const STAGING_WORKER_ORIGINS = ["https://two-bot-next-staging.5150.workers.dev", "https://two-bot-next-staging.5150.workers.dev/"];
 const liveInputs = new WeakSet();
+// Captured at load: a later process-wide mock of fetch or the clock cannot pass as live.
+const REAL_FETCH = globalThis.fetch;
+const REAL_NOW = Date.now;
 const deepFreeze = (value) => {
   if (value !== null && typeof value === "object") Object.values(value).forEach(deepFreeze);
   return Object.freeze(value);
@@ -250,7 +253,7 @@ function protectedJson(env, name) {
  * Web revision pin and Web Operations' qualification with its soak receipt.
  * The prior rehearsal's retained lease artifact supplies the prior receipts.
  */
-export function bindLiveStagingVoiceMoveProvider(env, { fetch = globalThis.fetch, now = Date.now,
+export function bindLiveStagingVoiceMoveProvider(env, { fetch = REAL_FETCH, now = REAL_NOW,
   announce = () => {}, control } = {}) {
   return () => {
     const fixture = protectedJson(env, "STAGING_VOICE_MOVE_FIXTURE");
@@ -282,13 +285,13 @@ export function bindLiveStagingVoiceMoveProvider(env, { fetch = globalThis.fetch
       observer: stagingVoiceDiscordObserver({
         fixture, token: env.STAGING_VOICE_MOVE_OBSERVER_TOKEN, fetch, now, announce,
       }),
-      control: control ?? ((args) => stagingUse({ ...args, url, token })),
+      control: control ?? ((args) => stagingUse({ ...args, url, token }, REAL_FETCH, undefined, REAL_NOW)),
       now,
     };
     // Only real transports count as live evidence. Injected fakes stay mock.
     // Frozen before branding, so no adapter can be swapped on a live-marked object.
     Object.freeze(inputs);
-    if (fetch === globalThis.fetch && control === undefined && now === Date.now) liveInputs.add(inputs);
+    if (fetch === REAL_FETCH && control === undefined && now === REAL_NOW) liveInputs.add(inputs);
     return inputs;
   };
 }

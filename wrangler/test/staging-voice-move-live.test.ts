@@ -293,6 +293,9 @@ test("only real transports and a pinned staging Worker mark the inputs live", (t
   assert.equal(isLiveStagingVoiceMoveInputs(inputs), true);
   assert.equal(isLiveStagingVoiceMoveInputs({ ...inputs }), false);
   assert.throws(() => Object.assign(inputs, { control: async () => ({}) }), TypeError, "adapters cannot be swapped");
+  t.mock.method(globalThis, "fetch", async () => new Response());
+  assert.equal(isLiveStagingVoiceMoveInputs(bindLiveStagingVoiceMoveProvider(env, { fetch: globalThis.fetch })()), false,
+    "a process-wide fetch mock is not live");
   assert.equal(isLiveStagingVoiceMoveInputs(bindLiveStagingVoiceMoveProvider(env, { fetch: async () => new Response() })()),
     false);
   assert.throws(() => bindLiveStagingVoiceMoveProvider({
