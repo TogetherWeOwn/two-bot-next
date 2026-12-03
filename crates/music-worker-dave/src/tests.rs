@@ -15,7 +15,9 @@ fn native_abi_handles_welcome_and_encryption_failures() {
     assert!(session.proposals(&[0]).unwrap().is_empty());
     assert_eq!(session.proposals(&[1]).unwrap(), [5, 1, 0]);
     assert!(session.advance(false, &[2]).is_err());
-    assert!(session.advance(false, &[3]).is_err());
+    // Before a key exists, an ignored commit is reported and installs nothing.
+    assert!(!session.advance(false, &[3]).unwrap());
+    assert!(!session.ready());
     session.welcome(&[1]).unwrap();
     assert!(session.ready());
     assert!(session.protect(&[0]).is_err());

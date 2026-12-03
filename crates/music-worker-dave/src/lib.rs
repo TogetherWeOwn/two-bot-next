@@ -260,9 +260,11 @@ impl Session {
                 api.commit_free,
             )?;
             // libdave may report an ignored commit through the failure callback too.
+            // An ignored commit, such as one in flight across a group reset, keeps
+            // whatever key the session has, or none.
             let reported = self.failed.replace(false);
             if (api.commit_ignored)(commit.ptr()) {
-                return if self.keyed { Ok(false) } else { Err(Error) };
+                return Ok(false);
             }
             if reported || (api.commit_failed)(commit.ptr()) {
                 return Err(Error);
