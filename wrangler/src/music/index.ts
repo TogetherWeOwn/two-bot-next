@@ -164,7 +164,7 @@ export class Catalogue extends DurableObject<Env> {
     if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
     // Checked last before ranking, so work queued behind the input gate after
     // its caller stopped waiting costs no ranking.
-    if (Date.now() > search.expires) return new Response(null, { status: 408 });
+    if (Date.now() >= search.expires) return new Response(null, { status: 408 });
     const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
     const table = this.state().published === 0 ? "tracks0" : "tracks1";
     const results = tokens.length ? this.sql.exec(

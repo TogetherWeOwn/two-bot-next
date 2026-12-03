@@ -19,7 +19,7 @@ struct Fake(Vec<Song>, Option<Reply>, Mutex<Calls>);
 
 impl MusicControl for Fake {
     /// Logs each search as a `Play` from a default invocation.
-    fn search<'a>(&'a self, query: &'a str, _: Duration) -> Pending<'a, Vec<Song>> {
+    fn search<'a>(&'a self, query: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
         let search = (Invocation::default(), Control::Play(query.to_owned()));
         self.2.lock().unwrap().push(search);
         Box::pin(async { Ok(self.0.clone()) })
@@ -75,12 +75,17 @@ fn gate() -> Replies {
 struct Stalled;
 
 impl MusicControl for Stalled {
-    fn search<'a>(&'a self, _: &'a str, _: Duration) -> Pending<'a, Vec<Song>> {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
         Box::pin(std::future::pending())
     }
     fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
         Box::pin(async { Err(ControlError::Unavailable) })
     }
+}
+
+/// A command search's deadline.
+fn soon() -> Instant {
+    Instant::now() + TIMEOUT
 }
 
 fn song(mbid: &str, title: &str) -> Song {
@@ -255,7 +260,8 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
 struct Waits(Mutex<Vec<Duration>>);
 
 impl MusicControl for Waits {
-    fn search<'a>(&'a self, _: &'a str, wait: Duration) -> Pending<'a, Vec<Song>> {
+    fn search<'a>(&'a self, _: &'a str, deadline: Instant) -> Pending<'a, Vec<Song>> {
+        let wait = deadline.saturating_duration_since(Instant::now());
         self.0.lock().unwrap().push(wait);
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -264,17 +270,17 @@ impl MusicControl for Waits {
     }
 }
 
-/// The wait a search carries, and so its signed expiry, is what the caller
-/// will actually wait: autocomplete's share of Discord's window, or the
-/// command's search timeout.
+/// The deadline a search carries, and so its signed expiry, is the one the
+/// caller actually waits for: autocomplete's share of Discord's window, or the
+/// command's search timeout. Ages keep half a second clear of each boundary.
 #[tokio::test(start_paused = true)]
 async fn each_search_waits_only_as_long_as_its_caller() {
     let focused = json!({"name": "song", "type": 3, "value": "xx", "focused": true});
     let suggest = json!({"name": "play", "type": 1, "options": [focused]});
     let waits = Arc::new(Waits::default());
     aged(Arc::clone(&waits) as _, 0, suggest.clone()).await;
-    aged(Arc::clone(&waits) as _, 1_600, suggest.clone()).await;
-    aged(Arc::clone(&waits) as _, 2_100, suggest).await;
+    aged(Arc::clone(&waits) as _, 1_500, suggest.clone()).await;
+    aged(Arc::clone(&waits) as _, 2_500, suggest).await;
     let typed = json!({"name": "song", "type": 3, "value": "good song"});
     let play = json!({"name": "play", "type": 1, "options": [typed]});
     answer(
@@ -290,9 +296,9 @@ async fn each_search_waits_only_as_long_as_its_caller() {
         waits[0] > Duration::from_millis(900) && waits[0] <= SUGGEST,
         "{waits:?}"
     );
-    // 3 s window - 1.6 s old - 1 s kept for the reply leaves at most 0.4 s.
+    // 3 s window - 1.5 s old - 1 s kept for the reply leaves at most 0.5 s.
     assert!(
-        waits[1] > Duration::ZERO && waits[1] <= Duration::from_millis(400),
+        waits[1] > Duration::ZERO && waits[1] <= Duration::from_millis(500),
         "{waits:?}"
     );
     assert_eq!(waits[2], TIMEOUT);
@@ -480,21 +486,24 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     // 81 supplementary characters are 162 UTF-16 units but only 81 scalars.
     let notes = |count| "🎵".repeat(count);
     assert_eq!(
-        music.search(&notes(81), TIMEOUT).await,
+        music.search(&notes(81), soon()).await,
         over,
         "refused before any request"
     );
     assert_eq!(
         music
-            .search(&notes(80), TIMEOUT)
+            .search(&notes(80), soon())
             .await
             .map(|songs| songs.len()),
         Ok(25)
     );
     let request = served.await.unwrap();
     assert!(request.starts_with("POST /internal/search HTTP/1.1\r\n"));
-    assert!(
-        request.ends_with(&format!(r#","q":"{}"}}"#, notes(80))),
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Json = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body["q"],
+        notes(80),
         "the query travels intact and only in the signed body"
     );
     assert!(request.contains("x-music-signature: "));
@@ -508,7 +517,7 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     ] {
         let (music, _served) = serve(status, body).await;
         assert_eq!(
-            music.search("x", TIMEOUT).await,
+            music.search("x", soon()).await,
             Err(ControlError::Unavailable)
         );
     }
@@ -529,13 +538,13 @@ async fn search_refuses_positional_repeated_and_oversized_answers() {
     };
     let (music, _served) = serve("200 OK", sized(65_536)).await;
     assert_eq!(
-        music.search("x", TIMEOUT).await.map(|songs| songs.len()),
+        music.search("x", soon()).await.map(|songs| songs.len()),
         Ok(1)
     );
     for body in [positional, repeated, sized(65_537)] {
         let (music, _served) = serve("200 OK", body).await;
         assert_eq!(
-            music.search("x", TIMEOUT).await,
+            music.search("x", soon()).await,
             Err(ControlError::Unavailable)
         );
     }
@@ -548,7 +557,7 @@ async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
     let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
     let started = std::time::Instant::now();
     assert_eq!(
-        music.search("x", TIMEOUT).await,
+        music.search("x", soon()).await,
         Err(ControlError::Unavailable)
     );
     let waited = started.elapsed();
@@ -564,11 +573,11 @@ fn a_search_expires_with_its_wait_and_never_past_the_relay_window() {
     assert_eq!(at(Duration::from_secs(10)), Some(1_700_000_010_123));
     assert_eq!(at(Duration::from_secs(60)), Some(1_700_000_010_123));
     assert_eq!(at(Duration::MAX), Some(1_700_000_010_123));
-    // No wait, or a clock before 1970, sends no search at all.
+    // No wait, or an expiry before 1970, sends no search at all.
     assert_eq!(at(Duration::ZERO), None);
     let before_epoch = UNIX_EPOCH - Duration::from_secs(20);
     assert_eq!(expires_at_ms(before_epoch, Duration::from_secs(1)), None);
-    // A clock just before 1970 whose wait crosses it still dates the expiry.
+    // A clock just before 1970 whose wait crosses it still has an expiry.
     let just_before = UNIX_EPOCH - Duration::from_millis(1);
     assert_eq!(
         expires_at_ms(just_before, Duration::from_secs(1)),
@@ -576,30 +585,44 @@ fn a_search_expires_with_its_wait_and_never_past_the_relay_window() {
     );
 }
 
-/// The signed body's expiry is the bot's own wait, capped at the two-second
-/// search timeout, so a bot clock up to eight seconds ahead of the Worker's still
-/// fits the Worker's ten-second cap.
-#[tokio::test]
-async fn the_signed_search_body_carries_the_callers_wait_as_its_expiry() {
+/// The signed body and its expiry, for one served search to `deadline`.
+async fn signed_expiry(deadline: Instant, late: Duration) -> (Json, u64) {
     let row = r#"[{"mbid":"m","title":"T","artist":"A"}]"#;
-    for (wait, expected) in [(500, 500), (60_000, 2_000)] {
-        let (music, served) = serve("200 OK", row.to_owned()).await;
-        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let wait = Duration::from_millis(wait);
-        assert_eq!(
-            music.search("rain", wait).await.map(|songs| songs.len()),
-            Ok(1)
-        );
-        let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let request = served.await.unwrap();
-        let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        let body: Json = serde_json::from_str(body).unwrap();
-        assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
-        assert_eq!(body["q"], "rain");
-        let expires = u128::from(body["expires_at_ms"].as_u64().unwrap());
-        let window = before.as_millis() + expected..=after.as_millis() + expected;
-        assert!(window.contains(&expires), "{expires} not in {window:?}");
-    }
+    let (music, served) = serve("200 OK", row.to_owned()).await;
+    // Polled late: the expiry must still be the caller's deadline, not later.
+    tokio::time::sleep(late).await;
+    let found = music.search("rain", deadline).await;
+    assert_eq!(found.map(|songs| songs.len()), Ok(1));
+    let request = served.await.unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Json = serde_json::from_str(body).unwrap();
+    let expires = body["expires_at_ms"].as_u64().unwrap();
+    (body, expires)
+}
+
+fn wall_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    u64::try_from(now.as_millis()).unwrap()
+}
+
+/// The signed expiry is the caller's own deadline, even when the search is
+/// polled late, and never more than the two-second search timeout ahead.
+#[tokio::test]
+async fn the_signed_search_body_expires_at_the_callers_deadline() {
+    let before = wall_ms();
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    let after = wall_ms();
+    let (body, expires) = signed_expiry(deadline, Duration::from_millis(300)).await;
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+    assert_eq!(body["q"], "rain");
+    // One millisecond of slack for flooring each clock sample.
+    let window = before + 1_499..=after + 1_501;
+    assert!(window.contains(&expires), "{expires} not in {window:?}");
+    let before = wall_ms();
+    let (_, expires) =
+        signed_expiry(Instant::now() + Duration::from_secs(60), Duration::ZERO).await;
+    let window = before + 1_999..=wall_ms() + 2_001;
+    assert!(window.contains(&expires), "{expires} not in {window:?}");
 }
 
 #[tokio::test(start_paused = true)]

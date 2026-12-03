@@ -233,8 +233,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   the 2 s command search timeout. The Catalogue refuses the search with 408
   just before ranking once that time has passed, so a search queued behind
   the Durable Object's input gate after its caller gave up costs no ranking.
-  Both clocks are the host's: a bot clock behind the Worker's by more than the
-  wait fails the search closed, and one more than 8 s ahead gets 400 (#3027).
+  The expiry is the first refused millisecond. Both clocks are the host's: a
+  bot clock behind the Worker's by more than the wait fails the search closed,
+  and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
