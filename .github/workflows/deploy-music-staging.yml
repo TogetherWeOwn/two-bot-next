@@ -108,6 +108,16 @@ jobs:
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
           worker=${worker#https://}
           [[ "$worker" =~ ^two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
+          # A freshly enabled workers.dev route takes a while to serve this Worker:
+          # wait until it answers a wrong key with 401, which starts nothing.
+          for (( try = 1; ; try++ )); do
+            probe=$(printf 'header = "Authorization: Bearer %s"\n' "$(printf '0%.0s' {1..64})" | \
+              curl --config - --silent --output /dev/null --max-time 10 --write-out '%{http_code}' \
+                --request POST "https://$worker/smoke") || probe=000
+            [[ "$probe" == 401 ]] && break
+            if (( try >= 36 )); then echo "::error::the armed smoke route never answered (last $probe)"; exit 1; fi
+            sleep 5
+          done
           for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
             : > "$scratch/receipt"
             left=$(( deadline - $(date +%s) ))
