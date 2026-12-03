@@ -8,19 +8,15 @@ use crate::Failure;
 /// `sweetwater-12345.discord.media:2048`. Only a single-label `discord.media`
 /// host with an optional nonzero port is accepted, always over TLS.
 pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
-    // Unit tests point the session at a scripted local voice server.
-    #[cfg(test)]
-    if let Some(port) = endpoint.strip_prefix("127.0.0.1:") {
-        return Ok(format!("ws://127.0.0.1:{port}/?v=8"));
-    }
     let (host, port) = match endpoint.split_once(':') {
-        Some((host, port)) => {
-            let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-            let port = port.parse::<u16>().ok().filter(|port| digits && *port != 0);
-            (host, Some(port.ok_or(Failure::Protocol)?))
-        }
+        Some((host, port)) => (host, Some(port_number(port)?)),
         None => (endpoint, None),
     };
+    // Unit tests point the session at a scripted local voice server.
+    #[cfg(test)]
+    if let ("127.0.0.1", Some(port)) = (host, port) {
+        return Ok(format!("ws://127.0.0.1:{port}/?v=8"));
+    }
     let name = host
         .strip_suffix(".discord.media")
         .ok_or(Failure::Protocol)?;
@@ -33,12 +29,21 @@ pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
     })
 }
 
-/// Refuse media destinations a voice server should never name: loopback,
-/// private, link-local, shared, unspecified, multicast and reserved ranges.
+/// A nonzero decimal port with nothing else around it.
+fn port_number(port: &str) -> Result<u16, Failure> {
+    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    let port = port.parse::<u16>().ok().filter(|port| digits && *port != 0);
+    port.ok_or(Failure::Protocol)
+}
+
+/// Media may go only to globally routable unicast: IPv4 outside every
+/// special-purpose range, or native IPv6 global unicast (`2000::/3`) outside
+/// the documentation, protocol-assignment and transition prefixes. IPv4-mapped
+/// IPv6 is judged as IPv4; NAT64, IPv4-compatible and other embeddings are refused.
 pub fn public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -48,15 +53,20 @@ pub fn public(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || a == 0
                 || a >= 240
-                || (a == 100 && b & 0xC0 == 64))
+                || (a == 100 && b & 0xC0 == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && b & 0xFE == 18))
         }
         IpAddr::V6(v6) => {
-            let head = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || head & 0xFE00 == 0xFC00
-                || head & 0xFFC0 == 0xFE80)
+            let [head, next, ..] = v6.segments();
+            head & 0xE000 == 0x2000
+                // 2001::/23 protocol assignments (Teredo included) and 2001:db8::/32.
+                && !(head == 0x2001 && (next < 0x0200 || next == 0x0DB8))
+                // 6to4.
+                && head != 0x2002
+                // 3fff::/20 documentation.
+                && !(head == 0x3FFF && next < 0x1000)
         }
     }
 }

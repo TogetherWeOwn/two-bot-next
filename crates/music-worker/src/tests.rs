@@ -347,6 +347,8 @@ fn voice_urls_stay_on_discord_media() {
         "c-1.discord.media:65536",
         "c-1.discord.media:443:443",
         "c-1.discord.media:443/x",
+        "127.0.0.1:9@evil.example",
+        "127.0.0.1",
         "C-1.discord.media.",
         "user@c-1.discord.media",
     ] {
@@ -357,7 +359,12 @@ fn voice_urls_stay_on_discord_media() {
 #[test]
 fn voice_media_goes_only_to_public_addresses() {
     use std::net::IpAddr;
-    for ip in ["162.159.130.234", "2606:4700::1111"] {
+    for ip in [
+        "162.159.130.234",
+        "2606:4700::1111",
+        "::ffff:162.159.130.234",
+        "198.20.0.1",
+    ] {
         assert!(endpoint::public(ip.parse().unwrap()), "{ip}");
     }
     for ip in [
@@ -379,6 +386,20 @@ fn voice_media_goes_only_to_public_addresses() {
         "ff02::1",
         "::ffff:10.0.0.1",
         "::ffff:127.0.0.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "::ffff:198.18.0.1",
+        "192.0.0.8",
+        "192.88.99.1",
+        "fec0::1",
+        "100::1",
+        "2001::1",
+        "2001:1ff::1",
+        "2001:db8::1",
+        "2002:a00:1::1",
+        "3fff::1",
+        "64:ff9b::a00:1",
+        "::a00:1",
     ] {
         let ip: IpAddr = ip.parse().unwrap();
         assert!(!endpoint::public(ip), "{ip}");
