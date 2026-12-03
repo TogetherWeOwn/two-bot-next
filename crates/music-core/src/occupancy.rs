@@ -125,7 +125,11 @@ impl Occupancy {
         }
         let final_due = self.final_due(now);
         if now >= self.next_check {
-            self.next_check = now.saturating_add(RECONCILE);
+            // A late timer keeps the fixed slots: advance to the first one after `now`.
+            let missed = (now - self.next_check) / RECONCILE;
+            self.next_check = self
+                .next_check
+                .saturating_add(missed.saturating_add(1).saturating_mul(RECONCILE));
         } else if !final_due {
             return None;
         }
