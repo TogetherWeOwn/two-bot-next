@@ -1,5 +1,5 @@
 use serde_json::{json, Value as Json};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use twilight_model::gateway::payload::incoming::InteractionCreate;
 use twilight_model::http::interaction::InteractionResponseType::ApplicationCommandAutocompleteResult;
 use two_bot_discord::voice_rooms::RoomHttpError;
@@ -88,7 +88,14 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        owns: music_only(),
     }
+}
+
+fn music_only() -> Owns {
+    Arc::new(
+        |interaction| matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data)) if data.name == "music"),
+    )
 }
 
 fn text(sent: &Sent) -> &str {
@@ -106,6 +113,15 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
         let interaction = interaction(2, guild, name, json!({"name": "skip", "type": 1}));
         assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
     }
+    let skip = interaction(2, "10", "music", json!({"name": "skip", "type": 1}));
+    let refused = MusicCommands {
+        owns: Arc::new(|_| false),
+        ..self::commands(Arc::new(Fake::default()))
+    };
+    assert!(
+        refused.accept(&skip, &cache(Some(20))).is_none(),
+        "the dispatcher kept it"
+    );
     let np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
     let event = Event::InteractionCreate(Box::new(InteractionCreate(np)));
     let jobs = Arc::clone(&commands.jobs);
@@ -199,6 +215,18 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         said("play", unmatched, None).await,
         "No song matches that search."
     );
+}
+
+#[tokio::test]
+async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
+    let key = hex::encode(rand::random::<[u8; 32]>());
+    let upper = key.to_uppercase();
+    let on = HashMap::from([("TWO_MUSIC", "1"), ("MUSIC_CONTROL_HMAC", key.as_str())]);
+    assert!(from_vars(10, "token".into(), music_only(), &on).is_some());
+    for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
+        let vars = HashMap::from([("TWO_MUSIC", gate), ("MUSIC_CONTROL_HMAC", key)]);
+        assert!(from_vars(10, "token".into(), music_only(), &vars).is_none());
+    }
 }
 
 #[test]

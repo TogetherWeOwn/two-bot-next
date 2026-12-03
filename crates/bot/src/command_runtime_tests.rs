@@ -14052,3 +14052,44 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
     assert_one_expired_reply(&mock.requests());
     mock.shutdown().await;
 }
+
+#[tokio::test]
+async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_without_db(gates(true, false), true, origin);
+    runtime.enable_music();
+    let mut published =
+        two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
+    published[0].id = Some(Id::new(9002));
+    let identities = runtime.executor().command_identities();
+    for registered in [false, true] {
+        if registered {
+            identities.replace_guild(1111, GUILD, &published).unwrap();
+        }
+        let cases = [
+            (9002, "stale", Some(GUILD), registered),
+            (9003, "music", Some(GUILD), false),
+            (9002, "music", None, false),
+        ];
+        for ((id, name, guild, owned), suggest) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
+            let mut invocation = slash(name, Some(CHANNEL), Vec::new());
+            if suggest {
+                invocation.kind = InteractionType::ApplicationCommandAutocomplete;
+            }
+            let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut()
+            else {
+                unreachable!();
+            };
+            (command.id, command.guild_id) = (Id::new(id), guild.map(Id::new));
+            let owns = (
+                runtime.music_owns_interaction(&invocation),
+                runtime.voice_owns_interaction(&invocation),
+            );
+            assert_eq!(owns, (owned, owned), "{id} {suggest}");
+        }
+    }
+    mock.shutdown().await;
+}

@@ -1428,3 +1428,44 @@ async fn grandfathered_myroom_accepts_partial_edit_while_absent_reserved_name_st
     );
     db.close().await.expect("drop only the owned test database");
 }
+
+/// A saved `music` row from before `/music` was reserved stays editable,
+/// pausable and resumable; only new rows under the name are refused.
+#[tokio::test]
+async fn saved_music_row_stays_editable_and_toggleable() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("isolated migrated fixture");
+    seed(db.pool(), "2222", "music", true).await;
+    let (guild, actor, name, at) = ("2222", "3333", "music", "2026-10-24T00:00:00Z");
+    let patch = EditPatch {
+        template: Some(CHANGED.to_owned()),
+        description: None,
+        text_trigger: TriggerPatch::Keep,
+    };
+    let edit = service::EditRequest {
+        guild,
+        actor,
+        name,
+        patch: &patch,
+        audit_id: "music-edit",
+        at,
+    };
+    assert!(service::edit(db.pool(), true, &edit).await.is_ok());
+    for (enabled, audit_id) in [(false, "music-pause"), (true, "music-resume")] {
+        let toggle = service::ToggleRequest {
+            guild,
+            actor,
+            name,
+            enabled,
+            audit_id,
+            at,
+        };
+        assert!(
+            service::set_enabled(db.pool(), true, &toggle).await.is_ok(),
+            "{enabled}"
+        );
+    }
+    db.close().await.expect("drop only the owned test database");
+}

@@ -39,6 +39,7 @@ pub struct MusicVoiceTap {
     last_logged: Mutex<HashMap<Snowflake, PlayerVoiceUpdate>>,
     dry_runs: AtomicU64,
     clears: AtomicU64,
+    commands: Option<two_bot::music_commands::Observer>,
 }
 
 impl MusicVoiceTap {
@@ -50,8 +51,14 @@ impl MusicVoiceTap {
     pub fn wrap(
         inner: Option<Arc<dyn VoiceEventSink>>,
         staging_guild: Option<Snowflake>,
+        commands: Option<two_bot::music_commands::Observer>,
     ) -> Option<Arc<dyn VoiceEventSink>> {
-        Self::wrap_with_vars(inner, staging_guild, &std::env::vars().collect())
+        if commands.is_none() {
+            return Self::wrap_with_vars(inner, staging_guild, &std::env::vars().collect());
+        }
+        let mut tap = Self::new(inner, staging_guild);
+        tap.commands = commands;
+        Some(Arc::new(tap))
     }
 
     /// [`MusicVoiceTap::wrap`] with an explicit env map (tests, staged config).
@@ -76,6 +83,7 @@ impl MusicVoiceTap {
             last_logged: Mutex::new(HashMap::new()),
             dry_runs: AtomicU64::new(0),
             clears: AtomicU64::new(0),
+            commands: None,
         }
     }
 
@@ -239,6 +247,9 @@ impl VoiceEventSink for MusicVoiceTap {
         }
         let bot_id = cache.current_user().map(|user| user.id.get());
         self.observe(event, bot_id);
+        if let Some(commands) = &self.commands {
+            commands(event, cache);
+        }
     }
 
     fn presence(&self, update: &twilight_model::gateway::payload::incoming::PresenceUpdate) {
@@ -263,8 +274,11 @@ impl VoiceEventSink for MusicVoiceTap {
         }
     }
 
+    /// `/music` reads members' voice states, so a cold resume needs READY too.
     fn needs_bootstrap(&self, cache: &DefaultInMemoryCache) -> bool {
-        self.inner
+        let cold = self.commands.is_some() && cache.current_user().is_none();
+        cold || self
+            .inner
             .as_ref()
             .is_some_and(|inner| inner.needs_bootstrap(cache))
     }
@@ -862,6 +876,22 @@ mod tests {
         assert!(
             !music_only.kick_vote(interaction).await,
             "without an inner sink the router answers"
+        );
+    }
+
+    #[test]
+    fn wired_commands_see_every_event() {
+        let seen = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&seen);
+        let commands: two_bot::music_commands::Observer = Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let sink = MusicVoiceTap::wrap(None, Some(STAGING), Some(commands)).expect("wired");
+        sink.handle(&Event::GatewayHeartbeatAck, &DefaultInMemoryCache::new());
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+        assert!(
+            sink.needs_bootstrap(&DefaultInMemoryCache::new()),
+            "a cold resume reloads voice"
         );
     }
 }

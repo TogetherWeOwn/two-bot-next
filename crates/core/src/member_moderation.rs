@@ -3514,6 +3514,8 @@ mod tests {
     /// uncertain claim, not a retryable failure: it audits as `in_progress`.
     #[tokio::test]
     async fn rejected_discord_call_with_failed_release_audits_in_progress() {
+        // It logs a kick release failure, so it must not overlap a capture window.
+        let _guard = RELEASE_TEST_LOCK.lock().await;
         let discord = MockMemberDiscord::new();
         let store = FaultyStore::wrap(MemMemberStore::new());
         let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {

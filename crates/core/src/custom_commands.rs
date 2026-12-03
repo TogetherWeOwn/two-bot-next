@@ -338,6 +338,9 @@ pub fn builtin_command_names() -> HashSet<String> {
         .collect()
 }
 
+/// Reserved names a saved row keeps for maintenance; new rows stay refused.
+pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
+
 /// Names a custom command may not be *written* under: every builtin plus the
 /// voice-room and assistant sets, plus the dark routed names (see
 /// [`super::router::DARK_RESERVED_NAMES`]). The voice sink dispatches by name,
@@ -356,6 +359,11 @@ pub fn reserved_command_names() -> HashSet<String> {
             .into_iter()
             .chain(super::voice_assistant::assistant_commands())
             .map(|def| def.name),
+    );
+    names.extend(
+        super::commands::MUSIC_COMMANDS
+            .iter()
+            .map(ToString::to_string),
     );
     names.extend(
         super::router::DARK_RESERVED_NAMES
@@ -1849,12 +1857,13 @@ mod tests {
         let published: HashSet<_> = definitions.iter().map(|def| def.name.clone()).collect();
         // `templateassistant`, `lockdown-preview`, and `automod-preview` are
         // unpublished until their slices land, but the names stay squatted:
-        // reservations cover the publish set plus exactly those three held
-        // names. Capacity math counts only the publishable set, so unused
+        // reservations cover the publish set plus those three held names and
+        // `music`. Capacity math counts only the publishable set, so unused
         // slots keep accepting custom commands; the held names rejoin the
         // budget when published.
         assert!(published.is_subset(&reserved));
-        assert_eq!(reserved.len(), published.len() + 3);
+        assert_eq!(reserved.len(), published.len() + 4);
+        assert!(reserved.contains("music") && !published.contains("music"));
         assert!(reserved.contains("templateassistant"));
         assert!(reserved.contains("lockdown-preview"));
         assert!(reserved.contains("automod-preview"));

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::commands::GUILD_COMMAND_LIMIT;
 use super::custom_commands::{
     error_code, max_custom_commands, publishable_builtin_names, validate_put_input, CommandError,
-    PutCommandInput, StoredCommand,
+    PutCommandInput, StoredCommand, KEPT_ON_MAINTENANCE,
 };
 use super::mee6::{parse_mee6_entry, translate_export, Mee6CommandInput};
 
@@ -299,11 +299,14 @@ pub fn diff_import(
     // predates it. Reimporting its edited export converges instead of
     // reporting `ReservedName`; a fresh, colliding name is still refused.
     // Remove it once, not per entry: a maximal import is 100 rows.
-    let grandfathered = existing.iter().any(|row| row.name == "myroom");
+    let kept = |name: &str| {
+        KEPT_ON_MAINTENANCE.contains(&name) && existing.iter().any(|row| row.name == name)
+    };
+    let grandfathered = existing.iter().any(|row| kept(&row.name));
     let reserved: HashSet<String> = if grandfathered {
         builtins
             .iter()
-            .filter(|name| name.as_str() != "myroom")
+            .filter(|name| !kept(name))
             .cloned()
             .collect()
     } else {
@@ -468,11 +471,18 @@ mod tests {
         // Reimporting its edited export must converge (PUT and toggle already
         // exempt the existing row); a guild that has no such row must still
         // refuse the colliding name.
-        let rows = vec![stored("myroom", "old {user}", Some("!myroom"))];
+        let rows = vec![
+            stored("myroom", "old {user}", Some("!myroom")),
+            stored("music", "m", None),
+        ];
         let mut body = serde_json::to_value(export_document(&rows)).expect("serializes");
-        body["commands"][0]["template"] = json!("new {user}");
+        body["commands"][1]["template"] = json!("new {user}");
         let parsed = parse(&body);
-        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(
+            parsed.entries.len(),
+            2,
+            "music sorts first and stays unchanged"
+        );
         let diff = diff_import(&rows, &parsed, &builtins(), true).expect("diff plans");
         assert!(diff.rejected.is_empty(), "{:?}", diff.rejected);
         assert_eq!(diff.to_update, ["myroom"]);
@@ -480,10 +490,10 @@ mod tests {
         // No stored row: the same entry is a fresh collision, still refused.
         let fresh = diff_import(&[], &parsed, &builtins(), true).expect("diff plans");
         assert!(fresh.to_create.is_empty());
-        assert_eq!(fresh.rejected.len(), 1);
-        assert_eq!(fresh.rejected[0].name, "myroom");
+        assert_eq!(fresh.rejected.len(), 2);
+        assert_eq!(fresh.rejected[1].name, "myroom");
         assert_eq!(
-            fresh.rejected[0].code,
+            fresh.rejected[1].code,
             error_code(&CommandError::ReservedName("myroom".to_owned()))
         );
     }
