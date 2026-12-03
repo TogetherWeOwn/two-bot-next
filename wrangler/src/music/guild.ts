@@ -159,8 +159,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     this.bind(press.guild);
     const now = Date.now();
     this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
-    // A replayed signed press does nothing; the signature window is 5 min either side.
-    if (!this.rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, now + 10 * MINUTE).length) return null;
+    // A replayed or expired signed press does nothing; each claim lasts until its signature expires.
+    if (now >= press.until || !this.rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
     const live = (epoch?: number) => this.rows<Slot>(
       "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
       press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
@@ -177,8 +177,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const state = await response.json<{ channel_id?: unknown }>().catch(() => null);
     if (state?.channel_id !== slot.channel) return NOT_LISTENING;
     // The lease may have expired or begun stopping during the lookup.
-    if (!live(slot.epoch)) return ENDED;
-    return this.bot(press.identity).press(slot.epoch, press);
+    const current = live(slot.epoch);
+    return current ? this.bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */

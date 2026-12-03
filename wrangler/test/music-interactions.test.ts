@@ -10,7 +10,8 @@ const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["1000000000
   "300000000000000001", "400000000000000001", "500000000000000001", "600000000000000001", "700000000000000001"];
 const ID = "twm:k3v9q2m7x4c8b1n5z6w0:41:pause";
 const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
-const PRESS: Press = { id: PRESS_ID, identity: 1, guild: GUILD, channel: CHANNEL, message: MESSAGE, user: USER, roles: [ROLE], permissions: "8", customId: ID };
+const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
+const PRESS: Press = { id: PRESS_ID, until: LIVE, identity: 1, guild: GUILD, channel: CHANNEL, message: MESSAGE, user: USER, roles: [ROLE], permissions: "8", customId: ID };
 const hex = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("hex");
 const status = (code: number) => () => new Response(null, { status: code });
 
@@ -41,7 +42,7 @@ async function endpoint(t: TestContext, outcome: () => Promise<string | null> = 
 }
 
 const click = (overrides: Record<string, unknown> = {}) => ({
-  id: PRESS_ID, type: 3, application_id: APP, token: TOKEN, guild_id: GUILD, channel_id: CHANNEL, message: { id: MESSAGE },
+  id: PRESS_ID, type: 3, application_id: APP, token: TOKEN, guild_id: GUILD, channel: { id: CHANNEL }, message: { id: MESSAGE },
   member: { user: { id: USER }, roles: [ROLE], permissions: "8" }, data: { component_type: 2, custom_id: ID }, ...overrides,
 });
 
@@ -83,10 +84,12 @@ test("a press is ACKed with a deferred update first and only refusals follow up"
   let resolve: (value: string | null) => void = () => {};
   const { send, presses, posts, pending } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
   assert.deepEqual(await send(click(), { settle: false }), { status: 200, json: { type: 6 } });
-  assert.deepEqual(presses, [PRESS]); // the ACK went out while the press is still unanswered
+  assert.deepEqual(presses, [{ ...PRESS, until: presses[0]!.until }]); // the ACK went out while the press is still unanswered
+  assert.ok(Math.abs(presses[0]!.until - (Date.now() + 5 * 60_000)) < 2_000); // the signature's own acceptance deadline
   resolve(null);
   await Promise.all(pending);
   assert.deepEqual(posts, []);
+  assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6); // the legacy channel field
   const refused = await endpoint(t, async () => NOT_LISTENING);
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
   assert.deepEqual(refused.posts, [{ url: `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}`,
@@ -136,6 +139,7 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.equal(await music.press(first), null);
   assert.deepEqual(forwarded, [[1, first]]);
   assert.equal(await music.press(first), null); // a replay of the same signed press does nothing
+  assert.equal(await music.press(fresh({ until: Date.now() })), null); // past its signature window
   assert.equal(forwarded.length, 1);
   assert.equal(lookups.length, 1);
   assert.deepEqual(lookups[0], [`https://discord.com/api/v10/guilds/${GUILD}/voice-states/${USER}`, "Bot token-1"]);
@@ -161,28 +165,28 @@ function bot(answer: () => Response, phase = "running", running = true, stopped 
   const session = { guild: GUILD, channel: CHANNEL, identity: 1, epoch: 3, key: "ab".repeat(16), phase };
   const port = { fetch: async (url: string, init: RequestInit) => (sent.push(new Request(url, init)), answer()) };
   const container = { running, getTcpPort: (number: number) => (assert.equal(number, 8080), port) };
-  // containerFetch would start a stopped container, so a press must never use it.
   const instance = Object.assign(Object.create(MusicBot.prototype), { stopped, defaultPort: 8080, ctx: { container, storage: { get: async () => session } },
-    containerFetch: () => assert.fail("containerFetch") }) as MusicBot;
+    containerFetch: () => assert.fail("containerFetch would start a stopped container") }) as MusicBot;
   return { instance, sent };
 }
 
 test("MusicBot hands a press to its own epoch's running process and bounds the refusal text", async () => {
   const applied = bot(status(204));
-  assert.equal(await applied.instance.press(3, PRESS), null);
+  assert.equal(await applied.instance.press(3, PRESS, LIVE), null);
   const [request] = applied.sent;
   assert.equal(request!.url, "http://music/control");
   assert.equal(request!.headers.get("x-music-session"), "ab".repeat(16));
   assert.deepEqual(await request!.json(), PRESS);
-  assert.equal(await applied.instance.press(2, PRESS), ENDED);
+  assert.equal(await applied.instance.press(2, PRESS, LIVE), ENDED);
   // Starting, exited, or a stop of this epoch under way: nothing is sent.
   for (const ended of [bot(status(204), "starting"), bot(status(204), "running", false), bot(status(204), "running", true, 3)]) {
-    assert.equal(await ended.instance.press(3, PRESS), ENDED);
+    assert.equal(await ended.instance.press(3, PRESS, LIVE), ENDED);
     assert.equal(ended.sent.length, 0);
   }
-  assert.equal(await bot(() => Response.json({ refusal: "dj" })).instance.press(3, PRESS), "Only a DJ can do that.");
+  assert.equal(await bot(status(204)).instance.press(3, PRESS, Date.now()), ENDED); // the lease lapsed during the hand-off
+  assert.equal(await bot(() => Response.json({ refusal: "dj" })).instance.press(3, PRESS, LIVE), "Only a DJ can do that.");
   // Only a known code from a small body maps to text; the container's own words never reach the clicker.
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
-  ]) assert.equal(await bot(answer).instance.press(3, PRESS), UNAVAILABLE);
+  ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
 });

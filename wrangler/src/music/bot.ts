@@ -119,10 +119,11 @@ export class MusicBot extends Container<MusicEnv> {
    * Hands a voice-checked press to this epoch's running process. 204 means it applied and
    * the card edit shows the result; 200 carries a `{refusal}` code to show the clicker.
    */
-  async press(epoch: number, press: Press): Promise<string | null> {
+  async press(epoch: number, press: Press, expires: number): Promise<string | null> {
     const session = await this.session();
     const container = this.ctx.container;
-    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return ENDED;
+    // A lease that lapsed during the hand-off may not have been reaped yet.
+    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running || Date.now() >= expires) return ENDED;
     try {
       // Straight to the running process's port: containerFetch would start a stopped container.
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
