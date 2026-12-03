@@ -65,7 +65,9 @@ test("only a signed, fresh, prompt request to a pooled identity's endpoint is an
     headers, body: new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode("{")) }) } as RequestInit), env, { waitUntil: () => {} });
   assert.equal((await stalled({})).status, 401);
   const signature = { "x-signature-ed25519": "00".repeat(64), "x-signature-timestamp": String(Math.floor(Date.now() / 1000)) };
+  const alive = setInterval(() => {}, 1_000); // AbortSignal.timeout alone does not keep Node's event loop running
   assert.equal((await stalled(signature)).status, 413);
+  clearInterval(alive);
   assert.equal(presses.length, 0);
 });
 
@@ -140,8 +142,7 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.deepEqual(forwarded, [[1, first]]);
   assert.equal(await music.press(first), null); // a replay of the same signed press does nothing
   assert.equal(await music.press(fresh({ until: Date.now() })), null); // past its signature window
-  assert.equal(forwarded.length, 1);
-  assert.equal(lookups.length, 1);
+  assert.deepEqual([forwarded.length, lookups.length], [1, 1]);
   assert.deepEqual(lookups[0], [`https://discord.com/api/v10/guilds/${GUILD}/voice-states/${USER}`, "Bot token-1"]);
   for (const [code, channel, refusal] of [[200, OTHER, NOT_LISTENING], [404, CHANNEL, NOT_LISTENING], [500, CHANNEL, UNAVAILABLE]] as const) {
     Object.assign(voice, { status: code, channel });
@@ -174,8 +175,7 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   const applied = bot(status(204));
   assert.equal(await applied.instance.press(3, PRESS, LIVE), null);
   const [request] = applied.sent;
-  assert.equal(request!.url, "http://music/control");
-  assert.equal(request!.headers.get("x-music-session"), "ab".repeat(16));
+  assert.deepEqual([request!.url, request!.headers.get("x-music-session")], ["http://music/control", "ab".repeat(16)]);
   assert.deepEqual(await request!.json(), PRESS);
   assert.equal(await applied.instance.press(2, PRESS, LIVE), ENDED);
   // Starting, exited, or a stop of this epoch under way: nothing is sent.
