@@ -73,7 +73,7 @@ test("without its key, or with a wrong one, the origin starts nothing", async ()
     assert.equal((await smoke(post("b".repeat(64)), live.value)).status, 401);
     const production = { ...live.value, MUSIC_SMOKE_AUTH: undefined };
     assert.equal((await smoke(post(), production)).status, 404);
-    for (const expiry of [undefined, "0", String(Date.now() - 1), "soon"]) {
+    for (const expiry of [undefined, "0", String(Date.now() - 1), "soon", "Infinity", "1e99", ` ${Date.now() + 60_000}`]) {
       assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_EXPIRES_AT: expiry })).status, 404);
     }
     assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_CHANNEL_ID: "0" })).status, 503);

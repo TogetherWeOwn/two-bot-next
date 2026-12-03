@@ -26,7 +26,9 @@ export function isSmoke(request: Request): boolean {
  */
 export async function smoke(request: Request, env: SmokeEnv): Promise<Response> {
   const expected = env.MUSIC_SMOKE_AUTH ?? "";
-  const live = Date.now() < Number(env.MUSIC_SMOKE_EXPIRES_AT ?? 0);
+  const expires = env.MUSIC_SMOKE_EXPIRES_AT ?? "";
+  // Only a finite millisecond deadline arms the key; "Infinity" or junk never does.
+  const live = /^[1-9]\d{0,15}$/.test(expires) && Date.now() < Number(expires);
   if (!live || !KEY.test(expected) || request.method !== "POST" || !isSmoke(request)) {
     return new Response(null, { status: 404 });
   }
