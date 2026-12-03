@@ -148,6 +148,21 @@ test("a callback that expires at the real gate takes no ownership check and leav
     assert.equal((await resumed).status, 503);
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual([checks, staging, unhandled], [[], [], []]);
+    // The deadline passes during the deployment read while the abort timer is still pending.
+    const sends: string[] = [];
+    const readLate = Object.assign(Object.create(container), {
+      ctx: { ...(container as unknown as { ctx: object }).ctx,
+        container: { running: true, getTcpPort: () => recorder(() => (sends.push("send"), new Response(null, { status: 204 }))) } },
+      ownership: { require: async (id: string, caller?: string) => {
+        checks.push(id);
+        if (caller !== undefined) for (const end = Date.now() + 40; Date.now() < end;); // the timer cannot run
+      } },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const lateRead = readLate.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await lateRead).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, sends, unhandled], [["d", "d"], [], []]);
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
