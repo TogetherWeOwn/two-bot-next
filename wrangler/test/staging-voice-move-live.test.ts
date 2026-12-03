@@ -9,6 +9,8 @@ const cookie = "s%3Asynthetic-session.signature";
 const token = "synthetic-observer-token.".repeat(3);
 const VIEW = 1n << 10n;
 const CONNECT = 1n << 20n;
+const voiceFixture = { environment: "staging", guildId: "4".repeat(18), discordId: "5".repeat(18),
+  channelIds: ["6".repeat(18), "7".repeat(18)] };
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 const withUrl = (response: Response, url: string) => Object.defineProperty(response, "url", { value: url });
@@ -112,8 +114,7 @@ test("effective Connect follows owner, administrator, overwrites and timeout", (
 });
 
 test("the observer reads occupancy and Connect and waits for the custodian's departure", async () => {
-  const fixture = { environment: "staging", guildId: "4".repeat(18), discordId: "5".repeat(18),
-    channelIds: ["6".repeat(18), "7".repeat(18)] };
+  const fixture = voiceFixture;
   const [source, destination] = fixture.channelIds;
   const state = { location: source as string | null, deniedIn: source };
   const announced: string[] = [];
@@ -145,8 +146,7 @@ test("the observer reads occupancy and Connect and waits for the custodian's dep
 });
 
 test("a failed Discord read cancels its sibling reads and the companion never follows redirects", async () => {
-  const fixture = { environment: "staging", guildId: "4".repeat(18), discordId: "5".repeat(18),
-    channelIds: ["6".repeat(18), "7".repeat(18)] };
+  const fixture = voiceFixture;
   const pending: AbortSignal[] = [];
   const observer = stagingVoiceDiscordObserver({ fixture, token, fetch: async (url: string, init: RequestInit) => {
     if (url.endsWith(`/guilds/${fixture.guildId}`)) return Response.json({ message: "rate limited" }, { status: 429 });
@@ -154,8 +154,7 @@ test("a failed Discord read cancels its sibling reads and the companion never fo
     return new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
   } });
   await assert.rejects(observer.readChannels({ signal: new AbortController().signal }), /unconfirmed/);
-  assert.ok(pending.length > 0);
-  assert.ok(pending.every((signal) => signal.aborted));
+  assert.ok(pending.length > 0 && pending.every((signal) => signal.aborted));
 
   let redirect: RequestRedirect | undefined;
   const session = stagingVoiceWebSession({ discordId: "1".repeat(18), cookie,

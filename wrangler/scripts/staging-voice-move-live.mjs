@@ -1,7 +1,6 @@
 // Live transports for the protected staging self-move proof. Every value that
 // identifies the fixture, the Web session or the observer comes from protected
 // environment secrets at run time and never reaches a log or receipt.
-// The protected provider that binds them to the proof lands separately.
 const STAGING_ORIGIN = "https://next.togetherweown.com";
 const SESSION_URL = `${STAGING_ORIGIN}/__probe/voice-move/session`;
 const MOVE_URL = `${STAGING_ORIGIN}/__probe/voice-move`;
@@ -115,6 +114,13 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
   });
 }
 
+// One failed read cancels its siblings so none outlives the checkpoint.
+function together(outer, start) {
+  const controller = new AbortController();
+  const signal = outer ? AbortSignal.any([outer, controller.signal]) : controller.signal;
+  return Promise.all(start(signal)).finally(() => controller.abort());
+}
+
 /** Effective member permissions in one guild channel, per Discord's documented order. */
 export function memberChannelPermissions({ guild, member, channel, discordId, now }) {
   if (guild.owner_id === discordId) return { admin: true, permissions: 0n };
@@ -189,23 +195,12 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
 
   async function read(channelId, outer) {
     if (!channelIds.includes(channelId)) throw unconfirmed();
-    // One failed read cancels its siblings so none outlives the checkpoint.
-    const controller = new AbortController();
-    const signal = outer ? AbortSignal.any([outer, controller.signal]) : controller.signal;
-    let guild;
-    let member;
-    let channel;
-    let connectedChannelId;
-    try {
-      [guild, member, channel, connectedChannelId] = await Promise.all([
-        get(`/guilds/${guildId}`, signal),
-        get(`/guilds/${guildId}/members/${discordId}`, signal),
-        get(`/channels/${channelId}`, signal),
-        connectedChannel(signal),
-      ]);
-    } finally {
-      controller.abort();
-    }
+    const [guild, member, channel, connectedChannelId] = await together(outer, (signal) => [
+      get(`/guilds/${guildId}`, signal),
+      get(`/guilds/${guildId}/members/${discordId}`, signal),
+      get(`/channels/${channelId}`, signal),
+      connectedChannel(signal),
+    ]);
     outer?.throwIfAborted();
     const at = now();
     if (guild.id !== guildId || !Array.isArray(guild.roles) || member.user?.id !== discordId
@@ -223,14 +218,8 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
 
   return Object.freeze({
     async readChannels({ signal } = {}) {
-      const controller = new AbortController();
-      const both = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-      try {
-        const [source, destination] = await Promise.all(channelIds.map((id) => read(id, both)));
-        return { source, destination };
-      } finally {
-        controller.abort();
-      }
+      const [source, destination] = await together(signal, (both) => channelIds.map((id) => read(id, both)));
+      return { source, destination };
     },
     async observe({ checkpoint, channelId, signal } = {}) {
       announce(checkpoint);
