@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_websockets::{CloseCode, Message, ServerBuilder, WebSocketStream};
 
-use super::voice_server::{Step, VoiceServer};
+use super::voice_server::{Seen, Step, VoiceServer};
 use crate::{Failure, Stats};
 
 pub const GUILD: u64 = 3;
@@ -36,6 +36,8 @@ pub enum After {
     Undeafen,
     /// Drop the connection instead of answering the first leave, then accept the resume.
     ResumeOnLeave,
+    /// Never confirm a leave.
+    SilentLeave,
 }
 
 impl Gateway {
@@ -88,7 +90,11 @@ impl Gateway {
                         ws = self.accept().await;
                         continue;
                     }
-                    if channel.is_some() && after == After::Ignore {
+                    let silent = match channel {
+                        Some(_) => after == After::Ignore,
+                        None => after == After::SilentLeave,
+                    };
+                    if silent {
                         continue;
                     }
                     let mut update = state(channel);
@@ -99,7 +105,8 @@ impl Gateway {
                     dispatch(&mut ws, &mut sequence, "VOICE_STATE_UPDATE", update).await;
                     if channel.is_some() {
                         let server = json!({
-                            "endpoint": endpoint, "guild_id": GUILD.to_string(), "token": "voice-token",
+                            "endpoint": endpoint, "guild_id": GUILD.to_string(),
+                            "token": format!("voice-token-{}", joins.len()),
                         });
                         dispatch(&mut ws, &mut sequence, "VOICE_SERVER_UPDATE", server).await;
                         if let After::Move = after {
@@ -153,8 +160,8 @@ pub struct GatewayRun {
     pub played: Result<usize, Failure>,
     pub stats: Stats,
     pub joins: Vec<Option<u64>>,
-    /// RTP datagrams the voice server received, if its script finished.
-    pub frames: Option<usize>,
+    /// What the voice server saw, if its script finished.
+    pub seen: Option<Seen>,
 }
 
 /// Run one gateway session against the scripted gateway and voice servers.
@@ -180,15 +187,13 @@ pub async fn session(
     let opus = vec![vec![1, 2, 3]; frames];
     let played = gateway::play_with(config, GUILD, CHANNEL, &opus, &mut stats);
     let played = tokio::time::timeout(Duration::from_secs(10), played).await;
-    let frames = match tokio::time::timeout(Duration::from_secs(1), &mut voice).await {
-        Ok(seen) => Some(seen.unwrap().frames),
-        Err(_) => None,
-    };
+    let seen = tokio::time::timeout(Duration::from_secs(1), &mut voice).await;
+    let seen = seen.ok().map(Result::unwrap);
     voice.abort();
     GatewayRun {
         played: played.unwrap(),
         stats,
         joins: joins.await.unwrap(),
-        frames,
+        seen,
     }
 }

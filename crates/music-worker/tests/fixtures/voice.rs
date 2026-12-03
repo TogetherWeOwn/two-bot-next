@@ -38,7 +38,7 @@ pub enum Step {
     Close(u16),
     /// Keep the connection open without reading it again.
     Hold,
-    /// Read and acknowledge heartbeats until the worker closes the connection.
+    /// Read, acknowledge heartbeats and count RTP until the worker closes the connection.
     Until,
 }
 
@@ -55,6 +55,8 @@ pub struct Seen {
     pub frames: usize,
     /// The `seq_ack` of the worker's last resume (op 7).
     pub resume_ack: Option<i64>,
+    /// The voice token of each identify (op 0).
+    pub tokens: Vec<String>,
 }
 
 impl VoiceServer {
@@ -152,10 +154,14 @@ impl VoiceServer {
                 Step::Hold => {
                     std::future::pending::<()>().await;
                 }
-                Step::Until => {
-                    let ws = ws.as_mut().unwrap();
-                    while read_some(ws, &mut seen).await.is_some() {}
-                }
+                Step::Until => loop {
+                    tokio::select! {
+                        received = self.udp.recv(&mut datagram) => {
+                            seen.frames += usize::from(received.unwrap() > 12);
+                        }
+                        op = read_some(ws.as_mut().unwrap(), &mut seen) => if op.is_none() { break },
+                    }
+                },
             }
         }
         seen
@@ -182,6 +188,10 @@ async fn read_some(ws: &mut WebSocketStream<TcpStream>, seen: &mut Seen) -> Opti
     let op = if let Some(text) = message.as_text() {
         let value: Value = serde_json::from_str(text).unwrap();
         let op = u8::try_from(value["op"].as_u64().unwrap()).unwrap();
+        if op == 0 {
+            seen.tokens
+                .push(value["d"]["token"].as_str().unwrap().into());
+        }
         if op == 7 {
             seen.resume_ack = value["d"]["seq_ack"].as_i64();
         }
