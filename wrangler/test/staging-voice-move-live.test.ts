@@ -187,7 +187,8 @@ test("a failed Discord read cancels its siblings and an aborted departure poll s
   assert.ok(performance.now() - started < 500);
 });
 
-function liveRun(t: TestContext, qualified = true) {
+function liveRun(t: TestContext, qualified = true, rolledOut = false) {
+  let companionReads = 0;
   const dir = mkdtempSync(join(tmpdir(), "staging-voice-move-live-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const { args, signed } = mockVoiceMoveWindow();
@@ -226,7 +227,9 @@ function liveRun(t: TestContext, qualified = true) {
     if (url.startsWith("https://discord.com/")) return readDiscord(url, init);
     assert.equal(new Headers(init.headers).get("cookie"), `__Host-two_session=${cookie}`);
     if (url === `${origin}/__probe/voice-move/session`) {
-      return withUrl(Response.json({ matched: true, revision, observed_at: new Date(now()).toISOString() },
+      // A rollout after preflight serves another Worker version to the per-move check.
+      const served = rolledOut && ++companionReads > 1 ? { ...revision, version_id: "9".repeat(8) + revision.version_id.slice(8) } : revision;
+      return withUrl(Response.json({ matched: true, revision: served, observed_at: new Date(now()).toISOString() },
         { headers: { "cache-control": "private, no-store" } }), url);
     }
     assert.equal(url, `${origin}/__probe/voice-move`);
@@ -260,6 +263,9 @@ test("the live provider drives A to B, the refused return and the disconnected m
 });
 
 test("the live provider refuses an unqualified Web revision and missing protected inputs", async (t) => {
+  const rolledOut = liveRun(t, true, true);
+  assert.equal(await runStagingVoiceMoveEntry(rolledOut.env, rolledOut.provider), "failed");
+  assert.equal(rolledOut.signed.length, 0, "no move reaches an unpinned Web revision");
   const unqualified = liveRun(t, false);
   assert.equal(await runStagingVoiceMoveEntry(unqualified.env, unqualified.provider), "failed");
   assert.equal(unqualified.signed.length, 0);

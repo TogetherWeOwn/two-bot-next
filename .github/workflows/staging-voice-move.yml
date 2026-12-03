@@ -121,7 +121,8 @@ jobs:
         if: always() && steps.use.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: staging-voice-move-lease-${{ github.run_id }}-${{ github.run_attempt }}
+          # A proof run's receipts are named apart, so only a lease-only rehearsal can be a prior run.
+          name: ${{ inputs.prove_move && 'staging-voice-move-proof' || 'staging-voice-move-lease' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/staging-voice-move-start.jsonl
             ${{ runner.temp }}/staging-voice-move-stop.jsonl

@@ -4,6 +4,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stagingUse } from "./staging-use.mjs";
+import { bindStagingVoiceSession } from "./staging-voice-session.mjs";
 import { stagingVoiceWebQualified } from "./staging-voice-web-handoff.mjs";
 
 const STAGING_ORIGIN = "https://next.togetherweown.com";
@@ -266,14 +267,18 @@ export function bindLiveStagingVoiceMoveProvider(env, { fetch = globalThis.fetch
     const url = env.STAGING_WORKER_URL;
     const token = env.OWNERSHIP_CONTROL_TOKEN;
     if (!STAGING_WORKER_ORIGINS.includes(url)) throw unconfirmed();
+    const session = stagingVoiceWebSession({ discordId: fixture.discordId, cookie: env.STAGING_VOICE_MOVE_WEB_SESSION, fetch });
+    const companion = bindStagingVoiceSession({ session, fixture, expectedRevision });
     const inputs = {
       fixture,
       expectedRevision,
       previousReady,
       previousOff,
-      webSession: stagingVoiceWebSession({
-        discordId: fixture.discordId, cookie: env.STAGING_VOICE_MOVE_WEB_SESSION, fetch,
-      }),
+      // The move reply carries no revision, so re-confirm the pinned Web revision right before each move.
+      webSession: Object.freeze({ ...session, async move(request) {
+        await companion.readCurrent({ signal: request.signal });
+        return session.move(request);
+      } }),
       observer: stagingVoiceDiscordObserver({
         fixture, token: env.STAGING_VOICE_MOVE_OBSERVER_TOKEN, fetch, now, announce,
       }),
