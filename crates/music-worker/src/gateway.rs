@@ -79,12 +79,12 @@ pub async fn play(
                 token,
             };
             let sender = shard.sender();
-            let play = voice::play(&join, opus, stats, || {
+            let mut play = Box::pin(voice::play(&join, opus, stats, || {
                 sender
                     .command(&voice_state(guild_id, Some(channel_id)))
                     .map_err(|_| Failure::Gateway)
-            });
-            tokio::pin!(play);
+            }));
+            let mut observed = false;
             let result = loop {
                 tokio::select! {
                     biased;
@@ -97,9 +97,15 @@ pub async fn play(
                         Some(Ok(Event::GatewayClose(_)) | Err(_)) | None => break Err(Failure::Gateway),
                         _ => {}
                     },
-                    result = &mut play => break result,
+                    result = play.as_mut() => {
+                        observed = true;
+                        break result;
+                    }
                 }
             };
+            drop(play);
+            // A voice session cut off by the main gateway may hold unread closes or media.
+            stats.unobserved |= !observed;
             shard.command(&voice_state(guild_id, None));
             if matches!(
                 result,

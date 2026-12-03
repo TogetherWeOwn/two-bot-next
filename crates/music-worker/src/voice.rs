@@ -102,6 +102,10 @@ pub async fn play(
     let mut nonce = 0_u64;
     let mut acknowledged = true;
     let mut sent = 0;
+    // After the last frame, keep counting ingress briefly before the socket closes.
+    let drain = time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(drain);
+    let mut draining = false;
     loop {
         tokio::select! {
             biased;
@@ -195,13 +199,17 @@ pub async fn play(
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
             }
-            _ = frame.tick(), if !resuming && dave.ready() => {
+            () = &mut drain, if draining => return Ok(opus.len()),
+            _ = frame.tick(), if !resuming && !draining && dave.ready() => {
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
                 if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
                 let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
                 udp.send_opus(dave.active_session()?, payload).await?;
                 sent += 1;
-                if sent == opus.len() + 5 { return Ok(opus.len()); }
+                if sent == opus.len() + 5 {
+                    draining = true;
+                    drain.as_mut().reset(time::Instant::now() + Duration::from_secs(2));
+                }
             }
         }
     }

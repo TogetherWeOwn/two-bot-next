@@ -27,6 +27,8 @@ pub struct Stats {
     pub close_4017: u32,
     /// Inbound UDP datagrams other than keepalive echoes and discovery replies.
     pub media_datagrams: u64,
+    /// A voice session ended before its own exit was observed, so the counts are incomplete.
+    pub unobserved: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

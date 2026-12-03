@@ -101,7 +101,7 @@ async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Played {
                     .map_err(|_| Failure::Timeout)?
                 })
             });
-        (result, Some(stats))
+        (result, (!stats.unobserved).then_some(stats))
     })
     .await
     .unwrap_or((Err(Failure::Gateway), None))
@@ -147,6 +147,7 @@ mod tests {
         let counted = Stats {
             close_4017: 1,
             media_datagrams: 2,
+            unobserved: false,
         };
         let unavailable = serde_json::Value::Null;
         let cases = [
