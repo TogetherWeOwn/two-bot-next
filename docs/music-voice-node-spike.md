@@ -281,9 +281,14 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
-  record is retired only after a pass that the bot could read before its
-  first page and after its last (for an ambiguous create, one begun an hour
-  after the create), or when the channel is gone.
+  record is retired only after two separate passes that the bot could read
+  before their first page and after their last (for an ambiguous create,
+  passes begun an hour after its latest `cardBegin`), or when Discord answers
+  Unknown Channel (10003). Any other 404, and any page entry that is not a
+  whole message in the channel, is retried.
+- Caller contract: report a create's message ID with `cardSettled` only once
+  every create attempt for that marker has an outcome; while any attempt is
+  ambiguous, leave the record unresolved.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
   After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
   deploy config must route it to ops before music is enabled.
