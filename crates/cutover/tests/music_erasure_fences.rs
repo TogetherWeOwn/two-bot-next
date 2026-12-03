@@ -209,3 +209,38 @@ async fn accepted_deletion_request_refuses_writes_until_fulfilled() {
     assert_eq!(write_both(pool, A, early).await, Err(WriteRefusal::Fenced));
     assert!(state(pool, A).await.0.is_empty());
 }
+
+/// A privacy-suppressed member's leave deletes their music rows but, like the
+/// gateway projection, records no departure time and no fence digest; an
+/// unsuppressed neighbor is untouched.
+#[tokio::test]
+async fn member_remove_of_suppressed_member_records_no_departure_or_fence() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    join(pool, A).await;
+    join(pool, B).await;
+    let at = interaction(pool).await;
+    write_both(pool, A, at).await.unwrap();
+    write_both(pool, B, at).await.unwrap();
+    let b_before = state(pool, B).await;
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    erase_departed_member(pool, GUILD, A).await.unwrap();
+
+    assert_eq!(state(pool, A).await, (vec![], false), "rows gone, no fence");
+    let left_at: Option<String> = sqlx::query_scalar(
+        "SELECT left_at::text FROM members WHERE guild_id = $1 AND member_id = $2",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(left_at, None, "suppressed leave must not record left_at");
+    assert_eq!(state(pool, B).await, b_before, "suppressed leave touched B");
+}
