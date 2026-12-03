@@ -286,6 +286,7 @@ test("only real transports and a pinned staging Worker mark the inputs live", (t
   const inputs = bindLiveStagingVoiceMoveProvider(env)();
   assert.equal(isLiveStagingVoiceMoveInputs(inputs), true);
   assert.equal(isLiveStagingVoiceMoveInputs({ ...inputs }), false);
+  assert.throws(() => Object.assign(inputs, { control: async () => ({}) }), TypeError, "adapters cannot be swapped");
   assert.equal(isLiveStagingVoiceMoveInputs(bindLiveStagingVoiceMoveProvider(env, { fetch: async () => new Response() })()),
     false);
   assert.throws(() => bindLiveStagingVoiceMoveProvider({

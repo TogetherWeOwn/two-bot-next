@@ -281,6 +281,8 @@ export function bindLiveStagingVoiceMoveProvider(env, { fetch = globalThis.fetch
       now,
     };
     // Only real transports count as live evidence. Injected fakes stay mock.
+    // Frozen before branding, so no adapter can be swapped on a live-marked object.
+    Object.freeze(inputs);
     if (fetch === globalThis.fetch && control === undefined && now === Date.now) liveInputs.add(inputs);
     return inputs;
   };

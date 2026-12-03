@@ -27,7 +27,8 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The 15-minute lease plus the fallback finish's retry budget and the evidence upload.
+    timeout-minutes: 25
     env:
       STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
       STAGING_USE_VOICE_MOVE: '1'
