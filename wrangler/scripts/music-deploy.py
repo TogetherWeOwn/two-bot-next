@@ -11,7 +11,7 @@ local claim:
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
             zero (the three Discord apps are shared)
-  drain     production serves SHA, uploaded by a successful production or
+  drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
 
 Run from wrangler/ with Cloudflare credentials in the environment.

@@ -1404,7 +1404,7 @@ Cloudflare serves exactly that version at 100%
 |---|---|
 | `staging` | Uploads the SHA to `two-music-staging`, keeping its operator vars. |
 | `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
-| `drain` | Production must already serve the SHA, uploaded by a successful `production` or `drain` run, so drain never ships new code. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
+| `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
@@ -1432,9 +1432,10 @@ replaces any dashboard-set plain var.
    staging routing disabled.
 6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
    via `staging` then `production` with one SHA; point the Interactions
-   Endpoint URLs at the production route (Discord PINGs each) and confirm one
-   playback starts its container. Second, `TWO_MUSIC_ENABLED = "1"` (the
-   checker changes with it) via `deploy-production.yml`. Watch for 30 minutes.
+   Endpoint URLs at the production route (Discord PINGs each). Second,
+   `TWO_MUSIC_ENABLED = "1"` (the checker changes with it) via
+   `deploy-production.yml`; the first playback must start its container, else
+   roll back. Watch for 30 minutes.
 
 **First-launch rollback:** roll two-bot back to its version with
 `TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit
