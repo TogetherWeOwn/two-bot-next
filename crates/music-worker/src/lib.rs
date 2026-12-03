@@ -1,6 +1,7 @@
 //! Outbound DAVE and UDP transport for the music worker.
 
 pub mod e2ee;
+pub mod endpoint;
 pub mod udp;
 
 use std::io;
@@ -15,8 +16,21 @@ use twilight_model::{
     },
 };
 
+/// Qualification counters for one container run (plan §4.4, Phase 4c).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Voice gateway closes with 4017 (DAVE required), retried or not.
+    pub close_4017: u32,
+    /// Inbound UDP datagrams other than keepalive echoes and discovery replies.
+    pub media_datagrams: u64,
+    /// A voice session ended before its own exit was observed, so the counts are incomplete.
+    pub unobserved: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
+    Gateway,
+    Timeout,
     Socket,
     Protocol,
     Dave,
