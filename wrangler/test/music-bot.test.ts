@@ -139,3 +139,23 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   assert.equal(await stop, true);
   assert.equal(racing.runtime.running, false);
 });
+
+test("a receipt comes only from this epoch's running process, under its own epoch", async () => {
+  const answer = (epoch: string, status = 200) => {
+    const live = bot(SESSION);
+    Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (url: string) => (
+      live.calls.push(url), Response.json({ opus_frames_sent: 55 }, { status, headers: { "x-music-epoch": epoch } })) }) });
+    return live;
+  };
+  const live = answer("3");
+  assert.deepEqual(await live.instance.receipt(3), { status: 200, body: '{"opus_frames_sent":55}' });
+  assert.deepEqual(live.calls, ["http://music/receipt"]);
+  assert.deepEqual(await answer("3", 503).instance.receipt(3), { status: 503, body: '{"opus_frames_sent":55}' });
+  assert.equal(await answer("2").instance.receipt(3), null); // another launch's process
+  for (const [label, live, epoch] of [["stale epoch", answer("3"), 2], ["stopped", answer("3"), 3]] as const) {
+    if (label === "stopped") await live.instance.stopAndConfirm(3);
+    assert.equal(await live.instance.receipt(epoch), null, label);
+  }
+  const starting = bot({ ...SESSION, phase: "starting" });
+  assert.equal(await starting.instance.receipt(3), null);
+});

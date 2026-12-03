@@ -1,0 +1,107 @@
+import { strict as assert } from "node:assert";
+import { timingSafeEqual } from "node:crypto";
+import { mock, test } from "node:test";
+import { RENEW_MS, smoke, type SmokeEnv } from "../src/music/staging.ts";
+
+const GUILD = "100000000000000001";
+const CHANNEL = "200000000000000001";
+const KEY = "a".repeat(64); // a fixture smoke key, not a credential
+
+function env(grant: object, answered = true, stopped = true, launched = true) {
+  const calls: string[] = [];
+  const value = {
+    MUSIC_SMOKE_AUTH: KEY, MUSIC_SMOKE_EXPIRES_AT: String(Date.now() + 60_000),
+    MUSIC_GUILD_ID: GUILD, MUSIC_SMOKE_CHANNEL_ID: CHANNEL,
+    GUILD_MUSIC: { getByName: (name: string) => ({
+      lease: async (guild: string, channel: string) => (calls.push(`lease ${name} ${guild} ${channel}`), grant),
+      release: async (identity: number, epoch: number) => { calls.push(`release ${identity} ${epoch}`); },
+      renew: async (identity: number, epoch: number) => (calls.push(`renew ${identity} ${epoch}`), true),
+    }) },
+    MUSIC_BOT: { getByName: (name: string) => ({
+      launch: async (session: object) => {
+        calls.push(`launch ${name} ${JSON.stringify(session)}`);
+        if (!launched) throw Error("previous container still running");
+      },
+      receipt: async (epoch: number) => (calls.push(`receipt ${epoch}`), answered
+        ? { status: 200, body: JSON.stringify({ opus_frames_sent: 55, media_datagrams: 0 }) } : null),
+      stopAndConfirm: async (epoch: number) => (calls.push(`stop ${epoch}`), stopped),
+    }) },
+  } as unknown as SmokeEnv;
+  return { value, calls };
+}
+
+const post = (key = KEY, path = "/smoke", method = "POST") =>
+  new Request(`https://test.invalid${path}`, { method, headers: { authorization: `Bearer ${key}` } });
+
+test("the smoke runs one join through lease, launch, receipt and confirmed stop", async () => {
+  Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: timingSafeEqual });
+  try {
+    const live = env({ identity: 2, epoch: 4 });
+    const response = await smoke(post(), live.value);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: true });
+    assert.deepEqual(live.calls, [
+      `lease ${GUILD} ${GUILD} ${CHANNEL}`,
+      `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4}`,
+      "receipt 4", "stop 4", "release 2 4",
+    ]);
+    // No receipt for this epoch is refused; an unconfirmed stop keeps the lease.
+    const stale = env({ identity: 1, epoch: 4 }, false, false);
+    const refusedReceipt = await smoke(post(), stale.value);
+    assert.deepEqual([refusedReceipt.status, await refusedReceipt.json()], [409, { stop_confirmed: false }]);
+    assert.deepEqual(stale.calls.slice(-1), ["stop 4"]);
+    const lingering = env({ identity: 1, epoch: 4 }, true, false);
+    const kept = await smoke(post(), lingering.value);
+    assert.equal(kept.status, 502);
+    assert.deepEqual(await kept.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: false });
+    const refused = env({ identity: 1, epoch: 4 }, true, true, false);
+    await assert.rejects(smoke(post(), refused.value));
+    assert.deepEqual(refused.calls.map((call) => call.split(" ")[0]), ["lease", "launch"]);
+    const busy = env({ busy: [CHANNEL] });
+    assert.deepEqual([(await smoke(post(), busy.value)).status, busy.calls.length], [409, 1]);
+  } finally {
+    Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  }
+});
+
+test("without its key, or with a wrong one, the origin starts nothing", async () => {
+  Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: timingSafeEqual });
+  try {
+    const live = env({ identity: 1, epoch: 1 });
+    assert.equal((await smoke(post(KEY, "/smoke", "GET"), live.value)).status, 404);
+    assert.equal((await smoke(post(KEY, "/other"), live.value)).status, 404);
+    assert.equal((await smoke(post("b".repeat(64)), live.value)).status, 401);
+    const production = { ...live.value, MUSIC_SMOKE_AUTH: undefined };
+    assert.equal((await smoke(post(), production)).status, 404);
+    for (const expiry of [undefined, "0", String(Date.now() - 1), "soon", "Infinity", "1e99", ` ${Date.now() + 60_000}`]) {
+      assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_EXPIRES_AT: expiry })).status, 404);
+    }
+    assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_CHANNEL_ID: "0" })).status, 503);
+    assert.deepEqual(live.calls, []);
+  } finally {
+    Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  }
+});
+
+test("a slow cold start keeps its lease renewed until the stop", async () => {
+  Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: timingSafeEqual });
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const slow = env({ identity: 1, epoch: 9 });
+    let started!: () => void;
+    const { receipt, stopAndConfirm } = slow.value.MUSIC_BOT.getByName(`${GUILD}:1`);
+    const launch = () => new Promise<void>((resolve) => { started = resolve; });
+    Object.assign(slow.value.MUSIC_BOT, { getByName: () => ({ launch, receipt, stopAndConfirm }) });
+    const pending = smoke(post(), slow.value);
+    await Promise.resolve();
+    mock.timers.tick(RENEW_MS * 3); // past the 90 s lease while the container starts
+    started();
+    assert.equal((await pending).status, 200);
+    assert.deepEqual(slow.calls.filter((call) => call.startsWith("renew")), ["renew 1 9", "renew 1 9", "renew 1 9"]);
+    mock.timers.tick(RENEW_MS * 2); // after the stop, no further renewals
+    assert.equal(slow.calls.filter((call) => call.startsWith("renew")).length, 3);
+  } finally {
+    mock.timers.reset();
+    Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  }
+});

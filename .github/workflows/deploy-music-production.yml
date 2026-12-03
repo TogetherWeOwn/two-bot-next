@@ -147,7 +147,7 @@ jobs:
     needs: guard
     if: inputs.action == 'staging'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60 # the staging upload builds the music-worker container image
     environment: staging
     permissions:
       contents: read

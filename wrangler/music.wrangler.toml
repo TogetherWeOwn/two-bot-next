@@ -1,6 +1,7 @@
 # two-music: the TWO Music control Worker (docs/music-voice-node-spike.md).
-# .github/workflows/deploy-music-production.yml is its only deploy path
-# (docs/production-deploy.md, "TWO Music"). Secrets (MUSIC_CONTROL_HMAC,
+# .github/workflows/deploy-music-production.yml is its release path
+# (docs/production-deploy.md, "TWO Music"); deploy-music-staging.yml uploads
+# staging only, for the Phase 4c qualification joins. Secrets (MUSIC_CONTROL_HMAC,
 # NNTUNE_API_KEY, MUSIC_BOT_TOKEN_n) and the per-guild identity settings
 # (NNTUNE_API_BASE, MUSIC_GUILD_ID, MUSIC_BOT_APP_n, MUSIC_BOT_PUBKEY_n) are
 # Worker secrets set per environment, never committed.
@@ -12,8 +13,14 @@ preview_urls = false
 
 [env.staging]
 name = "two-music-staging"
+# Off, so release uploads keep staging routing disabled for the app handoff.
+# deploy-music-staging.yml turns workers.dev on only for its armed upload, to
+# reach the keyed qualification smoke (staging.ts); its disarm upload turns it off.
 workers_dev = false
 preview_urls = false
+
+[env.staging.observability]
+enabled = true
 
 [[env.staging.durable_objects.bindings]]
 name = "CATALOGUE"
@@ -23,10 +30,17 @@ class_name = "Catalogue"
 name = "GUILD_MUSIC"
 class_name = "GuildMusic"
 
-# Its container image and instance settings arrive with the staging worker image.
 [[env.staging.durable_objects.bindings]]
 name = "MUSIC_BOT"
 class_name = "MusicBot"
+
+# One music-worker container per pool identity (S1, S2).
+[[env.staging.containers]]
+class_name = "MusicBot"
+image = "../crates/music-worker/Dockerfile"
+image_build_context = ".."
+instance_type = "lite"
+max_instances = 2
 
 [[env.staging.migrations]]
 tag = "v1"
