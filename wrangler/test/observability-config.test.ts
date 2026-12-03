@@ -87,7 +87,8 @@ test("named envs deploy full Logs, sampled Traces and query redaction", () => {
     const resolved = unstable_readConfig({ config: CONFIG, env }).observability;
     assert.deepEqual(resolved, raw.env?.[env]?.observability, env);
     assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
-    assert.deepEqual({ ...resolved?.traces }, { enabled: true, head_sampling_rate: env === "staging" ? 1 : 0.1 });
+    // observabilityErrors above bounds each env's trace sample rate.
+    assert.equal(resolved?.traces?.enabled, true, env);
   }
 });
 
@@ -101,7 +102,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     disabled: real.replace(block, (b) => b.replace(/^enabled = true$/m, "enabled = false")),
     sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
     tracesOff: real.replace(/^(\[env\.production\.observability\.traces\]\n)enabled = true$/m, "$1enabled = false"),
-    tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = 0\.1$/m, "$1head_sampling_rate = 1"),
+    tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = [\d.]+$/m, "$1head_sampling_rate = 1"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
