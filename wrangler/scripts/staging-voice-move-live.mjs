@@ -1,0 +1,228 @@
+// Live transports for the protected staging self-move proof. Every value that
+// identifies the fixture, the Web session or the observer comes from protected
+// environment secrets at run time and never reaches a log or receipt.
+// The protected provider that binds them to the proof lands separately.
+const STAGING_ORIGIN = "https://next.togetherweown.com";
+const SESSION_URL = `${STAGING_ORIGIN}/__probe/voice-move/session`;
+const MOVE_URL = `${STAGING_ORIGIN}/__probe/voice-move`;
+const SESSION_COOKIE = "__Host-two_session";
+const DISCORD_API = "https://discord.com/api/v10";
+const USER_AGENT = "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)";
+const MAX_MOVE_BYTES = 1024;
+const MAX_DISCORD_BYTES = 256 * 1024;
+const UNKNOWN_VOICE_STATE = 10065;
+const ADMINISTRATOR = 1n << 3n;
+const VIEW_CHANNEL = 1n << 10n;
+const CONNECT = 1n << 20n;
+const DEPARTURE_POLL_MS = 1000;
+
+const snowflake = (value) => typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value)
+  && BigInt(value) < 2n ** 64n;
+const bits = (value) => {
+  if (typeof value !== "string" || !/^[0-9]{1,20}$/.test(value)) throw unconfirmed();
+  return BigInt(value);
+};
+const unconfirmed = () => new Error("staging_voice_move_live_unconfirmed");
+
+async function readBounded(response, limit, signal) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) throw unconfirmed();
+      chunks.push(value);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  const body = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(body);
+}
+
+function wireKeyCount(text) {
+  return Array.from(text.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?/g)).filter((token) => token[1]).length;
+}
+
+function parsedKeyCount(value) {
+  if (value === null || typeof value !== "object") return 0;
+  const children = Object.values(value).reduce((sum, child) => sum + parsedKeyCount(child), 0);
+  return children + (Array.isArray(value) ? 0 : Object.keys(value).length);
+}
+
+/**
+ * The fixture member's installed staging Web session. `request` serves only the
+ * session companion and returns the unmodified Fetch response for the binder.
+ * `move` submits one destination-only self-move and never retries it.
+ */
+export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.fetch }) {
+  // The signed cookie value only: no separators, whitespace or attributes.
+  if (!snowflake(discordId) || typeof cookie !== "string" || !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{16,4096}$/.test(cookie)
+    || typeof fetch !== "function") throw unconfirmed();
+  const header = `${SESSION_COOKIE}=${cookie}`;
+  const send = (url, init) => {
+    const headers = new Headers(init.headers);
+    headers.set("cookie", header);
+    return fetch(url, { ...init, headers });
+  };
+  return Object.freeze({
+    environment: "staging",
+    origin: STAGING_ORIGIN,
+    discordId,
+    request(url, init) {
+      if (url !== SESSION_URL) throw unconfirmed();
+      return send(url, init);
+    },
+    async move({ channelId, signal }) {
+      if (!snowflake(channelId)) throw unconfirmed();
+      const response = await send(MOVE_URL, {
+        method: "POST",
+        headers: { origin: STAGING_ORIGIN, accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({ channel_id: channelId }),
+        redirect: "error",
+        cache: "no-store",
+        signal,
+      });
+      const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+      if (response.url !== MOVE_URL || response.redirected !== false || response.headers.has("set-cookie")
+        || mediaType !== "application/json") {
+        void response.body?.cancel().catch(() => {});
+        return { status: response.status, body: null };
+      }
+      let body = null;
+      try {
+        const text = await readBounded(response, MAX_MOVE_BYTES, signal);
+        const parsed = JSON.parse(text);
+        // JSON.parse keeps only the last duplicate key. Refuse any body whose wire keys collapsed.
+        if (wireKeyCount(text) === parsedKeyCount(parsed)) body = parsed;
+      } catch {
+        signal?.throwIfAborted();
+      }
+      return { status: response.status, body };
+    },
+  });
+}
+
+/** Effective member permissions in one guild channel, per Discord's documented order. */
+export function memberChannelPermissions({ guild, member, channel, discordId, now }) {
+  if (guild.owner_id === discordId) return { admin: true, permissions: 0n };
+  const roles = new Map(guild.roles.map((role) => [role.id, bits(role.permissions)]));
+  const everyone = roles.get(guild.id);
+  if (everyone === undefined) throw unconfirmed();
+  let base = everyone;
+  for (const id of member.roles) {
+    // A role missing from the guild read is an incomplete response, not zero permissions.
+    if (!roles.has(id)) throw unconfirmed();
+    base |= roles.get(id);
+  }
+  if ((base & ADMINISTRATOR) !== 0n) return { admin: true, permissions: base };
+
+  const overwrites = channel.permission_overwrites;
+  if (!Array.isArray(overwrites)) throw unconfirmed();
+  const apply = (value, overwrite) => overwrite ? (value & ~bits(overwrite.deny)) | bits(overwrite.allow) : value;
+  let permissions = apply(base, overwrites.find((entry) => entry.type === 0 && entry.id === guild.id));
+  let allow = 0n;
+  let deny = 0n;
+  for (const entry of overwrites) {
+    if (entry.type === 0 && entry.id !== guild.id && member.roles.includes(entry.id)) {
+      allow |= bits(entry.allow);
+      deny |= bits(entry.deny);
+    }
+  }
+  permissions = (permissions & ~deny) | allow;
+  permissions = apply(permissions, overwrites.find((entry) => entry.type === 1 && entry.id === discordId));
+  // A timed-out member keeps only view and history, so it cannot connect.
+  const timeout = Date.parse(member.communication_disabled_until ?? "");
+  if (timeout > now) permissions &= VIEW_CHANNEL;
+  return { admin: false, permissions };
+}
+
+/**
+ * Read-only Discord observer pinned to the fixture. It uses a separate bot
+ * token, never the staging bot under test or the Web session, and reads the
+ * member's voice state and effective Connect from Discord REST at each call.
+ * `announce` receives fixed checkpoint names only, for the member's custodian.
+ */
+export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis.fetch, now = Date.now,
+  announce = () => {}, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  const { guildId, discordId, channelIds } = fixture ?? {};
+  if (fixture?.environment !== "staging" || ![guildId, discordId, ...(channelIds ?? [])].every(snowflake)
+    || channelIds.length !== 2 || typeof token !== "string" || token.length < 50 || /\s/.test(token)) {
+    throw unconfirmed();
+  }
+
+  async function get(path, signal, { allowUnknownVoiceState = false } = {}) {
+    const response = await fetch(`${DISCORD_API}${path}`, {
+      headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" },
+      redirect: "error",
+      cache: "no-store",
+      signal,
+    });
+    const text = await readBounded(response, MAX_DISCORD_BYTES, signal);
+    const body = JSON.parse(text);
+    if (response.status === 404 && allowUnknownVoiceState && body?.code === UNKNOWN_VOICE_STATE) return null;
+    if (response.status !== 200 || body === null || typeof body !== "object") throw unconfirmed();
+    return body;
+  }
+
+  async function connectedChannel(signal) {
+    const state = await get(`/guilds/${guildId}/voice-states/${discordId}`, signal, { allowUnknownVoiceState: true });
+    if (state === null) return null;
+    // Only Discord's Unknown Voice State reply confirms a disconnect. Occupancy
+    // outside the fixture rooms is not evidence for this proof.
+    if (state.user_id !== discordId || (state.guild_id !== undefined && state.guild_id !== guildId)
+      || !channelIds.includes(state.channel_id)) throw unconfirmed();
+    return state.channel_id;
+  }
+
+  async function read(channelId, signal) {
+    if (!channelIds.includes(channelId)) throw unconfirmed();
+    const [guild, member, channel, connectedChannelId] = await Promise.all([
+      get(`/guilds/${guildId}`, signal),
+      get(`/guilds/${guildId}/members/${discordId}`, signal),
+      get(`/channels/${channelId}`, signal),
+      connectedChannel(signal),
+    ]);
+    signal?.throwIfAborted();
+    const at = now();
+    if (guild.id !== guildId || !Array.isArray(guild.roles) || member.user?.id !== discordId
+      || !Array.isArray(member.roles) || channel.id !== channelId || channel.guild_id !== guildId
+      || !Array.isArray(channel.permission_overwrites)) {
+      throw unconfirmed();
+    }
+    const { admin, permissions } = memberChannelPermissions({ guild, member, channel, discordId, now: at });
+    const canConnect = admin || ((permissions & VIEW_CHANNEL) !== 0n && (permissions & CONNECT) !== 0n);
+    return {
+      guildId, discordId, channelId, channelType: channel.type, connectedChannelId, canConnect,
+      observedAt: new Date(at).toISOString(),
+    };
+  }
+
+  return Object.freeze({
+    async readChannels({ signal } = {}) {
+      const [source, destination] = await Promise.all(channelIds.map((id) => read(id, signal)));
+      return { source, destination };
+    },
+    async observe({ checkpoint, channelId, signal } = {}) {
+      announce(checkpoint);
+      if (checkpoint === "before:not_connected") {
+        // The custodian disconnects the member now. Wait within this checkpoint's budget.
+        while (await connectedChannel(signal) !== null) {
+          await pause(DEPARTURE_POLL_MS);
+          signal?.throwIfAborted();
+        }
+      }
+      return read(channelId, signal);
+    },
+  });
+}
