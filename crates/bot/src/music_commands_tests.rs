@@ -322,8 +322,9 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
 #[tokio::test]
 async fn search_refuses_positional_oversized_and_stalled_answers() {
     let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A","R"]]"#.to_owned();
-    let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
-    let oversized = format!("[{}]", vec![row; 2000].join(","));
+    // One valid row, so only the 64 KiB cap can refuse it.
+    let title = "T".repeat(70 * 1024);
+    let oversized = format!(r#"[{{"mbid":"m","title":"{title}","artist":"A","release":"R"}}]"#);
     for body in [positional, oversized] {
         let (music, _served) = serve("200 OK", body).await;
         assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
