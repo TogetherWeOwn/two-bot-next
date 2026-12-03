@@ -293,17 +293,22 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
     let (music, served) = serve("200 OK", format!("[{}]", [row; 25].join(","))).await;
     let over = Err(ControlError::Unavailable);
+    // 81 supplementary characters are 162 UTF-16 units but only 81 scalars.
+    let notes = |count| "🎵".repeat(count);
     assert_eq!(
-        music.search(&"あ".repeat(161)).await,
+        music.search(&notes(81)).await,
         over,
         "refused before any request"
     );
-    assert_eq!(music.search("a b&c").await.map(|songs| songs.len()), Ok(25));
+    assert_eq!(
+        music.search(&notes(80)).await.map(|songs| songs.len()),
+        Ok(25)
+    );
     let request = served.await.unwrap();
     assert!(request.starts_with("POST /internal/search HTTP/1.1\r\n"));
     assert!(
-        request.ends_with(r#"{"q":"a b&c"}"#),
-        "the query travels only in the signed body"
+        request.ends_with(&format!(r#"{{"q":"{}"}}"#, notes(80))),
+        "the query travels intact and only in the signed body"
     );
     assert!(request.contains("x-music-signature: "));
     let control = music.control(Invocation::default(), Control::Skip).await;
@@ -320,21 +325,35 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
 }
 
 #[tokio::test]
-async fn search_refuses_positional_oversized_and_stalled_answers() {
-    let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A","R"]]"#.to_owned();
-    // One valid row, so only the 64 KiB cap can refuse it.
-    let title = "T".repeat(70 * 1024);
-    let oversized = format!(r#"[{{"mbid":"m","title":"{title}","artist":"A","release":"R"}}]"#);
-    for body in [positional, oversized] {
+async fn search_refuses_positional_repeated_and_oversized_answers() {
+    // Three values fill Song's three fields, so only the object rule refuses it.
+    let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A"]]"#.to_owned();
+    let repeated = r#"[{"mbid":"m","mbid":"n","title":"T","artist":"A"}]"#.to_owned();
+    // One valid row of exactly `bytes`, so only the 64 KiB cap decides.
+    let sized = |bytes: usize| {
+        let pad = bytes - r#"[{"mbid":"m","title":"","artist":"A"}]"#.len();
+        format!(
+            r#"[{{"mbid":"m","title":"{}","artist":"A"}}]"#,
+            "T".repeat(pad)
+        )
+    };
+    let (music, _served) = serve("200 OK", sized(MAX_RESPONSE)).await;
+    assert_eq!(music.search("x").await.map(|songs| songs.len()), Ok(1));
+    for body in [positional, repeated, sized(MAX_RESPONSE + 1)] {
         let (music, _served) = serve("200 OK", body).await;
         assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
     let stalled = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n[".to_owned();
     let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
+    let waited = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the deadline covers the body read"
+        (TIMEOUT..TIMEOUT + Duration::from_millis(500)).contains(&waited),
+        "{waited:?}"
     );
 }

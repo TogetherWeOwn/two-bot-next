@@ -159,18 +159,37 @@ impl<'de> serde::Deserialize<'de> for Rows {
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
                 let mut songs = Vec::new();
-                // Rows must be objects: a positional array would decode into mislabeled fields.
-                while let Some(row) = seq.next_element::<serde_json::Map<_, _>>()? {
+                while let Some(Row(song)) = seq.next_element()? {
                     if songs.len() == MAX_ROWS {
                         return Err(serde::de::Error::invalid_length(MAX_ROWS + 1, &self));
                     }
-                    let row = serde_json::Value::Object(row);
-                    songs.push(serde_json::from_value(row).map_err(serde::de::Error::custom)?);
+                    songs.push(song);
                 }
                 Ok(Rows(songs))
             }
         }
         deserializer.deserialize_seq(Visit)
+    }
+}
+
+/// A song read only from a JSON object: a positional array would decode into
+/// mislabeled fields. Duplicate fields stay refused.
+struct Row(Song);
+
+impl<'de> serde::Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Row;
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("a song object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Row, M::Error> {
+                let map = serde::de::value::MapAccessDeserializer::new(map);
+                <Song as serde::Deserialize>::deserialize(map).map(Row)
+            }
+        }
+        deserializer.deserialize_map(Object)
     }
 }
 
