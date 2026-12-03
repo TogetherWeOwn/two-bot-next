@@ -6,6 +6,14 @@ on:
         description: Exercise the staging self-move lease and prove it returns to OFF
         type: boolean
         default: false
+      prove_move:
+        description: With verify_lease, run the live A to B self-move proof inside the same lease
+        type: boolean
+        default: false
+      previous_run_id:
+        description: Run ID of the released verify_lease rehearsal whose lease artifact supplies the prior cleanup receipts
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: ${{ inputs.verify_lease && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 && 'staging-lifecycle' || format('staging-voice-move-refused-{0}-{1}', github.run_id, github.run_attempt) }}
@@ -17,13 +25,15 @@ jobs:
     environment: staging
     permissions:
       contents: read
+      actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The 15-minute lease plus the fallback finish's retry budget and the evidence upload.
+    timeout-minutes: 25
     env:
       STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
       STAGING_USE_VOICE_MOVE: '1'
-      # Select only after the checked-in entry binds the approved provider.
-      STAGING_VOICE_MOVE_PROOF: 'false'
+      # The checked-in entry binds the live provider from this environment's secrets.
+      STAGING_VOICE_MOVE_PROOF: ${{ inputs.prove_move && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,6 +50,7 @@ jobs:
             /wrangler/scripts/staging-voice-move-caller.mjs
             /wrangler/scripts/staging-voice-move-entry.mjs
             /wrangler/scripts/staging-voice-move-job.mjs
+            /wrangler/scripts/staging-voice-move-live.mjs
             /wrangler/scripts/staging-voice-session.mjs
             /wrangler/scripts/staging-voice-web-handoff.mjs
             /wrangler/src/request-id.ts
@@ -47,6 +58,34 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      # The ownership bearer goes only to the exact staging Worker the provider also pins.
+      - name: Pin the staging Worker origin
+        run: |
+          [ "$STAGING_WORKER_URL" = "https://two-bot-next-staging.5150.workers.dev" ] \
+            || { echo "::error::staging_worker_origin_unpinned"; exit 1; }
+      # Only a successful first-attempt rehearsal of this workflow on main at this
+      # commit may supply the prior cleanup receipts. Check before acquiring.
+      - name: Verify the prior rehearsal run
+        if: env.STAGING_VOICE_MOVE_PROOF == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_RUN_ID: ${{ inputs.previous_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PREVIOUS_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]] || { echo "::error::previous_run_invalid"; exit 1; }
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS_RUN_ID" --jq '[.path, .head_branch,
+            .head_sha, .event, .status, .conclusion, (.run_attempt | tostring), .head_repository.full_name] | join(" ")')
+          expected=".github/workflows/staging-voice-move.yml main $GITHUB_SHA workflow_dispatch completed success 1 $GITHUB_REPOSITORY"
+          [ "$actual" = "$expected" ] || { echo "::error::previous_run_unverified"; exit 1; }
+      # Fetch before acquiring so a missing rehearsal artifact never opens a window.
+      - name: Fetch the prior rehearsal lease receipts
+        if: env.STAGING_VOICE_MOVE_PROOF == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staging-voice-move-lease-${{ inputs.previous_run_id }}-1
+          path: ${{ runner.temp }}/previous
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
       - name: Acquire the exact staging lease with self-move selected
         id: use
         env:
@@ -62,6 +101,14 @@ jobs:
           STAGING_USE_SHA: ${{ steps.use.outputs.sha }}
           STAGING_USE_DEPLOYMENT: ${{ steps.use.outputs.deployment_id }}
           STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-voice-move-start.jsonl
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_VOICE_MOVE_PREVIOUS_DIR: ${{ runner.temp }}/previous
+          STAGING_VOICE_MOVE_FIXTURE: ${{ secrets.STAGING_VOICE_MOVE_FIXTURE }}
+          STAGING_VOICE_MOVE_WEB_SESSION: ${{ secrets.STAGING_VOICE_MOVE_WEB_SESSION }}
+          STAGING_VOICE_MOVE_OBSERVER_TOKEN: ${{ secrets.STAGING_VOICE_MOVE_OBSERVER_TOKEN }}
+          STAGING_VOICE_MOVE_WEB_REVISION: ${{ secrets.STAGING_VOICE_MOVE_WEB_REVISION }}
+          STAGING_VOICE_MOVE_WEB_QUALIFICATION: ${{ secrets.STAGING_VOICE_MOVE_WEB_QUALIFICATION }}
+          STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT: ${{ secrets.STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT }}
         run: node wrangler/scripts/staging-voice-move-entry.mjs
       - name: Release the same lease and read back OFF
         if: always() && steps.use.outputs.expires_at != ''
@@ -74,7 +121,8 @@ jobs:
         if: always() && steps.use.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: staging-voice-move-lease-${{ github.run_id }}-${{ github.run_attempt }}
+          # A proof run's receipts are named apart, so only a lease-only rehearsal can be a prior run.
+          name: ${{ inputs.prove_move && 'staging-voice-move-proof' || 'staging-voice-move-lease' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/staging-voice-move-start.jsonl
             ${{ runner.temp }}/staging-voice-move-stop.jsonl

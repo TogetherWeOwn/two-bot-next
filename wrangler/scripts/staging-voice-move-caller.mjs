@@ -44,7 +44,8 @@ export function stagingVoiceFixturePin(fixture) {
 
 // Compose only approved in-process inputs. The job supplies the lease separately.
 function provideStagingVoiceMoveInputs(options) {
-  const { fixture, previousReady, previousOff, webSession, expectedRevision, observer, control, now = Date.now } = options;
+  const { fixture, previousReady, previousOff, webSession, expectedRevision, observer, control, now = Date.now,
+    live = false } = options;
   const pinnedFixture = stagingVoiceFixturePin(fixture);
   if (!pinnedFixture || webSession?.environment !== "staging" || webSession.discordId !== pinnedFixture.discordId) {
     return { verdict: "failed", code: "fixture_unconfirmed" };
@@ -59,7 +60,7 @@ function provideStagingVoiceMoveInputs(options) {
 
   const { version_id, commit } = expectedRevision;
   return { fixture: pinnedFixture, previousReady, previousOff, webSession,
-    expectedRevision: { version_id, commit }, observer, control, now };
+    expectedRevision: { version_id, commit }, observer, control, now, live: live === true };
 }
 
 /**

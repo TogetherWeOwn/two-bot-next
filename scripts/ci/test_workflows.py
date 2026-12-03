@@ -13082,6 +13082,9 @@ for (const optIn of ["false", "true"]) {
                         # Read-only fetch of the producing plan
                         # run's manifest artifact for the provenance gate.
                         expected = {"contents": "read", "actions": "read"}
+                    elif (name, job_id) == ("staging-voice-move.yml", "verify-lease"):
+                        # Verify the prior rehearsal run and fetch its lease artifact.
+                        expected = {"contents": "read", "actions": "read"}
                     elif name == "deploy-production-recovery.yml":
                         # Recovery authenticates the committed forward receipt and its plan.
                         expected["actions"] = "read"

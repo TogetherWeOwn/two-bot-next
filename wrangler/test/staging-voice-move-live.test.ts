@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { runStagingVoiceMoveEntry } from "../scripts/staging-voice-move-entry.mjs";
 import {
-  memberChannelPermissions, stagingVoiceDiscordObserver, stagingVoiceWebSession,
+  bindLiveStagingVoiceMoveProvider, isLiveStagingVoiceMoveInputs, memberChannelPermissions,
+  stagingVoiceDiscordObserver, stagingVoiceWebSession,
 } from "../scripts/staging-voice-move-live.mjs";
+import { mockVoiceMoveWindow } from "./fixtures/staging-voice-move.ts";
 
 const origin = "https://next.togetherweown.com";
 const cookie = "s%3Asynthetic-session.signature";
 const token = "synthetic-observer-token.".repeat(3);
 const VIEW = 1n << 10n;
 const CONNECT = 1n << 20n;
+const revision = { version_id: "11111111-2222-3333-4444-555555555555", commit: "b".repeat(40) };
 const fixture = { environment: "staging", guildId: "4".repeat(18), discordId: "5".repeat(18),
   channelIds: ["6".repeat(18), "7".repeat(18)] };
 
@@ -178,4 +185,120 @@ test("a failed Discord read cancels its siblings and an aborted departure poll s
   await assert.rejects(waiting.observe({ checkpoint: "before:not_connected", channelId: fixture.channelIds[1],
     signal: controller.signal }));
   assert.ok(performance.now() - started < 500);
+});
+
+function liveRun(t: TestContext, qualified = true, rolledOut = false) {
+  let companionReads = 0;
+  const dir = mkdtempSync(join(tmpdir(), "staging-voice-move-live-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const { args, signed } = mockVoiceMoveWindow();
+  const { fixture, ready, evidence, caller, now } = args;
+  const [source, destination] = fixture.channelIds;
+  writeFileSync(join(dir, "ready.jsonl"), JSON.stringify(ready) + "\n");
+  writeFileSync(join(dir, "staging-voice-move-start.jsonl"), JSON.stringify(evidence.previousReady) + "\n");
+  writeFileSync(join(dir, "staging-voice-move-stop.jsonl"), JSON.stringify(evidence.previousOff) + "\n");
+  const sampledAt = now() - 60_000;
+  const soakReceipt = {
+    schema: "staging-soak/1", status: "sampled", sha: revision.commit, workerVersion: revision.version_id,
+    deployedAt: new Date(sampledAt - 31 * 60_000).toISOString(), deployRunId: 100, deployAttempt: 1,
+    e2eRunId: 200, e2eAttempt: 1, e2eCompletedAt: new Date(sampledAt - 30 * 60_000).toISOString(),
+    floorAt: new Date(sampledAt).toISOString(),
+    sample: { workerVersion: revision.version_id, observedAt: new Date(sampledAt).toISOString(), requests: 50, errors: 0 },
+  };
+  const qualification = { ...structuredClone(soakReceipt), verdict: qualified ? "qualified" : "pending" };
+  const env = {
+    STAGING_VOICE_MOVE_PROOF: "true",
+    GITHUB_RUN_ID: ready.use.runId, GITHUB_RUN_ATTEMPT: String(ready.use.runAttempt),
+    STAGING_USE_RECEIPT: join(dir, "ready.jsonl"), STAGING_USE_EXPIRES_AT: String(ready.use.expiresAt),
+    STAGING_USE_SHA: ready.sha, STAGING_USE_DEPLOYMENT: ready.deploymentId,
+    STAGING_VOICE_MOVE_PREVIOUS_DIR: dir,
+    STAGING_WORKER_URL: "https://two-bot-next-staging.5150.workers.dev",
+    OWNERSHIP_CONTROL_TOKEN: "synthetic".repeat(5),
+    STAGING_VOICE_MOVE_FIXTURE: JSON.stringify(fixture),
+    STAGING_VOICE_MOVE_WEB_REVISION: JSON.stringify(revision),
+    STAGING_VOICE_MOVE_WEB_QUALIFICATION: JSON.stringify(qualification),
+    STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT: JSON.stringify(soakReceipt),
+    STAGING_VOICE_MOVE_WEB_SESSION: cookie,
+    STAGING_VOICE_MOVE_OBSERVER_TOKEN: token,
+  };
+  const discordState = { location: source as string | null, deniedIn: source };
+  const readDiscord = discord(fixture, discordState);
+  const fetch = async (url: string, init: RequestInit) => {
+    if (url.startsWith("https://discord.com/")) return readDiscord(url, init);
+    assert.equal(new Headers(init.headers).get("cookie"), `__Host-two_session=${cookie}`);
+    if (url === `${origin}/__probe/voice-move/session`) {
+      // A rollout after preflight serves another Worker version to the per-move check.
+      const served = rolledOut && ++companionReads > 1 ? { ...revision, version_id: "9".repeat(8) + revision.version_id.slice(8) } : revision;
+      return withUrl(Response.json({ matched: true, revision: served, observed_at: new Date(now()).toISOString() },
+        { headers: { "cache-control": "private, no-store" } }), url);
+    }
+    assert.equal(url, `${origin}/__probe/voice-move`);
+    const { channel_id: channelId } = JSON.parse(await new Response(init.body).text());
+    const { status, body } = await caller.move({ channelId, signal: init.signal! });
+    if (body.result.outcome === "moved") discordState.location = channelId;
+    return withUrl(Response.json(body, { status }), url);
+  };
+  const announced: string[] = [];
+  const provider = bindLiveStagingVoiceMoveProvider(env, {
+    fetch, now, control: args.control,
+    announce(checkpoint: string) {
+      announced.push(checkpoint);
+      // The ordinary-member custodian leaves B when cued.
+      if (checkpoint === "before:not_connected") {
+        discordState.location = null;
+        void args.observe({ checkpoint, channelId: destination, signal: new AbortController().signal });
+      }
+    },
+  });
+  return { env, provider, signed, announced };
+}
+
+test("the live provider drives A to B, the refused return and the disconnected move over injected transports", async (t) => {
+  const { env, provider, signed, announced } = liveRun(t);
+  // Injected fetch and control are fakes, so the verdict stays mock.
+  assert.equal(await runStagingVoiceMoveEntry(env, provider), "passed");
+  assert.equal(signed.length, 3);
+  assert.deepEqual(announced, ["before:moved", "after:moved", "before:not_permitted", "after:not_permitted",
+    "before:not_connected", "after:not_connected"]);
+});
+
+test("the live provider refuses an unqualified Web revision and missing protected inputs", async (t) => {
+  const rolledOut = liveRun(t, true, true);
+  assert.equal(await runStagingVoiceMoveEntry(rolledOut.env, rolledOut.provider), "failed");
+  assert.equal(rolledOut.signed.length, 0, "no move reaches an unpinned Web revision");
+  const unqualified = liveRun(t, false);
+  assert.equal(await runStagingVoiceMoveEntry(unqualified.env, unqualified.provider), "failed");
+  assert.equal(unqualified.signed.length, 0);
+  for (const name of ["STAGING_VOICE_MOVE_FIXTURE", "STAGING_VOICE_MOVE_WEB_SESSION",
+    "STAGING_VOICE_MOVE_OBSERVER_TOKEN", "STAGING_VOICE_MOVE_PREVIOUS_DIR"]) {
+    const run = liveRun(t);
+    const env = { ...run.env, [name]: "" };
+    assert.equal(await runStagingVoiceMoveEntry(env, bindLiveStagingVoiceMoveProvider(env)), "failed", name);
+    assert.equal(run.signed.length, 0);
+  }
+});
+
+test("only real transports and a pinned staging Worker mark the inputs live", (t) => {
+  const run = liveRun(t);
+  // The real clock reads these records, so date the sample in the past.
+  const sampled = new Date(Date.now() - 60_000).toISOString();
+  const redate = (name: string) => {
+    const record = JSON.parse(run.env[name as keyof typeof run.env]);
+    record.sample.observedAt = sampled;
+    return JSON.stringify(record);
+  };
+  const env = { ...run.env, STAGING_VOICE_MOVE_WEB_QUALIFICATION: redate("STAGING_VOICE_MOVE_WEB_QUALIFICATION"),
+    STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT: redate("STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT") };
+  const inputs = bindLiveStagingVoiceMoveProvider(env)();
+  assert.equal(isLiveStagingVoiceMoveInputs(inputs), true);
+  assert.equal(isLiveStagingVoiceMoveInputs({ ...inputs }), false);
+  assert.throws(() => Object.assign(inputs, { control: async () => ({}) }), TypeError, "adapters cannot be swapped");
+  t.mock.method(globalThis, "fetch", async () => new Response());
+  assert.equal(isLiveStagingVoiceMoveInputs(bindLiveStagingVoiceMoveProvider(env, { fetch: globalThis.fetch })()), false,
+    "a process-wide fetch mock is not live");
+  assert.equal(isLiveStagingVoiceMoveInputs(bindLiveStagingVoiceMoveProvider(env, { fetch: async () => new Response() })()),
+    false);
+  assert.throws(() => bindLiveStagingVoiceMoveProvider({
+    ...env, STAGING_WORKER_URL: "https://two-bot-next-staging.other.workers.dev",
+  })(), /unconfirmed/);
 });

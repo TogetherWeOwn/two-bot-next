@@ -73,14 +73,22 @@ export function stagingVoiceWebHandoffInputs(inputs, evidence) {
     || fixture.guildId !== pin.guildId || fixture.discordId !== pin.discordId
     || fixture.channelIds[0] !== pin.channelIds[0] || fixture.channelIds[1] !== pin.channelIds[1]) throw unconfirmed();
 
-  if (qualification?.verdict !== "qualified" || soakReceipt?.schema !== "staging-soak/1"
+  if (!stagingVoiceWebQualified(scope.revision, qualification, soakReceipt)) throw unconfirmed();
+  return { ...inputs, fixture: pin, expectedRevision: scope.revision, webSession: scope.transport };
+}
+
+/** Match Web Operations' qualification decision to the unmodified Web soak
+ * receipt and both to the independently pinned Web revision. */
+export function stagingVoiceWebQualified(revision, qualification, soakReceipt, now = Date.now) {
+  const { commit, version_id: versionId } = revision ?? {};
+  if (typeof commit !== "string" || typeof versionId !== "string"
+    || qualification?.verdict !== "qualified" || soakReceipt?.schema !== "staging-soak/1"
     || soakReceipt.status !== "sampled" || soakReceipt.sha !== commit
     || soakReceipt.workerVersion !== versionId || soakReceipt.sample?.workerVersion !== versionId
     || !SOAK_FIELDS.every((field) => Object.hasOwn(soakReceipt, field) && qualification[field] === soakReceipt[field])
     || !SAMPLE_FIELDS.every((field) => Object.hasOwn(soakReceipt.sample, field)
-      && qualification.sample?.[field] === soakReceipt.sample[field])) throw unconfirmed();
+      && qualification.sample?.[field] === soakReceipt.sample[field])) return false;
   const { observedAt } = soakReceipt.sample;
   const sampledAt = typeof observedAt === "string" ? Date.parse(observedAt) : NaN;
-  if (!(sampledAt > 0 && sampledAt <= Date.now() && new Date(sampledAt).toISOString() === observedAt)) throw unconfirmed();
-  return { ...inputs, fixture: pin, expectedRevision: scope.revision, webSession: scope.transport };
+  return sampledAt > 0 && sampledAt <= now() && new Date(sampledAt).toISOString() === observedAt;
 }

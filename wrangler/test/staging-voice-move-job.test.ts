@@ -179,7 +179,7 @@ test("workflow CLI has no adapter provider even with explicit selection", (t) =>
   assert.equal(result.stderr, "staging_voice_move_proof_failed\n");
 });
 
-test("protected entry CLI stays off by default and refuses selection without a provider", (t) => {
+test("protected entry CLI stays off by default and refuses selection without the protected inputs", (t) => {
   const { env } = jobInputs(t);
   const cli = fileURLToPath(new URL("../scripts/staging-voice-move-entry.mjs", import.meta.url));
   const disabled = spawnSync(process.execPath, [cli], { env: {}, encoding: "utf8" });
@@ -189,7 +189,7 @@ test("protected entry CLI stays off by default and refuses selection without a p
 
   const selected = spawnSync(process.execPath, [cli], { env, encoding: "utf8" });
   assert.equal(selected.status, 1);
-  assert.equal(selected.stdout, "");
+  assert.equal(selected.stdout, "::notice::staging_voice_move_member_leave_now\n");
   assert.equal(selected.stderr, "staging_voice_move_proof_failed\n");
 });
 
