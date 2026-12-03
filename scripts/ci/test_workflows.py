@@ -251,7 +251,7 @@ DEPLOY_MARKERS = (
 # caller guard, Environment split, exact commands, permissions, and handoffs.
 # The TWO Music deploy route (docs/production-deploy.md, "TWO Music"): any
 # edit is a reviewed policy change; its invariants are asserted separately.
-MUSIC_DEPLOY_GRAPH = "494ff2410adb281d84a9ec14ef7bcae85e3e4c978e9218cb7ddc61acb0b02309"
+MUSIC_DEPLOY_GRAPH = "eb9adda11dcd9f8db24c6ee5c9e642bf0535b89a26dacfe04fed2ea980b62674"
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
@@ -9934,6 +9934,8 @@ for (const optIn of ["false", "true"]) {
         for job_id in ("staging", "production"):
             deploy = next(step for step in jobs[job_id]["steps"] if step.get("name") == "Deploy")
             self.assertIn('test "$GITHUB_RUN_ATTEMPT" = 1', deploy["run"])
+            recheck = jobs[job_id]["steps"][jobs[job_id]["steps"].index(deploy) - 1]
+            self.assertEqual(recheck["name"], "Recheck that the admitted CI attempt is still current and green")
             self.assertIn({"run": "npm ci --ignore-scripts"}, jobs[job_id]["steps"])
         changed = deepcopy(self.workflows)
         del changed[name]["jobs"]["production"]["steps"][4]
@@ -13075,8 +13077,8 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("deploy-music-production.yml", "guard"):
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
-                    elif (name, job_id) == ("deploy-music-production.yml", "production"):
-                        # The staging-first check reads the run that uploaded staging.
+                    elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
+                        # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}
                     elif name == "production-ownership-status.yml" or (name, job_id) == (
                         "staging-ownership-status.yml", "inventory"

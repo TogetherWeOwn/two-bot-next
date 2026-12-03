@@ -47,6 +47,8 @@ jobs:
       checks: read # `ci-ok` and `worker check` on the SHA
     outputs:
       sha: ${{ steps.guard.outputs.sha }}
+      ci_run: ${{ steps.guard.outputs.ci_run }}
+      ci_attempt: ${{ steps.guard.outputs.ci_attempt }}
     steps:
       - name: Refuse an unverified SHA or unprotected Environment
         id: guard
@@ -143,7 +145,7 @@ jobs:
                   refuse(f"`{name}` has no successful GitHub Actions check run bound to the latest attempt")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"sha={sha}\n")
+              out.write(f"sha={sha}\nci_run={current['id']}\nci_attempt={attempt}\n")
 
   staging:
     name: music staging
@@ -154,6 +156,7 @@ jobs:
     environment: staging
     permissions:
       contents: read
+      actions: read # the pre-upload CI recheck
     env:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: staging
@@ -172,6 +175,16 @@ jobs:
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
       # --keep-vars: staging's operator-set pool and identity vars survive.
+      - name: Recheck that the admitted CI attempt is still current and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ needs.guard.outputs.ci_run }}
+          CI_ATTEMPT: ${{ needs.guard.outputs.ci_attempt }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=100" \
+            --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
+          test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -202,7 +215,7 @@ jobs:
     environment: production
     permissions:
       contents: read
-      actions: read # the staging-first check reads the run that uploaded staging
+      actions: read # the staging-first check and the pre-upload CI recheck
     env:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: ${{ inputs.action }}
@@ -220,7 +233,6 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
-      # One staging snapshot proves both staging-first and the shared-app handoff.
       - name: Staging first and single-deployment handoff
         if: inputs.action == 'production'
         env:
@@ -237,6 +249,16 @@ jobs:
         run: python3 scripts/music-deploy.py drain --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       # Drain redeploys the live SHA with an empty pool: renewals are refused
       # and every identity's container exits (docs/music-voice-node-spike.md).
+      - name: Recheck that the admitted CI attempt is still current and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ needs.guard.outputs.ci_run }}
+          CI_ATTEMPT: ${{ needs.guard.outputs.ci_attempt }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=100" \
+            --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
+          test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
