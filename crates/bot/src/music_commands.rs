@@ -16,13 +16,15 @@ use music_core::control::{Direction, Envelope};
 use rand::{rngs::SysRng, TryRng};
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_gateway::Event;
-use twilight_model::application::command::{CommandOptionChoice, CommandOptionChoiceValue};
+use twilight_model::application::command::{
+    CommandOptionChoice, CommandOptionChoiceValue, CommandOptionType,
+};
 use twilight_model::application::interaction::application_command::CommandOptionValue as Value;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
-use two_bot_core::commands::MUSIC_QUERY_MAX;
+use two_bot_core::commands::{MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES};
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
 use two_bot_discord::voice_rooms::RoomHttp;
@@ -264,27 +266,30 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
-        let value = options.first().map(|option| &option.value);
+        let option = |name| options.iter().find(|option| option.name == name);
+        let value = |name| option(name).map(|option| &option.value);
         let in_voice = interaction
             .author_id()
             .is_some_and(|id| cache.voice_state(id, guild).is_some());
         if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
-            return match value {
-                Some(Value::Focused(text, _)) if sub.name == "play" => {
+            return match value("song") {
+                Some(Value::Focused(text, CommandOptionType::String)) if sub.name == "play" => {
                     Some(Job::Suggest(in_voice.then(|| text.clone())))
                 }
                 _ => None,
             };
         }
-        let control = match (sub.name.as_str(), value) {
-            ("play", Some(Value::String(song))) => Control::Play(song.clone()),
-            ("queue", Some(&Value::Integer(page))) => Control::Queue(u32::try_from(page).ok()?),
-            ("queue", None) => Control::Queue(1),
-            ("np", _) => Control::NowPlaying,
-            ("pause", _) => Control::Pause,
-            ("resume", _) => Control::Resume,
-            ("skip", _) => Control::Skip,
-            ("stop", _) => Control::Stop,
+        let control = match (sub.name.as_str(), value("song"), value("page")) {
+            ("play", Some(Value::String(song)), _) => Control::Play(song.clone()),
+            ("queue", _, Some(&Value::Integer(page))) => {
+                Control::Queue(u32::try_from(page).unwrap_or(0))
+            }
+            ("queue", _, None) => Control::Queue(1),
+            ("np", ..) => Control::NowPlaying,
+            ("pause", ..) => Control::Pause,
+            ("resume", ..) => Control::Resume,
+            ("skip", ..) => Control::Skip,
+            ("stop", ..) => Control::Stop,
             _ => return None,
         };
         let member = interaction.member.as_ref()?;
@@ -307,7 +312,9 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let (at, control) = match job {
             Job::Suggest(text) => {
                 let songs = match text {
-                    Some(text) => music.search(&text).await.unwrap_or_default(),
+                    Some(text) => tokio::time::timeout(SUGGEST, music.search(&text))
+                        .await
+                        .map_or_else(|_| Vec::new(), Result::unwrap_or_default),
                     None => Vec::new(),
                 };
                 let choices = songs.into_iter().filter_map(choice).collect();
@@ -363,6 +370,10 @@ fn is_mbid(value: &str) -> bool {
 
 async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {
     let control = match control {
+        Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)) => {
+            return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
+        }
+        Control::Play(song) if song.trim().is_empty() => return "Name a song to play.".to_owned(),
         Control::Play(song) if !is_mbid(&song) => match music.search(&song).await {
             Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
                 Some(song) => Control::Play(song.mbid),
@@ -383,12 +394,14 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
-        Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song)),
+        Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
         Ok(Reply::Queue { page, pages, songs }) => {
-            let rows: String = songs
+            let shown = &songs[..songs.len().min(MAX_ROWS)];
+            let units = BUDGET / shown.len() - 3;
+            let rows: String = shown
                 .iter()
-                .map(|song| format!("\n- {}", line(song)))
+                .map(|song| format!("\n- {}", line(song, units)))
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
@@ -396,9 +409,24 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
     }
 }
 
-fn line(song: &Song) -> String {
-    format!("{} — {}", escape(&song.title), escape(&song.artist))
+/// Escaped `title — artist`, cut to `units` UTF-16 units with an ellipsis.
+fn line(song: &Song, units: usize) -> String {
+    let text = format!("{} — {}", escape(&song.title), escape(&song.artist));
+    if text.encode_utf16().count() <= units {
+        return text;
+    }
+    let mut used = 1;
+    let fit = text.chars().take_while(|ch| {
+        used += ch.len_utf16();
+        used <= units
+    });
+    fit.collect::<String>() + "…"
 }
+
+/// UTF-16 units for catalogue text, leaving room for the reply's own words.
+const BUDGET: usize = 1900;
+/// Autocomplete must answer within Discord's three seconds.
+const SUGGEST: Duration = Duration::from_secs(1);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 

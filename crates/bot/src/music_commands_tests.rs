@@ -10,6 +10,8 @@ const MBID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 type Calls = Vec<(Invocation, Control)>;
 type Sent = InteractionResponse;
 type Done = Result<(), RoomHttpError>;
+/// The member's voice channel and the interaction type.
+type Turn = (Option<u64>, u8);
 
 #[derive(Default)]
 struct Fake(Vec<Song>, Option<Reply>, Mutex<Calls>);
@@ -25,19 +27,36 @@ impl MusicControl for Fake {
     }
 }
 
+/// Sent replies, the ordered calls, and whether `defer` fails.
 #[derive(Default)]
-struct Replies(Mutex<Vec<Sent>>);
+struct Replies(Mutex<Vec<Sent>>, Mutex<Vec<&'static str>>, bool);
 
 impl InteractionReplies for Replies {
     async fn defer(&self, _: &Interaction) -> Done {
-        Ok(())
+        self.1.lock().unwrap().push("defer");
+        (!self.2).then_some(()).ok_or(RoomHttpError::NotFound)
     }
     async fn complete(&self, _: &Interaction, sent: Sent) -> Done {
+        self.1.lock().unwrap().push("complete");
         self.0.lock().unwrap().push(sent);
         Ok(())
     }
-    async fn respond(&self, at: &Interaction, sent: Sent) -> Done {
-        self.complete(at, sent).await
+    async fn respond(&self, _: &Interaction, sent: Sent) -> Done {
+        self.1.lock().unwrap().push("respond");
+        self.0.lock().unwrap().push(sent);
+        Ok(())
+    }
+}
+
+/// Never finds a song in time and cannot reach the session.
+struct Stalled;
+
+impl MusicControl for Stalled {
+    fn search<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<Song>> {
+        Box::pin(std::future::pending())
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Err(ControlError::Unavailable) })
     }
 }
 
@@ -69,13 +88,33 @@ fn cache(channel: Option<u64>) -> DefaultInMemoryCache {
     cache
 }
 
-async fn reply(fake: Fake, voice: Option<u64>, kind: u8, sub: Json) -> (Sent, Calls) {
-    let fake = Arc::new(fake);
-    let commands = commands(Arc::clone(&fake) as _);
-    let interaction = interaction(kind, "10", "music", sub);
-    let job = commands.accept(&interaction, &cache(voice)).expect("owned");
+async fn answer(music: Arc<dyn MusicControl>, sink: Replies, at: Turn, sub: Json) -> Replies {
+    let commands = MusicCommands {
+        replies: Arc::new(sink),
+        ..commands(music)
+    };
+    let interaction = interaction(at.1, "10", "music", sub);
+    let job = commands.accept(&interaction, &cache(at.0)).expect("owned");
     let MusicCommands { music, replies, .. } = commands;
     MusicCommands::run(music, Arc::clone(&replies), interaction, job).await;
+    Arc::into_inner(replies).expect("sole owner")
+}
+
+async fn reply(fake: Fake, voice: Option<u64>, kind: u8, sub: Json) -> (Sent, Calls) {
+    let fake = Arc::new(fake);
+    let replies = answer(
+        Arc::clone(&fake) as _,
+        Replies::default(),
+        (voice, kind),
+        sub,
+    )
+    .await;
+    let order: &[&str] = if kind == 4 {
+        &["respond"]
+    } else {
+        &["defer", "complete"]
+    };
+    assert_eq!(*replies.1.lock().unwrap(), order);
     let sent = replies.0.lock().unwrap().pop().expect("one reply");
     let calls = fake.2.lock().unwrap().drain(..).collect();
     (sent, calls)
@@ -210,6 +249,23 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
+    for (page, refused) in [(0, true), (101, true), (-1, true), (100, false)] {
+        let page = json!({"name": "page", "type": 4, "value": page});
+        let said = said("queue", page, Some(Reply::NowPlaying(None))).await;
+        assert_eq!(said == "Pick a queue page from 1 to 100.", refused);
+    }
+    let blank = json!({"name": "song", "type": 3, "value": " "});
+    assert_eq!(said("play", blank, None).await, "Name a song to play.");
+    let long = |n| song(MBID, &format!("{n}{}", "🎵*".repeat(700)));
+    let full = Reply::Queue {
+        page: 1,
+        pages: 1,
+        songs: (0..25).map(long).collect(),
+    };
+    let listed = said("queue", Json::Null, Some(full)).await;
+    assert!(listed.contains("\n- 24🎵") && listed.encode_utf16().count() <= 2000);
+    let playing = said("np", Json::Null, Some(Reply::NowPlaying(Some(long(0))))).await;
+    assert!(playing.ends_with('…') && playing.encode_utf16().count() <= 2000);
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
     assert_eq!(
         said("play", unmatched, None).await,
@@ -383,4 +439,34 @@ async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
     let waited = started.elapsed();
     let window = Duration::from_secs(2)..Duration::from_millis(2_900);
     assert!(window.contains(&waited), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
+    let np = json!({"name": "np", "type": 1});
+    let fake = Arc::new(Fake::default());
+    let failing = Replies(Mutex::default(), Mutex::default(), true);
+    let failed = answer(Arc::clone(&fake) as _, failing, (Some(20), 2), np.clone()).await;
+    assert_eq!(*failed.1.lock().unwrap(), ["defer"]);
+    assert!(fake.2.lock().unwrap().is_empty() && failed.0.lock().unwrap().is_empty());
+    let down = answer(Arc::new(Stalled), Replies::default(), (Some(20), 2), np).await;
+    assert_eq!(text(&down.0.lock().unwrap()[0]), UNAVAILABLE);
+    let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
+    let sub = json!({"name": "play", "type": 1, "options": [option]});
+    let late = answer(Arc::new(Stalled), Replies::default(), (Some(20), 4), sub).await;
+    let choices = late.0.lock().unwrap()[0]
+        .data
+        .as_ref()
+        .unwrap()
+        .choices
+        .clone();
+    assert_eq!(choices, Some(Vec::new()));
+    let commands = commands(Arc::new(Fake::default()));
+    let other = json!({"name": "other", "type": 3, "value": "x"});
+    let number = json!({"name": "song", "type": 4, "value": "1", "focused": true});
+    for (kind, option) in [(2, other.clone()), (4, other), (4, number)] {
+        let sub = json!({"name": "play", "type": 1, "options": [option]});
+        let interaction = interaction(kind, "10", "music", sub);
+        assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
+    }
 }
