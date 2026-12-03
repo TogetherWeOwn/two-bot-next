@@ -251,7 +251,7 @@ DEPLOY_MARKERS = (
 # caller guard, Environment split, exact commands, permissions, and handoffs.
 # The TWO Music deploy route (docs/production-deploy.md, "TWO Music"): any
 # edit is a reviewed policy change; its invariants are asserted separately.
-MUSIC_DEPLOY_GRAPH = "81ceded3783bc9b3e7e424dc6a614ac6b0b4586421199c6be3be001d3f28a677"
+MUSIC_DEPLOY_GRAPH = "5d33ec5845e248d2acbd74e358a169787f75cce882e479823255c37daf25d95d"
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
@@ -9927,10 +9927,14 @@ for (const optIn of ["false", "true"]) {
             self.assertTrue(all("CLOUDFLARE_API_TOKEN" not in str(step) for step in steps[:3]))
         names = [step.get("name") for step in jobs["production"]["steps"]]
         gates = {step["name"]: step for step in jobs["production"]["steps"] if step.get("name")}
-        for gate in ("Staging first, from a successful staging run of this SHA",
-                     "Single-deployment handoff for the shared app IDs"):
+        for gate, action in (("Staging first and single-deployment handoff", "production"),
+                             ("Drain only the SHA a successful production run uploaded", "drain")):
             self.assertLess(names.index(gate), names.index("Deploy"))
-            self.assertEqual(gates[gate]["if"], "inputs.action == 'production'")
+            self.assertEqual(gates[gate]["if"], f"inputs.action == '{action}'")
+        for job_id in ("staging", "production"):
+            deploy = next(step for step in jobs[job_id]["steps"] if step.get("name") == "Deploy")
+            self.assertIn('test "$GITHUB_RUN_ATTEMPT" = 1', deploy["run"])
+            self.assertIn({"run": "npm ci --ignore-scripts"}, jobs[job_id]["steps"])
         changed = deepcopy(self.workflows)
         del changed[name]["jobs"]["production"]["steps"][4]
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))

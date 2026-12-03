@@ -1398,13 +1398,13 @@ SHA. Its guard requires the SHA on `main` with green `ci-ok` and `worker check`
 in the latest `check.yml` attempt, and main-only `staging` or `production`
 Environments. Every upload is tagged with the SHA, and each job verifies that
 Cloudflare serves exactly that version at 100%
-(`wrangler/scripts/music-deploy.py`).
+(`wrangler/scripts/music-deploy.py`). Reruns are refused; dispatch again.
 
 | Action | What it does |
 |---|---|
 | `staging` | Uploads the SHA to `two-music-staging`, keeping its operator vars. |
-| `production` | Staging-first: staging must serve the SHA from a successful `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, staging must serve a pool of 0, because both deployments use the same three Discord apps. Then uploads the SHA to `two-music-production`. |
-| `drain` | Production must already serve the SHA. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
+| `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
+| `drain` | Production must already serve the SHA, uploaded by a successful `production` or `drain` run, so drain never ships new code. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by

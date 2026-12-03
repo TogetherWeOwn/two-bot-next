@@ -6,8 +6,10 @@
 #               successful staging run of this workflow, and a production pool
 #               above zero needs staging drained (the apps are shared); then
 #               upload the SHA to two-music-production
-#   drain       production must already serve the SHA; redeploy it with
-#               MUSIC_POOL_SIZE 0 so every identity's container exits
+#   drain       production must already serve the SHA, uploaded by a successful
+#               production or drain run; redeploy it with MUSIC_POOL_SIZE 0 so
+#               every identity's container exits
+# Only first attempts run: a rerun would reuse a stale guard verdict.
 # The guard refuses a SHA that is not on main with green `ci-ok` and
 # `worker check` in its latest check.yml attempt. This workflow never touches
 # two-bot; TWO_MUSIC_ENABLED ships through deploy-production.yml.
@@ -76,6 +78,9 @@ jobs:
               refuse("unknown action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
               refuse("dispatch from protected main only")
+          # A rerun would reuse this guard's verdict after CI may have changed.
+          if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+              refuse("reruns are refused; dispatch a fresh run")
           if not re.fullmatch(r"[0-9a-f]{40}", sha):
               refuse("sha must be a full 40-hex lowercase commit")
           if api(f"repos/{repo}/compare/{sha}...main?per_page=1", "the SHA's ancestry").get("status") not in ("ahead", "identical"):
@@ -144,16 +149,18 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # Cloudflare secrets reach only the steps below, never npm ci.
-      - run: npm ci
+      # Cloudflare secrets reach only the steps below; install scripts never run.
+      - run: npm ci --ignore-scripts
       # --keep-vars: staging's operator-set pool and identity vars survive.
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: >-
-          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars
-          --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars \
+            --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -191,27 +198,23 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # Cloudflare secrets reach only the steps below, never npm ci.
-      - run: npm ci
-      - name: Staging first, from a successful staging run of this SHA
+      # Cloudflare secrets reach only the steps below; install scripts never run.
+      - run: npm ci --ignore-scripts
+      # One staging snapshot proves both staging-first and the shared-app handoff.
+      - name: Staging first and single-deployment handoff
         if: inputs.action == 'production'
         env:
           GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 scripts/music-deploy.py staging --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      - name: Single-deployment handoff for the shared app IDs
-        if: inputs.action == 'production'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 scripts/music-deploy.py handoff
-      - name: Drain only the SHA production already serves
+        run: python3 scripts/music-deploy.py promote --sha "$SHA" --repo "$GITHUB_REPOSITORY"
+      - name: Drain only the SHA a successful production run uploaded
         if: inputs.action == 'drain'
         env:
+          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 scripts/music-deploy.py live --env production --sha "$SHA"
+        run: python3 scripts/music-deploy.py drain --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       # Drain redeploys the live SHA with an empty pool: renewals are refused
       # and every identity's container exits (docs/music-voice-node-spike.md).
       - name: Deploy
@@ -220,6 +223,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
           pool=()
           if [ "$ACTION" = drain ]; then pool=(--var MUSIC_POOL_SIZE:0); fi
           npx --no-install wrangler deploy --config music.wrangler.toml --env production \
