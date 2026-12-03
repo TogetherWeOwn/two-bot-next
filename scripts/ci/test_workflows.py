@@ -251,7 +251,7 @@ DEPLOY_MARKERS = (
 # caller guard, Environment split, exact commands, permissions, and handoffs.
 # The TWO Music deploy route (docs/production-deploy.md, "TWO Music"): any
 # edit is a reviewed policy change; its invariants are asserted separately.
-MUSIC_DEPLOY_GRAPH = "eb9adda11dcd9f8db24c6ee5c9e642bf0535b89a26dacfe04fed2ea980b62674"
+MUSIC_DEPLOY_GRAPH = "7a77d0bd0a9acb24f61e3847aa695bf362d8d85b1ebf456da9797c205fb8e757"
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")

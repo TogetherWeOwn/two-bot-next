@@ -192,6 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
+          test -f scripts/music-deploy.py # a SHA that predates its own verification never uploads
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
