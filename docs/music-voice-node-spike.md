@@ -238,7 +238,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   and, on two-bot, the `MUSIC_CONTROL` binding.
   two-bot passes it to its container only then, at container start: enabling
   or rotating it takes effect after the next container restart.
-  `wrangler/music.wrangler.toml` binds `TWO_BOT` to `two-bot-next-staging`.
+  `wrangler/music.wrangler.toml` binds `TWO_BOT` to `two-bot-next-staging`
+  and, in production, `two-bot-next-production` (docs/production-deploy.md,
+  "TWO Music").
   two-bot's reverse binding lands once `two-music-staging` exists, because
   Cloudflare refuses a binding to a missing Worker; until then the handler
   answers 503.

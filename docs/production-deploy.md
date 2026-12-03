@@ -1390,6 +1390,50 @@ approves production is a CEO and CISO decision, so enabling the variable needs
 their decision first. The guard does not record who set the variable or why.
 Read the variable and the Environment's reviewers again before each dispatch.
 
+## TWO Music
+
+The music control Worker (`wrangler/music.wrangler.toml`) deploys only through
+`deploy-music-production.yml`, a manual dispatch from `main` with one exact
+SHA. Its guard requires the SHA on `main` with green `ci-ok` and `worker check`
+in the latest `check.yml` attempt, and main-only `staging` or `production`
+Environments. Every upload is tagged with the SHA, and each job verifies that
+Cloudflare serves exactly that version at 100%
+(`wrangler/scripts/music-deploy.py`).
+
+| Action | What it does |
+|---|---|
+| `staging` | Uploads the SHA to `two-music-staging`, keeping its operator vars. |
+| `production` | Staging-first: staging must serve the SHA from a successful `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, staging must serve a pool of 0, because both deployments use the same three Discord apps. Then uploads the SHA to `two-music-production`. |
+| `drain` | Production must already serve the SHA. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
+
+Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
+`TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
+`check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
+`NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
+`MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
+replaces any dashboard-set plain var.
+
+**First rollout order** (each step through its own protected path):
+
+1. `production-migrate.yml` for the music migration, then reapply the role
+   plan; `two-bot db roles verify` must read 0.
+2. `deploy-music-production.yml` `staging`, then `production`, with the same
+   SHA: the dormant music Worker exists before two-bot binds to it. Drain the
+   staging pool, confirm its containers exited and disable staging routing.
+   Invite the three apps to production and point their Interactions Endpoint
+   URLs at the production music Worker.
+3. A reviewed two-bot change adds the production `MUSIC_CONTROL` binding;
+   `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
+4. Confirm the NNTune production prerequisites and the published privacy page.
+5. Activation is one reviewed change: production `MUSIC_POOL_SIZE = "3"` and
+   `TWO_MUSIC_ENABLED = "1"` (the checker changes with it), shipped by
+   `deploy-music-production.yml` `production` and then `deploy-production.yml`.
+   Watch for 30 minutes.
+
+**First-launch rollback:** roll two-bot back to its version with
+`TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit
+`MUSIC_POOL_SIZE = "0"`. The three app identities stay provisioned.
+
 ## 48-hour watch log (TOG-9699)
 
 The cutover executor records each checkpoint with
