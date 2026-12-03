@@ -45,20 +45,28 @@ impl InteractionReplies for Replies {
         (!self.2).then_some(()).ok_or(RoomHttpError::NotFound)
     }
     async fn complete(&self, _: &Interaction, sent: Sent) -> Done {
-        self.1.lock().unwrap().push("complete");
+        self.send("complete", sent).await
+    }
+    async fn respond(&self, _: &Interaction, sent: Sent) -> Done {
+        self.send("respond", sent).await
+    }
+}
+
+impl Replies {
+    async fn send(&self, call: &'static str, sent: Sent) -> Done {
+        self.1.lock().unwrap().push(call);
         if let Some(gate) = &self.3 {
             gate.notified().await;
         }
         self.0.lock().unwrap().push(sent);
         Ok(())
     }
-    async fn respond(&self, _: &Interaction, sent: Sent) -> Done {
-        self.1.lock().unwrap().push("respond");
-        if let Some(gate) = &self.3 {
-            gate.notified().await;
-        }
-        self.0.lock().unwrap().push(sent);
-        Ok(())
+}
+
+fn gate() -> Replies {
+    Replies {
+        3: Some(Default::default()),
+        ..Default::default()
     }
 }
 
@@ -123,19 +131,10 @@ async fn answer(music: Arc<dyn MusicControl>, sink: Replies, at: Turn, sub: Json
 
 async fn reply(fake: Fake, voice: Option<u64>, kind: u8, sub: Json) -> (Sent, Calls) {
     let fake = Arc::new(fake);
-    let replies = answer(
-        Arc::clone(&fake) as _,
-        Replies::default(),
-        (voice, kind),
-        sub,
-    )
-    .await;
-    let order: &[&str] = if kind == 4 {
-        &["respond"]
-    } else {
-        &["defer", "complete"]
-    };
-    assert_eq!(*replies.1.lock().unwrap(), order);
+    let at = (voice, kind);
+    let replies = answer(Arc::clone(&fake) as _, Replies::default(), at, sub).await;
+    let order = ["respond", "defer,complete"][usize::from(kind != 4)];
+    assert_eq!(replies.1.lock().unwrap().join(","), order);
     let sent = replies.0.lock().unwrap().pop().expect("one reply");
     let calls = fake.2.lock().unwrap().drain(..).collect();
     (sent, calls)
@@ -183,14 +182,8 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
         refused.accept(&skip, &cache(Some(20))).is_none(),
         "the dispatcher kept it"
     );
-    let gated = Replies(
-        Mutex::default(),
-        Mutex::default(),
-        false,
-        Some(Default::default()),
-    );
     let commands = MusicCommands {
-        replies: Arc::new(gated),
+        replies: Arc::new(gate()),
         ..commands
     };
     let event = |interaction| Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
@@ -202,11 +195,7 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
     let (jobs, replies) = (Arc::clone(&commands.jobs), Arc::clone(&commands.replies));
     let busy = Arc::clone(&jobs).try_acquire_many_owned(7).unwrap();
     commands.observe(&event(suggest), &cache(None));
-    assert_eq!(
-        jobs.available_permits(),
-        1,
-        "autocomplete leaves the last slot"
-    );
+    assert_eq!(jobs.available_permits(), 1);
     commands.observe(&event(np), &cache(None));
     assert_eq!(jobs.available_permits(), 0);
     let held = async {
@@ -217,11 +206,7 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
     tokio::time::timeout(Duration::from_secs(5), held)
         .await
         .unwrap();
-    assert_eq!(
-        jobs.available_permits(),
-        0,
-        "the permit is held through the reply"
-    );
+    assert_eq!(jobs.available_permits(), 0);
     drop(busy);
     replies.3.as_ref().unwrap().notify_one();
     let freed = async {
@@ -309,27 +294,19 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
-    for (page, sent) in [
-        (0, None),
-        (101, None),
-        (-1, None),
-        (100, Some(Control::Queue(100))),
-    ] {
-        let page = json!({"name": "page", "type": 4, "value": page});
-        let sub = json!({"name": "queue", "type": 1, "options": [page]});
+    for page in [0, 101, -1, 100] {
+        let option = json!({"name": "page", "type": 4, "value": page});
+        let sub = json!({"name": "queue", "type": 1, "options": [option]});
         let (said, calls) = reply(Fake::default(), Some(20), 2, sub).await;
         let refused = text(&said) == "Pick a queue page from 1 to 100.";
-        let calls: Vec<_> = calls.into_iter().map(|(_, control)| control).collect();
         assert_eq!(
-            (refused, calls),
-            (sent.is_none(), sent.into_iter().collect())
+            (refused, calls.len()),
+            (page != 100, usize::from(page == 100))
         );
+        assert!(calls.iter().all(|call| call.1 == Control::Queue(100)));
     }
     let cut = song(MBID, "ab*");
-    assert_eq!(
-        (line(&cut, 4), line(&cut, 5)),
-        ("ab…".into(), "ab\\*…".into())
-    );
+    assert_eq!(line(&cut, 4) + &line(&cut, 5), "ab…ab\\*…");
     let blank = json!({"name": "song", "type": 3, "value": " "});
     assert_eq!(said("play", blank, None).await, "Name a song to play.");
     let long = |n| song(MBID, &format!("{n}{}", "🎵*".repeat(700)));
@@ -530,64 +507,28 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let start = tokio::time::Instant::now();
-    let late = answer(
-        Arc::new(Stalled),
-        Replies::default(),
-        (Some(20), 4),
-        sub.clone(),
-    )
-    .await;
-    assert_eq!(
-        start.elapsed(),
-        SUGGEST,
-        "a stalled search is cut at one second"
-    );
-    let choices = late.0.lock().unwrap()[0]
-        .data
-        .as_ref()
-        .unwrap()
-        .choices
-        .clone();
-    assert_eq!(choices, Some(Vec::new()));
+    let turn = (Some(20), 4);
+    let late = answer(Arc::new(Stalled), Replies::default(), turn, sub.clone()).await;
+    assert_eq!(start.elapsed(), SUGGEST);
+    let sent = late.0.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.data.unwrap().choices, Some(Vec::new()));
     let fake = Arc::new(Fake::default());
     let commands = commands(Arc::clone(&fake) as _);
     let mut queued = interaction(4, "10", "music", sub.clone());
     queued.id = twilight_model::id::Id::new(1);
     let job = commands.accept(&queued, &cache(Some(20))).unwrap();
     let replies = Arc::clone(&commands.replies);
-    MusicCommands::run(
-        Arc::clone(&commands.music),
-        Arc::clone(&replies),
-        queued,
-        job,
-    )
-    .await;
+    let (music, sink) = (Arc::clone(&commands.music), Arc::clone(&replies));
+    MusicCommands::run(music, sink, queued, job).await;
     assert!(
         fake.2.lock().unwrap().is_empty(),
         "no search once the window is spent"
     );
     let at = |ms| UNIX_EPOCH + Duration::from_millis(DISCORD_EPOCH_MS + ms);
-    assert_eq!(
-        window_left(5_000 << 22, at(6_500)),
-        Duration::from_millis(1_500)
-    );
+    assert_eq!(window_left(5_000 << 22, at(6_500)).as_millis(), 1_500);
     let start = tokio::time::Instant::now();
-    let gated = Replies(
-        Mutex::default(),
-        Mutex::default(),
-        false,
-        Some(Default::default()),
-    );
-    let slow = answer(Arc::new(Stalled), gated, (Some(20), 4), sub).await;
-    assert!(
-        start.elapsed() <= Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
-    assert!(
-        slow.0.lock().unwrap().is_empty(),
-        "the reply gives up at the deadline"
-    );
+    let slow = answer(Arc::new(Stalled), gate(), turn, sub).await;
+    assert!(start.elapsed() <= Duration::from_secs(3) && slow.0.lock().unwrap().is_empty());
     let sent = replies.0.lock().unwrap().pop().unwrap();
     assert_eq!(sent.data.unwrap().choices, Some(Vec::new()));
     let other = json!({"name": "other", "type": 3, "value": "x"});
@@ -610,14 +551,8 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
 
 #[tokio::test]
 async fn one_member_holds_one_slot_and_another_member_still_answers() {
-    let gated = Replies(
-        Mutex::default(),
-        Mutex::default(),
-        false,
-        Some(Default::default()),
-    );
     let commands = MusicCommands {
-        replies: Arc::new(gated),
+        replies: Arc::new(gate()),
         ..commands(Arc::new(Fake::default()))
     };
     let np = |member| {
@@ -628,11 +563,7 @@ async fn one_member_holds_one_slot_and_another_member_still_answers() {
     for _ in 0..3 {
         commands.observe(&np(7), &cache(None));
     }
-    assert_eq!(
-        commands.jobs.available_permits(),
-        JOBS - 1,
-        "one slot per member"
-    );
+    assert_eq!(commands.jobs.available_permits(), JOBS - 1);
     commands.observe(&np(8), &cache(None));
     assert_eq!(commands.jobs.available_permits(), JOBS - 2);
 }
