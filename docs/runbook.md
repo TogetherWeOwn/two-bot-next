@@ -3279,8 +3279,11 @@ Worker-only version skips the protected rollout and ownership handoff, and
 the running container keeps the sender it registered at startup.
 
 - **Stop new deliveries now.** Deactivate the n8n receiver workflow above.
-  The bot gets a non-2xx answer and retries the same stored body until the
-  event's start time, then clears the copy without posting. Deactivation
+  It stops admitting new webhook calls. The bot gets a non-2xx answer and
+  retries the same stored body and key while the event is upcoming. Its
+  next claim at or after the stored start time clears the copy without
+  posting; a claim leased just before the start, or a backlogged drain, can
+  keep the copy for a few more minutes. Deactivation
   does not stop an execution that already accepted an event: let queued and
   running executions finish or stop them, and check each one for an
   uncertain Postiz submission. Keep the deduplication ledger intact and
