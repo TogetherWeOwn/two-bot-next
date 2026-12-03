@@ -885,10 +885,11 @@ struct CheckpointLiveness {
     /// fed to voice. Writer intake stops at Draining, so a presence still
     /// queued at shutdown is never applied and must not be flushed past.
     applied_presence: std::sync::Mutex<Option<(String, u64)>>,
-    /// Session and lowest sequence of a presence update the writer skipped
-    /// (Draining or a stale transport generation). A shutdown flush must not
-    /// pass it: the old cursor still lets a RESUME replay it.
-    skipped_presence: std::sync::Mutex<Option<(String, u64)>>,
+    /// Session, lowest and highest sequence of presence updates the writer
+    /// skipped (Draining or a stale transport generation) and no durable
+    /// commit has passed yet. A heartbeat advance or shutdown flush must not
+    /// pass the lowest: the old cursor still lets a RESUME replay it.
+    skipped_presence: std::sync::Mutex<Option<(String, u64, u64)>>,
 }
 
 impl CheckpointLiveness {
@@ -943,27 +944,55 @@ impl CheckpointLiveness {
     }
 
     /// The ordered writer skipped the presence update at this cursor. Keep
-    /// the lowest skipped sequence of the newest session.
+    /// the lowest and highest skipped sequence of the newest session.
     fn presence_skipped(&self, session_id: String, sequence: u64) {
         let mut skipped = self
             .skipped_presence
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match skipped.as_mut() {
-            Some((session, lowest)) if *session == session_id => {
+            Some((session, lowest, highest)) if *session == session_id => {
                 *lowest = (*lowest).min(sequence);
+                *highest = (*highest).max(sequence);
             }
-            _ => *skipped = Some((session_id, sequence)),
+            _ => *skipped = Some((session_id, sequence, sequence)),
         }
     }
 
-    /// The writer skipped a presence update of this session at or below `sequence`.
+    /// The writer skipped a presence update of this session at or below
+    /// `sequence` that no durable commit has passed.
     fn skipped_at_or_below(&self, session_id: &str, sequence: u64) -> bool {
         self.skipped_presence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|(session, lowest)| session == session_id && *lowest <= sequence)
+            .is_some_and(|(session, lowest, _)| session == session_id && *lowest <= sequence)
+    }
+
+    /// An ACK advance to `cursor` may commit: the ordered writer already
+    /// classified every presence update at or below it, so only a recorded
+    /// skip holds it back. Draining alone never does.
+    fn advance_allowed(&self, cursor: &GatewaySession) -> bool {
+        !self.skipped_at_or_below(&cursor.session_id, cursor.sequence)
+    }
+
+    /// A durable commit carried this session's cursor to `sequence`. Skips at
+    /// or below it are already behind the durable cursor and stop holding
+    /// later advances back; a skip above it still does.
+    fn committed_through(&self, session_id: &str, sequence: u64) {
+        let mut skipped = self
+            .skipped_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((session, lowest, highest)) = skipped.as_mut() {
+            if session == session_id && *lowest <= sequence {
+                if *highest <= sequence {
+                    *skipped = None;
+                } else {
+                    *lowest = sequence.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// The shutdown cursor, only when the writer applied that very presence
@@ -1690,6 +1719,12 @@ fn apply_dispatch<I: InviteSource>(
     match checkpoint_result {
         Ok((_, job_id)) => {
             timer.committed();
+            // This dispatch carried the durable cursor past any presence the
+            // writer skipped below it, by design; those skips no longer hold
+            // later advances back.
+            if let Some(liveness) = presence_outcome {
+                liveness.committed_through(&checkpoint.session_id, checkpoint.sequence);
+            }
             // Reception admits the ingress ticket under the
             // same pure `accepts_interaction` predicate the
             // worker captures with, so a committed
@@ -2556,21 +2591,24 @@ pub async fn run_shard<I: InviteSource + 'static>(
             }
             let apply = |work, group: Option<&mut Option<PendingGatewayCommit>>| match work {
                 ReceivedWork::Activity(deadline, cursor, activity) => {
-                    handle.block_on(checkpoint_io(
+                    let committed = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
                         &checkpoint_failures,
                         deadline,
                         store.commit_activity(&cursor, activity),
-                    ))
+                    ));
+                    if committed.is_ok() {
+                        writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                    }
+                    committed
                 }
                 ReceivedWork::Advance(deadline, cursor) => {
                     // Writer intake skips presence updates once Draining
-                    // starts or the transport generation moves; an ACK
-                    // advance queued behind one must not commit past it.
-                    if *worker_state.blocking_read() == GatewayState::Draining
-                        || writer_liveness.skipped_at_or_below(&cursor.session_id, cursor.sequence)
-                    {
+                    // starts or the transport generation moves, and records
+                    // each skip before later work in this FIFO; an ACK
+                    // advance must not commit past one.
+                    if !writer_liveness.advance_allowed(&cursor) {
                         return Ok(());
                     }
                     let advanced = handle.block_on(checkpoint_io(
@@ -2688,6 +2726,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     deadline = deadline.min(second.deadline);
                     second.timer
                 });
+                let through = writes
+                    .last()
+                    .map(|write| (write.session.session_id.clone(), write.session.sequence));
                 let committed = handle.block_on(checkpoint_io(
                     &worker_state,
                     &generation,
@@ -2700,6 +2741,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         first.timer.committed();
                         if let Some(timer) = second_timer {
                             timer.committed();
+                        }
+                        if let Some((session_id, sequence)) = &through {
+                            writer_liveness.committed_through(session_id, *sequence);
                         }
                     }
                     Err(_) if prepared.is_ok() => {
@@ -5893,5 +5937,66 @@ mod shutdown_cursor_tests {
         liveness.presence_applied("a".into(), 46);
         liveness.covered();
         assert!(liveness.take_shutdown_cursor().is_none(), "covered");
+    }
+
+    #[test]
+    fn a_safe_advance_commits_while_draining() {
+        // Durable 42; the writer applied 43, then reception queued the ACK
+        // advance for 43 ahead of presence 44, which Draining skips. Only a
+        // recorded skip at or below 43 may hold that advance back (#3021).
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_applied("a".into(), 43);
+        assert!(
+            liveness.advance_allowed(&cursor("a", 43)),
+            "nothing skipped yet"
+        );
+        liveness.presence_skipped("a".into(), 44);
+        assert!(liveness.advance_allowed(&cursor("a", 43)), "skip is above");
+        assert!(!liveness.advance_allowed(&cursor("a", 44)), "skip at 44");
+        assert!(!liveness.advance_allowed(&cursor("a", 50)), "skip below");
+        assert!(liveness.advance_allowed(&cursor("b", 50)), "other session");
+    }
+
+    #[test]
+    fn a_commit_past_a_skip_releases_later_advances() {
+        // A same-session RESUMED dispatch at 44 commits past skipped 43; the
+        // stale skip must not hold every later advance back (#3021).
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_skipped("a".into(), 43);
+        assert!(!liveness.advance_allowed(&cursor("a", 45)));
+        liveness.committed_through("a", 44);
+        assert!(liveness.advance_allowed(&cursor("a", 45)), "released");
+
+        // A commit between two skips releases only up to the commit.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_skipped("a".into(), 43);
+        liveness.presence_skipped("a".into(), 47);
+        liveness.committed_through("a", 44);
+        assert!(liveness.advance_allowed(&cursor("a", 44)));
+        assert!(
+            !liveness.advance_allowed(&cursor("a", 47)),
+            "47 still skipped"
+        );
+        assert!(!liveness.advance_allowed(&cursor("a", 48)));
+        liveness.committed_through("a", 47);
+        assert!(liveness.advance_allowed(&cursor("a", 48)), "all passed");
+
+        // A commit below the skip, or in another session, keeps it.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_skipped("a".into(), 43);
+        liveness.committed_through("a", 42);
+        liveness.committed_through("b", 99);
+        assert!(!liveness.advance_allowed(&cursor("a", 43)));
+
+        // The shutdown flush follows the same release.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.presence_skipped("a".into(), 43);
+        liveness.committed_through("a", 44);
+        liveness.skipped(&cursor("a", 45), false);
+        liveness.presence_applied("a".into(), 45);
+        assert_eq!(
+            liveness.take_shutdown_cursor().map(|c| c.sequence),
+            Some(45)
+        );
     }
 }
