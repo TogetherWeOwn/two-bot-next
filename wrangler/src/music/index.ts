@@ -139,15 +139,14 @@ export class Catalogue extends DurableObject<Env> {
     }
   }
 
-  private state() {
+  #state() {
     return this.sql.exec<{ published: number; synced: number; cursor: string | null; alerted: number }>(
       "SELECT published, synced, cursor, alerted FROM state WHERE id = 1",
     ).one();
   }
 
-  protected schedule(delay: number) {
-    return this.ctx.storage.setAlarm(Date.now() + delay);
-  }
+  /** An instance field, not a method, so tests can wrap it and RPC cannot call it. */
+  protected schedule = (delay: number) => this.ctx.storage.setAlarm(Date.now() + delay);
 
   async fetch(request: Request) {
     const action = route(request);
@@ -166,7 +165,7 @@ export class Catalogue extends DurableObject<Env> {
     // its caller stopped waiting costs no ranking.
     if (search.expires !== undefined && Date.now() > search.expires) return new Response(null, { status: 408 });
     const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
-    const table = this.state().published === 0 ? "tracks0" : "tracks1";
+    const table = this.#state().published === 0 ? "tracks0" : "tracks1";
     const results = tokens.length ? this.sql.exec(
       `SELECT mbid, title, artist, release FROM ${table} WHERE ${table} MATCH ?
        ORDER BY bm25(${table}, 0, 0, 0, 5, 3, 1, 3), mbid LIMIT 25`,
@@ -179,14 +178,14 @@ export class Catalogue extends DurableObject<Env> {
     if (this.syncing) return;
     this.syncing = true;
     try {
-      await this.refresh();
+      await this.#refresh();
     } finally {
       this.syncing = false;
     }
   }
 
-  private async refresh() {
-    const { cursor, published, synced, alerted } = this.state();
+  async #refresh() {
+    const { cursor, published, synced, alerted } = this.#state();
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
     try {
