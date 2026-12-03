@@ -53,8 +53,8 @@ LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+
 # load site is the test fixture module, which compiles only with debug assertions.
 PINNED_LOAD = re.compile(r"Api::load\(Path::new\(LIBDAVE\)\)")
 ANY_LOAD = re.compile(r"Api::load\(")
-DEBUG_FIXTURE = re.compile(r"#\[cfg\(all\([^\n]*\bdebug_assertions\b[^\n]*\)\)\]\nmod fixture;")
-TEST_MODULE = re.compile(r"#\[cfg\(all\(test\b[^\n]*\)\)\]\nmod tests;")
+# The pinned path, as the bindings declare it.
+PINNED_CONSTANT = re.compile(r'^const LIBDAVE: &str = "/opt/dave/lib/libdave\.so";$', re.MULTILINE)
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b|\bLibrary::new\(")
 LOADER_CRATE = "libloading"
 # libdave also exports its decryptor. Naming it anywhere would let a symbol lookup reach it.
@@ -63,7 +63,8 @@ DAVE_DECRYPTOR = re.compile(r"daveDecryptor\w*")
 INTERPRETER = "/lib64/ld-linux-x86-64.so.2"
 PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
 # Rust string literals are not NUL-terminated, so a name may run into the next literal.
-SHARED_OBJECT = re.compile(rb"[\w./+-]*\.so(?:\.\d+)*")
+# `.sock` paths are sockets, not shared objects.
+SHARED_OBJECT = re.compile(rb"[\w./+-]*\.so(?!ck)(?:\.\d+)*")
 OPUS_LIBRARY = re.compile(r"(?:lib)?opus[\w.-]*\.so(?:\..*)?", re.IGNORECASE)
 SYMBOL_ROW = re.compile(r"^[ \t]*\d+:[ \t]+(?:\S+[ \t]+){2}(\S+)[ \t]+(?:\S+[ \t]+){3}(.+)$", re.MULTILINE)
 BUILD_TARGET = "x86_64-unknown-linux-gnu"
@@ -142,6 +143,34 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
     return violations
 
 
+def requires(predicate: str, flag: str) -> bool:
+    """Whether a `cfg` predicate is false whenever `flag` is: the flag itself,
+    or an `all(...)` with the flag as one of its top-level terms."""
+    predicate = predicate.replace(" ", "")
+    if predicate == flag:
+        return True
+    if not (predicate.startswith("all(") and predicate.endswith(")")):
+        return False
+    terms, depth, term = [], 0, ""
+    for char in predicate[4:-1]:
+        depth += (char == "(") - (char == ")")
+        if char == "," and depth == 0:
+            terms.append(term)
+            term = ""
+        else:
+            term += char
+    return flag in [*terms, term]
+
+
+def gated(root_source: str, module: str, flag: str) -> bool:
+    """Whether every declaration of `module` is compiled only when `flag` holds."""
+    declarations = re.findall(rf"((?:#\[[^\n]*\]\n)*)mod {module};", root_source)
+    return bool(declarations) and all(
+        any(requires(cfg, flag) for cfg in re.findall(r"#\[cfg\((.*)\)\]", attributes))
+        for attributes in declarations
+    )
+
+
 def check(root: Path, workspace: dict) -> list[str]:
     denylist = load_toml(DENYLIST)
     packages = load_toml(root / "Cargo.lock")["package"]
@@ -161,8 +190,9 @@ def check(root: Path, workspace: dict) -> list[str]:
     dave_lib = dave_dir / "src/lib.rs"
     dave_root = dave_lib.read_text(encoding="utf-8") if dave_lib.is_file() else ""
     # Test-only modules the compiler leaves out of a release build.
-    excluded = {dave_dir / "src/fixture.rs": DEBUG_FIXTURE.search(dave_root),
-                dave_dir / "src/tests.rs": TEST_MODULE.search(dave_root)}
+    excluded = {dave_dir / "src/fixture.rs": gated(dave_root, "fixture", "debug_assertions"),
+                dave_dir / "src/tests.rs": gated(dave_root, "tests", "test")}
+    pinned_loads, constructors = 0, 0
     main_pattern = re.compile("|".join(denylist["rust"] + denylist["main_bot_rust"]))
     test_pattern = "|".join(denylist["rust"] + [MUSIC_RECEIVE])
     music_pattern = re.compile(f"{test_pattern}|{DECRYPT_CALL}")
@@ -181,9 +211,11 @@ def check(root: Path, workspace: dict) -> list[str]:
             # One library constructor, and every load but the pinned one in the debug-only fixture.
             pinned = len(PINNED_LOAD.findall(source))
             unpinned = len(ANY_LOAD.findall(source)) - pinned
-            if (source.count("Library::new(") > 1 or ("Library::new(" in source and not pinned)
-                    or (unpinned and not excluded.get(path))):
-                match = LOADER_SOURCE.search(source) or ANY_LOAD.search(source)
+            if not excluded.get(path):
+                pinned_loads += pinned
+                constructors += source.count("Library::new(")
+            if unpinned and not excluded.get(path):
+                match = ANY_LOAD.search(source)
         elif not match:
             # Every other workspace source, including the worker's own dependencies.
             match = LOADER_SOURCE.search(source)
@@ -192,6 +224,12 @@ def check(root: Path, workspace: dict) -> list[str]:
         if match:
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{filename}:{line}: disallowed audio-receive marker")
+    # Across the bindings' release sources: one constructor, reached by one pinned load.
+    if (constructors or pinned_loads) and (constructors, pinned_loads) != (1, 1):
+        violations.append(f"{DAVE_BINDINGS}: expected one library constructor and one pinned load, "
+                          f"found {constructors} and {pinned_loads}")
+    if pinned_loads and not PINNED_CONSTANT.search(dave_root):
+        violations.append(f"{DAVE_BINDINGS}: LIBDAVE must be {PINNED_LIBRARY.decode()}")
     return violations
 
 
@@ -224,8 +262,10 @@ def check_binary(binary: Path) -> list[str]:
     interpreter = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", elf.stdout)
     if any(path != INTERPRETER for path in interpreter):
         violations.add(f"music-worker ELF: unexpected program interpreter {interpreter}")
+    content = binary.read_bytes()
+    for name in sorted({name.decode() for name in re.findall(rb"daveDecryptor\w*", content)}):
+        violations.add(f"music-worker ELF: names the libdave decryptor {name}")
     if any(LOADER_SYMBOL.search(symbol) for kind, symbol in SYMBOL_ROW.findall(elf.stdout) if kind != "FILE"):
-        content = binary.read_bytes()
         allowed = [PINNED_LIBRARY, *(name.encode() for name in needed + interpreter)]
         unpinned = sorted({name.decode("ascii", "replace") for name in SHARED_OBJECT.findall(content)
                            if (b"/" in name or b"lib" in name) and not name.endswith(tuple(allowed))})
@@ -241,8 +281,6 @@ def check_binary(binary: Path) -> list[str]:
                 sites += 1
         if sites != 1:
             violations.add(f"music-worker ELF: expected one runtime loader call site, found {sites}")
-        for name in sorted({name.decode() for name in re.findall(rb"daveDecryptor\w*", content)}):
-            violations.add(f"music-worker ELF: names the libdave decryptor {name}")
         if PINNED_LIBRARY not in content or unpinned:
             violations.add(f"music-worker ELF: runtime loader may name only {PINNED_LIBRARY.decode()}, found {unpinned}")
     return sorted(violations)

@@ -217,8 +217,10 @@ class AudioReceiveGuardTests(unittest.TestCase):
                         "-o", str(library)], check=True, timeout=15)
         binary = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(library))
         self.assert_blocked("disallowed dynamic library 'libopus.so.0'", "--music-worker-binary", binary)
-        result = self.run_guard("--music-worker-binary", self.compile_elf("pinned_loader.c", "-ldl"))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for flags in ((), ('-DEXTRA="/run/music/worker.sock"',)):
+            with self.subTest(flags=flags):
+                result = self.run_guard("--music-worker-binary", self.compile_elf("pinned_loader.c", "-ldl", *flags))
+                self.assertEqual(result.returncode, 0, result.stderr)
         loader = "runtime loader may name only /opt/dave/lib/libdave.so"
         self.assert_blocked(loader, "--music-worker-binary", self.compile_elf("runtime_loader.c", "-ldl"))
         argv = self.compile_elf("pinned_and_argv_loader.c", "-ldl")
@@ -237,18 +239,33 @@ class AudioReceiveGuardTests(unittest.TestCase):
             "[workspace]\n", '[workspace]\nexclude = ["crates/music-worker-dave", "crates/music-core"]\n'))
         dave = self.root / "crates/music-worker-dave/src"
         dave.mkdir(parents=True)
-        pinned = "fn load(p: &Path) { Library::new(p); }\nfn new() { Api::load(Path::new(LIBDAVE)); }\n"
+        pinned = ('const LIBDAVE: &str = "/opt/dave/lib/libdave.so";\n'
+                  "fn load(p: &Path) { Library::new(p); }\nfn new() { Api::load(Path::new(LIBDAVE)); }\n")
         gate = '#[cfg(all(feature = "fixture", debug_assertions))]\nmod fixture;\n'
         (dave / "lib.rs").write_text(pinned + gate)
         (dave / "fixture.rs").write_text("fn load(path: &Path) { Api::load(path); }\n")
         result = self.run_guard(*artifact)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for source, reason in ((pinned + "fn other(p: &Path) { Api::load(p); }\n", "lib.rs:1:"),
-                               (pinned + "fn again(p: &Path) { Library::new(p); }\n", "lib.rs:1:"),
-                               (pinned + "mod fixture;\n", "fixture.rs:1:")):
+        for accepted in ("#[cfg(debug_assertions)]\nmod fixture;\n",
+                         '#[cfg(all(any(test, feature = "fixture"), debug_assertions))]\nmod fixture;\n'):
+            with self.subTest(accepted=accepted):
+                (dave / "lib.rs").write_text(pinned + accepted)
+                result = self.run_guard(*artifact)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        counts = "music-worker-dave: expected one library constructor and one pinned load"
+        for source, reason in (
+                (pinned + "fn other(p: &Path) { Api::load(p); }\n", "crates/music-worker-dave/src/lib.rs:3:"),
+                (pinned + "fn again(p: &Path) { Library::new(p); }\n" + gate, counts + ", found 2 and 1"),
+                (pinned + gate + "fn twice() { Api::load(Path::new(LIBDAVE)); }\n", counts + ", found 1 and 2"),
+                (pinned.replace("/opt/dave/lib", "/tmp") + gate, "LIBDAVE must be /opt/dave/lib/libdave.so"),
+                (pinned + "mod fixture;\n", "crates/music-worker-dave/src/fixture.rs:1:"),
+                (pinned + '#[cfg(any(debug_assertions, feature = "fixture"))]\nmod fixture;\n',
+                 "crates/music-worker-dave/src/fixture.rs:1:"),
+                (pinned + '#[cfg(not(debug_assertions))]\nmod fixture;\n',
+                 "crates/music-worker-dave/src/fixture.rs:1:")):
             with self.subTest(source=source):
                 (dave / "lib.rs").write_text(source)
-                self.assert_blocked(f"crates/music-worker-dave/src/{reason}", *artifact)
+                self.assert_blocked(reason, *artifact)
         (dave / "lib.rs").write_text(pinned + gate)
         core = self.root / "crates/music-core/src/lib.rs"
         core.parent.mkdir(parents=True)
@@ -266,6 +283,9 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.source.write_text("fn main() {}\n")
         decryptor = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="daveDecryptorDecrypt"')
         self.assert_blocked("names the libdave decryptor daveDecryptorDecrypt", "--music-worker-binary", decryptor)
+        # The name is checked in a binary without a runtime loader as well.
+        named = self.compile_elf("encoder.c", '-DNAME="daveDecryptorDecrypt"')
+        self.assert_blocked("names the libdave decryptor daveDecryptorDecrypt", "--music-worker-binary", named)
 
     def test_only_the_bindings_may_depend_on_the_loader_crate(self):
         deny = re.compile("|".join(load_toml(GUARD.with_name("audio-receive-denylist.toml"))["packages"]))
@@ -281,6 +301,8 @@ class AudioReceiveGuardTests(unittest.TestCase):
         self.assert_blocked("disallowed dynamic tag RUNPATH", "--music-worker-binary", runpath)
         interpreter = self.compile_elf("encoder.c", "-Wl,--dynamic-linker=/tmp/ld.so")
         self.assert_blocked("unexpected program interpreter", "--music-worker-binary", interpreter)
+        audit = self.compile_elf("encoder.c", "-Wl,--audit=libaudit.so")
+        self.assert_blocked("disallowed dynamic tag AUDIT", "--music-worker-binary", audit)
 
     def test_stripped_binary_fails(self):
         self.music_workspace()
