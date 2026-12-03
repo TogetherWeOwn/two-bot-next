@@ -1,16 +1,13 @@
-"""Qualify the dedicated Web Jobs receiver on staging inside a staging window.
+"""Qualify the staging Web Jobs receiver (key web-jobs-staging-v1) inside a staging window.
 
-Signs like the two-web-next jobs Worker (key id web-jobs-staging-v1) and checks:
-wrong secret -> 401 unauthorized, unmapped cancel -> 403 action_not_allowed,
-one run-scoped event.upsert -> 200, its replay -> 409 replayed, then the mapped
-cancel -> 200 cancelled (which also removes the event). The secret comes
-from TWO_WEB_JOBS_SECRET only; the evidence holds statuses, codes and request ids.
-"""
+Checks: wrong secret 401, unmapped cancel 403, run-scoped upsert 200, its replay 409, mapped
+cancel 200 (also removes the event). Evidence holds statuses, codes and request ids only."""
 
 import argparse
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -74,12 +71,13 @@ def post(secret, body, timestamp, nonce, idempotency_key):
         "Content-Type": "application/json", "User-Agent": USER_AGENT, "Idempotency-Key": idempotency_key,
         "X-TWO-Key-Id": KEY_ID, "X-TWO-Timestamp": timestamp, "X-TWO-Nonce": nonce,
         "X-TWO-Signature": sign(secret, timestamp, nonce, body)})
-    try:  # A lost answer never stops the run before its cleanup cancel.
-        with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-            status, raw = response.status, read_with_overflow(response, MAX_ANSWER_BYTES)
-    except urllib.error.HTTPError as error:
-        status, raw = error.code, read_with_overflow(error, MAX_ANSWER_BYTES)
-    except OSError:
+    try:  # A lost or cut-off answer never stops the run before its cleanup cancel.
+        try:
+            with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
+                status, raw = response.status, read_with_overflow(response, MAX_ANSWER_BYTES)
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, read_with_overflow(error, MAX_ANSWER_BYTES)
+    except (OSError, http.client.HTTPException):
         return None, None
     if len(raw) > MAX_ANSWER_BYTES:
         return status, None

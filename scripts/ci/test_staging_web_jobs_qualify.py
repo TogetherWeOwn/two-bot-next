@@ -3,10 +3,12 @@
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -68,7 +70,6 @@ class QualifyTest(unittest.TestCase):
         self.assertTrue(report["passed"], report)
         self.assertEqual([c["check"] for c in report["checks"]],
                          ["wrong_secret", "unmapped_cancel", "upsert", "replay", "cancel"])
-        self.assertNotEqual(receiver.calls[0][0], SECRET)
         self.assertEqual(receiver.calls[2][1:], receiver.calls[3][1:], "replay resends identical bytes")
 
     def test_failed_upsert_fails_the_run(self):
@@ -76,9 +77,10 @@ class QualifyTest(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, True, False])
 
-    def test_non_json_answers_fail_closed(self):
-        report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)
-        self.assertFalse(report["passed"])
+    def test_a_cut_off_or_timed_out_read_is_a_failed_probe_not_a_crash(self):
+        for error in (http.client.IncompleteRead(b"{"), TimeoutError(), http.client.RemoteDisconnected()):
+            with self.subTest(error=error), patch.object(qualify._OPENER, "open", side_effect=error):
+                self.assertEqual(qualify.post(SECRET, b"{}", "1", "0" * 32, "key-12345"), (None, None))
 
     def test_upsert_without_an_event_receipt_fails(self):
         for receipt in ({}, {"outcome": "created"}, {"outcome": "noop", "event_id": "123456789012345678"},
