@@ -134,7 +134,8 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
     return reply(call);
   });
   const errors: string[] = [];
-  t.mock.method(console, "error", (line: string) => errors.push(line));
+  // Only the cleanup event: Node may also report its SQLite warning through console.error.
+  t.mock.method(console, "error", (line: unknown) => String(line).includes("music_card_cleanup_exhausted") && errors.push(String(line)));
   await ended(ID);
   const endedAt = time.now;
   // The retry is claimed and armed before the network wait, so a reset still retries.
