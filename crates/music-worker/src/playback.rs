@@ -1,0 +1,101 @@
+//! The synthetic qualification playback: a fixture tone, encoded once and
+//! played through the gateway in one voice channel.
+
+use std::{io, time::Duration};
+
+use tokio::time::timeout;
+use twilight_gateway::ConfigBuilder;
+use two_bot_core::Secret;
+use two_bot_music_audio::{OpusEncoder, Playback, RangeReader, FRAME_SAMPLES, MAX_PACKET_BYTES};
+
+use crate::{gateway, Failure, Stats};
+
+struct Fixture;
+
+const FLAC: &[u8] = include_bytes!("../../music-audio/tests/fixtures/tone-44100.flac");
+
+impl RangeReader for Fixture {
+    fn byte_len(&self) -> u64 {
+        FLAC.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let source = FLAC.get(offset as usize..).unwrap_or_default();
+        let len = source.len().min(buffer.len());
+        buffer[..len].copy_from_slice(&source[..len]);
+        Ok(len)
+    }
+}
+
+/// `None` counters: the measurement was lost, so the receipt reports them as null.
+pub type Played = (Result<usize, Failure>, Option<Stats>);
+
+/// `route` adjusts the shard settings; production passes them through unchanged.
+pub async fn play_fixture(
+    env: impl Fn(&str) -> Option<String>,
+    route: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+) -> Played {
+    let snowflake = |key| {
+        env(key)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(Failure::Config)
+    };
+    let prepared = (|| {
+        let guild = snowflake("MUSIC_GUILD_ID")?;
+        let channel = snowflake("MUSIC_CHANNEL_ID")?;
+        let token = Secret::new(env("MUSIC_DISCORD_TOKEN").ok_or(Failure::Config)?);
+        Ok((guild, channel, token, synthetic_opus()?))
+    })();
+    let (guild, channel, token, opus) = match prepared {
+        Ok(prepared) => prepared,
+        // Nothing connected yet, so zero is a measurement.
+        Err(failure) => return (Err(failure), Some(Stats::default())),
+    };
+    let config = route(gateway::config(&token)).build();
+    // libdave requires the MLS signaling calls to stay on one native thread.
+    tokio::task::spawn_blocking(move || {
+        let mut stats = Stats::default();
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(Failure::from)
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    timeout(
+                        Duration::from_secs(75),
+                        gateway::play(config, guild, channel, &opus, &mut stats),
+                    )
+                    .await
+                    .map_err(|_| Failure::Timeout)?
+                })
+            });
+        (
+            result,
+            (result.is_ok() && !stats.unobserved).then_some(stats),
+        )
+    })
+    .await
+    .unwrap_or((Err(Failure::Gateway), None))
+}
+
+pub fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
+    let mut playback = Playback::open(Fixture).map_err(|_| Failure::Audio)?;
+    let mut chunk = Vec::new();
+    let mut pcm = Vec::new();
+    while playback.read(&mut chunk).map_err(|_| Failure::Audio)? {
+        pcm.extend_from_slice(&chunk);
+    }
+    let mut encoder = OpusEncoder::new(96_000).map_err(|_| Failure::Audio)?;
+    let mut opus = Vec::new();
+    let mut frame = [0.0; FRAME_SAMPLES];
+    let mut packet = [0; MAX_PACKET_BYTES];
+    for samples in pcm.chunks(FRAME_SAMPLES) {
+        frame.fill(0.0);
+        frame[..samples.len()].copy_from_slice(samples);
+        let len = encoder
+            .encode(&mut frame, &mut packet)
+            .map_err(|_| Failure::Audio)?;
+        opus.push(packet[..len].to_vec());
+    }
+    Ok(opus)
+}

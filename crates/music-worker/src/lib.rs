@@ -3,6 +3,7 @@
 pub mod e2ee;
 pub mod endpoint;
 pub mod gateway;
+pub mod playback;
 pub mod udp;
 pub mod voice;
 
@@ -18,6 +19,8 @@ use twilight_model::{
     },
 };
 
+pub const LOG_FILTER: &str = "off,music_worker=info";
+
 /// Qualification counters for one container run (plan §4.4, Phase 4c).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -31,6 +34,7 @@ pub struct Stats {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
+    Audio,
     Config,
     Gateway,
     Timeout,

@@ -1191,6 +1191,7 @@ dependencies = [
 name = "music-worker"
 version = "0.4.0"
 dependencies = [
+ "axum",
  "chacha20poly1305",
  "futures-util",
  "music-worker-dave",
@@ -1199,6 +1200,9 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-websockets",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
  "twilight-gateway",
  "twilight-model",
  "two-bot-core",

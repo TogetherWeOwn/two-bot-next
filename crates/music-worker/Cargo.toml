@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+axum.workspace = true
 chacha20poly1305 = "=0.10.1"
 futures-util = { workspace = true, features = ["sink"] }
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave" }
@@ -18,12 +19,15 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-websockets = { workspace = true, features = ["client", "fastrand", "rustls-platform-verifier"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 twilight-gateway.workspace = true
 twilight-model.workspace = true
 two-bot-core = { version = "0.4.0", path = "../core" }
+two-bot-music-audio = { version = "0.4.0", path = "../music-audio" }
 two-bot-voice-probe = { version = "0.4.0", path = "../voice-probe" }
 
 [dev-dependencies]
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave", features = ["fixture"] }
-two-bot-music-audio = { version = "0.4.0", path = "../music-audio" }
 tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
