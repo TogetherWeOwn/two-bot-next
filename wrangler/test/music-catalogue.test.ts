@@ -125,6 +125,15 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(await (await search("𝄞".repeat(80))).json(), []);
   assert.equal((await search("語".repeat(161))).status, 400);
   assert.deepEqual(await (await search(canary)).json(), []);
+  // A search its caller stopped waiting for is refused before ranking; the
+  // expiry rides in the signed body and may not outlast the relay window.
+  const expiring = (expires: unknown) => mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "night rain", expires_at_ms: expires })));
+  assert.equal((await expiring(Date.now() - 1)).status, 408);
+  for (const expires of [Date.now() + 60_000, String(Date.now() + 5_000), 1.5, 0, null]) {
+    assert.equal((await expiring(expires)).status, 400, String(expires));
+  }
+  assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "rain", expires_at_ms: Date.now() + 5_000, x: 1 })))).status, 400);
+  assert.equal((await expiring(Date.now() + 5_000)).status, 200);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
   assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
