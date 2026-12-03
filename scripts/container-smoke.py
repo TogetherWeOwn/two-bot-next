@@ -95,12 +95,17 @@ IMAGE_MAX_BYTES = 112 * MIB
 # (about 1.7 MiB) above the Twilight measurement; revisit if the binary
 # approaches it. The release profile (opt-level=z, LTO, strip, panic=unwind)
 # and the 112 MiB image ceiling are unchanged.
-BINARY_MAX_BYTES = 20 * MIB
+# 2026-12-02: the /music handler stack (#2979 head 7d2b838, run 46970943508)
+# measured 21,012,968 bytes (20.04 MiB), 41,448 over 20 MiB. It adds only the
+# in-workspace music-core crate, a plain-HTTP hyper client and the handler.
+# 21 MiB restores about 1 MiB of headroom; the release profile and the
+# 112 MiB image ceiling are unchanged.
+BINARY_MAX_BYTES = 21 * MIB
 # CLI refusal bounds (not budget policy): --image-max-bytes/--binary-max-bytes
 # outside 1..cap are unusable — a non-positive budget can never pass and a
 # gigantic one silently disables the budget — so main() refuses them with a
 # fixed message before any Docker call. The caps sit far above any sane
-# override (defaults are 112 MiB/20 MiB) and far below budget-disabling
+# override (defaults are 112 MiB/21 MiB) and far below budget-disabling
 # magnitudes; sane values pass through byte-identically.
 IMAGE_BUDGET_CAP_BYTES = 1024 * MIB
 BINARY_BUDGET_CAP_BYTES = 256 * MIB
