@@ -148,3 +148,126 @@ async fn discovery_fails_a_reply_queued_at_expiry() {
     });
     assert!(matches!(late, Err(Failure::Socket)));
 }
+
+#[test]
+fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
+    let mut dave = e2ee::Dave::default();
+    assert!(!dave.ready());
+    assert!(matches!(dave.active_session(), Err(Failure::Dave)));
+    // An external sender before op 4 is kept for the session; other MLS input needs one.
+    assert!(matches!(dave.binary(25, &[2]), Ok(None)));
+    assert!(matches!(dave.binary(27, &[0]), Ok(None)));
+    assert!(matches!(dave.binary(29, &[0, 1]), Err(Failure::Dave)));
+    assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
+    assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
+    assert!(dave.control(0, &Value::Null).is_ok());
+    assert!(matches!(
+        dave.control(11, &Value::Null),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(
+        dave.control(13, &json!({"user_id": "x"})),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(
+        dave.control(11, &json!({"user_ids": ["0"]})),
+        Err(Failure::Protocol)
+    ));
+    assert!(matches!(dave.control(21, &Value::Null), Err(Failure::Dave)));
+    let downgrade = json!({"protocol_version": 0, "transition_id": 3});
+    assert!(matches!(dave.control(21, &downgrade), Err(Failure::Dave)));
+    assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
+    // A sole-member reset: epoch 1 restarts the group, transition 0 executes at once.
+    assert!(matches!(dave.control(24, &json!({"epoch": 2})), Ok(None)));
+    let reset = json!({"protocol_version": 1, "epoch": 1});
+    assert!(matches!(dave.control(24, &reset), Err(Failure::Protocol)));
+    // The recognized-user set is bounded.
+    let crowd: Vec<_> = (1..=1024).map(|id: u64| id.to_string()).collect();
+    assert!(dave.control(11, &json!({"user_ids": crowd})).is_ok());
+    let more = json!({"user_ids": ["1", "1025"]});
+    assert!(matches!(dave.control(11, &more), Err(Failure::Protocol)));
+    let reset = json!({"protocol_version": 1, "transition_id": 0});
+    assert!(matches!(dave.control(21, &reset), Ok(None)));
+    // Without a local session a transition is never acknowledged.
+    let rekey = json!({"protocol_version": 1, "transition_id": 7});
+    assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dave_keys_through_the_fixture_session_and_follows_transitions() {
+    music_worker_dave::use_fixture().unwrap();
+    // With nothing to replay the package is bare, and proposals before the
+    // external sender are ignored rather than sent to libdave.
+    let mut early = e2ee::Dave::default();
+    assert_eq!(
+        &early.start(5, 7, 9).unwrap().as_payload()[..],
+        [26, 5, 0, 0]
+    );
+    assert!(matches!(early.binary(27, &[1]), Ok(None)));
+    let mut dave = e2ee::Dave::default();
+    // A sender and a member that arrive before op 4 apply when the session starts.
+    assert!(matches!(dave.binary(25, &[4]), Ok(None)));
+    assert!(matches!(
+        dave.control(11, &json!({"user_ids": ["6"]})),
+        Ok(None)
+    ));
+    // The fake's key package reports [5, sender set, recognized users].
+    assert_eq!(
+        &dave.start(5, 7, 9).unwrap().as_payload()[..],
+        [26, 5, 1, 1]
+    );
+    assert!(!dave.ready());
+    assert!(matches!(dave.active_session(), Err(Failure::Dave)));
+    // Proposals queue a commit; an empty answer sends nothing.
+    assert!(matches!(dave.binary(27, &[0]), Ok(None)));
+    let commit = dave.binary(27, &[1]).unwrap().unwrap();
+    assert_eq!(&commit.as_payload()[..], [28, 5, 1, 1]);
+    assert!(matches!(dave.binary(27, &[2]), Err(Failure::Protocol)));
+    // Transition 0 executes at once and keys the encryptor.
+    assert!(matches!(dave.binary(29, &[0, 0, 1]), Ok(None)));
+    assert!(dave.ready());
+    assert!(dave.active_session().is_ok());
+    // An ignored commit keeps the key and starts no transition; a failed or
+    // truncated one is refused.
+    assert!(matches!(dave.binary(29, &[0, 9, 3]), Ok(None)));
+    assert!(dave.ready());
+    assert!(matches!(dave.binary(29, &[0, 0, 2]), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
+    // A nonzero transition pauses audio until op 22 names the same transition.
+    let ready = dave.binary(30, &[0, 7, 1]).unwrap().unwrap();
+    assert_eq!(
+        ready.as_text(),
+        Some(r#"{"op":23,"d":{"transition_id":7}}"#)
+    );
+    assert!(!dave.ready());
+    let wrong = json!({"transition_id": 8});
+    assert!(matches!(dave.control(22, &wrong), Err(Failure::Dave)));
+    assert!(!dave.ready());
+    // Op 21 for the pending transition is acknowledged again.
+    let rekey = json!({"protocol_version": 1, "transition_id": 7});
+    let again = dave.control(21, &rekey).unwrap().unwrap();
+    assert_eq!(again.as_text(), ready.as_text());
+    // Another transition cannot replace the pending one.
+    let other = json!({"protocol_version": 1, "transition_id": 8});
+    assert!(matches!(dave.control(21, &other), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(29, &[0, 8, 1]), Err(Failure::Dave)));
+    let execute = json!({"transition_id": 7});
+    assert!(matches!(dave.control(22, &execute), Ok(None)));
+    assert!(dave.ready());
+    // Membership and sender changes reach the live session.
+    assert!(matches!(
+        dave.control(13, &json!({"user_id": "6"})),
+        Ok(None)
+    ));
+    assert!(matches!(dave.binary(25, &[9]), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(25, &[4]), Ok(None)));
+    // Epoch 1 discards the group and offers a fresh key package.
+    let unsupported = json!({"protocol_version": 0, "epoch": 1});
+    assert!(matches!(dave.control(24, &unsupported), Err(Failure::Dave)));
+    let reset = json!({"protocol_version": 1, "epoch": 1});
+    let restart = dave.control(24, &reset).unwrap().unwrap();
+    // A fresh group: the sender is replayed, the departed user is not.
+    assert_eq!(&restart.as_payload()[..], [26, 5, 1, 0]);
+    assert!(!dave.ready());
+}

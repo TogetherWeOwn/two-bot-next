@@ -1195,6 +1195,7 @@ dependencies = [
  "music-worker-dave",
  "serde_json",
  "tokio",
+ "tokio-websockets",
  "twilight-model",
  "two-bot-music-audio",
  "two-bot-voice-probe",
