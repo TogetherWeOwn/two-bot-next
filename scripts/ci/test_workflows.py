@@ -76,6 +76,7 @@ JOB_INVENTORY = {
                               "promotion-skipped", "production", "release-plan", "release-prepare", "release-apply", "release-recover",
                               "release-reconcile"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
+    "deploy-music-staging.yml": {"qualify"},
     "deploy-staging.yml": {"deploy", "schema-gate", "roles-gate", "soak-hold", "voice-synthetic", "help-embed-synthetic",
                            "user-flow-synthetic", "pinned-history-guard", "certify-promotion",
                            "staging-use-release"},
@@ -251,7 +252,11 @@ DEPLOY_MARKERS = (
 # caller guard, Environment split, exact commands, permissions, and handoffs.
 # The TWO Music deploy route (docs/production-deploy.md, "TWO Music"): any
 # edit is a reviewed policy change; its invariants are asserted separately.
-MUSIC_DEPLOY_GRAPH = "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963"
+# The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
+MUSIC_GRAPHS = {
+    "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
+    "deploy-music-staging.yml": "07994a71c03e5083f5689b29a831509227130b122a75d3662caf3cd4f3b1d572",
+}
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
@@ -5352,8 +5357,8 @@ def workflow_policy_errors(workflows):
             # below would flag its production-migrate Environment binding.
             errors.extend(production_migrate_errors(workflow))
             continue
-        if name == "deploy-music-production.yml":
-            if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_DEPLOY_GRAPH:
+        if name in MUSIC_GRAPHS:
+            if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_GRAPHS[name]:
                 errors.append(f"{name}: reviewed music deploy graph changed")
             continue
         if name in ("deploy-production-recovery.yml", "deploy-production-interrupted.yml"):
@@ -9941,6 +9946,29 @@ for (const optIn of ["false", "true"]) {
         del changed[name]["jobs"]["production"]["steps"][4]
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
 
+    def test_music_qualification_uploads_staging_only_and_always_disarms(self):
+        name = "deploy-music-staging.yml"
+        workflow = self.workflows[name]
+        job = workflow["jobs"]["qualify"]
+        self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["concurrency"]["group"], "deploy-music")
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1")
+        self.assertEqual(job["environment"], "staging")
+        deploys = [step for step in job["steps"] if "wrangler deploy" in str(step.get("run"))]
+        self.assertEqual([step["name"] for step in deploys], ["Upload armed and run the qualification joins", "Re-upload disarmed"])
+        for step in deploys:
+            self.assertIn("--config music.wrangler.toml --env staging", step["run"])
+            self.assertNotIn("production", step["run"])
+            # deploy-music-production's staging-first proof never accepts these uploads.
+            self.assertIn('--message "music qualify run $GITHUB_RUN_ID', step["run"])
+        self.assertEqual(deploys[1]["if"], "always() && steps.armed.outputs.uploaded == 'true'")
+        self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
+        self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
+        changed = deepcopy(self.workflows)
+        changed[name]["jobs"]["qualify"]["environment"] = "production"
+        self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
+
     def test_new_job_or_workflow_is_not_an_unapproved_deploy_route(self):
         for name in self.workflows:
             with self.subTest(name=name):
@@ -13077,6 +13105,8 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("deploy-music-production.yml", "guard"):
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif (name, job_id) == ("deploy-music-staging.yml", "qualify"):
+                        expected = {"contents": "read"}
                     elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
                         # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}

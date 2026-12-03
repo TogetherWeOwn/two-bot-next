@@ -205,6 +205,28 @@ fails or the footprint does not fit `basic`. The numbers below decide.
 
 Run log: link the staging run record here when the Operator card completes.
 
+## Phase 4c qualification run (send-only worker)
+
+`deploy-music-staging.yml` runs the transport half of the Phase 4c gate on
+`two-music-staging` only. Dispatch it from protected `main` with `joins` (1 to
+50; 50 is the gate) and a TWO Staging voice `channel_id`. S1 and S2 must already
+be members of TWO Staging. The run:
+
+1. uploads the commit armed: S1/S2 tokens, `MUSIC_POOL_SIZE = 2`, and a fresh
+   `MUSIC_SMOKE_AUTH` that expires at the run's deadline;
+2. sends one keyed `POST /smoke` per join (`wrangler/src/music/staging.ts`). Each
+   join is lease, `MusicBot.launch`, the container's epoch-checked `/receipt`,
+   then stop-and-confirm before release;
+3. applies `scripts/ci/music_gate.jq`: every join recorded, at least 98 %
+   delivered (HTTP 200, self-deafened, Opus frames sent), and every receipt
+   reporting zero close 4017 and zero inbound media datagrams with a confirmed
+   stop;
+4. always re-uploads disarmed: pool 0, key expired and replaced.
+
+Its uploads carry `music qualify run <id>`, which the staging-first check in
+`deploy-music-production.yml` never accepts. Audibility, the two-human rekeys
+and sustained playback still need a person in the channel.
+
 ## TWO Music control path (Phase 5a)
 
 Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;

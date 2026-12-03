@@ -1423,6 +1423,10 @@ SHA. Its guard requires the SHA on `main` and main-only `staging` or
 and `worker check` in the latest `check.yml` attempt (drain does not). Every upload is tagged with the SHA, and each job verifies that
 Cloudflare serves exactly that version at 100%
 (`wrangler/scripts/music-deploy.py`). Reruns are refused; dispatch again.
+The one other upload path is staging-only: `deploy-music-staging.yml` runs the
+Phase 4c qualification joins and always leaves staging disarmed at pool 0
+(docs/music-voice-node-spike.md). Its `music qualify run` uploads never satisfy
+the staging-first check, so promotion still needs a `staging` action upload.
 
 | Action | What it does |
 |---|---|
