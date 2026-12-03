@@ -244,3 +244,28 @@ async fn member_remove_of_suppressed_member_records_no_departure_or_fence() {
     assert_eq!(left_at, None, "suppressed leave must not record left_at");
     assert_eq!(state(pool, B).await, b_before, "suppressed leave touched B");
 }
+
+/// Through the real opt-out flow: the member's projection row is gone, so a
+/// delayed write replaying the pre-leave interaction is refused as
+/// `NotMember` even though the suppressed leave wrote no fence.
+#[tokio::test]
+async fn opted_out_member_leave_refuses_delayed_writes() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    join(pool, A).await;
+    let at = interaction(pool).await;
+    write_both(pool, A, at).await.unwrap();
+    let cutover = two_bot_cutover::CutoverDb::from_pool(pool.clone());
+    two_bot_cutover::privacy::opt_out_member(&cutover, GUILD, A, "fixture-music-opt-out")
+        .await
+        .unwrap();
+
+    erase_departed_member(pool, GUILD, A).await.unwrap();
+
+    assert_eq!(state(pool, A).await, (vec![], false), "rows gone, no fence");
+    assert_eq!(write_both(pool, A, at).await, Err(WriteRefusal::NotMember));
+    assert!(
+        state(pool, A).await.0.is_empty(),
+        "delayed write recreated rows"
+    );
+}
