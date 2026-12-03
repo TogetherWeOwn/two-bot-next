@@ -4,7 +4,7 @@
 //! with the shared control envelope and sent over the two-bot Worker's
 //! outbound route. It never goes to NNTune or the public internet.
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, Request};
@@ -14,7 +14,19 @@ use hyper_util::{
 };
 use music_core::control::{Direction, Envelope};
 use rand::{rngs::SysRng, TryRng};
-use two_bot_core::{commands::MUSIC_QUERY_MAX, Secret};
+use twilight_cache_inmemory::DefaultInMemoryCache;
+use twilight_gateway::Event;
+use twilight_model::application::command::{CommandOptionChoice, CommandOptionChoiceValue};
+use twilight_model::application::interaction::application_command::CommandOptionValue as Value;
+use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::http::interaction::{
+    InteractionResponse, InteractionResponseData, InteractionResponseType,
+};
+use two_bot_core::commands::MUSIC_QUERY_MAX;
+use two_bot_core::custom_commands::escape_inspect_text as escape;
+use two_bot_core::Secret;
+
+use crate::voice_rooms::InteractionReplies;
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -196,6 +208,188 @@ impl MusicControl for SignedMusic {
         Box::pin(async { Err(ControlError::Unavailable) })
     }
 }
+
+enum Job {
+    Suggest(Option<String>),
+    Run(Option<Invocation>, Control),
+}
+
+/// Owns `/music` and its autocomplete for the configured guild.
+pub struct MusicCommands<R> {
+    guild_id: u64,
+    music: Arc<dyn MusicControl>,
+    replies: Arc<R>,
+    jobs: Arc<tokio::sync::Semaphore>,
+}
+
+/// Interactions answered at once; extras are dropped rather than queued.
+pub const JOBS: usize = 8;
+
+impl<R: InteractionReplies + 'static> MusicCommands<R> {
+    /// Read the member's voice channel now, then answer off the gateway path.
+    pub fn observe(&self, event: &Event, cache: &DefaultInMemoryCache) {
+        if let Event::InteractionCreate(interaction) = event {
+            let job = self.accept(&interaction.0, cache);
+            let permit = Arc::clone(&self.jobs).try_acquire_owned();
+            if let (Some(job), Ok(permit)) = (job, permit) {
+                let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
+                let run = Self::run(music, replies, interaction.0.clone(), job);
+                tokio::spawn(async move {
+                    run.await;
+                    drop(permit)
+                });
+            }
+        }
+    }
+
+    fn accept(&self, interaction: &Interaction, cache: &DefaultInMemoryCache) -> Option<Job> {
+        let guild = interaction
+            .guild_id
+            .filter(|id| id.get() == self.guild_id)?;
+        let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+            return None;
+        };
+        let sub = data.options.first().filter(|_| data.name == "music")?;
+        let Value::SubCommand(options) = &sub.value else {
+            return None;
+        };
+        let value = options.first().map(|option| &option.value);
+        let in_voice = interaction
+            .author_id()
+            .is_some_and(|id| cache.voice_state(id, guild).is_some());
+        if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
+            return match value {
+                Some(Value::Focused(text, _)) if sub.name == "play" => {
+                    Some(Job::Suggest(in_voice.then(|| text.clone())))
+                }
+                _ => None,
+            };
+        }
+        let control = match (sub.name.as_str(), value) {
+            ("play", Some(Value::String(song))) => Control::Play(song.clone()),
+            ("queue", Some(&Value::Integer(page))) => Control::Queue(u32::try_from(page).ok()?),
+            ("queue", None) => Control::Queue(1),
+            ("np", _) => Control::NowPlaying,
+            ("pause", _) => Control::Pause,
+            ("resume", _) => Control::Resume,
+            ("skip", _) => Control::Skip,
+            ("stop", _) => Control::Stop,
+            _ => return None,
+        };
+        let member = interaction.member.as_ref()?;
+        let member_id = member.user.as_ref()?.id;
+        let at = cache.voice_state(member_id, guild).map(|state| Invocation {
+            guild_id: guild.get(),
+            channel_id: state.channel_id().get(),
+            member_id: member_id.get(),
+            roles: member.roles.iter().map(|role| role.get()).collect(),
+        });
+        Some(Job::Run(at, control))
+    }
+
+    async fn run(
+        music: Arc<dyn MusicControl>,
+        replies: Arc<R>,
+        interaction: Interaction,
+        job: Job,
+    ) {
+        let (at, control) = match job {
+            Job::Suggest(text) => {
+                let songs = match text {
+                    Some(text) => music.search(&text).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let choices = songs.into_iter().filter_map(choice).collect();
+                let response = InteractionResponse {
+                    kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
+                    data: Some(InteractionResponseData {
+                        choices: Some(choices),
+                        ..Default::default()
+                    }),
+                };
+                let _ = replies.respond(&interaction, response).await;
+                return;
+            }
+            Job::Run(at, control) => (at, control),
+        };
+        if replies.defer(&interaction).await.is_err() {
+            return;
+        }
+        let text = match at {
+            None => "Join a voice channel first.".to_owned(),
+            Some(at) => execute(music.as_ref(), at, control).await,
+        };
+        let response = InteractionResponse {
+            kind: InteractionResponseType::ChannelMessageWithSource,
+            data: Some(InteractionResponseData {
+                content: Some(text),
+                ..Default::default()
+            }),
+        };
+        let _ = replies.complete(&interaction, response).await;
+    }
+}
+
+fn choice(song: Song) -> Option<CommandOptionChoice> {
+    let name: String = format!("{} — {}", song.title, song.artist)
+        .chars()
+        .take(100)
+        .collect();
+    (is_mbid(&song.mbid) && !song.title.trim().is_empty()).then_some(CommandOptionChoice {
+        name,
+        name_localizations: None,
+        value: CommandOptionChoiceValue::String(song.mbid),
+    })
+}
+
+fn is_mbid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == '-',
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {
+    let control = match control {
+        Control::Play(song) if !is_mbid(&song) => match music.search(&song).await {
+            Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
+                Some(song) => Control::Play(song.mbid),
+                None => return "No song matches that search.".to_owned(),
+            },
+            Err(ControlError::Unavailable) => return UNAVAILABLE.to_owned(),
+        },
+        control => control,
+    };
+    let done = match control {
+        Control::Play(_) => "Added to the queue.",
+        Control::Pause => "Paused.",
+        Control::Resume => "Resumed.",
+        Control::Skip => "Skipped.",
+        Control::Stop => "Stopped. TWO Music left the channel.",
+        Control::Queue(_) | Control::NowPlaying => "",
+    };
+    match music.control(at, control).await {
+        Ok(Reply::Done) => done.to_owned(),
+        Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
+        Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song)),
+        Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
+        Ok(Reply::Queue { page, pages, songs }) => {
+            let rows: String = songs
+                .iter()
+                .map(|song| format!("\n- {}", line(song)))
+                .collect();
+            format!("Queue, page {page} of {pages}{rows}")
+        }
+        Err(ControlError::Unavailable) => UNAVAILABLE.to_owned(),
+    }
+}
+
+fn line(song: &Song) -> String {
+    format!("{} — {}", escape(&song.title), escape(&song.artist))
+}
+
+const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 
 #[cfg(test)]
 #[path = "music_commands_tests.rs"]
