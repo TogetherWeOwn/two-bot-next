@@ -240,9 +240,9 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     assert!(dave.ready());
     assert!(dave.active_session().is_ok());
     assert!(matches!(dave.binary(29, &[0, 0, 1]), Err(Failure::Dave)));
-    // An ignored commit keeps the key and starts no transition; a failed or
-    // truncated one is refused.
-    assert!(matches!(dave.binary(29, &[0, 9, 3]), Ok(None)));
+    // Once the group exists, a commit libdave cannot apply, a failed one or a
+    // truncated one is refused, and the key stays.
+    assert!(matches!(dave.binary(29, &[0, 9, 3]), Err(Failure::Dave)));
     assert!(dave.ready());
     assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
     assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
