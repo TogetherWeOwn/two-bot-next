@@ -1188,6 +1188,7 @@ async fn acknowledged_store_failure_reports_the_store_error_when_the_completion_
     let pool = PgPoolOptions::new()
         .min_connections(0)
         .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let mock = MockRest::start(

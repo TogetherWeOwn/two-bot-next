@@ -591,7 +591,29 @@ fn runtime_without_db(
     automations: bool,
     origin: String,
 ) -> Arc<CommandRuntime> {
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(30))
+}
+
+/// For registry-publication tests whose store read must fail and which have
+/// no reply deadline: the refused pool gives up after a second, not sqlx's
+/// default 30 s per acquire. Reply-deadline tests keep `runtime_without_db`,
+/// whose wait outlasts their watchdogs.
+fn runtime_with_failing_store(
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+) -> Arc<CommandRuntime> {
+    runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(1))
+}
+
+fn runtime_with_refused_pool(
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+    acquire_timeout: Duration,
+) -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(acquire_timeout)
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
@@ -4443,7 +4465,7 @@ async fn boot_publication_failure_is_reported_and_remains_retryable() {
         },
     ])
     .await;
-    let runtime = runtime_without_db(gates(false, true), false, origin);
+    let runtime = runtime_with_failing_store(gates(false, true), false, origin);
     runtime.set_identity(1111, 1111);
     let error = runtime
         .publish_registry_checked(Some(1111))
@@ -6103,7 +6125,7 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
 #[tokio::test]
 async fn ready_sync_makes_later_resumed_connections_no_ops() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_with_failing_store(gates(true, true), true, origin);
     runtime.publish_registry(Some(1111)).await;
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;
@@ -6132,7 +6154,7 @@ async fn resumed_lookup_failure_or_invalid_id_never_guesses_a_publish_target() {
             delay: Duration::ZERO,
         }])
         .await;
-        let runtime = runtime_without_db(gates(true, true), true, origin);
+        let runtime = runtime_with_failing_store(gates(true, true), true, origin);
         runtime.publish_registry(None).await;
         let requests = mock.requests();
         assert_eq!(requests.len(), 1, "failed discovery has no PUT");
@@ -6158,7 +6180,7 @@ async fn failed_resumed_publication_can_retry_on_a_later_connection() {
         RestResponse::status(200),
     ])
     .await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let runtime = runtime_with_failing_store(gates(true, true), true, origin);
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;
     runtime.publish_registry(None).await;

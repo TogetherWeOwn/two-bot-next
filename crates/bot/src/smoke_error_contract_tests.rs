@@ -314,7 +314,15 @@ fn option(name: &str, value: CommandOptionValue) -> CommandDataOption {
 /// with connection refused, which is exactly the `store_unavailable` shape the
 /// smoke harness must classify. No test database is touched.
 fn runtime_without_db(origin: String) -> Arc<CommandRuntime> {
+    runtime_with_refused_pool(origin, std::time::Duration::from_secs(30))
+}
+
+fn runtime_with_refused_pool(
+    origin: String,
+    acquire_timeout: std::time::Duration,
+) -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(acquire_timeout)
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
@@ -404,7 +412,8 @@ async fn permission_denied_reply_matches_the_router_refusal() {
 #[tokio::test]
 async fn store_unavailable_reply_is_fixed_text_without_internals() {
     let (mock, origin) = MockRest::start().await;
-    let runtime = runtime_without_db(origin);
+    // The store read must fail; no reply deadline, so fail it within 1 s.
+    let runtime = runtime_with_refused_pool(origin, std::time::Duration::from_secs(1));
     runtime
         .on_interaction(&slash("feed-list", Vec::new()))
         .await;

@@ -1096,6 +1096,7 @@ async fn moderation_recent_empty_and_unavailable_states_stay_finite() {
     assert_eq!(recent_content(&empty_second), INVALID_PAGE_REPLY);
     // Unavailable store: an unreachable pool must still answer privately.
     let lazy = PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let failing = RecentRest::start(RecentFacts::default()).await;

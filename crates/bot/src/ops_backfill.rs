@@ -846,6 +846,7 @@ mod tests {
     async fn unreadable_database_is_503_never_zeroed_200() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(1))
             .connect_lazy("postgres://127.0.0.1:1/unreadable")
             .expect("lazy pool");
         let app = Router::new().merge(router()).with_state((
