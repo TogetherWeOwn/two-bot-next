@@ -493,10 +493,28 @@ once per bot production release, after deploying the candidate to staging.
 
 ## Shared Bot and Web production window
 
-Bot and Web take turns making production changes. In the private release
-coordination record, both teams acknowledge who has custody and which team
-is holding its own production changes. The team with custody records its
-actual start and expected end when the run is admitted under the existing
+Bot and Web share one production database, so they take turns on steps that
+change it. The shared window covers only those steps:
+
+- schema or data migrations;
+- a database backup, restore or branch;
+- a change to database roles or database secrets;
+- database recovery.
+
+**Worker-only releases skip the window.** A Bot or Web release that applies no
+migration and changes nothing in the shared database deploys on its own
+schedule. It runs its own [post-deploy watch](#post-deploy-watch) for at least
+30 minutes and records one line in both the Bot and Web release logs in the
+private coordination record. It neither waits for the window nor holds it, and
+it still follows the
+[production release gate](../CONTRIBUTING.md#production-release-gate). If a
+Worker-only release turns into a database step, for example a recovery that
+needs a restore, stop and take the window first.
+
+For a database step, both teams acknowledge in the private release
+coordination record who has custody and which team is holding its own
+database steps. The team with custody records its actual start and expected
+end when the run is admitted under the existing
 [production release gate](../CONTRIBUTING.md#production-release-gate).
 
 - **Abort before dispatch.** Verify that no production run was dispatched and
