@@ -1,6 +1,11 @@
 // Live transports for the protected staging self-move proof. Fixture, session and
 // observer values come from protected secrets at run time and never reach a log.
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { stagingUse } from "./staging-use.mjs";
+import { bindStagingVoiceSession } from "./staging-voice-session.mjs";
+import { stagingVoiceWebQualified } from "./staging-voice-web-handoff.mjs";
 
 const STAGING_ORIGIN = "https://next.togetherweown.com";
 const SESSION_URL = `${STAGING_ORIGIN}/__probe/voice-move/session`;
@@ -16,6 +21,17 @@ const VIEW_CHANNEL = 1n << 10n;
 const READ_MESSAGE_HISTORY = 1n << 16n;
 const CONNECT = 1n << 20n;
 const DEPARTURE_POLL_MS = 1000;
+const MAX_RECEIPT_FILE_BYTES = 64 * 1024;
+// The control bearer goes only to the staging Worker the Web transport also pins.
+const STAGING_WORKER_ORIGINS = ["https://two-bot-next-staging.5150.workers.dev", "https://two-bot-next-staging.5150.workers.dev/"];
+const liveInputs = new WeakSet();
+// Captured at load: a later process-wide mock of fetch or the clock cannot pass as live.
+const REAL_FETCH = globalThis.fetch;
+const REAL_NOW = Date.now;
+const deepFreeze = (value) => {
+  if (value !== null && typeof value === "object") Object.values(value).forEach(deepFreeze);
+  return Object.freeze(value);
+};
 const CHECKPOINT_MS = 20_000;
 const DISCORD_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -216,4 +232,71 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
       return read(channelId, signal);
     },
   });
+}
+
+function lastRow(path) {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.size > MAX_RECEIPT_FILE_BYTES) throw unconfirmed();
+  const rows = readFileSync(path, "utf8").trimEnd().split("\n");
+  return JSON.parse(rows.at(-1));
+}
+
+function protectedJson(env, name) {
+  const value = env[name];
+  if (typeof value !== "string" || value.length === 0 || value.length > 16384) throw unconfirmed();
+  return deepFreeze(JSON.parse(value));
+}
+
+/**
+ * Bind the protected live inputs for `runStagingVoiceMoveEntry`. Secrets carry
+ * the fixture, the member's Web session, the observer token, the independent
+ * Web revision pin and Web Operations' qualification with its soak receipt.
+ * The prior rehearsal's retained lease artifact supplies the prior receipts.
+ */
+export function bindLiveStagingVoiceMoveProvider(env, { fetch = REAL_FETCH, now = REAL_NOW,
+  announce = () => {}, control } = {}) {
+  return () => {
+    const fixture = protectedJson(env, "STAGING_VOICE_MOVE_FIXTURE");
+    const expectedRevision = protectedJson(env, "STAGING_VOICE_MOVE_WEB_REVISION");
+    const qualification = protectedJson(env, "STAGING_VOICE_MOVE_WEB_QUALIFICATION");
+    const soakReceipt = protectedJson(env, "STAGING_VOICE_MOVE_WEB_SOAK_RECEIPT");
+    if (!stagingVoiceWebQualified(expectedRevision, qualification, soakReceipt, now)) throw unconfirmed();
+
+    const previous = env.STAGING_VOICE_MOVE_PREVIOUS_DIR;
+    if (typeof previous !== "string" || previous.length === 0) throw unconfirmed();
+    const previousReady = lastRow(join(previous, "staging-voice-move-start.jsonl"));
+    const previousOff = lastRow(join(previous, "staging-voice-move-stop.jsonl"));
+
+    const url = env.STAGING_WORKER_URL;
+    const token = env.OWNERSHIP_CONTROL_TOKEN;
+    if (!STAGING_WORKER_ORIGINS.includes(url)) throw unconfirmed();
+    const session = stagingVoiceWebSession({ discordId: fixture.discordId, cookie: env.STAGING_VOICE_MOVE_WEB_SESSION, fetch });
+    const companion = bindStagingVoiceSession({ session, fixture, expectedRevision });
+    const inputs = {
+      fixture,
+      expectedRevision,
+      previousReady,
+      previousOff,
+      // The move reply carries no revision, so re-confirm the pinned Web revision right before each move.
+      webSession: Object.freeze({ ...session, async move(request) {
+        await companion.readCurrent({ signal: request.signal });
+        return session.move(request);
+      } }),
+      observer: stagingVoiceDiscordObserver({
+        fixture, token: env.STAGING_VOICE_MOVE_OBSERVER_TOKEN, fetch, now, announce,
+      }),
+      control: control ?? ((args) => stagingUse({ ...args, url, token }, REAL_FETCH, undefined, REAL_NOW)),
+      now,
+    };
+    // Only real transports count as live evidence. Injected fakes stay mock.
+    // Frozen before branding, so no adapter can be swapped on a live-marked object.
+    Object.freeze(inputs);
+    if (fetch === REAL_FETCH && control === undefined && now === REAL_NOW) liveInputs.add(inputs);
+    return inputs;
+  };
+}
+
+/** True only for inputs this module's provider built over the real transports. */
+export function isLiveStagingVoiceMoveInputs(inputs) {
+  return liveInputs.has(inputs);
 }
