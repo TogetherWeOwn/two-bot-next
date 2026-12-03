@@ -1,7 +1,9 @@
 # two-music: the TWO Music control Worker (docs/music-voice-node-spike.md).
-# No deploy workflow targets this config yet; production music config is a
-# separate protected change. Secrets (MUSIC_CONTROL_HMAC, NNTUNE_API_KEY) and
-# NNTUNE_API_BASE are set per environment, never committed.
+# .github/workflows/deploy-music-production.yml is its only deploy path
+# (docs/production-deploy.md, "TWO Music"). Secrets (MUSIC_CONTROL_HMAC,
+# NNTUNE_API_KEY, MUSIC_BOT_TOKEN_n) and the per-guild identity settings
+# (NNTUNE_API_BASE, MUSIC_GUILD_ID, MUSIC_BOT_APP_n, MUSIC_BOT_PUBKEY_n) are
+# Worker secrets set per environment, never committed.
 name = "two-music"
 main = "src/music/index.ts"
 compatibility_date = "2026-09-29"
@@ -34,4 +36,35 @@ new_sqlite_classes = ["Catalogue", "GuildMusic", "MusicBot"]
 [[env.staging.services]]
 binding = "TWO_BOT"
 service = "two-bot-next-staging"
+entrypoint = "MusicCallback"
+
+# Production ships dormant: no identity is active until a reviewed change
+# raises MUSIC_POOL_SIZE, after staging hands the shared apps over.
+[env.production]
+name = "two-music-production"
+workers_dev = false
+preview_urls = false
+
+[env.production.vars]
+MUSIC_POOL_SIZE = "0"
+
+[[env.production.durable_objects.bindings]]
+name = "CATALOGUE"
+class_name = "Catalogue"
+
+[[env.production.durable_objects.bindings]]
+name = "GUILD_MUSIC"
+class_name = "GuildMusic"
+
+[[env.production.durable_objects.bindings]]
+name = "MUSIC_BOT"
+class_name = "MusicBot"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["Catalogue", "GuildMusic", "MusicBot"]
+
+[[env.production.services]]
+binding = "TWO_BOT"
+service = "two-bot-next-production"
 entrypoint = "MusicCallback"

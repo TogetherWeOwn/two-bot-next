@@ -111,7 +111,8 @@ VOICE_PRESENCE_ENVS = {"staging"}
 MUSIC_GATE_VAR = "TWO_MUSIC"
 MUSIC_GATE_ENVS = {"staging"}
 # TWO Music control routing (docs/music-voice-node-spike.md) ships dark. A committed
-# value may only be "0"; activation goes through the protected config path.
+# value may only be "0", and production must declare it so its deploy pins it
+# dark; activation is a reviewed change (docs/production-deploy.md, TWO Music).
 MUSIC_ENABLED_VAR = "TWO_MUSIC_ENABLED"
 # TOG-22862 (CISO AC4): the mutating admin controls (PUT /ops/config,
 # POST /ops/kill-switch) stay dark unless the environment opts in with these
@@ -248,6 +249,8 @@ def _collect_errors(cfg: dict) -> list[str]:
             errors.append(f'{prefix}: {MUSIC_GATE_VAR} must be exactly "1" or absent')
         if variables.get(MUSIC_ENABLED_VAR, "0") != "0":
             errors.append(f'{prefix}: {MUSIC_ENABLED_VAR} must be exactly "0" or absent in wrangler.toml')
+        if env_name == "production" and MUSIC_ENABLED_VAR not in variables:
+            errors.append(f'{prefix}: production must declare {MUSIC_ENABLED_VAR} = "0"')
         if OPS_CONFIG_WRITES_VAR in variables and env_name not in OPS_CONFIG_WRITES_ENVS:
             errors.append(
                 f"{prefix}: {OPS_CONFIG_WRITES_VAR} is staging-only "

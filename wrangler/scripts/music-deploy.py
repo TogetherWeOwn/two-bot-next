@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Fail-closed Cloudflare checks for deploy-music-production.yml.
+
+Every check reads the deployment Cloudflare is actually serving, never a
+local claim:
+
+  live      the environment serves exactly one version, at 100%, tagged SHA
+            (with --run, uploaded with that message; with --pool, serving that
+            MUSIC_POOL_SIZE or the committed one)
+  promote   one staging snapshot: staging serves SHA, uploaded by a successful
+            staging run of the workflow on main (the staging-first rule), and a
+            committed production pool above zero needs that staging pool at
+            zero (the three Discord apps are shared)
+  drain     production serves SHA, uploaded by a successful production or
+            drain run of the workflow on main, so drain never ships new code
+
+Run from wrangler/ with Cloudflare credentials in the environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+CONFIG = "music.wrangler.toml"
+WORKFLOW = ".github/workflows/deploy-music-production.yml"
+POOL = "MUSIC_POOL_SIZE"
+RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
+
+
+class Refused(Exception):
+    pass
+
+
+def single_version(status: dict) -> str:
+    """The only version a deployment serves; refuses splits and partial rollouts."""
+    versions = status.get("versions")
+    if not isinstance(versions, list) or len(versions) != 1:
+        raise Refused("the deployment must serve exactly one version")
+    version = versions[0]
+    if version.get("percentage") != 100 or not isinstance(version.get("version_id"), str):
+        raise Refused("the deployment must serve one version at 100%")
+    return version["version_id"]
+
+
+def require_tag(version: dict, sha: str) -> str:
+    """The version's message, once its tag proves it was built from `sha`."""
+    annotations = version.get("annotations") or {}
+    if annotations.get("workers/tag") != sha:
+        raise Refused(f"the live version is not tagged {sha}")
+    return str(annotations.get("workers/message") or "")
+
+
+def uploader(message: str, actions: set[str]) -> tuple[str, str]:
+    """The (action, run ID) a version's message names, if `actions` allows it."""
+    match = RUN_MESSAGE.fullmatch(message)
+    if not match or match.group(1) not in actions:
+        raise Refused(f"the live version was not uploaded by a {'/'.join(sorted(actions))} run of this workflow")
+    return match.group(1), match.group(2)
+
+
+def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> None:
+    """The uploading run: this workflow, from main, the named action on `sha`, finished.
+
+    Staging qualification needs success. A production or drain upload passed
+    every pre-upload gate, so a later failure or cancellation must not block a drain.
+    """
+    finished = ("success",) if action == "staging" else ("success", "failure", "cancelled", "timed_out")
+    if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
+            or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or (run.get("repository") or {}).get("full_name") != repo
+            or (run.get("head_repository") or {}).get("full_name") != repo
+            or run.get("display_title") != f"music {action} {sha}"
+            or run.get("run_attempt") != 1
+            or run.get("status") != "completed" or run.get("conclusion") not in finished):
+        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main")
+
+
+def live_pool(version: dict) -> int | None:
+    """The served pool size: absent is an empty pool; a secret or bad value is unknown."""
+    bindings = (version.get("resources") or {}).get("bindings")
+    if not isinstance(bindings, list):
+        return None
+    found = [b for b in bindings if isinstance(b, dict) and b.get("name") == POOL]
+    if not found:
+        return 0
+    text = found[0].get("text")
+    if len(found) != 1 or found[0].get("type") != "plain_text" or not isinstance(text, str):
+        return None
+    return int(text) if re.fullmatch(r"[0-3]", text) else 0
+
+
+def committed_pool(config: dict, env: str) -> int:
+    text = config.get("env", {}).get(env, {}).get("vars", {}).get(POOL, "")
+    return int(text) if re.fullmatch(r"[0-3]", text) else 0
+
+
+def require_handoff(production_pool: int, staging_version: dict | None) -> None:
+    if production_pool == 0:
+        return
+    if staging_version is None or live_pool(staging_version) != 0:
+        raise Refused("staging still holds the shared music apps; drain it to MUSIC_POOL_SIZE 0 first")
+
+
+def wrangler(env: str, *args: str) -> dict:
+    command = ["npx", "--no-install", "wrangler", *args, "--config", CONFIG, "--env", env, "--json"]
+    try:
+        out = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        return json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except (subprocess.CalledProcessError, ValueError) as error:
+        raise Refused(f"could not read the {env} music Worker from Cloudflare") from error
+
+
+def served(env: str) -> dict:
+    version_id = single_version(wrangler(env, "deployments", "status"))
+    return wrangler(env, "versions", "view", version_id)
+
+
+def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
+    """The run ID that uploaded `version`, once GitHub confirms that run."""
+    action, run_id = uploader(require_tag(version, sha), actions)
+    # The first attempt's own record: only it can upload, and a later (refused)
+    # rerun must not erase a legitimate upload's provenance.
+    run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}/attempts/1"],
+                                    check=True, capture_output=True, text=True).stdout)
+    require_run(run, action, run_id, sha, repo)
+    return run_id
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("check", choices=["live", "promote", "drain"])
+    parser.add_argument("--env", choices=["staging", "production"], default="production")
+    parser.add_argument("--sha", default="")
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
+    parser.add_argument("--run", help="live: also require this exact upload message")
+    args = parser.parse_args(argv)
+    try:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+            raise Refused("--sha must be a full 40-hex commit")
+        if args.check == "live":
+            version = served(args.env)
+            message = require_tag(version, args.sha)
+            if args.run is not None and message != args.run:
+                raise Refused(f"{args.env} does not serve the version uploaded by {args.run!r}")
+            pool = args.pool
+            if pool == "committed":
+                pool = str(committed_pool(tomllib.loads(Path(CONFIG).read_text()), args.env))
+            if pool is not None and live_pool(version) != int(pool):
+                raise Refused(f"{args.env} does not serve MUSIC_POOL_SIZE {pool}")
+            print(f"{args.env} serves {version.get('id')} tagged {args.sha}")
+        elif args.check == "promote":
+            staging = served("staging")
+            run_id = proven(staging, {"staging"}, args.sha, args.repo)
+            pool = committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production")
+            require_handoff(pool, staging)
+            print(f"staging serves {args.sha} from run {run_id}; production pool {pool} handoff verified")
+        else:
+            run_id = proven(served("production"), {"production", "drain"}, args.sha, args.repo)
+            print(f"production serves {args.sha} from run {run_id}")
+    except (Refused, subprocess.CalledProcessError, ValueError) as error:
+        print(f"::error::Refusing music {args.check}: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
