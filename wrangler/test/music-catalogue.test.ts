@@ -42,9 +42,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       export class FixtureCatalogue extends Catalogue {
         delay = null;
         ranks = 0;
-        rank(query) {
-          this.ranks++;
-          return super.rank(query);
+        constructor(ctx, env) {
+          super(ctx, env);
+          // Count ranking queries without giving Catalogue an RPC-visible hook.
+          const sql = this.sql;
+          this.sql = { exec: (query, ...bindings) => {
+            if (/ MATCH \?/.test(query)) this.ranks++;
+            return sql.exec(query, ...bindings);
+          } };
         }
         holdSchedule = false;
         async schedule(delay) {

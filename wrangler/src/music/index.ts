@@ -165,18 +165,14 @@ export class Catalogue extends DurableObject<Env> {
     // Checked last before ranking, so work queued behind the input gate after
     // its caller stopped waiting costs no ranking.
     if (search.expires !== undefined && Date.now() > search.expires) return new Response(null, { status: 408 });
-    return new Response(fitted(this.rank(search.q)), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
-  }
-
-  /** The best-ranked published rows for `query`. */
-  protected rank(query: string) {
-    const tokens = query.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
+    const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
     const table = this.state().published === 0 ? "tracks0" : "tracks1";
-    return tokens.length ? this.sql.exec(
+    const results = tokens.length ? this.sql.exec(
       `SELECT mbid, title, artist, release FROM ${table} WHERE ${table} MATCH ?
        ORDER BY bm25(${table}, 0, 0, 0, 5, 3, 1, 3), mbid LIMIT 25`,
       tokens.map((token) => `"${token}"*`).join(" AND "),
     ).toArray() : [];
+    return new Response(fitted(results), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
 
   async alarm() {
