@@ -220,7 +220,7 @@ be members of TWO Staging. The run:
 2. sends one keyed `POST /smoke` per join (`wrangler/src/music/staging.ts`). Each
    join is lease, `MusicBot.launch`, the container's epoch-checked `/receipt`,
    then stop-and-confirm before release;
-3. applies `scripts/ci/music_gate.jq`: every join recorded, at least 98 %
+3. applies `scripts/ci/music_gate.py`: every join recorded, at least 98 %
    delivered (HTTP 200, self-deafened, Opus frames sent), and every receipt
    reporting zero close 4017 and zero inbound media datagrams with a confirmed
    stop. A join that fails after connecting reports no counters, so its 4017

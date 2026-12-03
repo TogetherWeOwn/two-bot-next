@@ -120,7 +120,7 @@ jobs:
           done
           { echo '```'; cat "$scratch/receipts"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # Phase 4c transport gate; a person listening in the channel confirms audibility.
-          jq -se --argjson joins "$JOINS" -f ../scripts/ci/music_gate.jq "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ../scripts/ci/music_gate.py "$JOINS" < "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Re-upload disarmed and verify the served pool
         if: always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')
         env:

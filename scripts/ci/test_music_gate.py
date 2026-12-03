@@ -1,11 +1,12 @@
-"""Behavior of the Phase 4c join gate that deploy-music-staging.yml applies."""
+"""Behavior of the Phase 4c join gate (music_gate.py) that deploy-music-staging.yml applies."""
 
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-GATE = Path(__file__).with_name("music_gate.jq")
+GATE = Path(__file__).with_name("music_gate.py")
 DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0,
              "stop_confirmed": True}
 # The worker's failure receipts: a join that failed before connecting still
@@ -16,12 +17,11 @@ UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
 def gate(receipts, joins=50):
     lines = "".join(json.dumps(receipt) + "\n" for receipt in receipts)
-    result = subprocess.run(["jq", "-se", "--argjson", "joins", str(joins), "-f", str(GATE)],
-                            input=lines, capture_output=True, text=True, timeout=30)
-    verdict = result.stdout.strip().splitlines()[-1]
-    if (result.returncode == 0) != (verdict == "true"):
+    result = subprocess.run([sys.executable, str(GATE), str(joins)], input=lines, capture_output=True, text=True, timeout=30)
+    summary = json.loads(result.stdout)
+    if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
-    return verdict == "true"
+    return summary["pass"]
 
 
 class MusicGateTests(unittest.TestCase):
@@ -43,7 +43,16 @@ class MusicGateTests(unittest.TestCase):
 
     def test_every_attempt_must_be_recorded(self):
         self.assertFalse(gate([DELIVERED] * 49))
+        self.assertFalse(gate([DELIVERED] * 50 + [FAILED]))
+        self.assertTrue(gate([DELIVERED], joins=1))
 
+    def test_booleans_and_floats_are_not_counts(self):
+        sys.path.insert(0, str(GATE.parent))
+        from music_gate import verdict
+        self.assertEqual(verdict([{**DELIVERED, "opus_frames_sent": True}], 1)["delivered"], 0)
+        for evidence in [{**DELIVERED, "close_4017": False}, {**DELIVERED, "media_datagrams": 0.0}]:
+            with self.subTest(evidence=evidence):
+                self.assertEqual(verdict([evidence], 1)["unmeasured"], 1)
 
 if __name__ == "__main__":
     unittest.main()
