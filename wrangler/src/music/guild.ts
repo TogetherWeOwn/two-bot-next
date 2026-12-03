@@ -20,7 +20,7 @@ export interface MusicEnv {
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 type Card = {
   marker: string; identity: number; epoch: number; channel: string; started: number; state: "unresolved" | "created" | "failed";
-  message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; found: number;
+  message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number;
 };
 
 /** A cleanup failure with a fixed reason code, safe to log. */
@@ -55,15 +55,15 @@ export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
 }
 
-/** True when a component tree has a `twm:<marker>:...` button (music-core card_message.rs). */
+// A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
+const CONTROL = /^twm:([a-z0-9]{20}):\d{1,20}:(?:previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+
+/** True when a component tree has a card button (type 2) for `marker`. */
 function carries(value: unknown, marker: string): boolean {
   if (Array.isArray(value)) return value.some((item) => carries(item, marker));
   if (!value || typeof value !== "object") return false;
-  const { custom_id: id, components, accessory } = value as Record<string, unknown>;
-  if (typeof id === "string") {
-    const [prefix, owner] = id.split(":");
-    if (prefix === "twm" && owner === marker) return true;
-  }
+  const { type, custom_id: id, components, accessory } = value as Record<string, unknown>;
+  if (type === 2 && typeof id === "string" && CONTROL.exec(id)?.[1] === marker) return true;
   return carries(components, marker) || carries(accessory, marker);
 }
 
@@ -96,7 +96,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // One row per session card: routing, create state and scan cursor only.
       `CREATE TABLE IF NOT EXISTS cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL,
         channel TEXT NOT NULL, started INTEGER NOT NULL, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
-        failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0, found INTEGER NOT NULL DEFAULT 0)`,
+        failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`,
     ]) this.sql.exec(ddl);
   }
 
@@ -336,12 +336,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       };
       if (card.message) {
         const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", true);
-        if (message === null) return this.retire(card.marker); // already gone
-        if (ours(message as Record<string, unknown>)) {
+        if (message !== null && ours(message as Record<string, unknown>)) {
           await remove(card.message);
           return this.retire(card.marker);
         }
-        // Never delete a message that is not this card: forget the ID and find the card by marker.
+        // Missing (404) or not this card: the ID proves nothing. Never delete it;
+        // forget it and find the card by marker.
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
         return;
       }

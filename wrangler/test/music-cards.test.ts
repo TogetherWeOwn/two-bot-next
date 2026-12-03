@@ -106,14 +106,19 @@ test("a card is recorded before its create and deleted by its verified ID when t
   assert.equal(state.alarm, null);
 });
 
-test("a reported ID that is not this card is never deleted", async (t) => {
-  const { calls, fire, cards, ended } = setup(t, discord((call) =>
-    call.path === `/channels/${CHANNEL}/messages/${ID}` ? Response.json(card(ID, OTHER_BOT, MARKER)) : undefined));
-  await ended(ID); // a caller bug: another bot's message
-  await fire();
-  await fire();
-  assert.deepEqual(deletes(calls), []);
-  assert.deepEqual(cards().map((row) => [row.state, row.failures]), [["created", 1]]); // kept for the marker scan
+test("a reported ID that is missing or not this card is never deleted, and its record is kept", async (t) => {
+  const select = { ...card(ID, BOT, MARKER), components: [{ type: 1, components: [{ type: 3, custom_id: `twm:${MARKER}:3:pause` }] }] };
+  const unknown = { ...card(ID, BOT, MARKER), components: [{ type: 2, custom_id: `twm:${MARKER}:3:dance` }] };
+  for (const reply of [() => Response.json(card(ID, OTHER_BOT, MARKER)), () => Response.json(select), () => Response.json(unknown),
+    () => new Response(null, { status: 404 })]) {
+    const { calls, fire, cards, ended } = setup(t, discord((call) =>
+      call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}` ? reply() : undefined));
+    await ended(ID); // a caller bug: another message's ID
+    await fire();
+    await fire();
+    assert.deepEqual(deletes(calls), []);
+    assert.deepEqual(cards().map((row) => [row.state, row.failures]), [["created", 1]]); // kept for the marker scan
+  }
 });
 
 test("failed cleanups back off, alert once after 24 h with a fixed reason and keep retrying daily", async (t) => {
