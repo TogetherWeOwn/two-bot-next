@@ -235,6 +235,12 @@ BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
 WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
+# Retention-only release: verify Execute before enabling Voice Seeding capture.
+TWO_RETENTION_MODE = "execute"
+# Privacy Policy v12 reached 100% of production traffic in the two-web-next
+# 3ea09cf0e gradual rollout (first passing 100% live smoke). Never set it
+# earlier than full publication (docs/runbook.md).
+V12_EFFECTIVE_AT = "2026-12-02T10:21:42Z"
 # Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 
