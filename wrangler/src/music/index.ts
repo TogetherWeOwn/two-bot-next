@@ -22,7 +22,7 @@ const MAX_QUERY_CHARS = 160;
 function route({ url, method }: Request) {
   const target = new URL(url);
   // Member-typed text travels only in the signed body, never the URL that logs record.
-  if (method !== "POST" || target.search) return;
+  if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
 }

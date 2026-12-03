@@ -20,7 +20,9 @@ export function musicEnabled(env: { TWO_MUSIC_ENABLED?: string }): boolean {
 export async function controlRequest(request: Request, origin: string, signal: AbortSignal): Promise<Request | undefined> {
   const url = new URL(request.url);
   if ((request.method !== "GET" && request.method !== "POST") || url.username || url.password
-    || !url.pathname.startsWith("/internal/") || url.pathname.length + url.search.length > 2048) return;
+    || !url.pathname.startsWith("/internal/") || url.pathname.length > 2048
+    // No control route takes a query string: member text must never ride in a forwarded URL.
+    || url.href.includes("?")) return;
   const body = await boundedBody(request, MAX_CONTROL_BODY, signal);
   if (!body) return;
   const headers = new Headers();
@@ -28,7 +30,7 @@ export async function controlRequest(request: Request, origin: string, signal: A
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
-  return new Request(new URL(url.pathname + url.search, origin), {
+  return new Request(new URL(url.pathname, origin), {
     method: request.method, headers, body: request.method === "POST" ? body : null, redirect: "manual", signal,
   });
 }

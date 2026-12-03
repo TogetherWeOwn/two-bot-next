@@ -97,6 +97,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   // Search text never rides in a URL: GET and query strings are not routes.
   const query = `${route}?q=rain`;
   assert.equal((await mf.dispatchFetch(`https://worker${query}`, signed(query))).status, 404);
+  assert.equal((await mf.dispatchFetch(`https://worker${route}?`, signed(`${route}?`, "POST", undefined, '{"q":"rain"}'))).status, 404);
   assert.equal((await mf.dispatchFetch(`https://worker${query}`, signed(query, "POST", undefined, '{"q":"rain"}'))).status, 404);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, { method: "POST", body: '{"q":"rain"}' })).status, 401);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, signed(route, "POST", 0, '{"q":"rain"}'))).status, 401);

@@ -221,9 +221,11 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
   until then the transport must stay dark.
 - Member-typed search text travels only in the signed body of
-  `POST /internal/search` (`{"q": "..."}`, at most 160 characters). Control
-  routes take no query string, so no member text reaches a URL that Workers
-  invocation logs record.
+  `POST /internal/search` (`{"q": "..."}`, at most 160 characters). No control
+  route takes a query string: the two-bot relay refuses any URL with `?`
+  before forwarding, and the music Worker never routes one. Callers must keep
+  member text in the body, because Workers invocation logs record the URL a
+  caller sends even when it is refused.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
