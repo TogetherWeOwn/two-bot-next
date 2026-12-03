@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from script_intake import decode_json, no_redirect_opener, read_with_overflow
+
 STAGING_ORIGIN = "https://two-bot-next-staging.5150.workers.dev"
 ACTIONS_PATH = "/internal/actions"
 KEY_ID = "web-jobs-staging-v1"
@@ -62,12 +64,7 @@ def cancel_body(run_id):
                       separators=(",", ":")).encode()
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_OPENER = no_redirect_opener()
 
 
 def post(secret, body, timestamp, nonce, idempotency_key):
@@ -83,14 +80,14 @@ def post(secret, body, timestamp, nonce, idempotency_key):
     })
     try:
         with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-            status, raw = response.status, response.read(MAX_ANSWER_BYTES + 1)
+            status, raw = response.status, read_with_overflow(response, MAX_ANSWER_BYTES)
     except urllib.error.HTTPError as error:
-        status, raw = error.code, error.read(MAX_ANSWER_BYTES + 1)
+        status, raw = error.code, read_with_overflow(error, MAX_ANSWER_BYTES)
     if len(raw) > MAX_ANSWER_BYTES:
         return status, None
     try:
-        answer = json.loads(raw)
-    except ValueError:
+        answer = decode_json(raw)
+    except (ValueError, RecursionError):
         return status, None
     return status, answer if isinstance(answer, dict) else None
 
