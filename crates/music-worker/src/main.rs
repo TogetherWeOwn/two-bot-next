@@ -16,14 +16,16 @@ async fn main() -> Result<(), Failure> {
     // The qualification listener runs on the CI runner, not behind MusicBot: no receipt server.
     if std::env::var("MUSIC_ROLE").as_deref() == Ok("listen") {
         let (result, stats) = listen(|key| std::env::var(key).ok()).await;
-        println!(
-            "{}",
-            serde_json::json!({"listener": {
-                "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
-                "media_datagrams": stats.map(|stats| stats.media_datagrams),
-                "close_4017": stats.map(|stats| stats.close_4017),
-            }})
-        );
+        // The workflow's gate reads this one line from the container's stdout.
+        let line = serde_json::json!({"listener": {
+            "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
+            "media_datagrams": stats.map(|stats| stats.media_datagrams),
+            "close_4017": stats.map(|stats| stats.close_4017),
+        }});
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            format!("{line}\n").as_bytes(),
+        )?;
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;

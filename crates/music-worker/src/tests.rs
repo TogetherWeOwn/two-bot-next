@@ -467,7 +467,7 @@ async fn voice_session_failures_end_with_their_cause() {
     use voice_server::{bad_ready, hello, keyed, unkeyed, Step::*};
 
     type Script = fn(Value) -> Vec<voice_server::Step>;
-    let cases: [(Script, &str); 11] = [
+    let cases: [(Script, &str); 13] = [
         (|_| vec![Accept, Expect(0), Close(4014), Hold], "Gateway"),
         // 4017 (DAVE required) is counted and never resumed, even once keyed.
         (|ready| keyed(ready, [Close(4017), Hold]), "Socket"),
