@@ -43,6 +43,7 @@ jobs:
           cache-dependency-path: wrangler/package-lock.json
       - run: npm ci
       - name: Deploy two-music-staging and run the qualification joins
+        id: deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -67,11 +68,15 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
+          # The key opens nothing after this run's budget; joins=0 deploys it disarmed.
+          expires=0
+          (( JOINS == 0 )) || expires=$(( ($(date +%s) + (JOINS * 4 + 20) * 60) * 1000 ))
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2}' > "$scratch/secrets.json"
           unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var "MUSIC_GUILD_ID:$MUSIC_GUILD_ID" \
-            --var "MUSIC_SMOKE_CHANNEL_ID:$MUSIC_SMOKE_CHANNEL_ID"
+            --var "MUSIC_SMOKE_CHANNEL_ID:$MUSIC_SMOKE_CHANNEL_ID" --var "MUSIC_SMOKE_EXPIRES_AT:$expires"
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
           [[ "$worker" =~ ^(https://)?two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
           for (( join = 1; join <= JOINS; join++ )); do
@@ -84,11 +89,23 @@ jobs:
               tee -a "$scratch/receipts"
           done
           (( JOINS == 0 )) && exit 0
-          # Phase 4c: at least 98% audible, zero 4017 closes, zero inbound media datagrams.
+          # Phase 4c transport gate: at least 98% delivered, and every attempt measured
+          # zero 4017 closes and zero inbound media. A missing counter fails the run.
+          # Audibility is confirmed by a person listening in the channel, not here.
           jq -se --argjson joins "$JOINS" '
+            def count: type == "number" and . >= 0 and . == floor;
             { joins: $joins,
-              audible: map(select(.status == "200" and .self_deaf == true and (.opus_frames_sent | type == "number" and . > 0))) | length,
-              close_4017: map(.close_4017 // 0) | add,
-              media_datagrams: map(.media_datagrams // 0) | add }
-            | ., (.audible * 50 >= .joins * 49 and .close_4017 == 0 and .media_datagrams == 0)' "$scratch/receipts" | \
-            tee -a "$GITHUB_STEP_SUMMARY"
+              delivered: map(select(.status == "200" and .self_deaf == true and (.opus_frames_sent | type == "number" and . > 0))) | length,
+              unmeasured: map(select((.close_4017 | count | not) or (.media_datagrams | count | not))) | length,
+              close_4017: map(.close_4017 | numbers) | add,
+              media_datagrams: map(.media_datagrams | numbers) | add }
+            | ., (.delivered * 50 >= .joins * 49 and .unmeasured == 0 and .close_4017 == 0 and .media_datagrams == 0)' \
+            "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rotate the smoke key out of reach
+        if: always() && steps.deploy.outputs.deployed == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          openssl rand -hex 32 | npx --no-install wrangler secret put MUSIC_SMOKE_AUTH --config music.wrangler.toml --env staging

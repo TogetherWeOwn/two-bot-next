@@ -7,16 +7,20 @@ const GUILD = "100000000000000001";
 const CHANNEL = "200000000000000001";
 const KEY = "a".repeat(64); // a fixture smoke key, not a credential
 
-function env(grant: object, epochHeader = "4", stopped = true) {
+function env(grant: object, epochHeader = "4", stopped = true, launched = true) {
   const calls: string[] = [];
   const value = {
-    MUSIC_SMOKE_AUTH: KEY, MUSIC_GUILD_ID: GUILD, MUSIC_SMOKE_CHANNEL_ID: CHANNEL,
+    MUSIC_SMOKE_AUTH: KEY, MUSIC_SMOKE_EXPIRES_AT: String(Date.now() + 60_000),
+    MUSIC_GUILD_ID: GUILD, MUSIC_SMOKE_CHANNEL_ID: CHANNEL,
     GUILD_MUSIC: { getByName: (name: string) => ({
       lease: async (guild: string, channel: string) => (calls.push(`lease ${name} ${guild} ${channel}`), grant),
       release: async (identity: number, epoch: number) => { calls.push(`release ${identity} ${epoch}`); },
     }) },
     MUSIC_BOT: { getByName: (name: string) => ({
-      launch: async (session: object) => { calls.push(`launch ${name} ${JSON.stringify(session)}`); },
+      launch: async (session: object) => {
+        calls.push(`launch ${name} ${JSON.stringify(session)}`);
+        if (!launched) throw Error("previous container still running");
+      },
       fetch: async (url: string) => (calls.push(`fetch ${url}`),
         Response.json({ opus_frames_sent: 55, media_datagrams: 0 }, { headers: { "x-music-epoch": epochHeader } })),
       stopAndConfirm: async (epoch: number) => (calls.push(`stop ${epoch}`), stopped),
@@ -44,6 +48,15 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
     const stale = env({ identity: 1, epoch: 4 }, "3", false);
     assert.equal((await smoke(post(), stale.value)).status, 409);
     assert.deepEqual(stale.calls.slice(-1), ["stop 4"]);
+    // A good receipt whose container did not confirm its exit is not a delivered join.
+    const lingering = env({ identity: 1, epoch: 4 }, "4", false);
+    const kept = await smoke(post(), lingering.value);
+    assert.equal(kept.status, 502);
+    assert.deepEqual(await kept.json(), { opus_frames_sent: 55, media_datagrams: 0 });
+    // A launch refused because another request holds the epoch never stops that container.
+    const refused = env({ identity: 1, epoch: 4 }, "4", true, false);
+    await assert.rejects(smoke(post(), refused.value));
+    assert.deepEqual(refused.calls.map((call) => call.split(" ")[0]), ["lease", "launch"]);
     const busy = env({ busy: [CHANNEL] });
     assert.equal((await smoke(post(), busy.value)).status, 409);
     assert.equal(busy.calls.length, 1);
@@ -61,6 +74,9 @@ test("without its key, or with a wrong one, the origin starts nothing", async ()
     assert.equal((await smoke(post("b".repeat(64)), live.value)).status, 401);
     const production = { ...live.value, MUSIC_SMOKE_AUTH: undefined };
     assert.equal((await smoke(post(), production)).status, 404);
+    for (const expiry of [undefined, "0", String(Date.now() - 1), "soon"]) {
+      assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_EXPIRES_AT: expiry })).status, 404);
+    }
     assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_CHANNEL_ID: "0" })).status, 503);
     assert.deepEqual(live.calls, []);
   } finally {

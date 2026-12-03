@@ -3,6 +3,8 @@ import { type MusicEnv, SNOWFLAKE } from "./guild.ts";
 export interface SmokeEnv extends MusicEnv {
   /** Set only by deploy-music-staging, fresh per run; absent everywhere else. */
   MUSIC_SMOKE_AUTH?: string;
+  /** Epoch milliseconds after which the key opens nothing; 0 disarms it. */
+  MUSIC_SMOKE_EXPIRES_AT?: string;
   MUSIC_SMOKE_CHANNEL_ID?: string;
 }
 
@@ -12,11 +14,14 @@ const utf8 = new TextEncoder();
 /**
  * One staging qualification join through the real lease path: lease, launch,
  * the container's playback receipt, then stop-and-confirm before release.
- * Without MUSIC_SMOKE_AUTH the Worker's public origin answers 404 to everything.
+ * Without a live MUSIC_SMOKE_AUTH the Worker's public origin answers 404 to everything.
+ * Only a launch this request made is stopped; a receipt counts as delivered only
+ * once its container's exit is confirmed.
  */
 export async function smoke(request: Request, env: SmokeEnv): Promise<Response> {
   const expected = env.MUSIC_SMOKE_AUTH ?? "";
-  if (!KEY.test(expected) || request.method !== "POST" || new URL(request.url).pathname !== "/smoke") {
+  const live = Date.now() < Number(env.MUSIC_SMOKE_EXPIRES_AT ?? 0);
+  if (!live || !KEY.test(expected) || request.method !== "POST" || new URL(request.url).pathname !== "/smoke") {
     return new Response(null, { status: 404 });
   }
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
@@ -30,15 +35,22 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   const grant = await leases.lease(guild, channel);
   if ("busy" in grant) return new Response(null, { status: 409 });
   const bot = env.MUSIC_BOT.getByName(`${guild}:${grant.identity}`);
+  // A failed launch retires itself; one refused because the epoch is already
+  // launched belongs to another request, whose container this one must not stop.
+  await bot.launch({ guild, channel, ...grant });
+  let body: string | null = null;
+  let status = 409;
   try {
-    await bot.launch({ guild, channel, ...grant });
     const receipt = await bot.fetch("http://container/receipt");
-    if (receipt.headers.get("x-music-epoch") !== String(grant.epoch)) {
+    if (receipt.headers.get("x-music-epoch") === String(grant.epoch)) {
+      [body, status] = [await receipt.text(), receipt.status];
+    } else {
       await receipt.body?.cancel();
-      return new Response(null, { status: 409 });
     }
-    return new Response(await receipt.text(), { status: receipt.status, headers: { "content-type": "application/json" } });
   } finally {
-    if (await bot.stopAndConfirm(grant.epoch)) await leases.release(grant.identity, grant.epoch);
+    const stopped = await bot.stopAndConfirm(grant.epoch);
+    if (stopped) await leases.release(grant.identity, grant.epoch);
+    else if (status === 200) status = 502;
   }
+  return new Response(body, { status, headers: body ? { "content-type": "application/json" } : {} });
 }
