@@ -1262,8 +1262,9 @@ async fn lifecycle_write(
                 Ok(())
             }
         }
-        // Music leave purge, only with music on; any failure, even a missing
-        // grant, holds the cursor.
+        // Music leave purge, only with music on. A missing grant (`42501`) or
+        // any non-schema error holds the cursor; a missing table (`42P01`)
+        // takes the schema-gap skip below.
         Event::MemberRemove(removed) if music_enabled && !removed.user.bot => {
             two_bot_cutover::music_member::erase_departed_member(
                 pool,
@@ -4732,11 +4733,12 @@ mod tests {
         }
     }
 
-    /// #3030: with music off, a human member leave writes nothing before the
-    /// checkpoint. The lazy pool can never connect, so any write attempt
-    /// returns an error; with music on the same leave reaches the database.
+    /// #3030: with music off, the lifecycle write for a human member leave
+    /// skips the music purge (no `left_at` or fence write). The lazy pool can
+    /// never connect, so any write attempt returns an error; with music on the
+    /// same leave reaches the database.
     #[tokio::test]
-    async fn member_leave_with_music_off_writes_nothing_before_checkpoint() {
+    async fn member_leave_with_music_off_skips_music_purge() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
@@ -4751,7 +4753,7 @@ mod tests {
         );
         assert!(
             lifecycle_write(&store, &leave, false).await.is_none(),
-            "music off: the leave must not touch the database"
+            "music off: the leave must skip the music purge"
         );
         assert!(
             lifecycle_write(&store, &leave, true).await.is_some(),
