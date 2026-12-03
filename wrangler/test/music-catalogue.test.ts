@@ -26,7 +26,7 @@ function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1
   } };
 }
 
-test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 5000 }, async (t) => {
+test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 10_000 }, async (t) => {
   const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
   const bundle = await build({
     stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
@@ -36,7 +36,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       export default {
         fetch(request, env, ctx) {
           if (new URL(request.url).hostname === "public") return worker.fetch(request);
-          return new MusicControl(ctx, env).fetch(request);
+          return fetch("https://gate.fixture/arrived").then(() => new MusicControl(ctx, env).fetch(request));
         },
       };
       export class FixtureCatalogue extends Catalogue {
@@ -88,6 +88,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   let holdPage: (() => Promise<void>) | undefined;
   const newGate = () => ({ entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() });
   let gate = newGate();
+  const arrivals: number[] = []; // when each control call reached the Worker, before its Durable Object
+  let gateEnteredAt = 0; // when the Durable Object last reached a held gate
   let pages = [fixtures.first, fixtures.last];
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
@@ -98,6 +100,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
     },
     outboundService: async (request: Request) => {
       if (new URL(request.url).hostname === "gate.fixture") {
+        if (new URL(request.url).pathname === "/arrived") return (arrivals.push(Date.now()), new Response(null));
+        gateEnteredAt = Date.now();
         gate.entered.resolve();
         await gate.release.promise;
         return new Response(null);
@@ -165,23 +169,30 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "rain", expires_at_ms: Date.now() + 5_000, x: 1 })))).status, 400);
   assert.equal((await expiring(Date.now() + 5_000)).status, 200);
   // Searches queued behind a held input gate: the one that lapses while it
-  // waits is refused without ranking; the one still live is ranked.
-  const lapse = () => new Promise((resolve) => setTimeout(resolve, 150));
+  // waits is refused without ranking; the one still live is ranked. The gate
+  // opens only after both reached the Worker live and the short one lapsed.
+  const until = async (time: number) => { while (Date.now() <= time) await new Promise((resolve) => setTimeout(resolve, 10)); };
   const ranked = await fixture("ranks");
   const held = fixture("block");
   await gate.entered.promise;
-  const queued = [expiring(Date.now() + 50), expiring(Date.now() + 5_000)];
-  await lapse();
+  const mark = arrivals.length;
+  const lapsing = Date.now() + 500;
+  const queued = [expiring(lapsing), expiring(Date.now() + 5_000)];
+  while (arrivals.length < mark + 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(arrivals.slice(mark).every((time) => time < lapsing), "both searches arrived live");
+  await until(lapsing);
   gate.release.resolve();
   await held;
   assert.deepEqual(await Promise.all(queued.map(async (response) => (await response).status)), [408, 200]);
   assert.equal(await fixture("ranks"), ranked + 1);
-  // A search that enters live but lapses during its own alarm bootstrap is not ranked.
+  // A search that reaches its own alarm bootstrap live and lapses there is not ranked.
   gate = newGate();
   await fixture("unschedule");
-  const bootstrapping = expiring(Date.now() + 50);
+  const bootstrapExpiry = Date.now() + 500;
+  const bootstrapping = expiring(bootstrapExpiry);
   await gate.entered.promise;
-  await lapse();
+  assert.ok(gateEnteredAt < bootstrapExpiry, "the search reached the bootstrap live");
+  await until(bootstrapExpiry);
   gate.release.resolve();
   assert.equal((await bootstrapping).status, 408);
   assert.equal(await fixture("ranks"), ranked + 1);
