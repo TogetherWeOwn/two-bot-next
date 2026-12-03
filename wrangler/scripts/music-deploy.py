@@ -6,10 +6,12 @@ local claim:
 
   live      the environment serves exactly one version, at 100%, tagged SHA
             (and, with --pool, that MUSIC_POOL_SIZE)
-  staging   staging serves SHA, uploaded by a successful staging run of the
-            workflow on main (the staging-first rule)
-  handoff   a production pool above zero needs staging's pool at zero: the
-            three Discord apps are shared, so only one deployment may hold them
+  promote   one staging snapshot: staging serves SHA, uploaded by a successful
+            staging run of the workflow on main (the staging-first rule), and a
+            committed production pool above zero needs that staging pool at
+            zero (the three Discord apps are shared)
+  drain     production serves SHA, uploaded by a successful production or
+            drain run of the workflow on main, so drain never ships new code
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -27,7 +29,7 @@ from pathlib import Path
 CONFIG = "music.wrangler.toml"
 WORKFLOW = ".github/workflows/deploy-music-production.yml"
 POOL = "MUSIC_POOL_SIZE"
-STAGING_MESSAGE = re.compile(r"music staging run ([1-9][0-9]{0,19})")
+RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
 
 
 class Refused(Exception):
@@ -53,22 +55,24 @@ def require_tag(version: dict, sha: str) -> str:
     return str(annotations.get("workers/message") or "")
 
 
-def staging_run_id(message: str) -> str:
-    match = STAGING_MESSAGE.fullmatch(message)
-    if not match:
-        raise Refused("the staging version was not uploaded by this workflow")
-    return match.group(1)
+def uploader(message: str, actions: set[str]) -> tuple[str, str]:
+    """The (action, run ID) a version's message names, if `actions` allows it."""
+    match = RUN_MESSAGE.fullmatch(message)
+    if not match or match.group(1) not in actions:
+        raise Refused(f"the live version was not uploaded by a {'/'.join(sorted(actions))} run of this workflow")
+    return match.group(1), match.group(2)
 
 
-def require_staging_run(run: dict, run_id: str, sha: str, repo: str) -> None:
-    """The run that uploaded staging: this workflow, from main, staging action, success."""
+def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> None:
+    """The uploading run: this workflow, from main, the named action on `sha`, success."""
     if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
             or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
             or (run.get("repository") or {}).get("full_name") != repo
             or (run.get("head_repository") or {}).get("full_name") != repo
-            or run.get("display_title") != f"music staging {sha}"
+            or run.get("display_title") != f"music {action} {sha}"
+            or run.get("run_attempt") != 1
             or run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise Refused(f"run {run_id} is not a successful staging deploy of {sha} from main")
+        raise Refused(f"run {run_id} is not a successful first-attempt {action} deploy of {sha} from main")
 
 
 def live_pool(version: dict) -> int | None:
@@ -111,16 +115,25 @@ def served(env: str) -> dict:
     return wrangler(env, "versions", "view", version_id)
 
 
+def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
+    """The run ID that uploaded `version`, once GitHub confirms that run."""
+    action, run_id = uploader(require_tag(version, sha), actions)
+    run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
+                                    check=True, capture_output=True, text=True).stdout)
+    require_run(run, action, run_id, sha, repo)
+    return run_id
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "staging", "handoff"])
+    parser.add_argument("check", choices=["live", "promote", "drain"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", type=int, help="live: also require this served pool size")
     args = parser.parse_args(argv)
     try:
-        if args.check != "handoff" and not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+        if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "live":
             version = served(args.env)
@@ -128,17 +141,15 @@ def main(argv: list[str]) -> int:
             if args.pool is not None and live_pool(version) != args.pool:
                 raise Refused(f"{args.env} does not serve MUSIC_POOL_SIZE {args.pool}")
             print(f"{args.env} serves {version.get('id')} tagged {args.sha}")
-        elif args.check == "staging":
-            run_id = staging_run_id(require_tag(served("staging"), args.sha))
-            run = json.loads(subprocess.run(
-                ["gh", "api", f"repos/{args.repo}/actions/runs/{run_id}"],
-                check=True, capture_output=True, text=True).stdout)
-            require_staging_run(run, run_id, args.sha, args.repo)
-            print(f"staging serves {args.sha} from run {run_id}")
-        else:
+        elif args.check == "promote":
+            staging = served("staging")
+            run_id = proven(staging, {"staging"}, args.sha, args.repo)
             pool = committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production")
-            require_handoff(pool, served("staging") if pool else None)
-            print(f"production pool {pool}: shared-app handoff verified")
+            require_handoff(pool, staging)
+            print(f"staging serves {args.sha} from run {run_id}; production pool {pool} handoff verified")
+        else:
+            run_id = proven(served("production"), {"production", "drain"}, args.sha, args.repo)
+            print(f"production serves {args.sha} from run {run_id}")
     except (Refused, subprocess.CalledProcessError, ValueError) as error:
         print(f"::error::Refusing music {args.check}: {error}")
         return 1

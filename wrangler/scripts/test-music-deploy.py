@@ -28,7 +28,7 @@ def run(**overrides):
     base = {"id": 42, "path": ".github/workflows/deploy-music-production.yml@refs/heads/main",
             "event": "workflow_dispatch", "head_branch": "main", "repository": {"full_name": REPO},
             "head_repository": {"full_name": REPO}, "display_title": f"music staging {SHA}",
-            "status": "completed", "conclusion": "success"}
+            "run_attempt": 1, "status": "completed", "conclusion": "success"}
     return base | overrides
 
 
@@ -46,18 +46,22 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(music.Refused):
                 music.require_tag(bad, SHA)
 
-    def test_staging_run_must_be_a_successful_staging_dispatch_on_main(self):
-        self.assertEqual(music.staging_run_id("music staging run 42"), "42")
+    def test_uploader_must_be_a_successful_dispatch_of_the_named_action_on_main(self):
+        self.assertEqual(music.uploader("music staging run 42", {"staging"}), ("staging", "42"))
+        self.assertEqual(music.uploader("music drain run 42", {"production", "drain"}), ("drain", "42"))
         for message in ("", "music production run 42", "music staging run 0", "music staging run 42 x"):
             with self.subTest(message=message), self.assertRaises(music.Refused):
-                music.staging_run_id(message)
-        music.require_staging_run(run(), "42", SHA, REPO)
+                music.uploader(message, {"staging"})
+        with self.assertRaises(music.Refused):
+            music.uploader("music staging run 42", {"production", "drain"})
+        music.require_run(run(), "staging", "42", SHA, REPO)
+        music.require_run(run(display_title=f"music drain {SHA}"), "drain", "42", SHA, REPO)
         for change in ({"id": 43}, {"path": ".github/workflows/other.yml"}, {"event": "push"},
                        {"head_branch": "feat/x"}, {"head_repository": {"full_name": "fork/two-bot-next"}},
                        {"display_title": f"music production {SHA}"}, {"display_title": f"music staging {'b' * 40}"},
-                       {"status": "in_progress"}, {"conclusion": "failure"}):
+                       {"run_attempt": 2}, {"status": "in_progress"}, {"conclusion": "failure"}):
             with self.subTest(change=change), self.assertRaises(music.Refused):
-                music.require_staging_run(run(**change), "42", SHA, REPO)
+                music.require_run(run(**change), "staging", "42", SHA, REPO)
 
     def test_live_pool_fails_closed_on_unreadable_values(self):
         self.assertEqual(music.live_pool(version()), 0)
@@ -75,7 +79,8 @@ class MusicDeployTest(unittest.TestCase):
                 music.require_handoff(3, staging)
 
     def test_cli_refuses_a_short_sha_before_reading_cloudflare(self):
-        self.assertEqual(music.main(["live", "--sha", "abc"]), 1)
+        for check in ("live", "promote", "drain"):
+            self.assertEqual(music.main([check, "--sha", "abc"]), 1)
 
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
