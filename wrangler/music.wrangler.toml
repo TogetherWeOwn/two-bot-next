@@ -1,7 +1,7 @@
 # two-music: the TWO Music control Worker (docs/music-voice-node-spike.md).
-# No deploy workflow targets this config yet; production music config is a
-# separate protected change. Secrets (MUSIC_CONTROL_HMAC, NNTUNE_API_KEY) and
-# NNTUNE_API_BASE are set per environment, never committed.
+# deploy-music-staging.yml deploys [env.staging] only; production music config
+# is a separate protected change. Secrets (MUSIC_CONTROL_HMAC, NNTUNE_API_KEY,
+# MUSIC_BOT_TOKEN_<n>) and NNTUNE_API_BASE are set per environment, never committed.
 name = "two-music"
 main = "src/music/index.ts"
 compatibility_date = "2026-09-29"
@@ -10,8 +10,15 @@ preview_urls = false
 
 [env.staging]
 name = "two-music-staging"
-workers_dev = false
+# The origin serves only the keyed qualification smoke (src/music/staging.ts).
+workers_dev = true
 preview_urls = false
+
+[env.staging.vars]
+MUSIC_POOL_SIZE = "2"
+
+[env.staging.observability]
+enabled = true
 
 [[env.staging.durable_objects.bindings]]
 name = "CATALOGUE"
@@ -21,10 +28,17 @@ class_name = "Catalogue"
 name = "GUILD_MUSIC"
 class_name = "GuildMusic"
 
-# Its container image and instance settings arrive with the staging worker image.
 [[env.staging.durable_objects.bindings]]
 name = "MUSIC_BOT"
 class_name = "MusicBot"
+
+# One music-worker container per pool identity (S1, S2).
+[[env.staging.containers]]
+class_name = "MusicBot"
+image = "../crates/music-worker/Dockerfile"
+image_build_context = ".."
+instance_type = "lite"
+max_instances = 2
 
 [[env.staging.migrations]]
 tag = "v1"

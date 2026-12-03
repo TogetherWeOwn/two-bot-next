@@ -178,6 +178,14 @@ Pass criteria (all must hold):
 - [ ] actual sustained playback without dropouts documented with UTC bounds and duration
 - [ ] CPU, RSS and measured GB per hour recorded with actual observation bounds
 
+Run the join gate from protected `main` with `gh workflow run deploy-music-staging.yml
+--ref main -f joins=50 -f channel_id=<staging voice channel>`. It deploys
+`two-music-staging` and drives each join through the real lease, launch and
+stop-and-confirm path. The run fails unless at least 49 receipts are audible and
+every receipt reports zero `close_4017` and zero `media_datagrams`. `joins=0`
+deploys without joining. The rekey, sustained-playback and footprint rows still
+need their own evidence.
+
 ## Decision record: Container vs VPS
 
 | | Cloudflare Container (`basic`) | Small VPS (OVH VPS-1) |

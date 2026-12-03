@@ -69,6 +69,7 @@ from voice_measurement_policy import (
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 DEPLOY = "deploy-staging.yml"
+MUSIC = "deploy-music-staging.yml"
 VOICE = "voice-synthetic.yml"
 HELP = "help-embed-synthetic.yml"
 USER_FLOW = "synthetic-user-flow.yml"
@@ -105,6 +106,7 @@ INHERITED_GUARD = "inputs.staging_use_expires_at != ''"
 EXPLICIT_STANDALONE_GUARD = STANDALONE_GUARD + " && !inputs.deploy_staging_call"
 EXPLICIT_INHERITED_GUARD = "(inputs.deploy_staging_call || " + INHERITED_GUARD + ")"
 MAIN_ONLY = "github.ref == 'refs/heads/main'"
+MUSIC_GUARD = f"{MAIN_ONLY} && github.ref_protected"
 VOICE_MOVE_GUARD = f"inputs.verify_lease && {MAIN_ONLY} && github.ref_protected && github.run_attempt == 1"
 AUTOMOD_GUARD = (
     f"inputs.rehearse && github.repository_id == '1396224242' && {MAIN_ONLY}"
@@ -634,6 +636,12 @@ def repository_errors(wfs, canonical):
             if (events(workflow) != ("workflow_dispatch",) or job.get("if") != AUTOMOD_GUARD
                     or "concurrency" in job or workflow.get("concurrency") != automod_queue(canonical)):
                 errors.append(f"{file}: dispatch must hold the guarded canonical lifecycle lock")
+        if file == MUSIC:
+            job = (workflow.get("jobs") or {}).get("deploy") or {}
+            if (events(workflow) != ("workflow_dispatch",) or job.get("if") != MUSIC_GUARD
+                    or job.get("environment") != "staging" or "concurrency" in job
+                    or workflow.get("concurrency") != music_queue(canonical)):
+                errors.append(f"{file}: dispatch must hold the guarded canonical lifecycle lock")
         triggers = tuple(t for t in events(workflow) if t != "workflow_call")
         nodes = [("workflow", workflow)] + list((workflow.get("jobs") or {}).items())
         for name, node in nodes:
@@ -652,6 +660,7 @@ def repository_errors(wfs, canonical):
                           or (file == STAGING_SOAK and admitted_soak(wfs))
                           or (file == VOICE_MOVE and name == "verify-lease")
                           or (file == AUTOMOD and name == "dry-run")
+                          or (file == MUSIC and name == "deploy")
                           or (dormant_pre_sweep and (file, name) == (PRE_REAPER, "sweep"))
                           or (measurement and (name in MEASUREMENT_STAGING_JOBS or name in MEASUREMENT_CALLS))
                           or (file, name) in EXEMPT)
@@ -674,6 +683,12 @@ def squash(value):
 
 def expr(text):
     return f"${{{{ {text} }}}}"
+
+
+def music_queue(canonical):
+    return {"group": expr(f"{MUSIC_GUARD} && '{canonical}' || "
+                          "format('music-staging-refused-{0}', github.run_id)"),
+            "cancel-in-progress": "false", "queue": "max"}
 
 
 def voice_move_queue(canonical):
@@ -923,6 +938,7 @@ def target_fixture(group=FIXTURE_GROUP):
     wfs[MEASUREMENT]["concurrency"] = measurement_queue(group)
     wfs[VOICE_MOVE]["concurrency"] = voice_move_queue(group)
     wfs[AUTOMOD]["concurrency"] = automod_queue(group)
+    wfs[MUSIC]["concurrency"] = music_queue(group)
     jobs = deploy["jobs"]
     for workflow in (deploy, wfs[VOICE], wfs[HELP]):
         strip_staging_use(workflow)

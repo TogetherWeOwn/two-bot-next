@@ -1,0 +1,94 @@
+name: deploy-music-staging
+run-name: Deploy TWO Music staging from ${{ github.sha }} (${{ inputs.joins }} joins)
+
+on:
+  workflow_dispatch:
+    inputs:
+      joins:
+        description: Qualification joins to run after deploying (0 deploys only; 50 is the Phase 4c gate)
+        type: string
+        default: "1"
+        required: true
+      channel_id:
+        description: Staging voice channel ID for the synthetic joins (unused when joins is 0)
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && github.ref_protected && 'staging-lifecycle' || format('music-staging-refused-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: wrangler/package-lock.json
+      - run: npm ci
+      - name: Deploy two-music-staging and run the qualification joins
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_BOT_TOKEN_1: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
+          MUSIC_BOT_TOKEN_2: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
+          JOINS: ${{ inputs.joins }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
+        run: |
+          set -euo pipefail
+          [[ "$JOINS" =~ ^(0|[1-9][0-9]?)$ ]]
+          (( JOINS <= 50 ))
+          [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ ]]
+          (( JOINS == 0 )) || [[ "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]
+          [[ "$MUSIC_SMOKE_CHANNEL_ID" =~ ^([1-9][0-9]{16,19})?$ ]]
+          test -n "$MUSIC_BOT_TOKEN_1"
+          test -n "$MUSIC_BOT_TOKEN_2"
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          export MUSIC_SMOKE_AUTH
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2}' > "$scratch/secrets.json"
+          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
+            --secrets-file "$scratch/secrets.json" --var "MUSIC_GUILD_ID:$MUSIC_GUILD_ID" \
+            --var "MUSIC_SMOKE_CHANNEL_ID:$MUSIC_SMOKE_CHANNEL_ID"
+          worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
+          [[ "$worker" =~ ^(https://)?two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
+          for (( join = 1; join <= JOINS; join++ )); do
+            : > "$scratch/receipt"
+            status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
+              curl --config - --silent --show-error --max-time 180 --output "$scratch/receipt" \
+                --write-out '%{http_code}' --request POST "https://${worker#https://}/smoke") || status=000
+            body=$(jq -c 'objects' "$scratch/receipt" 2>/dev/null) || body=
+            jq -nc --arg status "$status" --argjson body "${body:-null}" '($body // {}) + {status: $status}' | \
+              tee -a "$scratch/receipts"
+          done
+          (( JOINS == 0 )) && exit 0
+          # Phase 4c: at least 98% audible, zero 4017 closes, zero inbound media datagrams.
+          jq -se --argjson joins "$JOINS" '
+            { joins: $joins,
+              audible: map(select(.status == "200" and .self_deaf == true and (.opus_frames_sent | type == "number" and . > 0))) | length,
+              close_4017: map(.close_4017 // 0) | add,
+              media_datagrams: map(.media_datagrams // 0) | add }
+            | ., (.audible * 50 >= .joins * 49 and .close_4017 == 0 and .media_datagrams == 0)' "$scratch/receipts" | \
+            tee -a "$GITHUB_STEP_SUMMARY"

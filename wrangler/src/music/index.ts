@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
+import { smoke, type SmokeEnv } from "./staging.ts";
 
 export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";
@@ -26,8 +27,9 @@ function route({ url, method }: Request) {
 }
 
 // Internal control routes are reachable only through the MusicControl
-// service-binding entrypoint, never this Worker's public origin.
-export default { fetch: () => new Response(null, { status: 404 }) };
+// service-binding entrypoint, never this Worker's public origin. The origin
+// serves only the staging smoke, and only where its per-run key is set.
+export default { fetch: (request: Request, env: SmokeEnv) => smoke(request, env) };
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {
