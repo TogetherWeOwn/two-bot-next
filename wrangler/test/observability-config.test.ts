@@ -102,7 +102,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     disabled: real.replace(block, (b) => b.replace(/^enabled = true$/m, "enabled = false")),
     sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
     tracesOff: real.replace(/^(\[env\.production\.observability\.traces\]\n)enabled = true$/m, "$1enabled = false"),
-    tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = [\d.]+$/m, "$1head_sampling_rate = 1"),
+    tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = \S+$/m, "$1head_sampling_rate = 1"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
