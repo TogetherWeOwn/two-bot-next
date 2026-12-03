@@ -4,7 +4,10 @@
 //! with the shared control envelope and sent over the two-bot Worker's
 //! outbound route. It never goes to NNTune or the public internet.
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{future::Future, pin::Pin};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, Request};
@@ -16,13 +19,15 @@ use music_core::control::{Direction, Envelope};
 use rand::{rngs::SysRng, TryRng};
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_gateway::Event;
-use twilight_model::application::command::{CommandOptionChoice, CommandOptionChoiceValue};
+use twilight_model::application::command::{
+    CommandOptionChoice, CommandOptionChoiceValue, CommandOptionType,
+};
 use twilight_model::application::interaction::application_command::CommandOptionValue as Value;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
-use two_bot_core::commands::MUSIC_QUERY_MAX;
+use two_bot_core::commands::{MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES};
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
 use two_bot_discord::voice_rooms::RoomHttp;
@@ -228,6 +233,20 @@ pub struct MusicCommands<R> {
     replies: Arc<R>,
     jobs: Arc<tokio::sync::Semaphore>,
     owns: Owns,
+    busy: Busy,
+}
+
+/// In-flight `(member, is a command)` pairs: one autocomplete and one command each.
+type Busy = Arc<Mutex<HashSet<(u64, bool)>>>;
+
+/// Clears a member's in-flight mark when their answer ends, even on panic.
+struct InFlight(Busy, (u64, bool));
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut busy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.remove(&self.1);
+    }
 }
 
 /// Whether the command dispatcher yields this interaction to `/music`.
@@ -239,18 +258,35 @@ pub const JOBS: usize = 8;
 impl<R: InteractionReplies + 'static> MusicCommands<R> {
     /// Read the member's voice channel now, then answer off the gateway path.
     pub fn observe(&self, event: &Event, cache: &DefaultInMemoryCache) {
-        if let Event::InteractionCreate(interaction) = event {
-            let job = self.accept(&interaction.0, cache);
-            let permit = Arc::clone(&self.jobs).try_acquire_owned();
-            if let (Some(job), Ok(permit)) = (job, permit) {
-                let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
-                let run = Self::run(music, replies, interaction.0.clone(), job);
-                tokio::spawn(async move {
-                    run.await;
-                    drop(permit)
-                });
-            }
-        }
+        let Event::InteractionCreate(interaction) = event else {
+            return;
+        };
+        let (Some(job), Some(member)) =
+            (self.accept(&interaction.0, cache), interaction.author_id())
+        else {
+            return;
+        };
+        let jobs = Arc::clone(&self.jobs);
+        // Autocomplete takes two slots at once and keeps one, so a command can still answer.
+        let permit = match job {
+            Job::Run(..) => jobs.try_acquire_owned().ok(),
+            Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
+                drop(two.split(1));
+                two
+            }),
+        };
+        let key = (member.get(), matches!(job, Job::Run(..)));
+        let busy = || self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(permit) = permit.filter(|_| busy().insert(key)) else {
+            return;
+        };
+        let flight = InFlight(Arc::clone(&self.busy), key);
+        let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
+        let run = Self::run(music, replies, interaction.0.clone(), job);
+        tokio::spawn(async move {
+            run.await;
+            drop((permit, flight))
+        });
     }
 
     fn accept(&self, interaction: &Interaction, cache: &DefaultInMemoryCache) -> Option<Job> {
@@ -260,31 +296,40 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
             return None;
         };
-        let sub = data.options.first().filter(|_| (self.owns)(interaction))?;
+        let one = data.options.len() == 1 && (self.owns)(interaction);
+        let sub = data.options.first().filter(|_| one)?;
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
-        let value = options.first().map(|option| &option.value);
+        let known = |name: &str| ["song", "page"].contains(&name);
+        if options.len() > 1 || options.iter().any(|option| !known(&option.name)) {
+            return None;
+        }
+        let option = |name| options.iter().find(|option| option.name == name);
+        let value = |name| option(name).map(|option| &option.value);
         let in_voice = interaction
             .author_id()
             .is_some_and(|id| cache.voice_state(id, guild).is_some());
         if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
-            return match value {
-                Some(Value::Focused(text, _)) if sub.name == "play" => {
+            return match value("song") {
+                Some(Value::Focused(text, CommandOptionType::String)) if sub.name == "play" => {
                     Some(Job::Suggest(in_voice.then(|| text.clone())))
                 }
                 _ => None,
             };
         }
-        let control = match (sub.name.as_str(), value) {
-            ("play", Some(Value::String(song))) => Control::Play(song.clone()),
-            ("queue", Some(&Value::Integer(page))) => Control::Queue(u32::try_from(page).ok()?),
-            ("queue", None) => Control::Queue(1),
-            ("np", _) => Control::NowPlaying,
-            ("pause", _) => Control::Pause,
-            ("resume", _) => Control::Resume,
-            ("skip", _) => Control::Skip,
-            ("stop", _) => Control::Stop,
+        let control = match (sub.name.as_str(), value("song"), value("page")) {
+            ("play", Some(Value::String(song)), None) => Control::Play(song.clone()),
+            ("queue", None, Some(&Value::Integer(page))) => {
+                Control::Queue(u32::try_from(page).unwrap_or(0))
+            }
+            (_, Some(_), _) | (_, _, Some(_)) => return None,
+            ("queue", ..) => Control::Queue(1),
+            ("np", ..) => Control::NowPlaying,
+            ("pause", ..) => Control::Pause,
+            ("resume", ..) => Control::Resume,
+            ("skip", ..) => Control::Skip,
+            ("stop", ..) => Control::Stop,
             _ => return None,
         };
         let member = interaction.member.as_ref()?;
@@ -306,9 +351,19 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
     ) {
         let (at, control) = match job {
             Job::Suggest(text) => {
+                let now = tokio::time::Instant::now();
+                let deadline = now + window_left(interaction.id.get(), SystemTime::now());
+                let search = deadline
+                    .checked_sub(REPLY)
+                    .unwrap_or(now)
+                    .min(now + SUGGEST);
                 let songs = match text {
-                    Some(text) => music.search(&text).await.unwrap_or_default(),
-                    None => Vec::new(),
+                    Some(text) if search > now => {
+                        tokio::time::timeout_at(search, music.search(&text))
+                            .await
+                            .map_or_else(|_| Vec::new(), Result::unwrap_or_default)
+                    }
+                    _ => Vec::new(),
                 };
                 let choices = songs.into_iter().filter_map(choice).collect();
                 let response = InteractionResponse {
@@ -318,7 +373,11 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                         ..Default::default()
                     }),
                 };
-                let _ = replies.respond(&interaction, response).await;
+                // An expired window gets no callback: Discord would refuse it anyway.
+                if tokio::time::Instant::now() < deadline {
+                    let reply = replies.respond(&interaction, response);
+                    let _ = tokio::time::timeout_at(deadline, reply).await;
+                }
                 return;
             }
             Job::Run(at, control) => (at, control),
@@ -363,6 +422,10 @@ fn is_mbid(value: &str) -> bool {
 
 async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {
     let control = match control {
+        Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)) => {
+            return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
+        }
+        Control::Play(song) if song.trim().is_empty() => return "Name a song to play.".to_owned(),
         Control::Play(song) if !is_mbid(&song) => match music.search(&song).await {
             Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
                 Some(song) => Control::Play(song.mbid),
@@ -383,12 +446,14 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
-        Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song)),
+        Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
         Ok(Reply::Queue { page, pages, songs }) => {
-            let rows: String = songs
+            let shown = &songs[..songs.len().min(MAX_ROWS)];
+            let units = BUDGET / shown.len() - 3;
+            let rows: String = shown
                 .iter()
-                .map(|song| format!("\n- {}", line(song)))
+                .map(|song| format!("\n- {}", line(song, units)))
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
@@ -396,9 +461,42 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
     }
 }
 
-fn line(song: &Song) -> String {
-    format!("{} — {}", escape(&song.title), escape(&song.artist))
+/// Escaped `title — artist`, cut to `units` UTF-16 units with an ellipsis.
+fn line(song: &Song, units: usize) -> String {
+    let text = format!("{} — {}", escape(&song.title), escape(&song.artist));
+    if text.encode_utf16().count() <= units {
+        return text;
+    }
+    let mut used = 1;
+    let fit = text.chars().take_while(|ch| {
+        used += ch.len_utf16();
+        used <= units
+    });
+    let mut fit: String = fit.collect();
+    if fit.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1 {
+        fit.pop();
+    }
+    fit + "…"
 }
+
+/// Time left in Discord's three-second autocomplete window, timed from the
+/// interaction ID's creation so gateway delay counts.
+fn window_left(id: u64, now: SystemTime) -> Duration {
+    let created = UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS);
+    let left = (created + Duration::from_secs(3)).duration_since(now);
+    left.unwrap_or_default().min(Duration::from_secs(3))
+}
+
+/// Autocomplete time kept for the reply after a search.
+const REPLY: Duration = Duration::from_secs(1);
+
+/// Milliseconds from the Unix epoch to the first second of 2015.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+/// UTF-16 units for catalogue text, leaving room for the reply's own words.
+const BUDGET: usize = 1900;
+/// The longest an autocomplete search may take.
+const SUGGEST: Duration = Duration::from_secs(1);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 
@@ -435,6 +533,7 @@ fn from_vars(
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        busy: Arc::default(),
         owns,
     };
     Some(Arc::new(move |event, cache| commands.observe(event, cache)))
