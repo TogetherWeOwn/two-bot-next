@@ -75,9 +75,16 @@ fn song(mbid: &str, title: &str) -> Song {
     serde_json::from_value(json!({"mbid": mbid, "title": title, "artist": "Artist"})).unwrap()
 }
 
+/// A snowflake minted now, so autocomplete still has Discord's window left.
+fn fresh_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ms = u64::try_from(now.as_millis()).unwrap() - DISCORD_EPOCH_MS;
+    (ms << 22).to_string()
+}
+
 fn interaction(kind: u8, guild: &str, name: &str, sub: Json) -> Interaction {
     serde_json::from_value(json!({
-        "id": "1", "application_id": "2", "attachment_size_limit": 10485760,
+        "id": fresh_id(), "application_id": "2", "attachment_size_limit": 10485760,
         "authorizing_integration_owners": {}, "entitlements": [], "type": kind,
         "token": "token", "guild_id": guild, "channel_id": "30",
         "member": {"user": {"id": "7", "username": "member", "discriminator": "0"},
@@ -298,11 +305,27 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
-    for (page, refused) in [(0, true), (101, true), (-1, true), (100, false)] {
+    for (page, sent) in [
+        (0, None),
+        (101, None),
+        (-1, None),
+        (100, Some(Control::Queue(100))),
+    ] {
         let page = json!({"name": "page", "type": 4, "value": page});
-        let said = said("queue", page, Some(Reply::NowPlaying(None))).await;
-        assert_eq!(said == "Pick a queue page from 1 to 100.", refused);
+        let sub = json!({"name": "queue", "type": 1, "options": [page]});
+        let (said, calls) = reply(Fake::default(), Some(20), 2, sub).await;
+        let refused = text(&said) == "Pick a queue page from 1 to 100.";
+        let calls: Vec<_> = calls.into_iter().map(|(_, control)| control).collect();
+        assert_eq!(
+            (refused, calls),
+            (sent.is_none(), sent.into_iter().collect())
+        );
     }
+    let cut = song(MBID, "ab*");
+    assert_eq!(
+        (line(&cut, 4), line(&cut, 5)),
+        ("ab…".into(), "ab\\*…".into())
+    );
     let blank = json!({"name": "song", "type": 3, "value": " "});
     assert_eq!(said("play", blank, None).await, "Name a song to play.");
     let long = |n| song(MBID, &format!("{n}{}", "🎵*".repeat(700)));
@@ -502,7 +525,19 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     assert_eq!(text(&down.0.lock().unwrap()[0]), UNAVAILABLE);
     let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
-    let late = answer(Arc::new(Stalled), Replies::default(), (Some(20), 4), sub).await;
+    let start = tokio::time::Instant::now();
+    let late = answer(
+        Arc::new(Stalled),
+        Replies::default(),
+        (Some(20), 4),
+        sub.clone(),
+    )
+    .await;
+    assert_eq!(
+        start.elapsed(),
+        SUGGEST,
+        "a stalled search is cut at one second"
+    );
     let choices = late.0.lock().unwrap()[0]
         .data
         .as_ref()
@@ -510,7 +545,30 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
         .choices
         .clone();
     assert_eq!(choices, Some(Vec::new()));
-    let commands = commands(Arc::new(Fake::default()));
+    let fake = Arc::new(Fake::default());
+    let commands = commands(Arc::clone(&fake) as _);
+    let mut queued = interaction(4, "10", "music", sub);
+    queued.id = twilight_model::id::Id::new(1);
+    let job = commands.accept(&queued, &cache(Some(20))).unwrap();
+    let replies = Arc::clone(&commands.replies);
+    MusicCommands::run(
+        Arc::clone(&commands.music),
+        Arc::clone(&replies),
+        queued,
+        job,
+    )
+    .await;
+    assert!(
+        fake.2.lock().unwrap().is_empty(),
+        "no search once the window is spent"
+    );
+    let at = |ms| UNIX_EPOCH + Duration::from_millis(DISCORD_EPOCH_MS + ms);
+    assert_eq!(
+        suggest_budget(5_000 << 22, at(6_500)),
+        Duration::from_millis(500)
+    );
+    let sent = replies.0.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.data.unwrap().choices, Some(Vec::new()));
     let other = json!({"name": "other", "type": 3, "value": "x"});
     let number = json!({"name": "song", "type": 4, "value": "1", "focused": true});
     for (kind, option) in [(2, other.clone()), (4, other), (4, number)] {

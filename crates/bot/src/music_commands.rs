@@ -4,7 +4,8 @@
 //! with the shared control envelope and sent over the two-bot Worker's
 //! outbound route. It never goes to NNTune or the public internet.
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, Request};
@@ -241,19 +242,28 @@ pub const JOBS: usize = 8;
 impl<R: InteractionReplies + 'static> MusicCommands<R> {
     /// Read the member's voice channel now, then answer off the gateway path.
     pub fn observe(&self, event: &Event, cache: &DefaultInMemoryCache) {
-        if let Event::InteractionCreate(interaction) = event {
-            let job = self.accept(&interaction.0, cache);
-            // Autocomplete never takes the last slot, so a command can still answer.
-            let spare = matches!(job, Some(Job::Run(..))) || self.jobs.available_permits() > 1;
-            let permit = Arc::clone(&self.jobs).try_acquire_owned();
-            if let (Some(job), true, Ok(permit)) = (job, spare, permit) {
-                let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
-                let run = Self::run(music, replies, interaction.0.clone(), job);
-                tokio::spawn(async move {
-                    run.await;
-                    drop(permit)
-                });
-            }
+        let Event::InteractionCreate(interaction) = event else {
+            return;
+        };
+        let Some(job) = self.accept(&interaction.0, cache) else {
+            return;
+        };
+        let jobs = Arc::clone(&self.jobs);
+        // Autocomplete takes two slots at once and keeps one, so a command can still answer.
+        let permit = match job {
+            Job::Run(..) => jobs.try_acquire_owned().ok(),
+            Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
+                drop(two.split(1));
+                two
+            }),
+        };
+        if let Some(permit) = permit {
+            let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
+            let run = Self::run(music, replies, interaction.0.clone(), job);
+            tokio::spawn(async move {
+                run.await;
+                drop(permit)
+            });
         }
     }
 
@@ -313,11 +323,14 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
     ) {
         let (at, control) = match job {
             Job::Suggest(text) => {
+                let budget = suggest_budget(interaction.id.get(), SystemTime::now());
                 let songs = match text {
-                    Some(text) => tokio::time::timeout(SUGGEST, music.search(&text))
-                        .await
-                        .map_or_else(|_| Vec::new(), Result::unwrap_or_default),
-                    None => Vec::new(),
+                    Some(text) if !budget.is_zero() => {
+                        tokio::time::timeout(budget, music.search(&text))
+                            .await
+                            .map_or_else(|_| Vec::new(), Result::unwrap_or_default)
+                    }
+                    _ => Vec::new(),
                 };
                 let choices = songs.into_iter().filter_map(choice).collect();
                 let response = InteractionResponse {
@@ -422,12 +435,28 @@ fn line(song: &Song, units: usize) -> String {
         used += ch.len_utf16();
         used <= units
     });
-    fit.collect::<String>() + "…"
+    let mut fit: String = fit.collect();
+    if fit.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1 {
+        fit.pop();
+    }
+    fit + "…"
 }
+
+/// Search time left in Discord's three-second autocomplete window, timed from
+/// the interaction ID's creation so gateway delay counts, with a second kept
+/// for the reply.
+fn suggest_budget(id: u64, now: SystemTime) -> Duration {
+    let created = UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS);
+    let left = (created + Duration::from_secs(2)).duration_since(now);
+    left.unwrap_or_default().min(SUGGEST)
+}
+
+/// Milliseconds from the Unix epoch to the first second of 2015.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 /// UTF-16 units for catalogue text, leaving room for the reply's own words.
 const BUDGET: usize = 1900;
-/// Autocomplete must answer within Discord's three seconds.
+/// The longest an autocomplete search may take.
 const SUGGEST: Duration = Duration::from_secs(1);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
