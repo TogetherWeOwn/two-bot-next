@@ -1023,8 +1023,10 @@ export class TwoBotContainer extends Container<Env> {
     return result.value;
   }
 
-  private async owned<T>(operation: (use?: StagingUse) => Promise<T>): Promise<T> {
+  /** A `signal` aborted while the call waited for the gate refuses before any check runs. */
+  private async owned<T>(operation: (use?: StagingUse) => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.gated(async () => {
+      if (signal?.aborted) throw new OwnershipRefused("deadline_expired");
       if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
       await this.ownership.require(this.id());
       if (!this.boundedStaging()) return operation();
@@ -1729,23 +1731,22 @@ export class TwoBotContainer extends Container<Env> {
     const signal = AbortSignal.timeout(Math.min(remaining, FORWARD_TIMEOUT_MS));
     const forward = await controlRequest(request, "http://c", signal);
     if (!forward) return new Response(null, { status: 400 });
+    if (signal.aborted) return new Response(null, { status: 503 });
     const expired = new Promise<Response>((resolve) => {
       signal.addEventListener("abort", () => resolve(new Response(null, { status: 503 })), { once: true });
     });
-    try {
-      if (signal.aborted) return new Response(null, { status: 503 });
-      return await Promise.race([expired, this.owned(async () => {
-        // A callback that expired while queued leaves no gated work behind.
-        if (signal.aborted) return new Response(null, { status: 503 });
-        await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
-        const container = this.ctx.container;
-        if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
-        return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
-      })]);
-    } catch (error) {
+    // A callback that expired while queued takes no ownership or staging check
+    // inside the gate, and its late refusal is handled here, after the race.
+    const admitted = this.owned(async () => {
+      await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+      const container = this.ctx.container;
+      if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
+      return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
+    }, signal).catch((error: unknown) => {
       refused(error);
       return new Response(null, { status: 503 });
-    }
+    });
+    return Promise.race([expired, admitted]);
   }
 
   /**

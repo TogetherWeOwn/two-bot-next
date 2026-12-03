@@ -83,6 +83,40 @@ test("the fenced callback reaches only an already-running container", async () =
   assert.deepEqual(ports, [8080]);
 });
 
+test("a callback that expires at the real gate takes no ownership check and leaves no rejection", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let gate = held; // another caller holds the Durable Object's input gate
+  const checks: string[] = [];
+  const container = Object.assign(Object.create(TwoBotContainer.prototype), {
+    env: { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC }, defaultPort: 8080, id: () => "d",
+    initialization: Promise.resolve(), recoveryFailed: false, boundedStaging: () => false,
+    ctx: {
+      container: { running: true, getTcpPort: () => assert.fail("an expired callback must never dispatch") },
+      blockConcurrencyWhile: async <T>(run: () => Promise<T>) => {
+        const turn = gate.then(run);
+        gate = turn.then(() => {}, () => {});
+        return turn;
+      },
+    },
+    ownership: { require: async (id: string) => { checks.push(id); } },
+  }) as { musicCallback(request: Request): Promise<Response> };
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const queued = container.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 30) } }));
+    assert.equal((await queued).status, 503);
+    release();
+    await gate;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, unhandled], [[], []]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 test("the container's own fetch routes the music prefix to the fenced callback", async () => {
   const routed: string[] = [];
   const container = Object.assign(Object.create(TwoBotContainer.prototype), {
