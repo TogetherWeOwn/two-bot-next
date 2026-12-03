@@ -1,22 +1,9 @@
 """Qualify the dedicated Web Jobs receiver on staging inside a staging window.
 
-Signs requests exactly as the two-web-next jobs Worker does (key id
-``web-jobs-staging-v1``, ``sha256=`` HMAC over the canonical POST string, the
-64-hex secret used as-is) and checks four answers from the staging Worker:
-
-1. a request signed with a different secret refuses ``unauthorized``;
-2. a correctly signed cancel of an unmapped event refuses
-   ``action_not_allowed`` before any claim or Discord call;
-3. a correctly signed ``event.upsert`` of a run-scoped staging event succeeds;
-4. the same nonce sent again refuses ``replayed``.
-
-Usage (the workflow runs it inside its staging-use window):
-
-  TWO_WEB_JOBS_SECRET=<64 hex> RUN_ID=<run id> \
-    python3 scripts/staging_web_jobs_qualify.py --output staging-web-jobs-qualify-<run id>.json
-
-The secret comes from the environment only and is never printed or written.
-The evidence file holds statuses, error codes and request ids only.
+Signs like the two-web-next jobs Worker (key id web-jobs-staging-v1) and checks:
+wrong secret -> 401 unauthorized, unmapped cancel -> 403 action_not_allowed,
+one run-scoped event.upsert -> 200, its replay -> 409 replayed. The secret comes
+from TWO_WEB_JOBS_SECRET only; the evidence holds statuses, codes and request ids.
 """
 
 import argparse

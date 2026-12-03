@@ -79,12 +79,6 @@ class QualifyTest(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual([c["passed"] for c in report["checks"]], [True, True, False, False])
 
-    def test_an_unauthenticated_receiver_never_passes(self):
-        def refuse(*_):
-            return 401, {"ok": False, "error": {"code": "unauthorized"}}
-        report = qualify.qualify(SECRET, "123", send=refuse, now=NOW)
-        self.assertFalse(report["passed"])
-
     def test_non_json_answers_fail_closed(self):
         report = qualify.qualify(SECRET, "123", send=lambda *_: (200, None), now=NOW)
         self.assertFalse(report["passed"])

@@ -1,16 +1,9 @@
 name: staging-web-jobs-qualify
 
 # Manual, staging-only qualification of the dedicated Web Jobs receiver
-# (docs/internal-actions-receiver.md, "Web Jobs event sync ingress"). It
-# signs with key id web-jobs-staging-v1 and the `staging` environment secret
-# STAGING_WEB_JOBS_SECRET, the same value as the staging bot Worker secret
-# TWO_INTERNAL_WEB_JOBS_SECRET, so no agent ever holds it. The secret travels
-# only into the HMAC; GitHub masks it as *** and the reviewed script never
-# prints, stores or uploads it. Checks: a wrong-secret request refuses
-# unauthorized, an unmapped cancel refuses action_not_allowed, one run-scoped
-# staging event.upsert succeeds, and its replay refuses replayed. Never runs
-# automatically and has no production path. The separate lifecycle steps start
-# and verify a finite window before the checks and stop it afterwards.
+# (docs/internal-actions-receiver.md). Signs with the `staging` environment
+# secret STAGING_WEB_JOBS_SECRET inside a finite staging-use window; the
+# secret is never printed, stored or uploaded. No production path.
 on:
   workflow_dispatch:
 
