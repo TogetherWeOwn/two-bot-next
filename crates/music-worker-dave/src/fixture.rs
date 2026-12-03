@@ -68,11 +68,20 @@ fn load() -> Result<Api, Error> {
     // write, so a renamed or swapped directory cannot change what loads.
     let api = built.then(|| {
         let file = fs::File::open(&path).map_err(|_| Error)?;
+        // The descriptor must be this process's regular file at that very entry,
+        // not a symlink's target, before anything changes its mode.
+        let owner = fs::metadata("/proc/self").map_err(|_| Error)?.uid();
+        let entry = fs::symlink_metadata(&path).map_err(|_| Error)?;
+        let opened = file.metadata().map_err(|_| Error)?;
+        if !entry.is_file()
+            || (entry.dev(), entry.ino()) != (opened.dev(), opened.ino())
+            || opened.uid() != owner
+        {
+            return Err(Error);
+        }
         file.set_permissions(fs::Permissions::from_mode(0o500))
             .map_err(|_| Error)?;
-        let built = file.metadata().map_err(|_| Error)?;
-        let owner = fs::metadata("/proc/self").map_err(|_| Error)?.uid();
-        if built.uid() != owner || built.mode() & 0o022 != 0 {
+        if file.metadata().map_err(|_| Error)?.mode() & 0o022 != 0 {
             return Err(Error);
         }
         let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());

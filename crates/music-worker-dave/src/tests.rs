@@ -19,7 +19,7 @@ fn native_abi_handles_welcome_and_encryption_failures() {
     assert!(session.proposals(&[0]).unwrap().is_empty());
     assert_eq!(session.proposals(&[1]).unwrap(), [5, 1, 0]);
     assert!(session.advance(false, &[2]).is_err());
-    // Before a key exists, an ignored commit is reported and installs nothing.
+    // Before a group exists, an ignored commit (also flagged through the callback) installs nothing.
     assert!(!session.advance(false, &[3]).unwrap());
     assert!(!session.ready());
     session.welcome(&[1]).unwrap();
@@ -28,6 +28,6 @@ fn native_abi_handles_welcome_and_encryption_failures() {
     assert_eq!(session.protect(&[1, 2, 3]).unwrap(), [1, 2, 3, 9]);
     assert_eq!(session.proposals(&[1]).unwrap(), [5, 1, 0]);
     assert!(session.advance(false, &[1]).unwrap());
-    // An ignored commit is reported as such, even when libdave also flags it.
-    assert!(!session.advance(false, &[3]).unwrap());
+    // Once the group exists, libdave fails a commit it cannot apply.
+    assert!(session.advance(false, &[3]).is_err());
 }

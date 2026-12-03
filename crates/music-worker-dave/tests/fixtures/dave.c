@@ -7,7 +7,7 @@
 
 typedef void (*failure)(const char *, const char *, void *);
 /* The key package reports whether a sender is set and whether user 6 is recognized (a set, as in libdave). */
-typedef struct { failure report; void *context; bool queued; uint8_t sender, members; } Session;
+typedef struct { failure report; void *context; bool queued, established; uint8_t sender, members; } Session;
 
 void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char *)) {
     sink(1, "fixture", 0, "discarded");
@@ -15,7 +15,7 @@ void daveSetLogSinkCallback(void (*sink)(unsigned, const char *, int, const char
 void *daveSessionCreate(void *context, const char *key, failure report, void *data) {
     assert(!context && !key);
     Session *session = malloc(sizeof(*session));
-    *session = (Session){report, data, false, 0, 0};
+    *session = (Session){report, data, false, false, 0, 0};
     return session;
 }
 void daveSessionInit(void *session, uint16_t version, uint64_t channel, const char *user) {
@@ -51,17 +51,22 @@ void daveSessionProcessProposals(void *session, const uint8_t *input, size_t siz
 }
 void *daveSessionProcessCommit(void *session, const uint8_t *input, size_t size) {
     assert(session && size == 1);
+    Session *s = session;
     uint8_t *result = malloc(1);
-    *result = input[0] == 1 && !((Session *)session)->queued ? 2 : input[0];
+    /* libdave ignores a commit only with no group and no queued proposals; otherwise it fails. */
+    bool stray = input[0] == 3 && (s->established || s->queued);
+    *result = (input[0] == 1 && !s->queued) || stray ? 2 : input[0];
     /* libdave may also report an ignored commit through the failure callback. */
-    if (input[0] == 3) ((Session *)session)->report("fixture", "ignored", ((Session *)session)->context);
-    ((Session *)session)->queued = false;
+    if (*result == 3) s->report("fixture", "ignored", s->context);
+    if (*result == 1) s->established = true;
+    s->queued = false;
     return result;
 }
 bool daveCommitResultIsFailed(void *result) { return *(uint8_t *)result == 2; }
 bool daveCommitResultIsIgnored(void *result) { return *(uint8_t *)result == 3; }
 void *daveSessionProcessWelcome(void *session, const uint8_t *input, size_t size) {
     assert(session && size == 1 && input[0] == 1);
+    ((Session *)session)->established = true;
     return malloc(1);
 }
 void *daveSessionGetKeyRatchet(void *session, const char *user) {
