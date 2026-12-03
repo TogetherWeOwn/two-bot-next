@@ -1394,9 +1394,9 @@ Read the variable and the Environment's reviewers again before each dispatch.
 
 The music control Worker (`wrangler/music.wrangler.toml`) deploys only through
 `deploy-music-production.yml`, a manual dispatch from `main` with one exact
-SHA. Its guard requires the SHA on `main` with green `ci-ok` and `worker check`
-in the latest `check.yml` attempt, and main-only `staging` or `production`
-Environments. Every upload is tagged with the SHA, and each job verifies that
+SHA. Its guard requires the SHA on `main` and main-only `staging` or
+`production` Environments; `staging` and `production` also need green `ci-ok`
+and `worker check` in the latest `check.yml` attempt (drain does not). Every upload is tagged with the SHA, and each job verifies that
 Cloudflare serves exactly that version at 100%
 (`wrangler/scripts/music-deploy.py`). Reruns are refused; dispatch again.
 

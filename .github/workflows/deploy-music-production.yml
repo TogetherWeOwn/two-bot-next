@@ -21,10 +21,11 @@ on:
 
 permissions: {}
 
-# One music deploy at a time; a queued drain never cancels a running deploy.
+# One music deploy at a time, FIFO: a queued drain is never dropped or cancelled.
 concurrency:
   group: deploy-music
   cancel-in-progress: false
+  queue: max
 
 jobs:
   guard:
