@@ -1,0 +1,202 @@
+//! `/music` commands: two-bot's side of the TWO Music signed control path.
+//!
+//! Search text goes only to the music Worker's local catalogue index, signed
+//! with the shared control envelope and sent over the two-bot Worker's
+//! outbound route. It never goes to NNTune or the public internet.
+
+use std::{future::Future, pin::Pin, time::Duration};
+
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{body::Bytes, Request};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::TokioExecutor,
+};
+use music_core::control::{Direction, Envelope};
+use rand::{rngs::SysRng, TryRng};
+use two_bot_core::{commands::MUSIC_QUERY_MAX, Secret};
+
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
+const TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_RESPONSE: usize = 64 * 1024;
+const MAX_QUERY: usize = 1024;
+const MAX_ROWS: usize = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct Song {
+    pub mbid: String,
+    pub title: String,
+    pub artist: String,
+}
+
+/// Who asked, and the voice channel they were in when they asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invocation {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub member_id: u64,
+    pub roles: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Control {
+    Play(String),
+    Queue(u32),
+    NowPlaying,
+    Pause,
+    Resume,
+    Skip,
+    Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    NowPlaying(Option<Song>),
+    Queue {
+        page: u32,
+        pages: u32,
+        songs: Vec<Song>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// No control route is configured, reachable or answering validly.
+    /// Refusals join this when the music Worker's control routes define them.
+    Unavailable,
+}
+
+/// The music Worker as two-bot sees it; tests substitute a fixture double.
+pub trait MusicControl: Send + Sync {
+    fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>>;
+    fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply>;
+}
+
+/// Signed HTTP to the music Worker through the two-bot Worker's outbound route.
+pub struct SignedMusic {
+    origin: String,
+    key: Secret<[u8; 32]>,
+    client: Client<HttpConnector, Empty<Bytes>>,
+}
+
+impl SignedMusic {
+    /// Signs to the one host two-bot's Worker forwards to the music binding,
+    /// with the 32-byte lowercase hex key the Worker accepts.
+    #[must_use]
+    pub fn new(key: &str) -> Option<Self> {
+        let lowercase = key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        let bytes: [u8; 32] = hex::decode(key)
+            .ok()
+            .filter(|_| lowercase)?
+            .try_into()
+            .ok()?;
+        Some(Self {
+            origin: "http://music.internal".to_owned(),
+            key: Secret::new(bytes),
+            client: Client::builder(TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .build_http(),
+        })
+    }
+
+    fn signed_get(&self, target: &str, now: u64) -> Option<Request<Empty<Bytes>>> {
+        let mut nonce = [0; 16];
+        SysRng.try_fill_bytes(&mut nonce).ok()?;
+        let envelope = Envelope {
+            method: "GET",
+            target,
+            body: b"",
+            timestamp: now,
+            nonce,
+        };
+        let signature = envelope.sign(self.key.expose(), Direction::ToMusic);
+        Request::get(format!("{}{target}", self.origin))
+            .header("x-music-timestamp", now.to_string())
+            .header("x-music-nonce", hex::encode(nonce))
+            .header("x-music-signature", hex::encode(signature))
+            .body(Empty::new())
+            .ok()
+    }
+
+    async fn get(&self, target: &str) -> Option<Bytes> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let request = self.signed_get(target, u64::try_from(now).ok()?)?;
+        let response = self.client.request(request).await.ok()?;
+        if response.status() != hyper::StatusCode::OK {
+            return None;
+        }
+        let body = Limited::new(response.into_body(), MAX_RESPONSE);
+        Some(body.collect().await.ok()?.to_bytes())
+    }
+}
+
+/// `q=<text>` cut to whole characters within the Worker's 1,024-byte query limit.
+fn bounded_query(text: &str) -> String {
+    let mut end = text.len();
+    loop {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", &text[..end])
+            .finish();
+        if query.len() < MAX_QUERY {
+            return query;
+        }
+        end = text[..end]
+            .char_indices()
+            .last()
+            .map_or(0, |(index, _)| index);
+    }
+}
+
+/// The Worker's search answer. Decoding stops at the 26th row, which breaks the contract.
+struct Rows(Vec<Song>);
+
+impl<'de> serde::Deserialize<'de> for Rows {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Rows;
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("at most 25 songs")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
+                let mut songs = Vec::new();
+                while let Some(song) = seq.next_element()? {
+                    if songs.len() == MAX_ROWS {
+                        return Err(serde::de::Error::invalid_length(MAX_ROWS + 1, &self));
+                    }
+                    songs.push(song);
+                }
+                Ok(Rows(songs))
+            }
+        }
+        deserializer.deserialize_seq(Visit)
+    }
+}
+
+impl MusicControl for SignedMusic {
+    fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
+        Box::pin(async move {
+            if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
+                return Err(ControlError::Unavailable);
+            }
+            let target = format!("/internal/search?{}", bounded_query(query));
+            let body = tokio::time::timeout(TIMEOUT, self.get(&target)).await;
+            let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
+            let Rows(songs) =
+                serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;
+            Ok(songs)
+        })
+    }
+
+    /// Unavailable until the music Worker's control routes are merged.
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+}
+
+#[cfg(test)]
+#[path = "music_commands_tests.rs"]
+mod tests;

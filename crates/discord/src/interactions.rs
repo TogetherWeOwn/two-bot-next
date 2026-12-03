@@ -1186,7 +1186,7 @@ fn option_to_twilight(opt: &two_bot_core::commands::CommandOption) -> CommandOpt
         _ => CommandOptionType::String,
     };
     CommandOption {
-        autocomplete: None,
+        autocomplete: opt.autocomplete.then_some(true),
         channel_types: (!opt.channel_types.is_empty()).then(|| {
             opt.channel_types
                 .iter()
@@ -1504,5 +1504,18 @@ mod help_response_tests {
         let wire = serde_json::to_value(option_to_twilight(&option)).expect("serializes");
         assert_eq!(wire["min_length"], 2);
         assert_eq!(wire["max_length"], 37);
+    }
+
+    #[test]
+    fn music_song_autocomplete_and_bounds_reach_the_publish_boundary() {
+        let music = &two_bot_core::commands::music_commands()[0];
+        let wire = serde_json::to_value(option_to_twilight(&music.options[0])).expect("serializes");
+        let song = &wire["options"][0];
+        assert_eq!(
+            (&song["autocomplete"], &song["min_length"]),
+            (&true.into(), &1.into())
+        );
+        assert_eq!(song["max_length"], 160);
+        assert!(wire["options"][0].get("choices").is_none());
     }
 }

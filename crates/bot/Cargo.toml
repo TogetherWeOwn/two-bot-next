@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 two-bot-core = { version = "0.4.0", path = "../core", features = ["db"] }
 two-bot-discord = { version = "0.4.0", path = "../discord", features = ["db"] }
+music-core = { version = "0.4.0", path = "../music-core" }
 two-bot-store = { version = "0.4.0", path = "../store" }
 two-bot-cutover = { version = "0.4.0", path = "../cutover" }
 # Relay/audit ids: 16 CSPRNG bytes hex-encoded (same shape as core's
