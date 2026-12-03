@@ -96,7 +96,14 @@ impl Dave {
             }
             return Ok(None);
         }
-        let session = self.session.as_mut().ok_or(Failure::Dave)?;
+        let Some(session) = self.session.as_mut() else {
+            // Proposals before the local group exists are ignored (DAVE initial group creation).
+            return if op == 27 {
+                Ok(None)
+            } else {
+                Err(Failure::Dave)
+            };
+        };
         match (op, data) {
             (27, [0 | 1, ..]) => {
                 let output = session.proposals(data).map_err(|_| Failure::Dave)?;

@@ -87,7 +87,8 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.active_session(), Err(Failure::Dave)));
     // An external sender before op 4 is kept for the session; other MLS input needs one.
     assert!(matches!(dave.binary(25, &[2]), Ok(None)));
-    assert!(matches!(dave.binary(27, &[0]), Err(Failure::Dave)));
+    assert!(matches!(dave.binary(27, &[0]), Ok(None)));
+    assert!(matches!(dave.binary(29, &[0, 1]), Err(Failure::Dave)));
     assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
     assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
     assert!(dave.control(0, &Value::Null).is_ok());

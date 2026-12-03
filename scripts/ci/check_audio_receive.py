@@ -49,6 +49,8 @@ FORBIDDEN_SYMBOL = re.compile(
 # libdave. A second call site could load a path chosen at run time.
 LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
 LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+)?>")
+# music-worker-dave's only production load is the pinned path.
+PINNED_LOAD = re.compile(r"Api::load\(Path::new\(LIBDAVE\)\)")
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b")
 PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
 # Rust string literals are not NUL-terminated, so a name may run into the next literal.
@@ -156,6 +158,9 @@ def check(root: Path, workspace: dict) -> list[str]:
             # The compiler excludes this entire module from the release, even if a caller imports it.
             pattern = synthetic_test_pattern
         match = pattern.search(source)
+        if not match and path.is_relative_to(root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent) \
+                and "Library::new(" in source and not PINNED_LOAD.search(source):
+            match = LOADER_SOURCE.search(source)
         if not match and any(path.is_relative_to(path_root) for path_root in music_dirs) \
                 and not path.is_relative_to(root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent):
             match = LOADER_SOURCE.search(source)
