@@ -271,3 +271,16 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 - Remaining staging proof: a long session, missed heartbeats, cooldown and
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
+
+### Card cleanup (Phase 5a.1b)
+
+- A live lease records its card's marker with `GuildMusic` before the create
+  (`cardBegin`, at most 4 per lease and 256 per guild), then the message ID or
+  a definitive failure (`cardSettled`). Records hold no member data.
+- When the lease ends, the alarm deletes the card with that identity's token,
+  by its recorded ID, only after reading it back as this bot's message with
+  the exact `twm:<marker>:` button prefix. A card without a verified ID waits
+  for the history scan, which lands separately.
+- Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
+  After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
+  deploy config must route it to ops before music is enabled.
