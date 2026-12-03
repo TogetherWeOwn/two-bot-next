@@ -88,7 +88,15 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        owns: music_only(),
     }
+}
+
+/// Stands in for the dispatcher, which yields `/music` by registered ID.
+fn music_only() -> Owns {
+    Arc::new(
+        |interaction| matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data)) if data.name == "music"),
+    )
 }
 
 fn text(sent: &Sent) -> &str {
@@ -106,6 +114,15 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
         let interaction = interaction(2, guild, name, json!({"name": "skip", "type": 1}));
         assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
     }
+    let skip = interaction(2, "10", "music", json!({"name": "skip", "type": 1}));
+    let refused = MusicCommands {
+        owns: Arc::new(|_| false),
+        ..self::commands(Arc::new(Fake::default()))
+    };
+    assert!(
+        refused.accept(&skip, &cache(Some(20))).is_none(),
+        "the dispatcher kept it"
+    );
     let np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
     let event = Event::InteractionCreate(Box::new(InteractionCreate(np)));
     let jobs = Arc::clone(&commands.jobs);
@@ -206,10 +223,10 @@ async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
     let key = hex::encode(rand::random::<[u8; 32]>());
     let upper = key.to_uppercase();
     let on = HashMap::from([("TWO_MUSIC", "1"), ("MUSIC_CONTROL_HMAC", key.as_str())]);
-    assert!(from_vars(10, "token".into(), &on).is_some());
+    assert!(from_vars(10, "token".into(), music_only(), &on).is_some());
     for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
         let vars = HashMap::from([("TWO_MUSIC", gate), ("MUSIC_CONTROL_HMAC", key)]);
-        assert!(from_vars(10, "token".into(), &vars).is_none());
+        assert!(from_vars(10, "token".into(), music_only(), &vars).is_none());
     }
 }
 

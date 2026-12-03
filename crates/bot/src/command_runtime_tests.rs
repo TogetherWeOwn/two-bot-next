@@ -14065,5 +14065,35 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
     runtime.enable_music();
     assert!(runtime.voice_owns_interaction(&slash_music));
     assert!(runtime.voice_owns_interaction(&autocomplete));
+    // Once registered, the command ID decides, never the payload name.
+    let mut published =
+        two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
+    published[0].id = Some(Id::new(9002));
+    let identities = runtime.executor().command_identities();
+    identities.replace_guild(1111, GUILD, &published).unwrap();
+    for (id, name, owned) in [(9002, "stale", true), (9003, "music", false)] {
+        for kind in [
+            InteractionType::ApplicationCommand,
+            InteractionType::ApplicationCommandAutocomplete,
+        ] {
+            let mut invocation = slash(name, Some(CHANNEL), Vec::new());
+            invocation.kind = kind;
+            let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut()
+            else {
+                unreachable!();
+            };
+            (command.id, command.guild_id) = (Id::new(id), Some(Id::new(GUILD)));
+            assert_eq!(
+                runtime.music_owns_interaction(&invocation),
+                owned,
+                "{id} {kind:?}"
+            );
+            assert_eq!(
+                runtime.voice_owns_interaction(&invocation),
+                owned,
+                "{id} {kind:?}"
+            );
+        }
+    }
     mock.shutdown().await;
 }

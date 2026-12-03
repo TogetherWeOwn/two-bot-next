@@ -227,7 +227,11 @@ pub struct MusicCommands<R> {
     music: Arc<dyn MusicControl>,
     replies: Arc<R>,
     jobs: Arc<tokio::sync::Semaphore>,
+    owns: Owns,
 }
+
+/// Whether the command dispatcher yields this interaction to `/music`.
+pub type Owns = Arc<dyn Fn(&Interaction) -> bool + Send + Sync>;
 
 /// Interactions answered at once; extras are dropped rather than queued.
 pub const JOBS: usize = 8;
@@ -256,7 +260,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
             return None;
         };
-        let sub = data.options.first().filter(|_| data.name == "music")?;
+        let sub = data.options.first().filter(|_| (self.owns)(interaction))?;
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
@@ -402,16 +406,21 @@ pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
 /// `/music` handling, only with `TWO_MUSIC=1` and a valid control key.
 #[must_use]
-pub fn from_env(guild_id: u64, token: String) -> Option<Observer> {
+pub fn from_env(guild_id: u64, token: String, owns: Owns) -> Option<Observer> {
     let vars: HashMap<String, String> = std::env::vars().collect();
     let vars = vars
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    from_vars(guild_id, token, &vars)
+    from_vars(guild_id, token, owns, &vars)
 }
 
-fn from_vars(guild_id: u64, token: String, vars: &HashMap<&str, &str>) -> Option<Observer> {
+fn from_vars(
+    guild_id: u64,
+    token: String,
+    owns: Owns,
+    vars: &HashMap<&str, &str>,
+) -> Option<Observer> {
     if vars.get("TWO_MUSIC") != Some(&"1") {
         return None;
     }
@@ -426,6 +435,7 @@ fn from_vars(guild_id: u64, token: String, vars: &HashMap<&str, &str>) -> Option
         music,
         replies,
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
+        owns,
     };
     Some(Arc::new(move |event, cache| commands.observe(event, cache)))
 }
