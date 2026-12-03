@@ -535,3 +535,128 @@ async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
     assert!(run.stats.unobserved);
     run.server.abort();
 }
+
+#[path = "../tests/fixtures/gateway.rs"]
+mod gateway_server;
+
+#[tokio::test]
+async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
+    use voice_server::Step::*;
+    let run = gateway_server::session(
+        |ready| voice_server::keyed(ready, [Frames(6), Until]),
+        gateway_server::After::Nothing,
+        1,
+    )
+    .await;
+    assert!(matches!(run.played, Ok(1)), "{:?}", run.played);
+    assert_eq!(run.frames, Some(6));
+    assert!(!run.stats.unobserved);
+    assert_eq!(run.joins, [Some(7), None]);
+}
+
+#[tokio::test]
+async fn gateway_resumed_while_leaving_repeats_the_leave() {
+    use voice_server::Step::*;
+    let run = gateway_server::session(
+        |ready| voice_server::keyed(ready, [Frames(6), Until]),
+        gateway_server::After::ResumeOnLeave,
+        1,
+    )
+    .await;
+    assert!(matches!(run.played, Ok(1)), "{:?}", run.played);
+    assert!(!run.stats.unobserved);
+    // The first leave is lost with the connection; the resume repeats it and never rejoins.
+    assert_eq!(run.joins, [Some(7), None, None]);
+}
+
+#[tokio::test]
+async fn gateway_retries_one_failed_voice_session_then_leaves() {
+    use voice_server::Step::*;
+    let run = gateway_server::session(
+        |_| {
+            let fail = [Accept, Expect(0), Close(4017)];
+            fail.into_iter()
+                .chain([Accept, Expect(0), Close(4017), Until])
+                .collect()
+        },
+        gateway_server::After::Nothing,
+        1,
+    )
+    .await;
+    assert!(
+        matches!(run.played, Err(Failure::Socket)),
+        "{:?}",
+        run.played
+    );
+    assert_eq!(run.stats.close_4017, 2);
+    assert!(run.stats.unobserved);
+    assert_eq!(run.joins, [Some(7), None, Some(7), None]);
+}
+
+#[tokio::test]
+async fn gateway_leaves_after_a_join_that_fails_before_playback() {
+    use gateway_server::After;
+    use voice_server::Step::*;
+    // An unanswered join times out, leaves, and is retried once.
+    let run = gateway_server::session(|_| vec![Accept, Until], After::Ignore, 1).await;
+    assert!(
+        matches!(run.played, Err(Failure::Timeout)),
+        "{:?}",
+        run.played
+    );
+    assert!(run.stats.unobserved);
+    assert_eq!(run.joins, [Some(7), None, Some(7), None]);
+    // A voice state that is not self-deafened fails at once, and the bot leaves.
+    let run = gateway_server::session(|_| vec![Accept, Until], After::Undeafen, 1).await;
+    assert!(
+        matches!(run.played, Err(Failure::Gateway)),
+        "{:?}",
+        run.played
+    );
+    assert!(run.stats.unobserved);
+    assert_eq!(run.joins, [Some(7), None]);
+}
+
+#[tokio::test]
+async fn gateway_ends_the_session_when_the_bot_is_moved() {
+    use voice_server::Step::*;
+    // Two seconds of audio; the gateway moves the bot 300 ms after it joins.
+    let run = gateway_server::session(
+        |ready| voice_server::keyed(ready, [Frames(1), Until]),
+        gateway_server::After::Move,
+        100,
+    )
+    .await;
+    assert!(
+        matches!(run.played, Err(Failure::Gateway)),
+        "{:?}",
+        run.played
+    );
+    assert!(
+        run.frames.is_some_and(|frames| (1..100).contains(&frames)),
+        "{:?}",
+        run.frames
+    );
+    assert!(run.stats.unobserved);
+    assert_eq!(run.joins, [Some(7), None]);
+}
+
+#[tokio::test]
+async fn gateway_refuses_an_invalid_target_before_connecting() {
+    use std::time::Duration;
+    use two_bot_core::Secret;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let config = || {
+        gateway::config(&Secret::new("token".into()))
+            .proxy_url(url.clone())
+            .build()
+    };
+    let mut stats = Stats::default();
+    for (guild, channel, opus) in [(0, 7, vec![vec![1]]), (3, 0, vec![vec![1]]), (3, 7, vec![])] {
+        let played = gateway::play_with(config(), guild, channel, &opus, &mut stats).await;
+        assert!(matches!(played, Err(Failure::Config)), "{played:?}");
+    }
+    let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "no connection is opened");
+}

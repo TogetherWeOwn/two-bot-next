@@ -2,6 +2,7 @@
 
 pub mod e2ee;
 pub mod endpoint;
+pub mod gateway;
 pub mod udp;
 pub mod voice;
 
@@ -30,6 +31,7 @@ pub struct Stats {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
+    Config,
     Gateway,
     Timeout,
     Socket,
