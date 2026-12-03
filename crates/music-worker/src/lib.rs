@@ -3,6 +3,7 @@
 pub mod e2ee;
 pub mod endpoint;
 pub mod udp;
+pub mod voice;
 
 use std::io;
 

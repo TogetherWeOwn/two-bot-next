@@ -409,3 +409,153 @@ fn voice_media_goes_only_to_public_addresses() {
         assert!(!endpoint::public(ip), "{ip}");
     }
 }
+
+#[path = "../tests/fixtures/voice.rs"]
+mod voice_server;
+
+#[tokio::test]
+async fn voice_session_keys_plays_resumes_and_drains() {
+    use std::{cell::RefCell, time::Duration};
+    use voice_server::{Step::*, VoiceServer, MODE};
+
+    music_worker_dave::use_fixture().unwrap();
+    let server = VoiceServer::bind().await;
+    let join = voice_server::join_at(&server.endpoint);
+    let ready = server.ready();
+    let key = json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1});
+    let script = vec![
+        Accept,
+        Send(8, json!({"heartbeat_interval": 250})),
+        Expect(0),
+        Send(2, ready),
+        Expect(15),
+        Discover,
+        Media,
+        Expect(1),
+        Send(4, key),
+        Expect(26),
+        // The external sender, then a welcome with transition 0: the session keys at once.
+        Binary(vec![0, 1, 25, 4]),
+        Binary(vec![0, 2, 30, 0, 0, 1]),
+        Expect(5),
+        Frames(2),
+        Close(4015),
+        Accept,
+        Expect(7),
+        Send(9, Value::Null),
+        Frames(6),
+    ];
+    let server = tokio::spawn(server.run(script));
+    let (left, departure) = tokio::sync::watch::channel(false);
+    let updates = RefCell::new(Vec::new());
+    let mut stats = Stats::default();
+    let opus = [vec![1, 2, 3]];
+    let played = voice::play(&join, &opus, &mut stats, departure, |rejoin| {
+        updates.borrow_mut().push(rejoin);
+        // Discord confirms the leave at once.
+        let _ = left.send(!rejoin);
+        Ok(())
+    });
+    let played = tokio::time::timeout(Duration::from_secs(10), played).await;
+    assert!(matches!(played, Ok(Ok(1))), "{played:?}");
+    let seen = server.await.unwrap();
+    assert_eq!(seen.frames, 6);
+    for op in [0, 15, 1, 26, 5, 7, 3] {
+        assert!(seen.ops.contains(&op), "op {op} in {:?}", seen.ops);
+    }
+    assert_eq!(*updates.borrow(), [true, false]);
+    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
+    assert!(!stats.unobserved);
+}
+
+#[tokio::test]
+async fn voice_session_failures_end_with_their_cause() {
+    use std::time::Duration;
+    use voice_server::{Step::*, VoiceServer};
+
+    for case in 0..10 {
+        let server = VoiceServer::bind().await;
+        let join = voice_server::join_at(&server.endpoint);
+        let mut ready = server.ready();
+        let (script, failure, closes) = match case {
+            0 => (
+                vec![Accept, Expect(0), Close(4014), Hold],
+                "Err(Gateway)",
+                0,
+            ),
+            // 4017 (DAVE required) is counted and never resumed.
+            1 => (vec![Accept, Expect(0), Close(4017), Hold], "Err(Socket)", 1),
+            2 => (vec![Accept, Binary(vec![0]), Hold], "Err(Protocol)", 0),
+            // Op 9 without a resume in progress.
+            3 => (vec![Accept, Send(9, Value::Null), Hold], "Err(Protocol)", 0),
+            4 | 5 => {
+                if case == 4 {
+                    ready["port"] = json!(0);
+                } else {
+                    ready["modes"] = json!(["xsalsa20_poly1305"]);
+                }
+                let script = vec![Accept, Expect(0), Send(2, ready), Hold];
+                (script, "Err(Protocol)", 0)
+            }
+            // An unacknowledged heartbeat times the session out.
+            6 => {
+                let hello = Send(8, json!({"heartbeat_interval": 100}));
+                (vec![Accept, hello, Hold], "Err(Timeout)", 0)
+            }
+            // Hello is accepted once per connection.
+            7 => {
+                let hello = || Send(8, json!({"heartbeat_interval": 1000}));
+                (vec![Accept, hello(), hello(), Hold], "Err(Protocol)", 0)
+            }
+            // Media must not go to a private address.
+            8 => {
+                ready["ip"] = json!("10.0.0.1");
+                let script = vec![Accept, Expect(0), Send(2, ready), Hold];
+                (script, "Err(Protocol)", 0)
+            }
+            // A peer that answers heartbeats but never keys the session stalls out.
+            _ => {
+                let hello = Send(8, json!({"heartbeat_interval": 100}));
+                let script = vec![Accept, hello, Expect(0), Send(2, ready), Discover, Until];
+                (script, "Err(Timeout)", 0)
+            }
+        };
+        let server = tokio::spawn(server.run(script));
+        let mut stats = Stats::default();
+        let (_left, departure) = tokio::sync::watch::channel(false);
+        let opus = [vec![1]];
+        let played = voice::play(&join, &opus, &mut stats, departure, |_| Ok(()));
+        let played = tokio::time::timeout(Duration::from_secs(10), played).await;
+        assert_eq!(format!("{:?}", played.unwrap()), failure, "case {case}");
+        assert_eq!(stats.close_4017, closes, "case {case}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
+    use std::time::Duration;
+    use voice_server::{Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let server = VoiceServer::bind().await;
+    let join = voice_server::join_at(&server.endpoint);
+    let script = voice_server::keyed(
+        server.ready(),
+        [
+            Frames(6),
+            // The voice server drops the session, but the gateway never confirms the leave.
+            Close(4014),
+            Hold,
+        ],
+    );
+    let server = tokio::spawn(server.run(script));
+    let (_left, departure) = tokio::sync::watch::channel(false);
+    let mut stats = Stats::default();
+    let opus = [vec![1, 2, 3]];
+    let played = voice::play(&join, &opus, &mut stats, departure, |_| Ok(()));
+    let played = tokio::time::timeout(Duration::from_secs(10), played).await;
+    assert!(matches!(played, Ok(Ok(1))), "{played:?}");
+    assert!(stats.unobserved);
+    server.abort();
+}

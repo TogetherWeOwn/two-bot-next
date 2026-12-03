@@ -1,0 +1,232 @@
+use std::{net::IpAddr, time::Duration};
+
+/// Setup, DAVE readiness and a resume must each let a frame out within this time.
+const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{net::TcpStream, time};
+use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocketStream};
+use two_bot_core::Secret;
+
+use crate::{
+    e2ee::Dave,
+    endpoint::{public, voice_url},
+    json_message,
+    udp::{VoiceUdp, MODE},
+    Failure, Stats,
+};
+
+pub struct Join {
+    pub(crate) server: u64,
+    pub(crate) user: u64,
+    pub(crate) channel: u64,
+    pub(crate) endpoint: String,
+    pub(crate) session: Secret<String>,
+    pub(crate) token: Secret<String>,
+}
+
+#[derive(Deserialize)]
+struct Control {
+    op: u8,
+    seq: Option<u16>,
+    #[serde(default)]
+    d: Value,
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    ip: IpAddr,
+    port: u16,
+    ssrc: u32,
+    modes: Vec<String>,
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn send(socket: &mut Socket, message: Message) -> Result<(), Failure> {
+    time::timeout(Duration::from_secs(3), socket.send(message))
+        .await
+        .map_err(|_| Failure::Timeout)?
+        .map_err(|_| Failure::Socket)
+}
+
+async fn connect(uri: &str) -> Result<Socket, Failure> {
+    let builder = ClientBuilder::new()
+        .uri(uri)
+        .map_err(|_| Failure::Protocol)?
+        .limits(Limits::default().max_payload_len(Some(256 * 1024)));
+    time::timeout(Duration::from_secs(5), builder.connect())
+        .await
+        .map_err(|_| Failure::Timeout)?
+        .map(|(socket, _)| socket)
+        .map_err(|_| Failure::Socket)
+}
+
+fn timer(period: Duration) -> time::Interval {
+    let mut timer = time::interval_at(time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    timer
+}
+
+pub async fn play(
+    join: &Join,
+    opus: &[Vec<u8>],
+    stats: &mut Stats,
+    mut left: tokio::sync::watch::Receiver<bool>,
+    // Self-deafened voice state: true rejoins this channel, false leaves it.
+    voice_state: impl Fn(bool) -> Result<(), Failure>,
+) -> Result<usize, Failure> {
+    let uri = voice_url(&join.endpoint)?;
+    let mut socket = connect(&uri).await?;
+    send(&mut socket, json_message(0, json!({
+        "server_id": join.server.to_string(), "user_id": join.user.to_string(),
+        "session_id": join.session.expose(), "token": join.token.expose(), "max_dave_protocol_version": 1,
+    }))).await?;
+    let mut udp: Option<VoiceUdp> = None;
+    let mut dave = Dave::default();
+    let mut seq = -1;
+    let mut keyed = false;
+    let mut resuming = false;
+    let mut resume_ack = None;
+    let mut resumed_once = false;
+    let mut heartbeat = timer(Duration::from_secs(45));
+    let mut keepalive = timer(Duration::from_secs(2));
+    let mut frame = timer(Duration::from_millis(20));
+    let mut nonce = 0_u64;
+    let mut acknowledged = true;
+    let mut sent = 0;
+    let mut hello = false;
+    // The voice WebSocket closed while draining; only the gateway can confirm the leave now.
+    let mut socket_closed = false;
+    let stall = time::sleep(STALL);
+    tokio::pin!(stall);
+    // After the last frame, leave and keep counting ingress until Discord confirms it.
+    let drain = time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(drain);
+    let mut draining = false;
+    loop {
+        tokio::select! {
+            message = socket.next(), if !socket_closed => {
+                let message = match message {
+                    Some(Ok(message)) if !message.is_close() => message,
+                    closed => {
+                        let code = closed.as_ref().and_then(|result| result.as_ref().ok())
+                            .and_then(Message::as_close).map(|(code, _)| u16::from(code));
+                        if code == Some(4017) { stats.close_4017 += 1; }
+                        if draining {
+                            // Discord closes the socket after the leave; wait for the gateway to confirm it.
+                            socket_closed = true;
+                            continue;
+                        }
+                        if code == Some(4014) { return Err(Failure::Gateway); }
+                        let resumable = code.is_none_or(|code| matches!(code, 4009 | 4015));
+                        if resumed_once || !resumable || !keyed {
+                            return Err(Failure::Socket);
+                        }
+                        resumed_once = true;
+                        resuming = true;
+                        voice_state(true)?;
+                        socket = connect(&uri).await?;
+                        send(&mut socket, json_message(7, json!({"server_id": join.server.to_string(),
+                            "session_id": join.session.expose(), "token": join.token.expose(), "seq_ack": seq,
+                        }))).await?;
+                        acknowledged = true;
+                        hello = false;
+                        continue;
+                    }
+                };
+                if let Some(text) = message.as_text() {
+                    let Control { op, seq: cursor, d } = serde_json::from_str(text).map_err(|_| Failure::Protocol)?;
+                    match op {
+                        2 if udp.is_none() && !resuming => {
+                            let ready: Ready = serde_json::from_value(d).map_err(|_| Failure::Protocol)?;
+                            if ready.port == 0 || !(public(ready.ip) || cfg!(test) && ready.ip.is_loopback()) || !ready.modes.iter().any(|mode| mode == MODE) {
+                                return Err(Failure::Protocol);
+                            }
+                            send(&mut socket, json_message(15, json!({"any": 0}))).await?;
+                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
+                            udp = Some(transport);
+                            send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
+                                "address": address.ip().to_string(), "port": address.port(), "mode": MODE,
+                            }}))).await?;
+                        }
+                        4 if !resuming && !keyed => {
+                            let udp = udp.as_mut().ok_or(Failure::Protocol)?;
+                            if d["mode"] != MODE || d["dave_protocol_version"] != 1 { return Err(Failure::Protocol); }
+                            let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
+                            udp.install_key(&key)?;
+                            keyed = true;
+                            send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
+                        }
+                        6 if d["t"].as_u64() == Some(nonce) => {
+                            acknowledged = true;
+                            if resume_ack == Some(nonce) { resuming = false; }
+                        }
+                        8 if !hello => {
+                            hello = true;
+                            let ms = d["heartbeat_interval"].as_f64().filter(|ms| (100.0..=120_000.0).contains(ms)).ok_or(Failure::Protocol)?;
+                            heartbeat = timer(Duration::from_secs_f64(ms / 1000.0));
+                        }
+                        9 if resuming && resume_ack.is_none() => {
+                            send(&mut socket, json_message(15, json!({"any": 0}))).await?;
+                            // Keep UDP paused while the new socket drains buffered events.
+                            nonce += 1;
+                            acknowledged = false;
+                            resume_ack = Some(nonce);
+                            send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await?;
+                            heartbeat.reset();
+                        }
+                        2 | 4 | 8 | 9 => return Err(Failure::Protocol),
+                        _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
+                    }
+                    if let Some(cursor) = cursor { seq = i32::from(cursor); }
+                } else if message.is_binary() {
+                    let [high, low, op, payload @ ..] = &message.as_payload()[..] else { return Err(Failure::Protocol); };
+                    if let Some(response) = dave.binary(*op, payload)? { send(&mut socket, response).await?; }
+                    seq = i32::from(u16::from_be_bytes([*high, *low]));
+                }
+                // tokio-websockets answers pings itself.
+            }
+            // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
+            media = async {
+                match udp.as_ref() { Some(udp) => udp.ingress().await, None => std::future::pending().await }
+            } => {
+                if media? { stats.media_datagrams += 1; }
+            }
+            _ = heartbeat.tick(), if !socket_closed => {
+                if !acknowledged { return Err(Failure::Timeout); }
+                nonce += 1;
+                acknowledged = false;
+                send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await?;
+            }
+            _ = keepalive.tick(), if !resuming => {
+                if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
+            }
+            confirmed = left.wait_for(|left| *left), if draining => {
+                // A dropped sender is no confirmation.
+                stats.unobserved |= confirmed.is_err();
+                return Ok(opus.len());
+            }
+            () = &mut drain, if draining => {
+                stats.unobserved = true;
+                return Ok(opus.len());
+            }
+            () = &mut stall, if !draining => return Err(Failure::Timeout),
+            _ = frame.tick(), if !resuming && !draining && dave.ready() => {
+                let udp = udp.as_mut().ok_or(Failure::Protocol)?;
+                if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
+                let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
+                udp.send_opus(dave.active_session()?, payload).await?;
+                sent += 1;
+                stall.as_mut().reset(time::Instant::now() + STALL);
+                if sent == opus.len() + 5 {
+                    draining = true;
+                    voice_state(false)?;
+                    drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+    }
+}
