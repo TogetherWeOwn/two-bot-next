@@ -12,6 +12,8 @@ const REFUSALS = new Map<unknown, string>([
 ]);
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
+// A receipt covers one cold start, join, synthetic playback and leave.
+const RECEIPT_MS = 150_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
@@ -159,6 +161,25 @@ export class MusicBot extends Container<MusicEnv> {
       return REFUSALS.get(JSON.parse(new TextDecoder().decode(body))?.refusal) ?? UNAVAILABLE;
     } catch {
       return UNAVAILABLE;
+    }
+  }
+
+  /**
+   * The staging qualification's playback receipt from this epoch's running process,
+   * or null when that process is gone or answers for another epoch. It waits for the
+   * whole join, playback and leave.
+   */
+  async receipt(epoch: number): Promise<{ status: number; body: string } | null> {
+    const session = await MusicBot.#session(this);
+    const container = this.ctx.container;
+    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return null;
+    try {
+      const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS) });
+      const body = response.headers.get("x-music-epoch") === String(epoch)
+        ? await boundedBody(response, 1024) : (await response.body?.cancel(), undefined);
+      return body ? { status: response.status, body: new TextDecoder().decode(body) } : null;
+    } catch {
+      return null;
     }
   }
 

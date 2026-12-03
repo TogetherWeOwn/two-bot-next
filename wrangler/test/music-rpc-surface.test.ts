@@ -12,7 +12,7 @@ import { Catalogue } from "../src/music/index.ts";
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch"]],
   [GuildMusic, ["alarm", "cardBegin", "cardSettled", "lease", "press", "release", "renew", "settings", "updateSettings"]],
-  [MusicBot, ["fetch", "heartbeat", "launch", "onStop", "press", "stopAndConfirm"]],
+  [MusicBot, ["fetch", "heartbeat", "launch", "onStop", "press", "receipt", "stopAndConfirm"]],
 ]);
 
 test("music Durable Objects define only their intended RPC methods", () => {
@@ -81,7 +81,7 @@ test("music Durable Object helpers are not callable over RPC", { timeout: 20_000
 // MusicBot inherits the Containers SDK's public methods. Every member on its
 // prototype chain is called over real workerd RPC; only the intended surface
 // may be found. `alarm` stays inherited for the runtime, which refuses it over RPC.
-const BOT_RPC = ["alarm", "fetch", "heartbeat", "launch", "onStop", "press", "stopAndConfirm"];
+const BOT_RPC = ["alarm", "fetch", "heartbeat", "launch", "onStop", "press", "receipt", "stopAndConfirm"];
 
 test("MusicBot's inherited Containers SDK members are not callable over RPC", { timeout: 20_000 }, async (t) => {
   const bundle = await build({
