@@ -46,7 +46,12 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           this.ranks++;
           return super.rank(query);
         }
+        holdSchedule = false;
         async schedule(delay) {
+          if (this.holdSchedule) { // the bootstrap's storage wait, stretched by the test
+            this.holdSchedule = false;
+            await fetch("https://gate.fixture/hold");
+          }
           this.delay = delay;
           if (delay === 0) return super.schedule(60_000);
           return super.schedule(delay);
@@ -56,8 +61,12 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
             case "/fixture-ranks": return Response.json(this.ranks);
-            case "/fixture-block": // holds the input gate, as a slow search would
-              await this.ctx.blockConcurrencyWhile(() => new Promise((resolve) => setTimeout(resolve, 300)));
+            case "/fixture-block": // holds the input gate until the test releases it
+              await this.ctx.blockConcurrencyWhile(() => fetch("https://gate.fixture/hold"));
+              return Response.json(null);
+            case "/fixture-unschedule": // the next search bootstraps the alarm, held by the test
+              await this.ctx.storage.deleteAlarm();
+              this.holdSchedule = true;
               return Response.json(null);
             case "/fixture-step":
               await super.alarm();
@@ -72,6 +81,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const calls: string[] = [];
   let redirect = false;
   let holdPage: (() => Promise<void>) | undefined;
+  const newGate = () => ({ entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() });
+  let gate = newGate();
   let pages = [fixtures.first, fixtures.last];
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
@@ -81,6 +92,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only",
     },
     outboundService: async (request: Request) => {
+      if (new URL(request.url).hostname === "gate.fixture") {
+        gate.entered.resolve();
+        await gate.release.promise;
+        return new Response(null);
+      }
       assert.equal(request.method, "GET");
       assert.deepEqual([...request.headers].filter(([name]) => name === "authorization"), [["authorization", "Bearer ntk_fixture_only"]]);
       assert.equal(await request.text(), "");
@@ -145,11 +161,24 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await expiring(Date.now() + 5_000)).status, 200);
   // Searches queued behind a held input gate: the one that lapses while it
   // waits is refused without ranking; the one still live is ranked.
+  const lapse = () => new Promise((resolve) => setTimeout(resolve, 150));
   const ranked = await fixture("ranks");
   const held = fixture("block");
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const [lapsed, live] = await Promise.all([expiring(Date.now() + 100), expiring(Date.now() + 5_000), held]);
-  assert.deepEqual([lapsed.status, live.status], [408, 200]);
+  await gate.entered.promise;
+  const queued = [expiring(Date.now() + 50), expiring(Date.now() + 5_000)];
+  await lapse();
+  gate.release.resolve();
+  await held;
+  assert.deepEqual(await Promise.all(queued.map(async (response) => (await response).status)), [408, 200]);
+  assert.equal(await fixture("ranks"), ranked + 1);
+  // A search that enters live but lapses during its own alarm bootstrap is not ranked.
+  gate = newGate();
+  await fixture("unschedule");
+  const bootstrapping = expiring(Date.now() + 50);
+  await gate.entered.promise;
+  await lapse();
+  gate.release.resolve();
+  assert.equal((await bootstrapping).status, 408);
   assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
