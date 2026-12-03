@@ -220,6 +220,12 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   One deadline, stamped at the entrypoint, covers admission and forwarding.
   Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
   until then the transport must stay dark.
+- Member-typed search text travels only in the signed body of
+  `POST /internal/search` (`{"q": "..."}`, at most 160 characters). No control
+  route takes a query string: the two-bot relay refuses any URL with `?`
+  before forwarding, and the music Worker never routes one. Callers must keep
+  member text in the body, because Workers invocation logs record the URL a
+  caller sends even when it is refused.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
@@ -265,3 +271,16 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 - Remaining staging proof: a long session, missed heartbeats, cooldown and
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
+
+### Card cleanup (Phase 5a.1b)
+
+- A live lease records its card's marker with `GuildMusic` before the create
+  (`cardBegin`, at most 4 per lease and 256 per guild), then the message ID or
+  a definitive failure (`cardSettled`). Records hold no member data.
+- When the lease ends, the alarm deletes the card with that identity's token,
+  by its recorded ID, only after reading it back as this bot's message with
+  the exact `twm:<marker>:` button prefix. A card without a verified ID waits
+  for the history scan, which lands separately.
+- Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
+  After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
+  deploy config must route it to ops before music is enabled.

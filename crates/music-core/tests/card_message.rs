@@ -57,18 +57,16 @@ fn markers_are_random_and_controls_round_trip() {
             )
         );
     }
-    let bad = [
-        "twm:k3v9q2m7x4c8b1n5z6w0:41:",
-        "twm:k3v9q2m7x4c8b1n5z6w0:41:x",
-        "twm:k3v9q2m7x4c8b1n5z6w0:41:Play",
-        "twm:k3v9q2m7x4c8b1n5z6w0:41:play:1",
-        "twm:k3v9q2m7x4c8b1n5z6w0:+41:play",
-        "twm:k3v9q2m7x4c8b1n5z6w0:99999999999999999999:play",
-        "twm:K3V9Q2M7X4C8B1N5Z6W0:41:play",
-        "twm:short:41:play",
-        "two:k3v9q2m7x4c8b1n5z6w0:41:play",
-    ];
-    for id in bad {
+    // The music Worker's interactions.ts decodes the same fixture, so both parsers agree.
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/controls.json")).unwrap();
+    for case in fixture["valid"].as_array().unwrap() {
+        let id = case[0].as_str().unwrap();
+        let c = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
+        let action = format!("{:?}", c.action).to_lowercase();
+        assert_eq!(&json!([id, c.marker, c.revision.to_string(), action]), case);
+    }
+    for id in fixture["invalid"].as_array().unwrap() {
+        let id = id.as_str().unwrap();
         assert_eq!(Control::parse(id), None, "{id}");
     }
 }

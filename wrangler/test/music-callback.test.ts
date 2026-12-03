@@ -18,7 +18,7 @@ test("the two-bot container reaches music only through the gated outbound host",
   const enabled = await import(`../src/index.ts?enabled`);
   assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
   const target = recorder();
-  const call = (env: object) => musicOutbound(new Request("http://music.internal/internal/search?q=a"), env as never);
+  const call = (env: object) => musicOutbound(new Request("http://music.internal/internal/search", { method: "POST", body: "{}" }), env as never);
   for (const flag of [undefined, "0", "true", " 1"]) {
     assert.equal((await call({ TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target })).status, 503);
   }
@@ -28,7 +28,7 @@ test("the two-bot container reaches music only through the gated outbound host",
   }
   assert.equal(target.seen.length, 0);
   assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target })).status, 200);
-  assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search?q=a");
+  assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search");
 });
 
 test("music callbacks enter only the fenced Durable Object route", async (t) => {

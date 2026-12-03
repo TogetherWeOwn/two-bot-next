@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Press } from "./interactions.ts";
 
 export interface MusicEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
@@ -11,11 +12,33 @@ export interface MusicEnv {
   NNTUNE_API_BASE?: string;
   NNTUNE_API_KEY?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
+  /** Each identity's application public key (hex), for its Interactions Endpoint. */
+  [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
+  [app: `MUSIC_BOT_APP_${number}`]: string | undefined;
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
+type Card = {
+  marker: string; identity: number; epoch: number; channel: string; started: number; begun: number | null; state: "unresolved" | "created" | "failed";
+  message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number;
+};
+
+/** A cleanup failure with a fixed reason code, safe to log. */
+class CleanupError extends Error {}
+function fail(reason: string): never {
+  throw new CleanupError(reason);
+}
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+// Ended cards cleaned per alarm; the rest stay due for the next one.
+const CLEANUPS_PER_ALARM = 10;
+// A session makes one card (a few if creates fail); past these, no card is begun.
+const CARDS_PER_LEASE = 4;
+const CARD_RECORDS = 256;
+// music-core card_message.rs: 20 lowercase letters and digits.
+const MARKER = /^[a-z0-9]{20}$/;
 // A stop claim older than this was abandoned by a reset and is retried. A failed
 // stop backdates its claim so the next attempt, from any caller, waits a minute.
 const STOP_CLAIM_MS = 2 * MINUTE;
@@ -23,15 +46,44 @@ const STOP_CLAIM_MS = 2 * MINUTE;
 const STOP_TIMEOUT_MS = 30_000;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
 export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
+// Ephemeral refusals for a card press.
+export const ENDED = "This player has ended.";
+export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
+export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
 }
 
+// A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+const MAX_REVISION = 2n ** 64n - 1n; // a u64
+
+/** True when a component tree has a card button (type 2) for `marker`. */
+function carries(value: unknown, marker: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => carries(item, marker));
+  if (!value || typeof value !== "object") return false;
+  const { type, custom_id: id, components, accessory } = value as Record<string, unknown>;
+  const control = type === 2 && typeof id === "string" ? CONTROL.exec(id) : null;
+  if (control?.[1] === marker && BigInt(control[2]!) <= MAX_REVISION) return true;
+  return carries(components, marker) || carries(accessory, marker);
+}
+
+async function discord(token: string, path: string, method = "GET"): Promise<Response> {
+  return fetch(`https://discord.com/api/v10${path}`, {
+    method, headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: AbortSignal.timeout(10_000),
+  });
+}
+
+/** Retry delay after `failures` cleanup failures: doubling from 2 min to 4 h, then daily once 24 h have passed. */
+export function retryDelay(failures: number, sinceEnd: number): number {
+  return sinceEnd >= DAY ? DAY : Math.min(MINUTE * 2 ** Math.min(failures, 10), 4 * HOUR);
+}
+
 /**
- * One per guild: the single writer for bot-identity leases and epochs.
- * Holds no member data. An identity is reassigned only after its old
- * container's exit is confirmed.
+ * One per guild: the single writer for bot-identity leases and epochs and card
+ * cleanup records. Holds no member data. An identity is reassigned only after
+ * its old container's exit is confirmed.
  */
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
@@ -41,6 +93,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
+      // Interaction IDs already handled, kept while their signature could still be accepted.
+      "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS presses_expires ON presses (expires)",
+      // One row per session card: routing, create state and scan cursor only.
+      `CREATE TABLE IF NOT EXISTS cards (marker TEXT PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
+        failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0)`,
     ]) this.sql.exec(ddl);
   }
 
@@ -135,9 +193,72 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     await this.arm();
   }
 
-  /** Vacates the slot. Subclass hooks run in the same synchronous step. */
+  /** Vacates the slot and queues its session's cards for deletion in the same synchronous step. */
   protected ended(identity: number, epoch: number) {
+    const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
+    this.sql.exec("UPDATE cards SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND ended IS NULL", now, now, identity, epoch);
+  }
+
+  /**
+   * Durably records a card create before it is sent; `marker` is also its nonce.
+   * False means the lease is not live and the card must not be created.
+   */
+  async cardBegin(identity: number, epoch: number, marker: string): Promise<boolean> {
+    if (!MARKER.test(marker)) throw RangeError("invalid marker");
+    const now = Date.now();
+    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
+      identity, epoch, now, poolSize(this.env));
+    if (!slot) return false;
+    const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
+      "SELECT count(*) FILTER (WHERE identity = ? AND epoch = ?) AS lease, count(*) AS total FROM cards WHERE marker != ?", identity, epoch, marker).one();
+    if (lease >= CARDS_PER_LEASE || total >= CARD_RECORDS) return false;
+    // `started` is the first begin, where a history scan starts; `begun` is the latest, which a create may follow.
+    this.sql.exec(`INSERT INTO cards (marker, identity, epoch, channel, started, begun, state) VALUES (?, ?, ?, ?, ?, ?, 'unresolved')
+      ON CONFLICT (marker) DO UPDATE SET begun = excluded.begun
+      WHERE identity = excluded.identity AND epoch = excluded.epoch AND state = 'unresolved' AND ended IS NULL`,
+      marker, identity, epoch, slot.channel, now, now);
+    // A retried begin for the same session's pending card is accepted; another session's marker is not.
+    return this.rows("SELECT marker FROM cards WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
+      marker, identity, epoch).length === 1;
+  }
+
+  /** The create's outcome: its message ID, or null when Discord definitively refused it. */
+  async cardSettled(identity: number, epoch: number, marker: string, message: string | null): Promise<void> {
+    if (message !== null && !SNOWFLAKE.test(message)) throw RangeError("invalid message");
+    this.sql.exec("UPDATE cards SET state = ?, message = ? WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
+      message === null ? "failed" : "created", message, marker, identity, epoch);
+  }
+
+  /**
+   * A verified card press: the identity's live session must own the card's channel and the
+   * clicker must be in that voice channel now. The container checks the card's marker,
+   * revision and the DJ and vote rules. Returns the refusal to show, or null.
+   */
+  async press(press: Press): Promise<string | null> {
+    this.bind(press.guild);
+    const now = Date.now();
+    this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
+    // A replayed or expired signed press does nothing; each claim lasts until its signature expires.
+    if (now >= press.until || !this.rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
+    const live = (epoch?: number) => this.rows<Slot>(
+      "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
+      press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
+    const slot = live();
+    const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
+    if (!slot) return ENDED;
+    if (!token) return UNAVAILABLE;
+    // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
+    const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status === 404) return (await response.body?.cancel(), NOT_LISTENING);
+    if (response.status !== 200) return (await response.body?.cancel(), UNAVAILABLE);
+    const state = await response.json<{ channel_id?: unknown }>().catch(() => null);
+    if (state?.channel_id !== slot.channel) return NOT_LISTENING;
+    // The lease may have expired or begun stopping during the lookup.
+    const current = live(slot.epoch);
+    return current ? this.bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
@@ -157,10 +278,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return stopped;
   }
 
-  /** Earliest pending work; subclasses add their own due times. */
-  protected nextDue(now: number): number {
+  /** Earliest pending work: a lease expiry, a stop retry or a card cleanup. */
+  protected nextDue(_now: number): number {
     const { due } = this.sql.exec<{ due: number | null }>(
-      "SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL", STOP_CLAIM_MS).one();
+      `SELECT min(due) AS due FROM (SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL
+        UNION ALL SELECT min(due) FROM cards WHERE ended IS NOT NULL)`, STOP_CLAIM_MS).one();
     return due ?? Infinity;
   }
 
@@ -173,12 +295,104 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   override async alarm() {
+    // Both claim their work before any network wait; cards ended by these reaps run on the next alarm.
     const now = Date.now();
+    await Promise.all([this.reapExpired(now), this.cleanCards(now)]);
+    await this.arm();
+  }
+
+  private async reapExpired(now: number) {
     // Each reap claims its slot synchronously; arm the fallback retry before awaiting any stop.
     const stops = this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)
       .map((slot) => this.reap(slot));
     await this.arm();
     await Promise.all(stops);
+  }
+
+  /**
+   * Deletes ended sessions' cards. Each card's next retry is claimed and armed
+   * before any network wait, so a reset mid-cleanup still retries it.
+   */
+  private async cleanCards(now: number) {
+    const cards = this.rows<Card>("SELECT * FROM cards WHERE ended IS NOT NULL AND due <= ? ORDER BY due LIMIT ?", now, CLEANUPS_PER_ALARM);
+    for (const card of cards) {
+      this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", now + retryDelay(card.failures + 1, now - card.ended), card.marker);
+    }
     await this.arm();
+    for (const card of cards) await this.cleanCard(card, now);
+  }
+
+  /**
+   * Deletes the card by its ID once verified as this identity's bot user's
+   * message in the channel carrying the exact marker.
+   */
+  private async cleanCard(card: Card, now: number) {
+    const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
+    try {
+      if (!token) fail("unconfigured");
+      const self = await this.botUser(card.identity, token);
+      const ours = (message: Record<string, unknown> | undefined) => !!message && (message.author as { id?: unknown } | undefined)?.id === self
+        && message.channel_id === card.channel && SNOWFLAKE.test(String(message.id)) && carries(message.components, card.marker);
+      const remove = async (id: string) => {
+        const response = await discord(token, `/channels/${card.channel}/messages/${id}`, "DELETE");
+        await response.body?.cancel();
+        // 404: already gone (deleted by the worker, a member or with its channel).
+        if (response.status !== 204 && response.status !== 404) fail(`delete_${response.status}`);
+      };
+      if (card.message) {
+        const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", true);
+        if (message !== null && ours(message as Record<string, unknown>)) {
+          await remove(card.message);
+          return this.retire(card.marker);
+        }
+        // Missing (404) or not this card: the ID proves nothing. Never delete it;
+        // forget it and find the card by marker.
+        this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
+        return;
+      }
+      // Finding an unsaved card by its marker in channel history lands separately.
+      fail("history_scan_unavailable");
+    } catch (error) {
+      const failures = card.failures + 1;
+      const exhausted = now - card.ended >= DAY;
+      if (exhausted && !card.alerted) {
+        // Alerts ops once; the record keeps retrying daily.
+        console.error(JSON.stringify({ event: "music_card_cleanup_exhausted", failures, state: card.state,
+          reason: error instanceof CleanupError ? error.message : "unexpected" }));
+      }
+      this.sql.exec("UPDATE cards SET failures = ?, alerted = ?, due = ? WHERE marker = ?",
+        failures, Number(exhausted || card.alerted === 1), now + retryDelay(failures, now - card.ended), card.marker);
+    }
+  }
+
+  /** A Discord JSON read; any other status fails with `<label>_<status>`, except 404 when `missing` allows it. */
+  private async read(token: string, path: string, label: string, missing = false): Promise<unknown> {
+    const response = await discord(token, path);
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      if (missing && response.status === 404) return null;
+      fail(`${label}_${response.status}`);
+    }
+    try {
+      return await response.json();
+    } catch {
+      fail(`${label}_json`);
+    }
+  }
+
+  private retire(marker: string) {
+    this.sql.exec("DELETE FROM cards WHERE marker = ?", marker);
+  }
+
+  private readonly botUsers = new Map<number, string>();
+
+  /** The identity's bot user ID, which authors its cards. */
+  private async botUser(identity: number, token: string): Promise<string> {
+    const known = this.botUsers.get(identity);
+    if (known) return known;
+    const id = (await this.read(token, "/users/@me", "bot_user") as { id?: unknown } | null)?.id;
+    if (typeof id !== "string" || !SNOWFLAKE.test(id)) fail("bot_user_shape");
+    this.botUsers.set(identity, id);
+    return id;
   }
 }

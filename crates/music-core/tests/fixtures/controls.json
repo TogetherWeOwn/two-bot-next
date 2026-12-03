@@ -1,0 +1,37 @@
+{
+  "valid": [
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:previous", "k3v9q2m7x4c8b1n5z6w0", "41", "previous"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:play", "k3v9q2m7x4c8b1n5z6w0", "41", "play"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:pause", "k3v9q2m7x4c8b1n5z6w0", "41", "pause"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:skip", "k3v9q2m7x4c8b1n5z6w0", "41", "skip"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:stop", "k3v9q2m7x4c8b1n5z6w0", "41", "stop"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:queue", "k3v9q2m7x4c8b1n5z6w0", "41", "queue"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle", "k3v9q2m7x4c8b1n5z6w0", "41", "shuffle"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:loop", "k3v9q2m7x4c8b1n5z6w0", "41", "loop"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:41:favorite", "k3v9q2m7x4c8b1n5z6w0", "41", "favorite"],
+    ["twm:00000000000000000000:0:play", "00000000000000000000", "0", "play"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:007:pause", "k3v9q2m7x4c8b1n5z6w0", "7", "pause"],
+    ["twm:k3v9q2m7x4c8b1n5z6w0:18446744073709551615:skip", "k3v9q2m7x4c8b1n5z6w0", "18446744073709551615", "skip"]
+  ],
+  "invalid": [
+    "",
+    "twm:",
+    "twm:k3v9q2m7x4c8b1n5z6w0:41:",
+    "twm:k3v9q2m7x4c8b1n5z6w0:41:x",
+    "twm:k3v9q2m7x4c8b1n5z6w0:41:Play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:41:play:1",
+    "twm:k3v9q2m7x4c8b1n5z6w0:41:play:",
+    "twm:k3v9q2m7x4c8b1n5z6w0:+41:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:-1:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0::play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:4 1:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:٤١:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:18446744073709551616:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0:99999999999999999999:play",
+    "twm:K3V9Q2M7X4C8B1N5Z6W0:41:play",
+    "twm:k3v9q2m7x4c8b1n5z6w0x:41:play",
+    "twm:short:41:play",
+    "two:k3v9q2m7x4c8b1n5z6w0:41:play",
+    " twm:k3v9q2m7x4c8b1n5z6w0:41:play"
+  ]
+}
