@@ -1,6 +1,5 @@
-// Live transports for the protected staging self-move proof. Every value that
-// identifies the fixture, the Web session or the observer comes from protected
-// environment secrets at run time and never reaches a log or receipt.
+// Live transports for the protected staging self-move proof. Fixture, session and
+// observer values come from protected secrets at run time and never reach a log.
 import { setTimeout as sleep } from "node:timers/promises";
 
 const STAGING_ORIGIN = "https://next.togetherweown.com";
@@ -60,11 +59,8 @@ function parsedKeyCount(value) {
   return children + (Array.isArray(value) ? 0 : Object.keys(value).length);
 }
 
-/**
- * The fixture member's installed staging Web session. `request` serves only the
- * session companion and returns the unmodified Fetch response for the binder.
- * `move` submits one destination-only self-move and never retries it.
- */
+/** The fixture member's staging Web session. `request` serves only the companion and returns
+ * the unmodified Fetch response; `move` submits one destination-only self-move, never retried. */
 export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.fetch }) {
   // The signed cookie value only: no separators, whitespace or attributes.
   if (!snowflake(discordId) || typeof cookie !== "string" || !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{16,4096}$/.test(cookie)
@@ -86,13 +82,13 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
     },
     async move({ channelId, signal }) {
       if (!snowflake(channelId)) throw unconfirmed();
+      // A one-shot stream body cannot be replayed, so Fetch can never resend the move (for example after a 421).
       const response = await send(MOVE_URL, {
-        method: "POST",
-        headers: { origin: STAGING_ORIGIN, accept: "application/json", "content-type": "application/json" },
-        body: JSON.stringify({ channel_id: channelId }),
-        redirect: "error",
-        cache: "no-store",
-        signal,
+        method: "POST", headers: { origin: STAGING_ORIGIN, accept: "application/json", "content-type": "application/json" },
+        body: new Blob([JSON.stringify({ channel_id: channelId })]).stream(), duplex: "half", cache: "no-store", signal,
+      }).catch(() => {
+        signal?.throwIfAborted();
+        throw unconfirmed();
       });
       const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       if (response.url !== MOVE_URL || response.redirected !== false || response.headers.has("set-cookie")
@@ -120,6 +116,7 @@ function together(outer, start) {
 export function memberChannelPermissions({ guild, member, channel, discordId, now }) {
   if (guild.owner_id === discordId) return { admin: true, permissions: 0n };
   const roles = new Map(guild.roles.map((role) => [role.id, bits(role.permissions)]));
+  if (roles.size !== guild.roles.length) throw unconfirmed();
   const everyone = roles.get(guild.id);
   if (everyone === undefined) throw unconfirmed();
   let base = everyone;
@@ -133,7 +130,7 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   const overwrites = channel.permission_overwrites;
   // An unreadable overwrite could hide a deny. Refuse it rather than skip it.
   if (!Array.isArray(overwrites) || !overwrites.every((entry) => (entry?.type === 0 || entry?.type === 1)
-    && snowflake(entry.id))) throw unconfirmed();
+    && snowflake(entry.id)) || new Set(overwrites.map((entry) => entry.id)).size !== overwrites.length) throw unconfirmed();
   const apply = (value, overwrite) => overwrite ? (value & ~bits(overwrite.deny)) | bits(overwrite.allow) : value;
   let permissions = apply(base, overwrites.find((entry) => entry.type === 0 && entry.id === guild.id));
   const roleOverwrites = overwrites.filter((entry) => entry.type === 0 && entry.id !== guild.id
@@ -149,29 +146,26 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   return { admin: false, permissions };
 }
 
-/**
- * Read-only Discord observer pinned to the fixture. It uses a separate bot
- * token, never the staging bot under test or the Web session, and reads the
- * member's voice state and effective Connect from Discord REST at each call.
- * `announce` receives fixed checkpoint names only, for the member's custodian.
- */
+/** Read-only Discord REST observer pinned to the fixture, using a bot other than the one under
+ * test. `announce` receives fixed checkpoint names only, for the member's custodian. */
 export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis.fetch, now = Date.now,
   announce = () => {}, pause = (ms, signal) => sleep(ms, undefined, { signal }) }) {
   const { guildId, discordId, channelIds } = fixture ?? {};
   if (fixture?.environment !== "staging" || ![guildId, discordId, ...(channelIds ?? [])].every(snowflake)
-    || channelIds.length !== 2 || typeof token !== "string" || token.length < 50 || /\s/.test(token)) {
-    throw unconfirmed();
-  }
+    || channelIds.length !== 2 || typeof token !== "string" || !/^[\x21-\x7e]{50,200}$/.test(token)) throw unconfirmed();
 
   async function get(path, signal, { allowUnknownVoiceState = false } = {}) {
-    const response = await fetch(`${DISCORD_API}${path}`, {
-      headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" },
-      redirect: "error",
-      cache: "no-store",
-      signal,
-    });
-    // A collapsed duplicate key (for example two error codes) is not evidence.
-    const body = parseStrict(await readBounded(response, MAX_DISCORD_BYTES, signal));
+    let response;
+    let body;
+    try {
+      response = await fetch(`${DISCORD_API}${path}`, { redirect: "error", cache: "no-store", signal,
+        headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" } });
+      // A collapsed duplicate key (for example two error codes) is not evidence.
+      body = parseStrict(await readBounded(response, MAX_DISCORD_BYTES, signal));
+    } catch {
+      // Transport and parser errors can echo private values. Report only the fixed refusal.
+      throw unconfirmed();
+    }
     if (response.status === 404 && allowUnknownVoiceState && body?.code === UNKNOWN_VOICE_STATE) return null;
     if (response.status !== 200 || body === null || typeof body !== "object") throw unconfirmed();
     return body;
@@ -210,10 +204,13 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
 
   return Object.freeze({
     async readChannels({ signal } = {}) {
+      if (!(signal instanceof AbortSignal)) throw unconfirmed();
       const [source, destination] = await together(signal, (both) => channelIds.map((id) => read(id, both)));
       return { source, destination };
     },
     async observe({ checkpoint, channelId, signal } = {}) {
+      // The caller's deadline bounds the departure poll and every read.
+      if (!(signal instanceof AbortSignal)) throw unconfirmed();
       announce(checkpoint);
       if (checkpoint === "before:not_connected") {
         // The custodian disconnects the member now. Wait within this checkpoint's budget.

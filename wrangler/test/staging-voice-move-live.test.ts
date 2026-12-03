@@ -17,7 +17,7 @@ const withUrl = (response: Response, url: string) => Object.defineProperty(respo
 
 function discord(fixture: { guildId: string; discordId: string; channelIds: string[] }, state: {
   location: string | null; deniedIn: string; extraRoles?: string[]; voiceStatus?: number; nullChannel?: boolean;
-  member?: object; overwriteType?: unknown; duplicateCode?: boolean;
+  member?: object; overwriteType?: unknown; duplicateCode?: boolean; duplicateRole?: boolean;
 }): Fetch {
   const [source, destination] = fixture.channelIds;
   const channel = (id: string) => ({
@@ -34,6 +34,7 @@ function discord(fixture: { guildId: string; discordId: string; channelIds: stri
     if (path === `/guilds/${fixture.guildId}`) {
       return Response.json({ id: fixture.guildId, owner_id: "1".repeat(18), roles: [
         { id: fixture.guildId, permissions: String(VIEW | CONNECT) }, { id: "2".repeat(18), permissions: "8" },
+        ...(state.duplicateRole ? [{ id: fixture.guildId, permissions: "0" }] : []),
       ] });
     }
     if (path === `/guilds/${fixture.guildId}/members/${fixture.discordId}`) {
@@ -67,7 +68,9 @@ test("the Web session sends the member cookie only to the companion and move rou
   const moved = await session.move({ channelId: "3".repeat(18), signal });
   assert.deepEqual(moved, { status: 200, body: { ok: true, request_id: "r", result: { outcome: "moved" } } });
   assert.equal(sent[1].url, `${origin}/__probe/voice-move`);
-  assert.equal(sent[1].init.body, JSON.stringify({ channel_id: "3".repeat(18) }));
+  // The move body is a one-shot stream, so Fetch cannot replay it.
+  assert.ok(sent[1].init.body instanceof ReadableStream);
+  assert.equal(await new Response(sent[1].init.body).text(), JSON.stringify({ channel_id: "3".repeat(18) }));
   for (const { init } of sent) {
     // Never follow a redirect with the member's cookie, whatever the caller asked.
     assert.equal(init.redirect, "error");
@@ -75,17 +78,16 @@ test("the Web session sends the member cookie only to the companion and move rou
     assert.equal(headers.get("cookie"), `__Host-two_session=${cookie}`);
     assert.equal(headers.get("origin"), origin);
   }
-  for (const bad of ["", "a b", "x;y=z", "short", "é".repeat(20)]) {
-    assert.throws(() => stagingVoiceWebSession({ discordId: "1".repeat(18), cookie: bad }), /unconfirmed/);
-  }
+  for (const bad of ["", "a b", "x;y=z", "short", "é".repeat(20)]) assert.throws(() =>
+    stagingVoiceWebSession({ discordId: "1".repeat(18), cookie: bad }), /unconfirmed/);
 });
 
 test("the Web move refuses a rotated session, a redirect or duplicate keys as an unconfirmed body", async () => {
-  const json = { headers: { "content-type": "application/json" } };
   for (const [response, final] of [
     [Response.json({ ok: true }, { headers: { "set-cookie": "x=y" } }), true],
     [Response.json({ ok: true }), false],
-    [new Response('{"ok":true,"request_id":"r","result":{"outcome":"moved","outcome":"not_permitted"}}', json), true],
+    [new Response('{"ok":true,"request_id":"r","result":{"outcome":"moved","outcome":"not_permitted"}}',
+      { headers: { "content-type": "application/json" } }), true],
   ] as const) {
     const session = stagingVoiceWebSession({
       discordId: "1".repeat(18), cookie,
@@ -142,13 +144,14 @@ test("the observer reads occupancy and Connect and waits for the custodian's dep
   state.location = "8".repeat(18);
   await assert.rejects(observer.observe({ checkpoint: "after:moved", channelId: destination, signal }), /unconfirmed/);
   for (const change of [{ voiceStatus: 404 }, { nullChannel: true }, { extraRoles: ["9".repeat(18)] },
-    { overwriteType: "1" }, { duplicateCode: true, location: null },
+    { overwriteType: "1" }, { duplicateCode: true, location: null }, { duplicateRole: true },
     { member: { user: { id: fixture.discordId }, roles: [], communication_disabled_until: "soon" } }]) {
     const failing = stagingVoiceDiscordObserver({ fixture, token,
       fetch: discord(fixture, { ...state, location: source, ...change }) });
     await assert.rejects(failing.readChannels({ signal }), /unconfirmed/, JSON.stringify(change));
   }
-  assert.throws(() => stagingVoiceDiscordObserver({ fixture, token: "short" }), /unconfirmed/);
+  await assert.rejects(observer.readChannels({} as { signal: AbortSignal }), /unconfirmed/, "a deadline is required");
+  assert.throws(() => stagingVoiceDiscordObserver({ fixture, token: `${token}\0` }), /unconfirmed/);
 });
 
 test("a failed Discord read cancels its siblings and an aborted departure poll stops at once", async () => {
