@@ -13,8 +13,9 @@ local claim:
             zero (the three Discord apps are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
-  qualify   deploy-music-staging may arm staging: production has never been
-            uploaded, or serves pool 0, and main commits production pool 0
+  qualify   deploy-music-staging may arm staging: Cloudflare answers a
+            structured 404/10007 for two-music-production (never uploaded), and
+            main commits production pool 0
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -23,10 +24,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 CONFIG = "music.wrangler.toml"
@@ -119,10 +123,27 @@ def wrangler(env: str, *args: str) -> dict:
 
 
 def production_absent() -> bool:
-    """True only when Cloudflare says two-music-production was never uploaded."""
-    command = ["npx", "--no-install", "wrangler", "deployments", "status", "--config", CONFIG, "--env", "production", "--json"]
-    result = subprocess.run(command, capture_output=True, text=True)
-    return result.returncode != 0 and "[code: 10007]" in result.stdout + result.stderr
+    """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", account) or not token:
+        raise Refused("Cloudflare account and token are required to prove production absent")
+    request = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/two-music-production/settings",
+        headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30):
+            return False  # it exists
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
+        try:
+            errors = json.loads(error.read(65536)).get("errors")
+        except (ValueError, AttributeError) as bad:
+            raise Refused("Cloudflare's 404 carried no structured error") from bad
+        return isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict) and errors[0].get("code") == 10007
+    except OSError as error:
+        raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
 def served(env: str) -> dict:
@@ -153,11 +174,13 @@ def main(argv: list[str]) -> int:
     try:
         if args.check == "qualify":
             # The apps are shared: staging may hold them only while production does not.
+            # Pool 0 can precede a production container's exit, so only a production
+            # Worker that was never uploaded proves no production identity is live.
             if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") != 0:
                 raise Refused("main commits a production pool above 0")
-            if not production_absent() and live_pool(served("production")) != 0:
-                raise Refused("production may hold the shared music apps; it must serve MUSIC_POOL_SIZE 0")
-            print("production holds no music app; staging may arm")
+            if not production_absent():
+                raise Refused("two-music-production exists, so it may hold the shared music apps")
+            print("two-music-production was never uploaded; staging may arm")
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")

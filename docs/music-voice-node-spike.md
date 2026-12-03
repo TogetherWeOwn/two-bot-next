@@ -212,7 +212,9 @@ Run log: link the staging run record here when the Operator card completes.
 50; 50 is the gate) and a TWO Staging voice `channel_id`. S1 and S2 must already
 be members of TWO Staging. The run:
 
-1. uploads the commit armed: S1/S2 tokens, `MUSIC_POOL_SIZE = 2`, and a fresh
+1. refuses unless `two-music-production` was never uploaded (Cloudflare's
+   structured 404/10007): the apps are shared, and a production pool of 0
+   does not prove its containers exited. It then uploads the commit armed: S1/S2 tokens, `MUSIC_POOL_SIZE = 2`, and a fresh
    `MUSIC_SMOKE_AUTH` that expires at the run's deadline;
 2. sends one keyed `POST /smoke` per join (`wrangler/src/music/staging.ts`). Each
    join is lease, `MusicBot.launch`, the container's epoch-checked `/receipt`,
@@ -223,7 +225,7 @@ be members of TWO Staging. The run:
    stop. A join that fails after connecting reports no counters, so its 4017
    and media are unknown and the gate fails: diagnose the driver before retry;
 4. always re-uploads disarmed from the committed config: pool 0, key expired
-   and replaced, workers.dev off (only the armed upload turns it on). `joins`
+   and replaced, S1/S2 token bindings overwritten, workers.dev off (only the armed upload turns it on). `joins`
    0 runs only this disarm, the recovery when a run lost its cleanup.
 
 Its uploads carry `music qualify run <id>`, which the staging-first check in

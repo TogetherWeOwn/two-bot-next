@@ -255,7 +255,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "4f47ca62b0622117b33d23132153186ab96878f1b36d01c8d2c50f69c7145dfa",
+    "deploy-music-staging.yml": "8b12be704df8155eba9cf0751755522cd9ee4e27b8ec7a57e4bf0a989d3b270b",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9965,6 +9965,7 @@ for (const optIn of ["false", "true"]) {
             self.assertIn('--message "music qualify run $GITHUB_RUN_ID', step["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
+        self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))

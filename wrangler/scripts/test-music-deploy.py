@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Offline tests for music-deploy.py and the committed production music config."""
 
+import contextlib
 import importlib.util
+import io
 import tomllib
 import unittest
+import urllib.error
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -95,18 +99,36 @@ class MusicDeployTest(unittest.TestCase):
         finally:
             music.served = served
 
-    def test_qualify_arms_staging_only_while_production_holds_no_app(self):
-        absent, served = music.production_absent, music.served
+    def test_qualify_arms_staging_only_while_production_was_never_uploaded(self):
+        absent = music.production_absent
         try:
-            for missing, live, ok in [(True, None, True), (False, version(bindings=[pool("0")]), True), (False, version(), True),
-                                         (False, version(bindings=[pool("2")]), False),
-                                         (False, version(bindings=[pool(None, "secret_text")]), False)]:
-                with self.subTest(missing=missing, live=live):
-                    music.production_absent = lambda missing=missing: missing
-                    music.served = lambda env, live=live: live
-                    self.assertEqual(music.main(["qualify"]), 0 if ok else 1)
+            for missing, code in [(True, 0), (False, 1)]:
+                music.production_absent = lambda missing=missing: missing
+                self.assertEqual(music.main(["qualify"]), code)
         finally:
-            music.production_absent, music.served = absent, served
+            music.production_absent = absent
+
+    def test_only_a_structured_404_10007_proves_production_absent(self):
+        def answer(status, body):
+            def urlopen(request, timeout):
+                self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
+                if status == 200:
+                    return contextlib.nullcontext()
+                raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
+            return urlopen
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t"}
+        cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
+                 (404, '{"errors":[{"code":10000}]}', False), (404, '{"errors":[{"code":10007},{"code":1}]}', False)]
+        for status, body, expected in cases:
+            with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
+                    mock.patch("urllib.request.urlopen", answer(status, body)):
+                self.assertEqual(music.production_absent(), expected)
+        for status, body in [(403, '{"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json")]:
+            with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
+                    mock.patch("urllib.request.urlopen", answer(status, body)), self.assertRaises(music.Refused):
+                music.production_absent()
+        with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(music.Refused):
+            music.production_absent()
 
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())

@@ -1,8 +1,8 @@
 # Phase 4c voice qualification for TWO Music (docs/music-voice-node-spike.md).
 # Uploads this main commit to two-music-staging only, armed with a per-run smoke
 # key, S1/S2 tokens and a pool of 2, runs the synthetic joins, then always
-# re-uploads disarmed (pool 0, key expired and replaced, workers.dev off) and
-# verifies it.
+# re-uploads disarmed (pool 0, key expired and replaced, tokens overwritten,
+# workers.dev off) and verifies it.
 # joins 0 only disarms: the recovery when an earlier run lost its cleanup. Its uploads carry the
 # message "music qualify run <id>", which deploy-music-production's staging-first
 # check never accepts, so production promotion still needs that workflow's own
@@ -127,7 +127,9 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
-          jq -n '$ENV | {MUSIC_SMOKE_AUTH}' > "$scratch/secrets.json"
+          # Secret bindings survive uploads, so overwrite the S1/S2 tokens too: later
+          # staging code never inherits them (launch then fails at Discord login).
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"}' > "$scratch/secrets.json"
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"
