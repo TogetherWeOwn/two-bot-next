@@ -522,6 +522,8 @@ test("the music signing key reaches the container only with the flag and the MUS
   const binding = { fetch: async () => new Response() } as unknown as Fetcher;
   const music = (env: Partial<Env>) => containerEnv(env).MUSIC_CONTROL_HMAC;
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key }), undefined);
+  // A plain var of that name is not a service binding.
+  assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: "two-music" as never }), undefined);
   assert.equal(music({ TWO_MUSIC_ENABLED: "0", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), undefined);
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), key);
 });

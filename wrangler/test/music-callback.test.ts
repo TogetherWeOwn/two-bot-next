@@ -18,6 +18,8 @@ test("the two-bot container reaches music only through the gated outbound host",
   // Enabled with a key but no MUSIC_CONTROL binding: still dark.
   worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC };
   assert.equal((await import(`../src/index.ts?unbound`)).TwoBotContainer.outboundByHost, undefined);
+  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: "two-music" };
+  assert.equal((await import(`../src/index.ts?plain`)).TwoBotContainer.outboundByHost, undefined);
   worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() };
   const enabled = await import(`../src/index.ts?enabled`);
   assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
@@ -37,8 +39,8 @@ test("the two-bot container reaches music only through the gated outbound host",
 
 test("music callbacks enter only the fenced Durable Object route", async (t) => {
   const seen: Request[] = [];
-  const env = (flag?: string) => ({
-    TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder(), CF_VERSION_METADATA: { id: "version-1" },
+  const env = (flag?: string, control: unknown = recorder()) => ({
+    TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: control, CF_VERSION_METADATA: { id: "version-1" },
     TWO_BOT: { getByName: (name: string) => ({ fetch: async (request: Request) => {
       assert.equal(name, "two-bot");
       seen.push(request);
@@ -49,6 +51,10 @@ test("music callbacks enter only the fenced Durable Object route", async (t) => 
     method: "POST", headers: { "x-two-bot-deployment-id": "spoof" }, body: "{}",
   });
   assert.equal((await new MusicCallback({} as ExecutionContext, env("0") as never).fetch(request())).status, 404);
+  // Enabled with a key but no callable MUSIC_CONTROL binding (absent, or a plain var): dark.
+  for (const control of [null, "two-music"]) {
+    assert.equal((await new MusicCallback({} as ExecutionContext, env("1", control) as never).fetch(request())).status, 404);
+  }
   assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(new Request("https://x/ops/config"))).status, 404);
   assert.equal(seen.length, 0);
   assert.equal((await new MusicCallback({} as ExecutionContext, env("1") as never).fetch(request())).status, 204);
@@ -67,13 +73,15 @@ test("the fenced callback reaches only an already-running container", async () =
   const ports: number[] = [];
   const runtime = { running: true, start: () => assert.fail("a callback must never start the container"),
     getTcpPort: (port: number) => (ports.push(port), recorder(() => new Response("ok", { status: 202 }))) };
-  const callback = (flag: string, onFence: () => unknown = () => {}, deadline = String(Date.now() + 10_000)) =>
+  const callback = (flag: string, onFence: () => unknown = () => {}, deadline = String(Date.now() + 10_000), control: unknown = recorder()) =>
     (Object.assign(Object.create(TwoBotContainer.prototype), {
-      env: { TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
+      env: { TWO_MUSIC_ENABLED: flag, MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: control }, ctx: { container: runtime }, defaultPort: 8080, id: () => "d",
       ownership: { require: async () => onFence() }, owned: async (operation: () => Promise<Response>) => operation(),
     }) as { musicCallback(request: Request): Promise<Response> }).musicCallback(new Request("http://c/internal/music/confirm",
       { method: "POST", body: "{}", headers: { cookie: "c", "x-two-music-deadline": deadline } }));
   assert.equal((await callback("0")).status, 404);
+  for (const control of [null, "two-music"]) assert.equal((await callback("1", undefined, undefined, control)).status, 404);
+  assert.deepEqual(ports, []);
   const relayed = await callback("1");
   assert.deepEqual([relayed.status, await relayed.text(), ports], [202, "ok", [8080]]);
   // The process exits between admission and forwarding: refuse, never restart.
