@@ -72,6 +72,8 @@ test("music Durable Object helpers are not callable over RPC", { timeout: 20_000
   const names = Object.values(HELPERS).flat().length;
   assert.equal(Object.keys(outcomes).length, names);
   for (const [helper, outcome] of Object.entries(outcomes)) {
-    assert.match(String(outcome), /does not implement|not a function|RPC/i, `${helper}: ${outcome}`);
+    // workerd's own lookup refusal, naming the member: thrown before any helper runs.
+    const member = helper.split(".")[1];
+    assert.equal(outcome, `TypeError: The RPC receiver does not implement the method "${member}".`, helper);
   }
 });

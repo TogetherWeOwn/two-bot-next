@@ -84,6 +84,11 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   stuck.instance.destroy = async () => {};
   assert.equal(await stuck.instance.stopAndConfirm(3), false);
 
+  // onStop is also reachable over RPC: while the process still runs it ends nothing.
+  const live = bot(SESSION);
+  await live.instance.onStop({ exitCode: 0, reason: "exit" });
+  assert.deepEqual([live.calls, live.values.get("session")], [[], SESSION]);
+
   const crashed = bot(SESSION, false);
   await crashed.instance.onStop({ exitCode: 1, reason: "exit" });
   await crashed.instance.onStop({ exitCode: 1, reason: "exit" });

@@ -155,8 +155,12 @@ export class MusicBot extends Container<MusicEnv> {
     return true;
   }
 
-  /** Crash, inactivity stop or destroy of the running process: end its lease once. */
+  /**
+   * Crash, inactivity stop or destroy of the running process: end its lease once.
+   * This SDK hook is also an RPC method, so only an exit the runtime confirms ends the lease.
+   */
   override async onStop() {
+    if (this.ctx.container?.running) return;
     const session = await MusicBot.#session(this);
     if (session?.phase === "running") await MusicBot.#end(this, session);
   }
