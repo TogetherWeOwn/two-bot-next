@@ -511,9 +511,7 @@ async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     assert_eq!(start.elapsed(), SUGGEST);
     let fake = Arc::new(Fake::default());
     let queued = aged(Arc::clone(&fake) as _, 60_000, sub.clone()).await;
-    assert!(fake.2.lock().unwrap().is_empty());
-    let sent = queued.0.lock().unwrap().pop().unwrap();
-    assert_eq!(sent.data.unwrap().choices, Some(Vec::new()));
+    assert!(fake.2.lock().unwrap().is_empty() && queued.1.lock().unwrap().is_empty());
     let at = |ms| UNIX_EPOCH + Duration::from_millis(DISCORD_EPOCH_MS + ms);
     assert_eq!(window_left(5_000 << 22, at(6_500)).as_millis(), 1_500);
     assert_eq!(window_left(5_000 << 22, at(4_000)).as_millis(), 3_000);

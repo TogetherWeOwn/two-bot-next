@@ -373,8 +373,11 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                         ..Default::default()
                     }),
                 };
-                let reply = replies.respond(&interaction, response);
-                let _ = tokio::time::timeout_at(deadline, reply).await;
+                // An expired window gets no callback: Discord would refuse it anyway.
+                if tokio::time::Instant::now() < deadline {
+                    let reply = replies.respond(&interaction, response);
+                    let _ = tokio::time::timeout_at(deadline, reply).await;
+                }
                 return;
             }
             Job::Run(at, control) => (at, control),
