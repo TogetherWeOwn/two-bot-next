@@ -7,7 +7,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{net::TcpStream, time};
-use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocketStream};
+use tokio_websockets::{
+    ClientBuilder, Error as WsError, Limits, MaybeTlsStream, Message, WebSocketStream,
+};
 use two_bot_core::Secret;
 
 use crate::{
@@ -121,6 +123,10 @@ pub async fn play(
                             continue;
                         }
                         if code == Some(4014) { return Err(Failure::Gateway); }
+                        // A malformed or oversized frame is the server's fault, not a dropped link.
+                        if let Some(Err(WsError::Protocol(_) | WsError::PayloadTooLong { .. })) = closed {
+                            return Err(Failure::Protocol);
+                        }
                         let resumable = code.is_none_or(|code| matches!(code, 4009 | 4015));
                         if resumed_once || !resumable || !keyed {
                             return Err(Failure::Socket);

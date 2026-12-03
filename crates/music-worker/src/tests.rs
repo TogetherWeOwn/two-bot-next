@@ -434,7 +434,9 @@ async fn voice_session_keys_plays_resumes_and_drains() {
         Expect(1),
         Send(4, key),
         Expect(26),
-        // The external sender, then a welcome with transition 0: the session keys at once.
+        // Keyed for transport, but no audio before DAVE is ready.
+        Quiet(100),
+        // The external sender (seq 1), then a welcome with transition 0 (seq 2): DAVE is ready.
         Binary(vec![0, 1, 25, 4]),
         Binary(vec![0, 2, 30, 0, 0, 1]),
         Expect(5),
@@ -443,6 +445,8 @@ async fn voice_session_keys_plays_resumes_and_drains() {
         Accept,
         Expect(7),
         Send(9, Value::Null),
+        // No audio until the resume heartbeat is acknowledged.
+        Quiet(100),
         Frames(6),
     ];
     let server = tokio::spawn(server.run(script));
@@ -460,6 +464,7 @@ async fn voice_session_keys_plays_resumes_and_drains() {
     assert!(matches!(played, Ok(Ok(1))), "{played:?}");
     let seen = server.await.unwrap();
     assert_eq!(seen.frames, 6);
+    assert_eq!(seen.resume_ack, Some(2));
     for op in [0, 15, 1, 26, 5, 7, 3] {
         assert!(seen.ops.contains(&op), "op {op} in {:?}", seen.ops);
     }
@@ -473,7 +478,8 @@ async fn voice_session_failures_end_with_their_cause() {
     use std::time::Duration;
     use voice_server::{Step::*, VoiceServer};
 
-    for case in 0..10 {
+    music_worker_dave::use_fixture().unwrap();
+    for case in 0..11 {
         let server = VoiceServer::bind().await;
         let join = voice_server::join_at(&server.endpoint);
         let mut ready = server.ready();
@@ -483,9 +489,17 @@ async fn voice_session_failures_end_with_their_cause() {
                 "Err(Gateway)",
                 0,
             ),
-            // 4017 (DAVE required) is counted and never resumed.
-            1 => (vec![Accept, Expect(0), Close(4017), Hold], "Err(Socket)", 1),
+            // 4017 (DAVE required) is counted and never resumed, even once keyed.
+            1 => {
+                let script = voice_server::keyed(ready.clone(), [Close(4017), Hold]);
+                (script, "Err(Socket)", 1)
+            }
             2 => (vec![Accept, Binary(vec![0]), Hold], "Err(Protocol)", 0),
+            // An oversized frame after keying is a protocol failure, not a dropped link to resume.
+            10 => {
+                let script = voice_server::keyed(ready.clone(), [Oversize, Hold]);
+                (script, "Err(Protocol)", 0)
+            }
             // Op 9 without a resume in progress.
             3 => (vec![Accept, Send(9, Value::Null), Hold], "Err(Protocol)", 0),
             4 | 5 => {
@@ -544,6 +558,8 @@ async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
         server.ready(),
         [
             Frames(6),
+            // Ingress during the drain is still counted.
+            Media,
             // The voice server drops the session, but the gateway never confirms the leave.
             Close(4014),
             Hold,
@@ -557,5 +573,6 @@ async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
     let played = tokio::time::timeout(Duration::from_secs(10), played).await;
     assert!(matches!(played, Ok(Ok(1))), "{played:?}");
     assert!(stats.unobserved);
+    assert_eq!(stats.media_datagrams, 1);
     server.abort();
 }

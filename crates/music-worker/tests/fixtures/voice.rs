@@ -28,6 +28,10 @@ pub enum Step {
     Media,
     /// Read until the worker has sent this many RTP datagrams in total.
     Frames(usize),
+    /// For this many milliseconds, without reading the WebSocket, assert that no RTP arrives.
+    Quiet(u64),
+    /// Send a binary frame over the worker's 256 KiB payload limit.
+    Oversize,
     /// Close the WebSocket with this code.
     Close(u16),
     /// Keep the connection open without reading it again.
@@ -47,6 +51,8 @@ pub struct VoiceServer {
 pub struct Seen {
     pub ops: Vec<u8>,
     pub frames: usize,
+    /// The `seq_ack` of the worker's last resume (op 7).
+    pub resume_ack: Option<i64>,
 }
 
 impl VoiceServer {
@@ -112,6 +118,22 @@ impl VoiceServer {
                         }
                     }
                 }
+                Step::Quiet(ms) => {
+                    let quiet = tokio::time::sleep(std::time::Duration::from_millis(ms));
+                    tokio::pin!(quiet);
+                    loop {
+                        tokio::select! {
+                            () = &mut quiet => break,
+                            received = self.udp.recv(&mut datagram) => {
+                                assert!(received.unwrap() <= 12, "RTP while the worker must hold audio");
+                            }
+                        }
+                    }
+                }
+                Step::Oversize => {
+                    let ws = ws.as_mut().unwrap();
+                    ws.send(Message::binary(vec![0; 257 * 1024])).await.unwrap();
+                }
                 Step::Close(code) => {
                     let code = CloseCode::try_from(code).unwrap();
                     let ws = ws.as_mut().unwrap();
@@ -150,6 +172,9 @@ async fn read_some(ws: &mut WebSocketStream<TcpStream>, seen: &mut Seen) -> Opti
     let op = if let Some(text) = message.as_text() {
         let value: Value = serde_json::from_str(text).unwrap();
         let op = u8::try_from(value["op"].as_u64().unwrap()).unwrap();
+        if op == 7 {
+            seen.resume_ack = value["d"]["seq_ack"].as_i64();
+        }
         if op == 3 {
             let ack = json!({"op": 6, "d": {"t": value["d"]["t"]}}).to_string();
             ws.send(Message::text(ack)).await.unwrap();
