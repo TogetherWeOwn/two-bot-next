@@ -193,7 +193,6 @@ pub async fn play(
                     if let Some(response) = dave.binary(*op, payload)? { send(&mut socket, response).await?; }
                     seq = i32::from(u16::from_be_bytes([*high, *low]));
                 }
-                // tokio-websockets answers pings itself.
             }
             // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
             media = async {

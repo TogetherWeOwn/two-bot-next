@@ -203,18 +203,38 @@ pub fn join_at(endpoint: &str) -> crate::voice::Join {
 /// The server's script up to a keyed DAVE session, then `then`.
 pub fn keyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
     use Step::*;
-    let key = json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1});
     let script = [
         Accept,
         Expect(0),
         Send(2, ready),
         Discover,
         Expect(1),
-        Send(4, key),
+        Send(4, key()),
         Expect(26),
         // The external sender, then a welcome with transition 0.
         Binary(vec![0, 1, 25, 4]),
         Binary(vec![0, 2, 30, 0, 0, 1]),
     ];
     script.into_iter().chain(then).collect()
+}
+
+/// The server's script with one field of its op 2 payload replaced.
+pub fn bad_ready(mut ready: Value, field: &str, value: Value) -> Vec<Step> {
+    ready[field] = value;
+    vec![
+        Step::Accept,
+        Step::Expect(0),
+        Step::Send(2, ready),
+        Step::Hold,
+    ]
+}
+
+/// Hello (op 8) with this heartbeat interval.
+pub fn hello(ms: u32) -> Step {
+    Step::Send(8, json!({"heartbeat_interval": ms}))
+}
+
+/// Op 4: the transport key, the AEAD mode and DAVE v1.
+pub fn key() -> Value {
+    json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1})
 }

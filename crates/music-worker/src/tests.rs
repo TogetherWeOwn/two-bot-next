@@ -416,23 +416,22 @@ mod voice_server;
 #[tokio::test]
 async fn voice_session_keys_plays_resumes_and_drains() {
     use std::{cell::RefCell, time::Duration};
-    use voice_server::{Step::*, VoiceServer, MODE};
+    use voice_server::{hello, key, Step::*, VoiceServer};
 
     music_worker_dave::use_fixture().unwrap();
     let server = VoiceServer::bind().await;
     let join = voice_server::join_at(&server.endpoint);
     let ready = server.ready();
-    let key = json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1});
     let script = vec![
         Accept,
-        Send(8, json!({"heartbeat_interval": 250})),
+        hello(250),
         Expect(0),
         Send(2, ready),
         Expect(15),
         Discover,
         Media,
         Expect(1),
-        Send(4, key),
+        Send(4, key()),
         Expect(26),
         // Keyed for transport, but no audio before DAVE is ready.
         Quiet(100),
@@ -476,72 +475,64 @@ async fn voice_session_keys_plays_resumes_and_drains() {
 #[tokio::test]
 async fn voice_session_failures_end_with_their_cause() {
     use std::time::Duration;
-    use voice_server::{Step::*, VoiceServer};
+    use voice_server::{bad_ready, hello, keyed, Step::*, VoiceServer};
 
+    type Script = fn(Value) -> Vec<voice_server::Step>;
+    let cases: [(Script, &str); 11] = [
+        (|_| vec![Accept, Expect(0), Close(4014), Hold], "Gateway"),
+        // 4017 (DAVE required) is counted and never resumed, even once keyed.
+        (|ready| keyed(ready, [Close(4017), Hold]), "Socket"),
+        (|_| vec![Accept, Binary(vec![0]), Hold], "Protocol"),
+        // Op 9 without a resume in progress.
+        (|_| vec![Accept, Send(9, Value::Null), Hold], "Protocol"),
+        (|ready| bad_ready(ready, "port", json!(0)), "Protocol"),
+        (
+            |ready| bad_ready(ready, "modes", json!(["xsalsa20_poly1305"])),
+            "Protocol",
+        ),
+        // Media must not go to a private address.
+        (
+            |ready| bad_ready(ready, "ip", json!("10.0.0.1")),
+            "Protocol",
+        ),
+        // An unacknowledged heartbeat times the session out.
+        (|_| vec![Accept, hello(100), Hold], "Timeout"),
+        // Hello is accepted once per connection.
+        (|_| vec![Accept, hello(1000), hello(1000), Hold], "Protocol"),
+        // An oversized frame after keying is a protocol failure, not a dropped link to resume.
+        (|ready| keyed(ready, [Oversize, Hold]), "Protocol"),
+        // A peer that answers heartbeats but never keys the session stalls out.
+        (
+            |ready| {
+                vec![
+                    Accept,
+                    hello(100),
+                    Expect(0),
+                    Send(2, ready),
+                    Discover,
+                    Until,
+                ]
+            },
+            "Timeout",
+        ),
+    ];
     music_worker_dave::use_fixture().unwrap();
-    for case in 0..11 {
+    for (case, (script, failure)) in cases.into_iter().enumerate() {
         let server = VoiceServer::bind().await;
         let join = voice_server::join_at(&server.endpoint);
-        let mut ready = server.ready();
-        let (script, failure, closes) = match case {
-            0 => (
-                vec![Accept, Expect(0), Close(4014), Hold],
-                "Err(Gateway)",
-                0,
-            ),
-            // 4017 (DAVE required) is counted and never resumed, even once keyed.
-            1 => {
-                let script = voice_server::keyed(ready.clone(), [Close(4017), Hold]);
-                (script, "Err(Socket)", 1)
-            }
-            2 => (vec![Accept, Binary(vec![0]), Hold], "Err(Protocol)", 0),
-            // An oversized frame after keying is a protocol failure, not a dropped link to resume.
-            10 => {
-                let script = voice_server::keyed(ready.clone(), [Oversize, Hold]);
-                (script, "Err(Protocol)", 0)
-            }
-            // Op 9 without a resume in progress.
-            3 => (vec![Accept, Send(9, Value::Null), Hold], "Err(Protocol)", 0),
-            4 | 5 => {
-                if case == 4 {
-                    ready["port"] = json!(0);
-                } else {
-                    ready["modes"] = json!(["xsalsa20_poly1305"]);
-                }
-                let script = vec![Accept, Expect(0), Send(2, ready), Hold];
-                (script, "Err(Protocol)", 0)
-            }
-            // An unacknowledged heartbeat times the session out.
-            6 => {
-                let hello = Send(8, json!({"heartbeat_interval": 100}));
-                (vec![Accept, hello, Hold], "Err(Timeout)", 0)
-            }
-            // Hello is accepted once per connection.
-            7 => {
-                let hello = || Send(8, json!({"heartbeat_interval": 1000}));
-                (vec![Accept, hello(), hello(), Hold], "Err(Protocol)", 0)
-            }
-            // Media must not go to a private address.
-            8 => {
-                ready["ip"] = json!("10.0.0.1");
-                let script = vec![Accept, Expect(0), Send(2, ready), Hold];
-                (script, "Err(Protocol)", 0)
-            }
-            // A peer that answers heartbeats but never keys the session stalls out.
-            _ => {
-                let hello = Send(8, json!({"heartbeat_interval": 100}));
-                let script = vec![Accept, hello, Expect(0), Send(2, ready), Discover, Until];
-                (script, "Err(Timeout)", 0)
-            }
-        };
+        let script = script(server.ready());
         let server = tokio::spawn(server.run(script));
         let mut stats = Stats::default();
         let (_left, departure) = tokio::sync::watch::channel(false);
         let opus = [vec![1]];
         let played = voice::play(&join, &opus, &mut stats, departure, |_| Ok(()));
         let played = tokio::time::timeout(Duration::from_secs(10), played).await;
-        assert_eq!(format!("{:?}", played.unwrap()), failure, "case {case}");
-        assert_eq!(stats.close_4017, closes, "case {case}");
+        assert_eq!(
+            format!("{:?}", played.unwrap()),
+            format!("Err({failure})"),
+            "case {case}"
+        );
+        assert_eq!(stats.close_4017, u32::from(case == 1), "case {case}");
         server.abort();
     }
 }
