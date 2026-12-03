@@ -1,6 +1,8 @@
 // Live transports for the protected staging self-move proof. Every value that
 // identifies the fixture, the Web session or the observer comes from protected
 // environment secrets at run time and never reaches a log or receipt.
+import { setTimeout as sleep } from "node:timers/promises";
+
 const STAGING_ORIGIN = "https://next.togetherweown.com";
 const SESSION_URL = `${STAGING_ORIGIN}/__probe/voice-move/session`;
 const MOVE_URL = `${STAGING_ORIGIN}/__probe/voice-move`;
@@ -41,17 +43,15 @@ async function readBounded(response, limit, signal) {
   } finally {
     void reader.cancel().catch(() => {});
   }
-  const body = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(body);
+  return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-function wireKeyCount(text) {
-  return Array.from(text.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?/g)).filter((token) => token[1]).length;
+// JSON.parse keeps only the last duplicate key. Refuse any body whose wire keys collapsed.
+function parseStrict(text) {
+  const body = JSON.parse(text);
+  const wireKeys = Array.from(text.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?/g)).filter((token) => token[1]).length;
+  if (wireKeys !== parsedKeyCount(body)) throw unconfirmed();
+  return body;
 }
 
 function parsedKeyCount(value) {
@@ -100,15 +100,10 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
         void response.body?.cancel().catch(() => {});
         return { status: response.status, body: null };
       }
-      let body = null;
-      try {
-        const text = await readBounded(response, MAX_MOVE_BYTES, signal);
-        const parsed = JSON.parse(text);
-        // JSON.parse keeps only the last duplicate key. Refuse any body whose wire keys collapsed.
-        if (wireKeyCount(text) === parsedKeyCount(parsed)) body = parsed;
-      } catch {
+      const body = await readBounded(response, MAX_MOVE_BYTES, signal).then(parseStrict).catch(() => {
         signal?.throwIfAborted();
-      }
+        return null;
+      });
       return { status: response.status, body };
     },
   });
@@ -136,21 +131,20 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   if ((base & ADMINISTRATOR) !== 0n) return { admin: true, permissions: base };
 
   const overwrites = channel.permission_overwrites;
-  if (!Array.isArray(overwrites)) throw unconfirmed();
+  // An unreadable overwrite could hide a deny. Refuse it rather than skip it.
+  if (!Array.isArray(overwrites) || !overwrites.every((entry) => (entry?.type === 0 || entry?.type === 1)
+    && snowflake(entry.id))) throw unconfirmed();
   const apply = (value, overwrite) => overwrite ? (value & ~bits(overwrite.deny)) | bits(overwrite.allow) : value;
   let permissions = apply(base, overwrites.find((entry) => entry.type === 0 && entry.id === guild.id));
-  let allow = 0n;
-  let deny = 0n;
-  for (const entry of overwrites) {
-    if (entry.type === 0 && entry.id !== guild.id && member.roles.includes(entry.id)) {
-      allow |= bits(entry.allow);
-      deny |= bits(entry.deny);
-    }
-  }
-  permissions = (permissions & ~deny) | allow;
+  const roleOverwrites = overwrites.filter((entry) => entry.type === 0 && entry.id !== guild.id
+    && member.roles.includes(entry.id));
+  const combine = (field) => roleOverwrites.reduce((sum, entry) => sum | bits(entry[field]), 0n);
+  permissions = (permissions & ~combine("deny")) | combine("allow");
   permissions = apply(permissions, overwrites.find((entry) => entry.type === 1 && entry.id === discordId));
-  // A timed-out member keeps only view and history, so it cannot connect.
-  const timeout = Date.parse(member.communication_disabled_until ?? "");
+  // A timed-out member keeps only view and history. Discord sends null for no timeout; refuse anything unreadable.
+  const until = member.communication_disabled_until;
+  const timeout = until === null ? 0 : Date.parse(until);
+  if ((typeof until !== "string" && until !== null) || Number.isNaN(timeout)) throw unconfirmed();
   if (timeout > now) permissions &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
   return { admin: false, permissions };
 }
@@ -162,7 +156,7 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
  * `announce` receives fixed checkpoint names only, for the member's custodian.
  */
 export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis.fetch, now = Date.now,
-  announce = () => {}, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  announce = () => {}, pause = (ms, signal) => sleep(ms, undefined, { signal }) }) {
   const { guildId, discordId, channelIds } = fixture ?? {};
   if (fixture?.environment !== "staging" || ![guildId, discordId, ...(channelIds ?? [])].every(snowflake)
     || channelIds.length !== 2 || typeof token !== "string" || token.length < 50 || /\s/.test(token)) {
@@ -176,8 +170,8 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
       cache: "no-store",
       signal,
     });
-    const text = await readBounded(response, MAX_DISCORD_BYTES, signal);
-    const body = JSON.parse(text);
+    // A collapsed duplicate key (for example two error codes) is not evidence.
+    const body = parseStrict(await readBounded(response, MAX_DISCORD_BYTES, signal));
     if (response.status === 404 && allowUnknownVoiceState && body?.code === UNKNOWN_VOICE_STATE) return null;
     if (response.status !== 200 || body === null || typeof body !== "object") throw unconfirmed();
     return body;
@@ -205,9 +199,7 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
     const at = now();
     if (guild.id !== guildId || !Array.isArray(guild.roles) || member.user?.id !== discordId
       || !Array.isArray(member.roles) || channel.id !== channelId || channel.guild_id !== guildId
-      || !Array.isArray(channel.permission_overwrites)) {
-      throw unconfirmed();
-    }
+      || !Array.isArray(channel.permission_overwrites)) throw unconfirmed();
     const { admin, permissions } = memberChannelPermissions({ guild, member, channel, discordId, now: at });
     const canConnect = admin || ((permissions & VIEW_CHANNEL) !== 0n && (permissions & CONNECT) !== 0n);
     return {
@@ -226,8 +218,7 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
       if (checkpoint === "before:not_connected") {
         // The custodian disconnects the member now. Wait within this checkpoint's budget.
         while (await connectedChannel(signal) !== null) {
-          await pause(DEPARTURE_POLL_MS);
-          signal?.throwIfAborted();
+          await pause(DEPARTURE_POLL_MS, signal);
         }
       }
       return read(channelId, signal);
