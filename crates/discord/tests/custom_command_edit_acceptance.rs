@@ -1429,32 +1429,21 @@ async fn grandfathered_myroom_accepts_partial_edit_while_absent_reserved_name_st
     db.close().await.expect("drop only the owned test database");
 }
 
-/// A saved `music` row from before `/music` was reserved can still be edited,
-/// paused and resumed; only new rows under the name are refused.
+/// A saved `music` row from before `/music` was reserved stays editable,
+/// pausable and resumable; only new rows under the name are refused.
 #[tokio::test]
 async fn saved_music_row_stays_editable_and_toggleable() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("isolated migrated fixture");
-    let row = StoredCommand {
-        guild_id: "2222".to_owned(),
-        name: "music".to_owned(),
-        description: DESCRIPTION.to_owned(),
-        template: ORIGINAL.to_owned(),
-        text_trigger: None,
-        enabled: true,
-    };
-    let at = "2026-10-24T00:00:00Z";
-    store::put_command(db.pool(), &row, "111", "222", at, at)
-        .await
-        .expect("seed music row");
+    seed(db.pool(), "2222", "music", true).await;
+    let (guild, actor, name, at) = ("2222", "3333", "music", "2026-10-24T00:00:00Z");
     let patch = EditPatch {
         template: Some(CHANGED.to_owned()),
         description: None,
         text_trigger: TriggerPatch::Keep,
     };
-    let (guild, actor, name) = ("2222", "3333", "music");
     let edit = service::EditRequest {
         guild,
         actor,
@@ -1463,8 +1452,7 @@ async fn saved_music_row_stays_editable_and_toggleable() {
         audit_id: "music-edit",
         at,
     };
-    let edited = service::edit(db.pool(), true, &edit).await;
-    assert!(edited.is_ok(), "{edited:?}");
+    assert!(service::edit(db.pool(), true, &edit).await.is_ok());
     for (enabled, audit_id) in [(false, "music-pause"), (true, "music-resume")] {
         let toggle = service::ToggleRequest {
             guild,
@@ -1474,8 +1462,10 @@ async fn saved_music_row_stays_editable_and_toggleable() {
             audit_id,
             at,
         };
-        let toggled = service::set_enabled(db.pool(), true, &toggle).await;
-        assert!(toggled.is_ok(), "{toggled:?}");
+        assert!(
+            service::set_enabled(db.pool(), true, &toggle).await.is_ok(),
+            "{enabled}"
+        );
     }
     db.close().await.expect("drop only the owned test database");
 }

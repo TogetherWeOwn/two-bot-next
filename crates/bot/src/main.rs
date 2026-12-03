@@ -1043,7 +1043,6 @@ async fn run(cli_args: &[String]) {
                     // the voice sink so VoiceServerUpdate/self VoiceStateUpdate
                     // feed the Lavalink pairing without touching rooms. Inert
                     // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
-                    // The handler answers only what the dispatcher yields to it.
                     let music = runtime.as_ref().and_then(|runtime| {
                         let dispatcher = Arc::clone(runtime);
                         let owns = Arc::new(move |interaction: &_| {

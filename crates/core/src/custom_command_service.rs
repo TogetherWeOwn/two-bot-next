@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 use crate::automation_transfer::{diff_import, ImportOutcome, ParsedImport};
 use crate::custom_command_store as store;
+use crate::custom_commands::KEPT_ON_MAINTENANCE;
 use crate::custom_commands::{
     adjudicate_delete, adjudicate_edit, adjudicate_put, adjudicate_toggle, builtin_command_names,
     check_capacity, error_code, publishable_builtin_names, require_automations_enabled,
@@ -31,10 +32,6 @@ pub enum ServiceError {
     #[error("Custom-command storage failed.")]
     Storage(#[from] sqlx::Error),
 }
-
-/// Reserved names a saved row keeps for editing, pausing and resuming. Later
-/// built-ins (`/myroom`, `/music`) must not strand it; new rows stay refused.
-const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
 
 /// The caller uses the interaction ID as an audit ID and supplies one timestamp.
 /// Holding the lock across reads closes capacity and trigger ownership races.

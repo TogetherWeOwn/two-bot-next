@@ -92,7 +92,6 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
     }
 }
 
-/// Stands in for the dispatcher, which yields `/music` by registered ID.
 fn music_only() -> Owns {
     Arc::new(
         |interaction| matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data)) if data.name == "music"),

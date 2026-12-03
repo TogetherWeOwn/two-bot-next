@@ -53,6 +53,10 @@
 pub mod replies;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
 use std::sync::OnceLock;
 
 use super::automod_preview::automod_preview_definition;
@@ -60,7 +64,7 @@ use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT,
+    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -464,7 +468,7 @@ pub struct InteractionRouter {
     lobby_beacon: OnceLock<()>,
     music: OnceLock<()>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
-    music_taken: std::sync::atomic::AtomicBool,
+    music_taken: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -488,7 +492,7 @@ impl InteractionRouter {
             staging_automod_preview: OnceLock::new(),
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
-            music_taken: std::sync::atomic::AtomicBool::new(false),
+            music_taken: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
     }
@@ -524,9 +528,8 @@ impl InteractionRouter {
 
     #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
-        self.music.get().is_some()
-            && !self.music_taken.load(std::sync::atomic::Ordering::Acquire)
-            && crate::commands::MUSIC_COMMANDS.contains(&name)
+        let taken = self.music_taken.load(Acquire);
+        self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -1122,11 +1125,7 @@ impl InteractionRouter {
             reserved.extend(voice_command_names().iter().cloned());
         }
         if self.music.get().is_some() {
-            reserved.extend(
-                crate::commands::MUSIC_COMMANDS
-                    .iter()
-                    .map(ToString::to_string),
-            );
+            reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
         }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
@@ -1285,14 +1284,11 @@ impl InteractionRouter {
         // all custom rows while automations are off. `merge_commands` still
         // applies its enabled/dedupe/ceiling rules on top.
         let mut reserved = self.reserved_names();
-        let music_taken = self.gates.automations
-            && custom
-                .iter()
-                .any(|cmd| crate::commands::MUSIC_COMMANDS.contains(&cmd.name.as_str()));
-        self.music_taken
-            .store(music_taken, std::sync::atomic::Ordering::Release);
+        let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
+        let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
+        self.music_taken.store(music_taken, Release);
         if music_taken {
-            reserved.retain(|name| !crate::commands::MUSIC_COMMANDS.contains(&name.as_str()));
+            reserved.retain(|name| !music(name));
         }
         let visible: Vec<CustomCommand> = if self.gates.automations {
             custom
@@ -2702,7 +2698,6 @@ mod tests {
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        // At the ceiling `/music` waits for a spare slot instead of evicting a row.
         let builtins = router.publish_set(&[]).expect("registry").len() - 1;
         let rows = |count: usize| -> Vec<CustomCommand> {
             let row = |i| CustomCommand {

@@ -1130,8 +1130,7 @@ impl CommandRuntime {
             .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
     }
 
-    /// The music handler answers exactly what this dispatcher yields to it: a
-    /// `/music` ID confirmed in this application's guild receipt, never a name.
+    /// Yields `/music` only by an ID confirmed in this guild's receipt, never a name.
     pub(crate) fn music_owns_interaction(&self, interaction: &Interaction) -> bool {
         let identities = self.executor.command_identities();
         let name = identities.confirmed_name(interaction);

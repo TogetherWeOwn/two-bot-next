@@ -338,6 +338,9 @@ pub fn builtin_command_names() -> HashSet<String> {
         .collect()
 }
 
+/// Reserved names a saved row keeps for maintenance; new rows stay refused.
+pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
+
 /// Names a custom command may not be *written* under: every builtin plus the
 /// voice-room and assistant sets, plus the dark routed names (see
 /// [`super::router::DARK_RESERVED_NAMES`]). The voice sink dispatches by name,
