@@ -136,6 +136,8 @@ async fn session(
                         if code == Some(4017) { stats.close_4017 += 1; }
                         if *draining {
                             // Discord closes the socket after the leave; wait for the gateway to confirm it.
+                            // A transport error instead of a close cuts the ingress count short.
+                            stats.unobserved |= matches!(closed, Some(Err(_)));
                             socket_closed = true;
                             continue;
                         }
@@ -213,7 +215,9 @@ async fn session(
                     seq = i32::from(u16::from_be_bytes([*high, *low]));
                 } else if message.is_ping() {
                     // Write the library's queued pong before reading more, so pongs cannot pile up.
-                    time::timeout(Duration::from_secs(3), socket.flush()).await.map_err(|_| Failure::Timeout)?.map_err(|_| Failure::Socket)?;
+                    // A write error is a dropped link, left to the read side like a heartbeat's.
+                    let flushed = time::timeout(Duration::from_secs(3), socket.flush()).await.map_err(|_| Failure::Timeout)?;
+                    stats.unobserved |= *draining && flushed.is_err();
                 }
             }
             // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
@@ -227,7 +231,8 @@ async fn session(
                 nonce += 1;
                 acknowledged = false;
                 // A failed write is a dropped link: the read side reports it and decides on the resume.
-                let _ = send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await;
+                let sent = send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await;
+                stats.unobserved |= *draining && sent.is_err();
             }
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
