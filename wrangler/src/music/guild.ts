@@ -50,7 +50,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
       // Interaction IDs already handled, kept while their signature could still be accepted.
-      "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS presses_expires ON presses (expires)",
     ]) this.sql.exec(ddl);
   }
 
