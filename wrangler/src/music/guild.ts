@@ -136,50 +136,50 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ]) this.sql.exec(ddl);
     // Card tables from earlier revisions gain later columns in place.
     for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
-      if (!this.rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
+      if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
       }
     }
   }
 
-  protected rows<T>(query: string, ...args: (string | number | null)[]): T[] {
+  #rows<T>(query: string, ...args: (string | number | null)[]): T[] {
     return this.sql.exec(query, ...args).toArray() as T[];
   }
 
   /** Pins this object to the deployment's one guild. */
-  private bind(guild: string) {
+  #bind(guild: string) {
     // This object must be the guild's named one, so one pool has exactly one allocator.
     if (!SNOWFLAKE.test(guild) || guild !== this.env.MUSIC_GUILD_ID
       || !this.ctx.id.equals(this.env.GUILD_MUSIC.idFromName(guild))) throw RangeError("invalid guild");
-    const [bound] = this.rows<{ guild: string }>("INSERT INTO meta VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET guild = guild RETURNING guild", guild);
+    const [bound] = this.#rows<{ guild: string }>("INSERT INTO meta VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET guild = guild RETURNING guild", guild);
     if (bound!.guild !== guild) throw RangeError("guild mismatch");
   }
 
-  private bot(identity: number) {
+  #bot(identity: number) {
     const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
     return this.env.MUSIC_BOT.getByName(`${guild}:${identity}`);
   }
 
-  private busy(): { busy: string[] } {
-    return { busy: this.rows<{ channel: string }>(
+  #busy(): { busy: string[] } {
+    return { busy: this.#rows<{ channel: string }>(
       "SELECT DISTINCT channel FROM slots WHERE channel IS NOT NULL ORDER BY channel",
     ).map((row) => row.channel) };
   }
 
   /** The identity already in `channel`, else a free one. An expired holder is stopped and confirmed first. */
   async lease(guild: string, channel: string): Promise<{ identity: number; epoch: number } | { busy: string[] }> {
-    this.bind(guild);
+    this.#bind(guild);
     if (!SNOWFLAKE.test(channel)) throw RangeError("invalid channel");
     const pool = poolSize(this.env);
     for (let identity = 1; identity <= pool; identity++) this.sql.exec("INSERT OR IGNORE INTO slots VALUES (?, 0, NULL, NULL, 0)", identity);
     const now = Date.now();
     // Every held slot counts, including identities a smaller pool no longer grants.
-    const slots = this.rows<Slot>("SELECT * FROM slots ORDER BY identity");
+    const slots = this.#rows<Slot>("SELECT * FROM slots ORDER BY identity");
     // A channel keeps its identity until that container's exit is confirmed: an
     // expired or stopping holder is reaped first, never joined by a spare.
     const same = slots.find((slot) => slot.channel === channel);
     if (same && same.expires! > now && same.stopping === 0) {
-      return same.identity <= pool ? { identity: same.identity, epoch: same.epoch } : this.busy(); // draining
+      return same.identity <= pool ? { identity: same.identity, epoch: same.epoch } : this.#busy(); // draining
     }
     const grantable = slots.filter((slot) => slot.identity <= pool && slot !== same);
     const candidates = [...(same ? [same] : []),
@@ -187,54 +187,54 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       ...grantable.filter((slot) => slot.expires !== null && slot.expires <= now && slot.stopping <= now - STOP_CLAIM_MS),
     ];
     for (const slot of candidates) {
-      if (slot.expires !== null && !await this.reap(slot)) {
+      if (slot.expires !== null && !await this.#reap(slot)) {
         if (slot === same) break;
         continue;
       }
       // Another request may have reserved this channel while a stop was confirmed.
-      const held = this.held(channel, pool);
+      const held = this.#held(channel, pool);
       if (held) return held;
       if (slot.identity > pool) continue; // a retired identity is reaped, never reassigned
       // Conditional on the slot still being vacant after any await above.
-      const [taken] = this.rows<Slot>(
+      const [taken] = this.#rows<Slot>(
         "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
         channel, Date.now() + LEASE_MS, slot.identity, slot.epoch,
       );
       if (taken) {
-        await this.arm();
+        await this.#arm();
         return { identity: taken.identity, epoch: taken.epoch };
       }
     }
-    await this.arm(); // a failed stop above needs its retry armed
-    return this.held(channel, pool) ?? this.busy();
+    await this.#arm(); // a failed stop above needs its retry armed
+    return this.#held(channel, pool) ?? this.#busy();
   }
 
   /** Any reservation of `channel`: its live grant, or busy while it awaits exit or drains. */
-  private held(channel: string, pool: number) {
-    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
+  #held(channel: string, pool: number) {
+    const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
     if (!slot) return;
     return slot.expires! > Date.now() && slot.stopping === 0 && slot.identity <= pool
-      ? { identity: slot.identity, epoch: slot.epoch } : this.busy();
+      ? { identity: slot.identity, epoch: slot.epoch } : this.#busy();
   }
 
   /** Heartbeat renewal. False means the caller is stale and must exit. */
   async renew(identity: number, epoch: number): Promise<boolean> {
     const now = Date.now();
     // Identities removed from the pool are refused so their containers drain.
-    const renewed = this.rows("UPDATE slots SET expires = ? WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ? RETURNING identity",
+    const renewed = this.#rows("UPDATE slots SET expires = ? WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ? RETURNING identity",
       now + LEASE_MS, identity, epoch, now, poolSize(this.env)).length === 1;
-    if (renewed) await this.arm();
+    if (renewed) await this.#arm();
     return renewed;
   }
 
   /** Trusted MusicBot callback: the identity's container exit is already confirmed. */
   async release(identity: number, epoch: number): Promise<void> {
-    this.ended(identity, epoch);
-    await this.arm();
+    this.#ended(identity, epoch);
+    await this.#arm();
   }
 
   /** Vacates the slot and queues its session's cards for deletion in the same synchronous step. */
-  protected ended(identity: number, epoch: number) {
+  #ended(identity: number, epoch: number) {
     const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
     this.sql.exec("UPDATE cards SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND ended IS NULL", now, now, identity, epoch);
@@ -247,7 +247,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async cardBegin(identity: number, epoch: number, marker: string): Promise<boolean> {
     if (!MARKER.test(marker)) throw RangeError("invalid marker");
     const now = Date.now();
-    const [slot] = this.rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
+    const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
       identity, epoch, now, poolSize(this.env));
     if (!slot) return false;
     const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
@@ -259,7 +259,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       WHERE identity = excluded.identity AND epoch = excluded.epoch AND state = 'unresolved' AND ended IS NULL`,
       marker, identity, epoch, slot.channel, now, now);
     // A retried begin for the same session's pending card is accepted; another session's marker is not.
-    return this.rows("SELECT marker FROM cards WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
+    return this.#rows("SELECT marker FROM cards WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
       marker, identity, epoch).length === 1;
   }
 
@@ -276,12 +276,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * revision and the DJ and vote rules. Returns the refusal to show, or null.
    */
   async press(press: Press): Promise<string | null> {
-    this.bind(press.guild);
+    this.#bind(press.guild);
     const now = Date.now();
     this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
     // A replayed or expired signed press does nothing; each claim lasts until its signature expires.
-    if (now >= press.until || !this.rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
-    const live = (epoch?: number) => this.rows<Slot>(
+    if (now >= press.until || !this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
+    const live = (epoch?: number) => this.#rows<Slot>(
       "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
       press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
     const slot = live();
@@ -298,7 +298,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (state?.channel_id !== slot.channel) return NOT_LISTENING;
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
-    return current ? this.bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
+    return current ? this.#bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
   async settings(): Promise<MusicSettings> {
@@ -308,7 +308,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
-    this.bind(guild);
+    this.#bind(guild);
     const { autoplay, accent } = change;
     if (autoplay !== undefined && typeof autoplay !== "boolean") throw RangeError("invalid autoplay");
     if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
@@ -318,24 +318,24 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /** Stop-and-confirm before the slot can be reassigned. `stopping` holds the claim time. */
-  private async reap(slot: Slot): Promise<boolean> {
+  async #reap(slot: Slot): Promise<boolean> {
     const now = Date.now();
-    if (this.rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND expires <= ? AND stopping <= ? RETURNING identity",
+    if (this.#rows("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND expires <= ? AND stopping <= ? RETURNING identity",
       now, slot.identity, slot.epoch, now, now - STOP_CLAIM_MS).length !== 1) return false;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      stopped = await Promise.race([this.bot(slot.identity).stopAndConfirm(slot.epoch),
+      stopped = await Promise.race([this.#bot(slot.identity).stopAndConfirm(slot.epoch),
         new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), STOP_TIMEOUT_MS); })]);
     } catch { /* retried after a minute */ } finally { clearTimeout(timer); }
-    if (stopped) this.ended(slot.identity, slot.epoch);
+    if (stopped) this.#ended(slot.identity, slot.epoch);
     else this.sql.exec("UPDATE slots SET stopping = ? WHERE identity = ? AND epoch = ? AND stopping = ?",
       Date.now() - STOP_CLAIM_MS + MINUTE, slot.identity, slot.epoch, now);
     return stopped;
   }
 
   /** Earliest pending work: a lease expiry, a stop retry or a card cleanup. */
-  protected nextDue(_now: number): number {
+  #nextDue(_now: number): number {
     const { due } = this.sql.exec<{ due: number | null }>(
       `SELECT min(due) AS due FROM (SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL
         UNION ALL SELECT min(due) FROM cards WHERE ended IS NOT NULL)`, STOP_CLAIM_MS).one();
@@ -343,9 +343,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /** Only ever moves the alarm earlier, so renewals cannot postpone a pending retry. */
-  protected async arm() {
+  async #arm() {
     const now = Date.now();
-    const next = Math.max(this.nextDue(now), now);
+    const next = Math.max(this.#nextDue(now), now);
     const pending = await this.ctx.storage.getAlarm();
     if (next !== Infinity && (pending === null || next < pending)) await this.ctx.storage.setAlarm(next);
   }
@@ -353,15 +353,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   override async alarm() {
     // Both claim their work before any network wait; cards ended by these reaps run on the next alarm.
     const now = Date.now();
-    await Promise.all([this.reapExpired(now), this.cleanCards(now)]);
-    await this.arm();
+    await Promise.all([this.#reapExpired(now), this.#cleanCards(now)]);
+    await this.#arm();
   }
 
-  private async reapExpired(now: number) {
+  async #reapExpired(now: number) {
     // Each reap claims its slot synchronously; arm the fallback retry before awaiting any stop.
-    const stops = this.rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)
-      .map((slot) => this.reap(slot));
-    await this.arm();
+    const stops = this.#rows<Slot>("SELECT * FROM slots WHERE expires <= ? AND stopping <= ?", now, now - STOP_CLAIM_MS)
+      .map((slot) => this.#reap(slot));
+    await this.#arm();
     await Promise.all(stops);
   }
 
@@ -369,13 +369,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * Deletes ended sessions' cards. Each card's next retry is claimed and armed
    * before any network wait, so a reset mid-cleanup still retries it.
    */
-  private async cleanCards(now: number) {
-    const cards = this.rows<Card>("SELECT * FROM cards WHERE ended IS NOT NULL AND due <= ? ORDER BY due LIMIT ?", now, CLEANUPS_PER_ALARM);
+  async #cleanCards(now: number) {
+    const cards = this.#rows<Card>("SELECT * FROM cards WHERE ended IS NOT NULL AND due <= ? ORDER BY due LIMIT ?", now, CLEANUPS_PER_ALARM);
     for (const card of cards) {
       this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", now + retryDelay(card.failures + 1, now - card.ended), card.marker);
     }
-    await this.arm();
-    for (const card of cards) await this.cleanCard(card, now);
+    await this.#arm();
+    for (const card of cards) await this.#cleanCard(card, now);
   }
 
   /**
@@ -383,11 +383,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * user in the channel carrying the exact marker, scanning history from the
    * create boundary to the scan's start.
    */
-  private async cleanCard(card: Card, now: number) {
+  async #cleanCard(card: Card, now: number) {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
     try {
       if (!token) fail("unconfigured");
-      const self = await this.botUser(card.identity, token);
+      const self = await this.#botUser(card.identity, token);
       const ours = (message: Record<string, unknown> | undefined) => !!message && (message.author as { id?: unknown } | undefined)?.id === self
         && message.channel_id === card.channel && SNOWFLAKE.test(String(message.id)) && carries(message.components, card.marker);
       const remove = async (id: string) => {
@@ -397,7 +397,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (!await gone(response, UNKNOWN_MESSAGE, UNKNOWN_CHANNEL)) fail(`delete_${response.status}`);
       };
       if (card.message) {
-        const message = await this.read(token, `/channels/${card.channel}/messages/${card.message}`, "message", UNKNOWN_MESSAGE, UNKNOWN_CHANNEL);
+        const message = await this.#read(token, `/channels/${card.channel}/messages/${card.message}`, "message", UNKNOWN_MESSAGE, UNKNOWN_CHANNEL);
         if (message !== GONE && ours(message as Record<string, unknown>)) await remove(card.message);
         // Deleted, gone or not this card: never delete anything else. Forget the ID and
         // finish with a marker scan, which also finds a duplicate from a retried create.
@@ -409,14 +409,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // A pass counts only if the bot could read history before its first page and after its last:
       // without Read Message History, Discord answers with an empty page.
       const proven = async () => {
-        const readable = await this.canReadHistory(token, self, card.channel);
+        const readable = await this.#canReadHistory(token, self, card.channel);
         if (readable === false) fail("history_unreadable");
         return readable === true;
       };
       // A deleted channel took its messages with it.
-      if (card.cursor === null && !await proven()) return this.retire(card.marker);
-      const page = await this.read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", UNKNOWN_CHANNEL);
-      if (page === GONE) return this.retire(card.marker);
+      if (card.cursor === null && !await proven()) return this.#retire(card.marker);
+      const page = await this.#read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", UNKNOWN_CHANNEL);
+      if (page === GONE) return this.#retire(card.marker);
       if (!Array.isArray(page) || page.length > 100) fail("history_shape");
       const ids = page.map((message) => String(message?.id));
       // Every entry must be a whole message in this channel after the cursor, so a malformed page can
@@ -432,14 +432,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", cursor, scan, now, card.marker);
         return;
       }
-      if (!await proven()) return this.retire(card.marker);
+      if (!await proven()) return this.#retire(card.marker);
       // A pass counts once the create had settled before it began: even an ambiguous create that
       // already had a copy deleted may still land another until then.
       const begun = card.begun ?? card.started;
       const settled = card.state !== "unresolved" || scan >= begun + SETTLED_MS;
       // A permission revoked for exactly one page and restored before the check can fake one
       // readable pass, so two separate passes must agree.
-      if (settled && card.proofs >= 1) return this.retire(card.marker);
+      if (settled && card.proofs >= 1) return this.#retire(card.marker);
       this.sql.exec("UPDATE cards SET cursor = NULL, scan = NULL, proofs = ?, due = ? WHERE marker = ?",
         settled ? card.proofs + 1 : 0, settled ? now + MINUTE : Math.max(now + MINUTE, begun + SETTLED_MS), card.marker);
     } catch (error) {
@@ -456,7 +456,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /** A Discord JSON read: GONE when Discord says the target is gone with one of `gones`, else `<label>_<status>` fails. */
-  private async read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
+  async #read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
       if (await gone(response, ...gones)) return GONE;
@@ -470,14 +470,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /** Whether this bot has View Channel and Read Message History in `channel`, computed as Discord does; null if the channel is gone. */
-  private async canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
+  async #canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
     const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
     // The channel first: once it (or its guild) is gone, nothing else needs reading.
-    const read = await this.read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
+    const read = await this.#read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
     if (read === GONE) return null;
     const target = read as Record<string, unknown>;
     const [server, member] = await Promise.all([
-      this.read(token, `/guilds/${guild}`, "guild"), this.read(token, `/guilds/${guild}/members/${self}`, "member"),
+      this.#read(token, `/guilds/${guild}`, "guild"), this.#read(token, `/guilds/${guild}/members/${self}`, "member"),
     ]) as [Record<string, unknown>, Record<string, unknown>];
     try {
       if (target.guild_id !== guild) return false;
@@ -507,17 +507,17 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  private retire(marker: string) {
+  #retire(marker: string) {
     this.sql.exec("DELETE FROM cards WHERE marker = ?", marker);
   }
 
   private readonly botUsers = new Map<number, string>();
 
   /** The identity's bot user ID, which authors its cards. */
-  private async botUser(identity: number, token: string): Promise<string> {
+  async #botUser(identity: number, token: string): Promise<string> {
     const known = this.botUsers.get(identity);
     if (known) return known;
-    const id = (await this.read(token, "/users/@me", "bot_user") as { id?: unknown } | null)?.id;
+    const id = (await this.#read(token, "/users/@me", "bot_user") as { id?: unknown } | null)?.id;
     if (typeof id !== "string" || !SNOWFLAKE.test(id)) fail("bot_user_shape");
     this.botUsers.set(identity, id);
     return id;

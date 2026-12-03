@@ -50,16 +50,19 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             if (/ MATCH \?/.test(query)) this.ranks++;
             return sql.exec(query, ...bindings);
           } };
+          this.wrapSchedule();
         }
         holdSchedule = false;
-        async schedule(delay) {
-          if (this.holdSchedule) { // the bootstrap's storage wait, stretched by the test
-            this.holdSchedule = false;
-            await fetch("https://gate.fixture/hold");
-          }
-          this.delay = delay;
-          if (delay === 0) return super.schedule(60_000);
-          return super.schedule(delay);
+        wrapSchedule() {
+          const schedule = this.schedule;
+          this.schedule = async (delay) => {
+            if (this.holdSchedule) { // the bootstrap's storage wait, stretched by the test
+              this.holdSchedule = false;
+              await fetch("https://gate.fixture/hold");
+            }
+            this.delay = delay;
+            return schedule(delay === 0 ? 60_000 : delay);
+          };
         }
         async alarm() {}
         async fetch(request) {

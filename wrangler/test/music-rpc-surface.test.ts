@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { MusicBot } from "../src/music/bot.ts";
+import { GuildMusic } from "../src/music/guild.ts";
+import { Catalogue } from "../src/music/index.ts";
+
+// TypeScript `private` is erased at runtime: every prototype method of a
+// Durable Object is an RPC method for any holder of a stub. Only these are meant
+// to be; every helper is an ECMAScript #private method or an instance field.
+const RPC = new Map<Function, string[]>([
+  [Catalogue, ["alarm", "fetch"]],
+  [GuildMusic, ["alarm", "cardBegin", "cardSettled", "lease", "press", "release", "renew", "settings", "updateSettings"]],
+  [MusicBot, ["heartbeat", "launch", "onStop", "press", "stopAndConfirm"]],
+]);
+
+test("music Durable Objects define only their intended RPC methods", () => {
+  for (const [type, allowed] of RPC) {
+    const own = Object.getOwnPropertyNames(type.prototype).filter((name) => name !== "constructor");
+    assert.deepEqual(own.sort(), allowed, type.name);
+  }
+});
+
+// Former helpers, called over real workerd RPC. Each must be refused before it runs.
+const HELPERS = {
+  CATALOGUE: ["state", "schedule", "refresh", "sql", "syncing"],
+  GUILD_MUSIC: ["ended", "reap", "arm", "nextDue", "rows", "bind", "bot", "busy", "held", "reapExpired",
+    "cleanCards", "cleanCard", "read", "canReadHistory", "retire", "botUser", "sql", "botUsers"],
+};
+
+test("music Durable Object helpers are not callable over RPC", { timeout: 20_000 }, async (t) => {
+  const source = (path: string) => JSON.stringify(new URL(path, import.meta.url).pathname);
+  const bundle = await build({
+    stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
+      export { Catalogue } from ${source("../src/music/index.ts")};
+      export { GuildMusic } from ${source("../src/music/guild.ts")};
+      const HELPERS = ${JSON.stringify(HELPERS)};
+      export default {
+        async fetch(request, env) {
+          const outcomes = {};
+          for (const [binding, names] of Object.entries(HELPERS)) {
+            for (const name of names) {
+              const stub = env[binding].getByName("100000000000000001");
+              try {
+                await stub[name](1, 1);
+                outcomes[binding + "." + name] = "called";
+              } catch (error) {
+                outcomes[binding + "." + name] = String(error);
+              }
+            }
+          }
+          // The intended surface still answers, so the refusals above are not a broken stub.
+          outcomes.settings = await env.GUILD_MUSIC.getByName("100000000000000001").settings();
+          return Response.json(outcomes);
+        },
+      };`,
+    },
+    bundle: true, write: false, format: "esm", platform: "neutral", external: ["cloudflare:workers"],
+  });
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-09-29",
+    durableObjects: {
+      CATALOGUE: { className: "Catalogue", useSQLite: true },
+      GUILD_MUSIC: { className: "GuildMusic", useSQLite: true },
+    },
+    bindings: { MUSIC_GUILD_ID: "100000000000000001", MUSIC_POOL_SIZE: "1" },
+  }));
+  t.after(() => mf.dispose());
+  const { settings, ...outcomes } = await (await mf.dispatchFetch("https://worker/")).json() as Record<string, unknown>;
+  assert.ok(settings && typeof settings === "object", "an intended RPC method still answers");
+  const names = Object.values(HELPERS).flat().length;
+  assert.equal(Object.keys(outcomes).length, names);
+  for (const [helper, outcome] of Object.entries(outcomes)) {
+    // workerd's own lookup refusal, naming the member: thrown before any helper runs.
+    const member = helper.split(".")[1];
+    assert.equal(outcome, `TypeError: The RPC receiver does not implement the method "${member}".`, helper);
+  }
+});

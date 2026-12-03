@@ -46,8 +46,10 @@ export class MusicBot extends Container<MusicEnv> {
     this.outboundByHost = { [MUSIC_HOST]: heartbeat };
   }
 
-  private session() {
-    return this.ctx.storage.get<Stored>(SESSION);
+  // Helpers are static #private: off the RPC surface, and usable on instances
+  // the tests build without the SDK constructor.
+  static #session(bot: MusicBot) {
+    return bot.ctx.storage.get<Stored>(SESSION);
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
@@ -68,14 +70,14 @@ export class MusicBot extends Container<MusicEnv> {
     try {
       await run;
     } catch (error) {
-      await this.retire(session);
+      await MusicBot.#retire(this, session);
       throw error;
     } finally {
       this.launching = undefined;
     }
     // A stop of this epoch during startup wins: the process never serves it.
     if (this.stopped >= session.epoch) {
-      await this.retire(session);
+      await MusicBot.#retire(this, session);
       throw Error("stopped during launch");
     }
     await this.ctx.storage.put(SESSION, { ...session, key, phase: "running" });
@@ -86,32 +88,32 @@ export class MusicBot extends Container<MusicEnv> {
    * marked retiring: its heartbeats stop it again and never renew, so the
    * lease expires and is reaped.
    */
-  private async retire(session: Session) {
-    await this.destroy().catch(() => {});
-    if (!this.ctx.container?.running) return this.end(session);
-    const current = await this.session();
-    if (current?.epoch === session.epoch) await this.ctx.storage.put(SESSION, { ...current, phase: "retiring" });
+  static async #retire(bot: MusicBot, session: Session) {
+    await bot.destroy().catch(() => {});
+    if (!bot.ctx.container?.running) return MusicBot.#end(bot, session);
+    const current = await MusicBot.#session(bot);
+    if (current?.epoch === session.epoch) await bot.ctx.storage.put(SESSION, { ...current, phase: "retiring" });
   }
 
-  private async end(session: Session) {
-    if ((await this.session())?.epoch === session.epoch) await this.ctx.storage.delete(SESSION);
-    await this.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
+  static async #end(bot: MusicBot, session: Session) {
+    if ((await MusicBot.#session(bot))?.epoch === session.epoch) await bot.ctx.storage.delete(SESSION);
+    await bot.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
   }
 
   /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
   async heartbeat(epoch: number, key: string): Promise<boolean> {
-    const session = await this.session();
+    const session = await MusicBot.#session(this);
     // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;
     // Only a launch that finished starting renews; one still starting waits for that.
     if (session.phase === "starting") return false;
     if (session.phase === "running" && await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
       // A replacement may have launched during the await; its timer is its own.
-      if ((await this.session())?.key === key) this.renewActivityTimeout();
+      if ((await MusicBot.#session(this))?.key === key) this.renewActivityTimeout();
       return true;
     }
     // Only if this launch is still the current one after the await.
-    if ((await this.session())?.key === key) await this.destroy();
+    if ((await MusicBot.#session(this))?.key === key) await this.destroy();
     return false;
   }
 
@@ -120,7 +122,7 @@ export class MusicBot extends Container<MusicEnv> {
    * the card edit shows the result; 200 carries a `{refusal}` code to show the clicker.
    */
   async press(epoch: number, press: Press, expires: number): Promise<string | null> {
-    const session = await this.session();
+    const session = await MusicBot.#session(this);
     const container = this.ctx.container;
     // A lease that lapsed during the hand-off may not have been reaped yet.
     if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running || Date.now() >= expires) return ENDED;
@@ -143,19 +145,23 @@ export class MusicBot extends Container<MusicEnv> {
   /** Stops this identity's container and reports whether its exit is confirmed. */
   async stopAndConfirm(epoch: number): Promise<boolean> {
     this.stopped = Math.max(this.stopped, epoch);
-    const session = await this.session();
+    const session = await MusicBot.#session(this);
     if (session && session.epoch > epoch) return false;
     await this.ctx.storage.put(FENCE, Math.max(epoch, await this.ctx.storage.get<number>(FENCE) ?? 0));
     await this.launching;
     if (this.ctx.container?.running) await this.destroy();
     if (this.ctx.container?.running) return false;
-    if ((await this.session())?.epoch === session?.epoch) await this.ctx.storage.delete(SESSION);
+    if ((await MusicBot.#session(this))?.epoch === session?.epoch) await this.ctx.storage.delete(SESSION);
     return true;
   }
 
-  /** Crash, inactivity stop or destroy of the running process: end its lease once. */
+  /**
+   * Crash, inactivity stop or destroy of the running process: end its lease once.
+   * This SDK hook is also an RPC method, so only an exit the runtime confirms ends the lease.
+   */
   override async onStop() {
-    const session = await this.session();
-    if (session?.phase === "running") await this.end(session);
+    if (this.ctx.container?.running) return;
+    const session = await MusicBot.#session(this);
+    if (session?.phase === "running") await MusicBot.#end(this, session);
   }
 }
