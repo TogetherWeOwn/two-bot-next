@@ -42,14 +42,17 @@ test("the envelope covers the exact body", async () => {
 test("forwarding keeps only the signed headers, target and bounded body", async () => {
   assert.equal((await forwardControl(new Request("http://music.internal/internal/search"), undefined, "https://x")).status, 503);
   const target = recorder();
-  const response = await forwardControl(new Request("http://music.internal/internal/search?q=a%20b", {
-    headers: { ...signed("/internal/search?q=a%20b", "", "GET"), authorization: "Bearer no", "x-two-bot-deployment-id": "spoof", cookie: "c" },
+  for (const target of ["/internal/search?q=member%20text", "/internal/search?"]) {
+    assert.equal((await forwardControl(new Request(`http://music.internal${target}`), recorder(), "https://m")).status, 400);
+  }
+  const response = await forwardControl(new Request("http://music.internal/internal/search", {
+    headers: { ...signed("/internal/search", "", "GET"), authorization: "Bearer no", "x-two-bot-deployment-id": "spoof", cookie: "c" },
   }), target, "https://two-music.internal");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true });
   assert.deepEqual([...response.headers.keys()].sort(), ["cache-control", "content-type"]);
   const [forwarded] = target.seen;
-  assert.equal(forwarded!.url, "https://two-music.internal/internal/search?q=a%20b");
+  assert.equal(forwarded!.url, "https://two-music.internal/internal/search");
   assert.deepEqual([...forwarded!.headers.keys()].sort(), ["x-music-nonce", "x-music-signature", "x-music-timestamp"]);
   assert.equal(forwarded!.redirect, "manual");
 

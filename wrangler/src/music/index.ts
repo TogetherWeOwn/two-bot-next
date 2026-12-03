@@ -18,14 +18,13 @@ const HOUR = 60 * 60 * 1000;
 const RETRY = 60 * 1000;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
-// `?q=` plus 160 characters of up to four UTF-8 bytes, each percent-encoded as `%XX`.
-const MAX_SEARCH = "?q=".length + MAX_QUERY_CHARS * 4 * 3;
 
 function route({ url, method }: Request) {
   const target = new URL(url);
-  if (target.search.length > MAX_SEARCH) return;
-  if (method === "GET" && target.pathname === "/internal/search") return "search";
-  if (method === "POST" && target.pathname === "/internal/catalogue/sync" && !target.search) return "sync";
+  // Member-typed text travels only in the signed body, never the URL that logs record.
+  if (method !== "POST" || target.href.includes("?")) return;
+  if (target.pathname === "/internal/search") return "search";
+  if (target.pathname === "/internal/catalogue/sync") return "sync";
 }
 
 // Internal control routes are reachable only through the MusicControl
@@ -38,6 +37,16 @@ export class MusicControl extends WorkerEntrypoint<Env> {
     if (!route(request)) return new Response(null, { status: 404 });
     return this.env.CATALOGUE.getByName("nntune").fetch(request);
   }
+}
+
+/** The query of a `{"q": "..."}` search body, at most MAX_QUERY_CHARS characters; undefined otherwise. */
+function searchText(body: Uint8Array): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).join() !== "q") return;
+    const { q } = parsed as { q: unknown };
+    if (typeof q === "string" && q.length <= MAX_QUERY_CHARS) return q;
+  } catch { /* malformed */ }
 }
 
 /** Whole, best-ranked rows that fit the control path's 64 KiB relay cap. */
@@ -125,13 +134,11 @@ export class Catalogue extends DurableObject<Env> {
   async fetch(request: Request) {
     const action = route(request);
     if (!action) return new Response(null, { status: 404 });
-    const target = new URL(request.url);
-    const query = target.searchParams.get("q") ?? "";
-    if (query.length > MAX_QUERY_CHARS) return new Response(null, { status: 400 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
-    if (signed?.body.length) return new Response(null, { status: 400 });
     const claimed = signed && claimNonce(this.ctx.storage, signed);
     if (!claimed) return new Response(null, { status: 401 });
+    const query = action === "search" ? searchText(signed.body) : signed.body.length ? undefined : "";
+    if (query === undefined) return new Response(null, { status: 400 });
     if (action === "sync") {
       if (!this.syncing) await this.schedule(0);
       return new Response(null, { status: 202 });
