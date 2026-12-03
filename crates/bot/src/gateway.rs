@@ -1196,6 +1196,17 @@ fn hold_cursor_on_facts_poison(
     true
 }
 
+/// Music leave purge runs only with exact `TWO_MUSIC=1`, the gate
+/// `music_commands::from_vars` uses. With music off it writes nothing, so no
+/// `left_at` or fence row commits outside the checkpoint transaction (#3030).
+static MUSIC_LEAVE_PURGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    music_leave_purge_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
+});
+
+fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
+    two_music == Some("1")
+}
+
 /// Serial retention lifecycle for one gateway dispatch, ahead of the
 /// checkpoint commit. A real `GUILD_DELETE` queues a guild-data purge with
 /// the dispatch's `unavailable` flag preserved (`None`/available queues,
@@ -1221,22 +1232,7 @@ fn hold_cursor_on_facts_poison(
 /// warning (TOG-25067). The replay is conditional: a later rejoin means the
 /// guild is live and the insert must be skipped, per the privacy.md ordering
 /// check.
-async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Option<sqlx::Error> {
-    lifecycle_write(store, event, *MUSIC_LEAVE_PURGE).await
-}
-
-/// Music leave purge runs only with exact `TWO_MUSIC=1`, the gate
-/// `music_commands::from_vars` uses. With music off it writes nothing, so no
-/// `left_at` or fence row commits outside the checkpoint transaction (#3030).
-static MUSIC_LEAVE_PURGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    music_leave_purge_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
-});
-
-fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
-    two_music == Some("1")
-}
-
-async fn lifecycle_write(
+async fn retention_lifecycle(
     store: &GatewaySessionStore,
     event: &Event,
     music_enabled: bool,
@@ -1544,7 +1540,7 @@ fn apply_dispatch<I: InviteSource>(
                 failures,
                 deadline,
                 async {
-                    match retention_lifecycle(store, &dispatch.event).await {
+                    match retention_lifecycle(store, &dispatch.event, *MUSIC_LEAVE_PURGE).await {
                         Some(error) => Err(error),
                         None => Ok(()),
                     }
@@ -4747,11 +4743,11 @@ mod tests {
             .expect("real MemberRemove payload"),
         );
         assert!(
-            lifecycle_write(&store, &leave, false).await.is_none(),
+            retention_lifecycle(&store, &leave, false).await.is_none(),
             "music off: the leave must skip the music purge"
         );
         assert!(
-            lifecycle_write(&store, &leave, true).await.is_some(),
+            retention_lifecycle(&store, &leave, true).await.is_some(),
             "music on: the leave purge must reach the database"
         );
     }
