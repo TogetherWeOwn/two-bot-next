@@ -656,8 +656,13 @@ async fn run_retention_core(
             // the purge queue, sorted so concurrent erasures lock in the
             // same order.
             let erasure_plan = crate::member_erasure::plan();
-            let mut lock_tables = crate::member_erasure::lock_tables(&erasure_plan);
+            let mut lock_tables: Vec<&str> = erasure_plan
+                .tables
+                .iter()
+                .map(|entry| entry.table.as_str())
+                .collect();
             lock_tables.push("presence_probe");
+            lock_tables.extend(crate::music_member::LOCK_TABLES);
             lock_tables.extend(EVENT_INSTANCE_GUILD_PURGE_TABLES);
             lock_tables.push("retention_guild_purge_queue");
             lock_tables.sort_unstable();
@@ -1304,7 +1309,12 @@ pub async fn fulfill_user_deletion(
     // Same sorted-lock discipline as erase_member for the tables
     // complete_request touches (every plan table, including the ledger).
     let erasure_plan = crate::member_erasure::plan();
-    let mut tables = crate::member_erasure::lock_tables(&erasure_plan);
+    let mut tables: Vec<&str> = erasure_plan
+        .tables
+        .iter()
+        .map(|entry| entry.table.as_str())
+        .collect();
+    tables.extend(crate::music_member::LOCK_TABLES);
     tables.sort_unstable();
     tables.dedup();
     let lock_sql = format!(

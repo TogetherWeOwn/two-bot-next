@@ -1,14 +1,10 @@
-//! Music erasure-fence race proofs (PR9), only on the guarded disposable test
-//! service. Each removal path runs for real: `/privacy delete` fulfillment,
-//! operator erasure and the `GUILD_MEMBER_REMOVE` purge.
-
-use std::time::Duration;
+//! Music erasure-fence race proofs (PR9) on the guarded disposable test
+//! service, through real `/privacy delete` fulfillment, operator erasure and
+//! the `GUILD_MEMBER_REMOVE` purge.
 
 use sqlx::PgPool;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
-use two_bot_cutover::music_member::{
-    erase_departed_member, save_favorite, set_show_name, WriteRefusal,
-};
+use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
 use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
 use two_bot_testsupport::TestDatabase;
 
@@ -16,7 +12,6 @@ const GUILD: &str = "1545644954272137297";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
-const LATER_SONG: &str = "0f7c3b8e-6a3d-4c1e-9d55-2f0a51c0d6b1";
 
 #[derive(Clone, Copy, Debug)]
 enum Removal {
@@ -27,11 +22,7 @@ enum Removal {
 
 async fn database() -> Option<TestDatabase> {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-        assert_ne!(
-            std::env::var("GITHUB_ACTIONS").as_deref(),
-            Ok("true"),
-            "CI must configure the music erasure-fence database suite"
-        );
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
         eprintln!("SKIP music erasure fences: TWO_TEST_DATABASE_URL not set");
         return None;
     };
@@ -42,7 +33,16 @@ async fn database() -> Option<TestDatabase> {
     )
 }
 
-/// A Discord interaction created now, by the database clock, after the clock
+async fn sql(pool: &PgPool, query: &str, member: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(query.to_owned()))
+        .bind(GUILD)
+        .bind(member)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A Discord interaction created now by the database clock, after the clock
 /// has moved past any cutoff written so far.
 async fn interaction(pool: &PgPool) -> u64 {
     let ms: i64 = sqlx::query_scalar(
@@ -56,48 +56,38 @@ async fn interaction(pool: &PgPool) -> u64 {
 }
 
 async fn join(pool: &PgPool, member: &str) {
-    sqlx::query(
-        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, clock_timestamp())
-         ON CONFLICT (guild_id, member_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL",
-    )
-    .bind(GUILD)
-    .bind(member)
-    .execute(pool)
-    .await
-    .unwrap();
+    let query = "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, clock_timestamp())
+         ON CONFLICT (guild_id, member_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL";
+    sql(pool, query, member).await;
 }
 
-async fn music_rows(pool: &PgPool, member: &str) -> Vec<String> {
-    sqlx::query_scalar(
+/// The member's music rows, then whether a fence exists for them.
+async fn state(pool: &PgPool, member: &str) -> (Vec<String>, bool) {
+    let rows = sqlx::query_scalar(
         "SELECT to_jsonb(f)::text FROM music_favorites f WHERE guild_id = $1 AND member_user_id = $2
-         UNION ALL
-         SELECT to_jsonb(s)::text FROM music_member_settings s WHERE guild_id = $1 AND member_user_id = $2
-         ORDER BY 1",
-    )
-    .bind(GUILD)
-    .bind(member)
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
-async fn fenced(pool: &PgPool, member: &str) -> bool {
-    sqlx::query_scalar(
+         UNION ALL SELECT to_jsonb(s)::text FROM music_member_settings s
+                   WHERE guild_id = $1 AND member_user_id = $2 ORDER BY 1",
+    );
+    let fence = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM music_member_erasure_fences WHERE guild_id = $1
                         AND member_key = sha256(convert_to($1 || ':' || $2, 'UTF8')))",
+    );
+    (
+        rows.bind(GUILD).bind(member).fetch_all(pool).await.unwrap(),
+        fence
+            .bind(GUILD)
+            .bind(member)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
     )
-    .bind(GUILD)
-    .bind(member)
-    .fetch_one(pool)
-    .await
-    .unwrap()
 }
 
 async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRefusal> {
-    save_favorite(pool, GUILD, member, at, SONG)
-        .await
-        .unwrap()?;
-    set_show_name(pool, GUILD, member, at, true).await.unwrap()
+    for change in [MusicWrite::Favorite(SONG), MusicWrite::ShowName(true)] {
+        write(pool, GUILD, member, at, change).await.unwrap()?;
+    }
+    Ok(())
 }
 
 async fn remove(pool: &PgPool, removal: Removal, member: &str) {
@@ -113,18 +103,14 @@ async fn remove(pool: &PgPool, removal: Removal, member: &str) {
             erase_member(pool, GUILD, member, mode).await.unwrap();
         }
         Removal::MemberRemove => {
-            sqlx::query("UPDATE members SET left_at = clock_timestamp() WHERE guild_id = $1 AND member_id = $2")
-                .bind(GUILD)
-                .bind(member)
-                .execute(pool)
-                .await
-                .unwrap();
+            let leave = "UPDATE members SET left_at = clock_timestamp() WHERE guild_id = $1 AND member_id = $2";
+            sql(pool, leave, member).await;
             erase_departed_member(pool, GUILD, member).await.unwrap();
         }
     }
 }
 
-/// Both commit orders, then post-removal and rejoin writes, for one path.
+/// Both commit orders, post-removal and rejoin writes, then a lock race.
 async fn prove(removal: Removal) {
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -133,55 +119,45 @@ async fn prove(removal: Removal) {
     let early = interaction(pool).await;
     write_both(pool, A, early).await.unwrap();
     write_both(pool, B, early).await.unwrap();
-    let b_before = music_rows(pool, B).await;
-    assert_eq!(b_before.len(), 2);
+    let b_before = state(pool, B).await;
+    assert_eq!((b_before.0.len(), b_before.1), (2, false));
 
-    // A write that commits first is deleted by the removal.
+    // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
     remove(pool, removal, A).await;
-    assert!(music_rows(pool, A).await.is_empty(), "{removal:?}");
-    assert!(fenced(pool, A).await, "{removal:?} must fence");
-    assert_eq!(music_rows(pool, B).await, b_before, "{removal:?} touched B");
-    assert!(!fenced(pool, B).await);
+    assert_eq!(state(pool, A).await, (vec![], true), "{removal:?}");
+    assert_eq!(state(pool, B).await, b_before, "{removal:?} touched B");
 
     // A delayed write whose interaction predates the removal is fenced.
     assert_eq!(
         write_both(pool, A, delayed).await,
         Err(WriteRefusal::Fenced)
     );
-    // A newer interaction before an authoritative rejoin fails membership.
+    // A later interaction before an authoritative rejoin fails, even after it.
     let before_rejoin = interaction(pool).await;
-    assert_eq!(
-        write_both(pool, A, before_rejoin).await,
-        Err(WriteRefusal::NotMember)
-    );
-    assert!(music_rows(pool, A).await.is_empty());
-
-    // Leave → rejoin → only an interaction after the rejoin writes again.
+    let not_member = Err(WriteRefusal::NotMember);
+    assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
     join(pool, A).await;
-    assert_eq!(
-        write_both(pool, A, before_rejoin).await,
-        Err(WriteRefusal::NotMember)
-    );
-    write_both(pool, A, interaction(pool).await).await.unwrap();
-    assert_eq!(music_rows(pool, A).await.len(), 2);
-    assert_eq!(music_rows(pool, B).await, b_before);
-    race(pool, removal).await;
-}
+    assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
+    assert!(state(pool, A).await.0.is_empty());
 
-/// Hold the music locks while the removal and a pre-removal write queue on
-/// them: whichever commits first, A ends with no music rows.
-async fn race(pool: &PgPool, removal: Removal) {
+    // Leave → rejoin → new interaction writes again.
+    write_both(pool, A, interaction(pool).await).await.unwrap();
+    assert_eq!(state(pool, A).await.0.len(), 2);
+    assert_eq!(state(pool, B).await, b_before);
+
+    // Hold the music locks while the removal and a pre-removal write queue on
+    // them: whichever commits first, A ends with no music rows.
     let mut gate = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE music_favorites, music_member_erasure_fences, music_member_settings IN SHARE ROW EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE music_favorites IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *gate)
         .await
         .unwrap();
     let at = interaction(pool).await;
     let (purge_pool, write_pool) = (pool.clone(), pool.clone());
     let purge = tokio::spawn(async move { remove(&purge_pool, removal, A).await });
-    let write = tokio::spawn(async move {
-        save_favorite(&write_pool, GUILD, A, at, LATER_SONG)
+    let racer = tokio::spawn(async move {
+        write(&write_pool, GUILD, A, at, MusicWrite::ShowName(false))
             .await
             .unwrap()
     });
@@ -195,15 +171,15 @@ async fn race(pool: &PgPool, removal: Removal) {
         if waiting == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     gate.commit().await.unwrap();
     purge.await.unwrap();
     assert!(matches!(
-        write.await.unwrap(),
+        racer.await.unwrap(),
         Ok(()) | Err(WriteRefusal::Fenced | WriteRefusal::DeletionRequested)
     ));
-    assert!(music_rows(pool, A).await.is_empty(), "{removal:?} race");
+    assert!(state(pool, A).await.0.is_empty(), "{removal:?} race");
 }
 
 #[tokio::test]
@@ -221,8 +197,8 @@ async fn member_remove_fences_music_writes() {
     prove(Removal::MemberRemove).await;
 }
 
-/// A request accepted before fulfillment refuses writes, including ones whose
-/// interaction predates it; after fulfillment the fence refuses them.
+/// An accepted request refuses writes, including older interactions, until it
+/// is fulfilled; then the fence refuses them.
 #[tokio::test]
 async fn accepted_deletion_request_refuses_writes_until_fulfilled() {
     let Some(db) = database().await else { return };
@@ -231,12 +207,10 @@ async fn accepted_deletion_request_refuses_writes_until_fulfilled() {
     let early = interaction(pool).await;
     let id = request_user_deletion(pool, GUILD, A).await.unwrap();
     for at in [early, interaction(pool).await] {
-        assert_eq!(
-            write_both(pool, A, at).await,
-            Err(WriteRefusal::DeletionRequested)
-        );
+        let refused = write_both(pool, A, at).await;
+        assert_eq!(refused, Err(WriteRefusal::DeletionRequested));
     }
     fulfill_user_deletion(pool, &id).await.unwrap();
     assert_eq!(write_both(pool, A, early).await, Err(WriteRefusal::Fenced));
-    assert!(music_rows(pool, A).await.is_empty());
+    assert!(state(pool, A).await.0.is_empty());
 }

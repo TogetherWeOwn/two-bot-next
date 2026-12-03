@@ -2,17 +2,15 @@
 //!
 //! `/privacy delete` fulfillment and operator erasure purge favorites and the
 //! naming preference through the member erasure plan; [`erase_departed_member`]
-//! does the same on `GUILD_MEMBER_REMOVE`. Each of those transactions also
-//! advances the member's cutoff in `music_member_erasure_fences`. A music write
-//! takes the same sorted `SHARE ROW EXCLUSIVE` locks, so it commits wholly
-//! before a removal (which then deletes its row) or wholly after one, when the
-//! fence, deletion-request and membership checks in its own transaction refuse
-//! it.
+//! does the same on `GUILD_MEMBER_REMOVE`. Each also advances the member's
+//! cutoff in `music_member_erasure_fences`. [`write`] takes the same sorted
+//! `SHARE ROW EXCLUSIVE` locks, so it commits wholly before a removal (which
+//! then deletes its row) or wholly after one, when its own checks refuse it.
 
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool};
 
-/// Sorted. Every erasure lock list includes these through
-/// [`crate::member_erasure::lock_tables`].
+/// Sorted. Every member-erasure lock list adds these, so erasures and
+/// fenced writes lock in one order.
 pub(crate) const LOCK_TABLES: [&str; 3] = [
     "music_favorites",
     "music_member_erasure_fences",
@@ -20,6 +18,15 @@ pub(crate) const LOCK_TABLES: [&str; 3] = [
 ];
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+/// One member music write.
+#[derive(Debug, Clone, Copy)]
+pub enum MusicWrite<'a> {
+    /// Save a favorite by MusicBrainz recording ID.
+    Favorite(&'a str),
+    /// Whether to show the member's name when their favorite is picked.
+    ShowName(bool),
+}
 
 /// Why a fenced music write did not commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +37,6 @@ pub enum WriteRefusal {
     DeletionRequested,
     /// The `members` projection shows no membership covering the interaction
     /// (none, left, or rejoined after it), or the guild is queued for purge.
-    /// Unverifiable membership refuses too.
     NotMember,
 }
 
@@ -75,28 +81,29 @@ pub async fn erase_departed_member(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock(&mut tx).await?;
-    for delete in [
-        "DELETE FROM public.music_favorites WHERE guild_id = $1 AND member_user_id = $2",
-        "DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
-    ] {
-        sqlx::query(delete)
-            .bind(guild)
-            .bind(member)
-            .execute(&mut *tx)
-            .await?;
-    }
+    sqlx::query(
+        "WITH favorites AS (DELETE FROM public.music_favorites
+                            WHERE guild_id = $1 AND member_user_id = $2)
+         DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
     fence_erased_member(&mut tx, guild, member).await?;
     tx.commit().await
 }
 
-/// Lock, then check the fence, deletion requests and current membership for
-/// a write caused by the Discord interaction `interaction_id`.
-async fn begin_fenced(
+/// Apply `change` for the member, caused by Discord interaction
+/// `interaction_id`, unless the fence, a deletion request or membership
+/// refuses it under the music locks.
+pub async fn write(
     pool: &PgPool,
     guild: &str,
     member: &str,
     interaction_id: u64,
-) -> Result<Result<Transaction<'static, Postgres>, WriteRefusal>, sqlx::Error> {
+    change: MusicWrite<'_>,
+) -> Result<Result<(), WriteRefusal>, sqlx::Error> {
     let interaction_ms = i64::try_from((interaction_id >> 22) + DISCORD_EPOCH_MS)
         .map_err(|_| sqlx::Error::InvalidArgument("invalid interaction id".into()))?;
     let mut tx = pool.begin().await?;
@@ -121,67 +128,34 @@ async fn begin_fenced(
     .bind(interaction_ms)
     .fetch_one(&mut *tx)
     .await?;
-    let refusal = if fenced {
-        WriteRefusal::Fenced
-    } else if deletion {
-        WriteRefusal::DeletionRequested
-    } else if !current {
-        WriteRefusal::NotMember
-    } else {
-        return Ok(Ok(tx));
+    let refusal = match (fenced, deletion, current) {
+        (true, _, _) => Some(WriteRefusal::Fenced),
+        (_, true, _) => Some(WriteRefusal::DeletionRequested),
+        (_, _, false) => Some(WriteRefusal::NotMember),
+        _ => None,
     };
-    tx.rollback().await?;
-    Ok(Err(refusal))
-}
-
-/// Save one favorite for the member, unless a removal fences it.
-pub async fn save_favorite(
-    pool: &PgPool,
-    guild: &str,
-    member: &str,
-    interaction_id: u64,
-    recording_mbid: &str,
-) -> Result<Result<(), WriteRefusal>, sqlx::Error> {
-    let mut tx = match begin_fenced(pool, guild, member, interaction_id).await? {
-        Ok(tx) => tx,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    sqlx::query(
-        "INSERT INTO public.music_favorites (guild_id, member_user_id, recording_mbid)
-         VALUES ($1, $2, $3::uuid) ON CONFLICT DO NOTHING",
-    )
+    if let Some(refusal) = refusal {
+        tx.rollback().await?;
+        return Ok(Err(refusal));
+    }
+    let query = sqlx::query(match change {
+        MusicWrite::Favorite(_) => {
+            "INSERT INTO public.music_favorites (guild_id, member_user_id, recording_mbid)
+             VALUES ($1, $2, $3::uuid) ON CONFLICT DO NOTHING"
+        }
+        MusicWrite::ShowName(_) => {
+            "INSERT INTO public.music_member_settings (guild_id, member_user_id, show_name)
+             VALUES ($1, $2, $3) ON CONFLICT (guild_id, member_user_id)
+             DO UPDATE SET show_name = EXCLUDED.show_name"
+        }
+    })
     .bind(guild)
-    .bind(member)
-    .bind(recording_mbid)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Ok(()))
-}
-
-/// Set whether the member's name shows when their favorite is picked, unless
-/// a removal fences it.
-pub async fn set_show_name(
-    pool: &PgPool,
-    guild: &str,
-    member: &str,
-    interaction_id: u64,
-    show_name: bool,
-) -> Result<Result<(), WriteRefusal>, sqlx::Error> {
-    let mut tx = match begin_fenced(pool, guild, member, interaction_id).await? {
-        Ok(tx) => tx,
-        Err(refusal) => return Ok(Err(refusal)),
+    .bind(member);
+    let query = match change {
+        MusicWrite::Favorite(mbid) => query.bind(mbid),
+        MusicWrite::ShowName(show) => query.bind(show),
     };
-    sqlx::query(
-        "INSERT INTO public.music_member_settings (guild_id, member_user_id, show_name)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (guild_id, member_user_id) DO UPDATE SET show_name = EXCLUDED.show_name",
-    )
-    .bind(guild)
-    .bind(member)
-    .bind(show_name)
-    .execute(&mut *tx)
-    .await?;
+    query.execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Ok(()))
 }

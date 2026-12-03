@@ -1192,10 +1192,6 @@ fn hold_cursor_on_facts_poison(
 /// warning (TOG-25067). The replay is conditional: a later rejoin means the
 /// guild is live and the insert must be skipped, per the privacy.md ordering
 /// check.
-///
-/// A human `GUILD_MEMBER_REMOVE` purges the member's music favorites and
-/// naming preference and advances their music fence in one idempotent
-/// transaction, with the same cursor hold on failure.
 async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Option<sqlx::Error> {
     let pool = store.pool();
     let write = match event {
@@ -1218,7 +1214,7 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
                 Ok(())
             }
         }
-        // Leaving removes music favorites and naming and fences delayed writes.
+        // Leaving purges music rows and fences delayed writes; failure holds the cursor.
         Event::MemberRemove(removed) if !removed.user.bot => {
             two_bot_cutover::music_member::erase_departed_member(
                 pool,

@@ -82,19 +82,6 @@ pub struct ColumnException {
 }
 
 #[must_use]
-/// The tables every member-erasure transaction locks: the plan's purge tables
-/// plus the music fence it advances. Callers add their extras, then sort and
-/// dedup, so erasures and fenced music writes lock in one order.
-pub(crate) fn lock_tables(plan: &ErasurePlan) -> Vec<&str> {
-    let mut tables: Vec<&str> = plan
-        .tables
-        .iter()
-        .map(|entry| entry.table.as_str())
-        .collect();
-    tables.extend(crate::music_member::LOCK_TABLES);
-    tables
-}
-
 pub fn plan() -> ErasurePlan {
     serde_json::from_str(include_str!("member_erasure_plan.json"))
         .expect("embedded erasure plan must be valid JSON")
@@ -428,8 +415,13 @@ pub async fn erase_member(
     if matches!(mode, ErasureMode::Execute { .. }) {
         // One stable ordering for all erasures. Lock the audit table too so a
         // missing/denied audit insert cannot lead to an unaudited commit.
-        let mut tables = lock_tables(&plan);
+        let mut tables: Vec<&str> = plan
+            .tables
+            .iter()
+            .map(|entry| entry.table.as_str())
+            .collect();
         tables.push("member_erasure_audit");
+        tables.extend(crate::music_member::LOCK_TABLES);
         tables.sort_unstable();
         tables.dedup();
         let lock = format!(
