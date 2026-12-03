@@ -878,6 +878,9 @@ struct CheckpointLiveness {
     clock: std::time::Instant,
     /// `clock` milliseconds at the last queued cursor advance.
     last_advance_ms: std::sync::atomic::AtomicI64,
+    /// Newest skipped presence cursor with no activity row or sequence gap
+    /// before it. A cooperative shutdown commits it once the writer drained.
+    shutdown_cursor: std::sync::Mutex<Option<GatewaySession>>,
 }
 
 impl CheckpointLiveness {
@@ -895,6 +898,7 @@ impl CheckpointLiveness {
             last_advance_ms: std::sync::atomic::AtomicI64::new(
                 -two_bot_core::gateway_session::CHECKPOINT_ADVANCE_AFTER_MS,
             ),
+            shutdown_cursor: std::sync::Mutex::new(None),
         })
     }
 
@@ -902,6 +906,29 @@ impl CheckpointLiveness {
     fn covered(&self) {
         self.trailing.store(false, Ordering::Release);
         self.gapped.store(false, Ordering::Release);
+        *self
+            .shutdown_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Reception passed a presence update the writer applies without a commit.
+    /// Only a cursor with nothing uncommitted below it may be saved at shutdown.
+    fn skipped(&self, cursor: &GatewaySession, activity_pending: bool) {
+        self.trailing.store(true, Ordering::Release);
+        if !activity_pending && !self.gapped.load(Ordering::Acquire) {
+            *self
+                .shutdown_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cursor.clone());
+        }
+    }
+
+    fn take_shutdown_cursor(&self) -> Option<GatewaySession> {
+        self.shutdown_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
@@ -1910,6 +1937,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref());
+    let shutdown_liveness = Arc::clone(&receive_liveness);
+    let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2363,7 +2392,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // Any other dispatch commits this cursor, covering the
                         // presence updates and any gap before it.
                         if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
-                            liveness.trailing.store(true, Ordering::Release);
+                            liveness.skipped(&checkpoint, !activity.is_empty());
                         } else {
                             liveness.covered();
                         }
@@ -2608,6 +2637,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
         crate::dispatch::DISPATCH_IO_MAX,
         crate::dispatch::DISPATCH_DRAIN_MAX,
     );
+    // Set only when the writer applied everything reception queued.
+    let mut writer_drained_cleanly = false;
     let result: Result<(), sqlx::Error> = match queue_worker {
         // The durable queue worker returns on a fatal error, or once the
         // writer drain below observes it quiescent. Fail the runner
@@ -2627,6 +2658,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // restart-recovery path, as a dropped worker would.
                         writer_drained.store(true, Ordering::Release);
                         drain_signal.notify_one();
+                        writer_drained_cleanly = true;
                         match tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
                             &mut queue_worker,
@@ -2649,8 +2681,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 }
             }
         }
-        None => dispatch.await.map_err(bounded_runner_reason),
+        None => {
+            let result = dispatch.await.map_err(bounded_runner_reason);
+            writer_drained_cleanly = result.is_ok();
+            result
+        }
     };
+    if writer_drained_cleanly
+        && result.is_ok()
+        && error.lock().expect("gateway error lock").is_none()
+    {
+        commit_shutdown_cursor(&shutdown_store, &shutdown_liveness).await;
+    }
     // Reception does not restart in this runner. Keep Draining sticky through
     // both successful shutdown and fatal exit, including any remaining writer.
     drop(rsvp_sender);
@@ -2674,6 +2716,36 @@ pub async fn run_shard<I: InviteSource + 'static>(
         return Err(error);
     }
     Ok(())
+}
+
+/// Bound for the best-effort cursor write after a cooperative drain.
+const SHUTDOWN_CURSOR_IO_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Commit the newest skipped presence cursor after the writer drained, so the
+/// next process RESUMEs from the sequence this one last received. Production
+/// sees almost only presence updates, which skip the per-dispatch commit, so
+/// the saved sequence could trail by up to a heartbeat plus the restart gap.
+/// Best effort: a failure keeps the older, still valid, checkpoint.
+async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &CheckpointLiveness) {
+    let Some(cursor) = liveness.take_shutdown_cursor() else {
+        return;
+    };
+    let cursor = GatewaySession {
+        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+        ..cursor
+    };
+    let outcome = match tokio::time::timeout(SHUTDOWN_CURSOR_IO_MAX, store.advance(&cursor)).await {
+        Ok(Ok(true)) => "committed",
+        Ok(Ok(false)) => "unchanged",
+        Ok(Err(_)) => "database",
+        Err(_) => "deadline",
+    };
+    info!(
+        msg = "gateway_shutdown_cursor",
+        sequence = cursor.sequence,
+        outcome,
+        "gateway shutdown cursor flushed"
+    );
 }
 
 /// Durable onboarding job worker: claims committed jobs, runs them through the

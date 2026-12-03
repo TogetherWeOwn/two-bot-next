@@ -408,3 +408,70 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     mock.abort();
     db.close().await;
 }
+
+/// RESUME a checkpoint at 42, let `frames` arrive with the heartbeat ACK held
+/// back (so no ACK advance runs), then stop the runner cooperatively and
+/// return the checkpoint the next process would offer.
+async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
+    let db = TestDb::new().await;
+    let (go, wait) = tokio::sync::oneshot::channel();
+    let (_held_ack, ack_wait) = tokio::sync::oneshot::channel::<()>();
+    let (url, mut auth, mock) = quiet_gateway(wait, frames, Some(ack_wait), Vec::new()).await;
+    db.store
+        .commit_dispatch(
+            &aged(QUIET_SESSION, 42, &url, 60_000),
+            FunnelBatch::default(),
+        )
+        .await
+        .expect("seed");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (runner, _) = spawn_runner_until_shutdown(&db, &url, None, async move {
+        let _ = stopped.await;
+    })
+    .await;
+    let resume = tokio::time::timeout(Duration::from_secs(20), auth.recv())
+        .await
+        .expect("auth deadline")
+        .expect("auth");
+    assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
+    go.send(()).expect("mock waiting");
+    stays_at(&db, 42, "presence updates alone skip the commit").await;
+    stop.send(()).expect("runner waiting for shutdown");
+    tokio::time::timeout(Duration::from_secs(20), runner)
+        .await
+        .expect("cooperative shutdown deadline")
+        .expect("runner join")
+        .expect("a cooperative shutdown ends cleanly");
+    let row = db.store.load().await.unwrap().expect("checkpoint kept");
+    mock.abort();
+    db.close().await;
+    row
+}
+
+/// Production restarts still refused the cold RESUME after #2976: almost
+/// every dispatch there is a presence update, so the saved sequence trailed
+/// by up to a heartbeat when SIGTERM arrived. The drained runner now commits
+/// the newest skipped presence cursor before it exits.
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn a_cooperative_shutdown_commits_the_skipped_presence_cursor() {
+    let row = checkpoint_after_shutdown(vec![presence(43), presence(44)]).await;
+    assert_eq!(row.session_id, QUIET_SESSION);
+    assert_eq!(
+        row.sequence, 44,
+        "the next RESUME offers the newest received sequence"
+    );
+}
+
+/// A sequence gap means a dispatch never reached the writer: the shutdown
+/// commit must not move the cursor past it either.
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn a_cooperative_shutdown_never_commits_across_a_sequence_gap() {
+    // 43 never arrives.
+    let row = checkpoint_after_shutdown(vec![presence(44)]).await;
+    assert_eq!(
+        row.sequence, 42,
+        "the gap at 43 must replay after the restart"
+    );
+}
