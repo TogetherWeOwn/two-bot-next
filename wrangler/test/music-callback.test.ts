@@ -101,6 +101,11 @@ test("a callback that expires at the real gate takes no ownership check and leav
     },
     ownership: { require: async (id: string) => { checks.push(id); } },
   }) as { musicCallback(request: Request): Promise<Response> };
+  // The gate's own fence read outlives the deadline: the callback's deployment read never starts.
+  const slow = Object.assign(Object.create(container), {
+    ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => run() },
+    ownership: { require: async (id: string) => { checks.push(id); await new Promise((resolve) => setTimeout(resolve, 50)); } },
+  }) as { musicCallback(request: Request): Promise<Response> };
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => unhandled.push(reason);
   process.on("unhandledRejection", onUnhandled);
@@ -112,6 +117,11 @@ test("a callback that expires at the real gate takes no ownership check and leav
     await gate;
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual([checks, unhandled], [[], []]);
+    const late = slow.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await late).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual([checks, unhandled], [["d"], []]);
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }

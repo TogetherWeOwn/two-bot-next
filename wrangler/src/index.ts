@@ -1738,6 +1738,7 @@ export class TwoBotContainer extends Container<Env> {
     // A callback that expired while queued takes no ownership or staging check
     // inside the gate, and its late refusal is handled here, after the race.
     const admitted = this.owned(async () => {
+      if (signal.aborted) return new Response(null, { status: 503 });
       await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
       const container = this.ctx.container;
       if (signal.aborted || !container?.running) return new Response(null, { status: 503 });
