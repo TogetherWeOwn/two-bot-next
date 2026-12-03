@@ -255,7 +255,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "07994a71c03e5083f5689b29a831509227130b122a75d3662caf3cd4f3b1d572",
+    "deploy-music-staging.yml": "6a7b424f0478c581e366fbd6ee3e73560e265fa88245161236d98614f2a17aea",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9956,13 +9956,15 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1")
         self.assertEqual(job["environment"], "staging")
         deploys = [step for step in job["steps"] if "wrangler deploy" in str(step.get("run"))]
-        self.assertEqual([step["name"] for step in deploys], ["Upload armed and run the qualification joins", "Re-upload disarmed"])
+        self.assertEqual([step["name"] for step in deploys], ["Upload armed and run the qualification joins", "Re-upload disarmed and verify the served pool"])
         for step in deploys:
             self.assertIn("--config music.wrangler.toml --env staging", step["run"])
-            self.assertNotIn("production", step["run"])
+            self.assertNotIn("--env production", step["run"])
             # deploy-music-production's staging-first proof never accepts these uploads.
             self.assertIn('--message "music qualify run $GITHUB_RUN_ID', step["run"])
-        self.assertEqual(deploys[1]["if"], "always() && steps.armed.outputs.uploaded == 'true'")
+        self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
+        self.assertIn("--pool 0", deploys[1]["run"])
+        self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
         changed = deepcopy(self.workflows)

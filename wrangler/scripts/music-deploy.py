@@ -13,6 +13,8 @@ local claim:
             zero (the three Discord apps are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
+  qualify   deploy-music-staging may arm staging: production has never been
+            uploaded, or serves pool 0, and main commits production pool 0
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -116,6 +118,13 @@ def wrangler(env: str, *args: str) -> dict:
         raise Refused(f"could not read the {env} music Worker from Cloudflare") from error
 
 
+def production_absent() -> bool:
+    """True only when Cloudflare says two-music-production was never uploaded."""
+    command = ["npx", "--no-install", "wrangler", "deployments", "status", "--config", CONFIG, "--env", "production", "--json"]
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.returncode != 0 and "[code: 10007]" in result.stdout + result.stderr
+
+
 def served(env: str) -> dict:
     version_id = single_version(wrangler(env, "deployments", "status"))
     return wrangler(env, "versions", "view", version_id)
@@ -134,7 +143,7 @@ def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -142,6 +151,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--run", help="live: also require this exact upload message")
     args = parser.parse_args(argv)
     try:
+        if args.check == "qualify":
+            # The apps are shared: staging may hold them only while production does not.
+            if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") != 0:
+                raise Refused("main commits a production pool above 0")
+            if not production_absent() and live_pool(served("production")) != 0:
+                raise Refused("production may hold the shared music apps; it must serve MUSIC_POOL_SIZE 0")
+            print("production holds no music app; staging may arm")
+            return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "live":

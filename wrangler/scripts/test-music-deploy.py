@@ -95,6 +95,19 @@ class MusicDeployTest(unittest.TestCase):
         finally:
             music.served = served
 
+    def test_qualify_arms_staging_only_while_production_holds_no_app(self):
+        absent, served = music.production_absent, music.served
+        try:
+            for missing, live, ok in [(True, None, True), (False, version(bindings=[pool("0")]), True), (False, version(), True),
+                                         (False, version(bindings=[pool("2")]), False),
+                                         (False, version(bindings=[pool(None, "secret_text")]), False)]:
+                with self.subTest(missing=missing, live=live):
+                    music.production_absent = lambda missing=missing: missing
+                    music.served = lambda env, live=live: live
+                    self.assertEqual(music.main(["qualify"]), 0 if ok else 1)
+        finally:
+            music.production_absent, music.served = absent, served
+
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
         production, staging = config["env"]["production"], config["env"]["staging"]

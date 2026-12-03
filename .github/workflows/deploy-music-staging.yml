@@ -1,7 +1,8 @@
 # Phase 4c voice qualification for TWO Music (docs/music-voice-node-spike.md).
 # Uploads this main commit to two-music-staging only, armed with a per-run smoke
 # key, S1/S2 tokens and a pool of 2, runs the synthetic joins, then always
-# re-uploads disarmed (pool 0, key expired and replaced). Its uploads carry the
+# re-uploads disarmed (pool 0, key expired and replaced) and verifies it.
+# joins 0 only disarms: the recovery when an earlier run lost its cleanup. Its uploads carry the
 # message "music qualify run <id>", which deploy-music-production's staging-first
 # check never accepts, so production promotion still needs that workflow's own
 # staging upload.
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       joins:
-        description: Qualification joins (1 to 50; 50 is the Phase 4c gate)
+        description: Qualification joins (1 to 50; 50 is the Phase 4c gate; 0 only disarms staging)
         type: string
         default: "1"
         required: true
@@ -51,6 +52,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Upload armed and run the qualification joins
         id: armed
+        if: inputs.joins != '0'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -62,10 +64,14 @@ jobs:
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
         run: |
           set -euo pipefail
-          [[ "$JOINS" =~ ^[1-9][0-9]?$ ]] && (( JOINS <= 50 ))
-          [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ ]]
-          [[ "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]
-          test -n "$MUSIC_BOT_TOKEN_1" && test -n "$MUSIC_BOT_TOKEN_2"
+          # Explicit exits: a failed test on the left of && would not stop set -e,
+          # and JOINS must be proven decimal before any arithmetic reads it.
+          if ! [[ "$JOINS" =~ ^[1-9][0-9]?$ ]]; then echo "::error::joins must be 1 to 50"; exit 1; fi
+          if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
+          if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
+          if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
+          # The Discord apps are shared: never arm while production may hold them.
+          python3 scripts/music-deploy.py qualify
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT
@@ -97,8 +103,8 @@ jobs:
           { echo '```'; cat "$scratch/receipts"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # Phase 4c transport gate; a person listening in the channel confirms audibility.
           jq -se --argjson joins "$JOINS" -f ../scripts/ci/music_gate.jq "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Re-upload disarmed
-        if: always() && steps.armed.outputs.uploaded == 'true'
+      - name: Re-upload disarmed and verify the served pool
+        if: always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -114,3 +120,5 @@ jobs:
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"
+          python3 scripts/music-deploy.py live --env staging --sha "$GITHUB_SHA" \
+            --run "music qualify run $GITHUB_RUN_ID disarmed" --pool 0
