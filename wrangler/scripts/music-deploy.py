@@ -73,7 +73,7 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> Non
             or run.get("display_title") != f"music {action} {sha}"
             or run.get("run_attempt") != 1
             or run.get("status") != "completed" or run.get("conclusion") != "success"):
-        raise Refused(f"run {run_id} is not a successful first-attempt {action} deploy of {sha} from main")
+        raise Refused(f"run {run_id} attempt 1 is not a successful {action} deploy of {sha} from main")
 
 
 def live_pool(version: dict) -> int | None:
@@ -119,7 +119,9 @@ def served(env: str) -> dict:
 def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
     """The run ID that uploaded `version`, once GitHub confirms that run."""
     action, run_id = uploader(require_tag(version, sha), actions)
-    run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
+    # The first attempt's own record: only it can upload, and a later (refused)
+    # rerun must not erase a legitimate upload's provenance.
+    run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}/attempts/1"],
                                     check=True, capture_output=True, text=True).stdout)
     require_run(run, action, run_id, sha, repo)
     return run_id
