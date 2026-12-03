@@ -101,6 +101,8 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &reply[..],
             &29_u32.to_be_bytes(),
             media,
+            // Larger than the read buffer: truncated, and still one media datagram.
+            &[0x80; 1600],
         ] {
             peer.send_to(datagram, worker).await.unwrap();
         }
@@ -111,15 +113,18 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .await
             .unwrap();
         assert_eq!(media, 1);
-        for _ in 0..3 {
-            media += u64::from(udp.ingress().await.unwrap());
+        // A duplicate reply and an echo are control traffic; the rest is media.
+        let mut kinds = Vec::new();
+        for _ in 0..4 {
+            kinds.push(udp.ingress().await.unwrap());
         }
-        media
+        assert_eq!(kinds, [false, false, true, true]);
+        media + kinds.iter().filter(|&&kind| kind).count() as u64
     };
     let ((), media) = timeout(Duration::from_secs(5), async {
         tokio::join!(server, worker)
     })
     .await
     .unwrap();
-    assert_eq!(media, 2);
+    assert_eq!(media, 3);
 }

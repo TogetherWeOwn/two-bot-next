@@ -49,9 +49,16 @@ FORBIDDEN_SYMBOL = re.compile(
 # libdave. A second call site could load a path chosen at run time.
 LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
 LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+)?>")
-# music-worker-dave's only production load is the pinned path.
+# music-worker-dave's only production load is the pinned path. Its one other
+# load site is the test fixture module, which compiles only with debug assertions.
 PINNED_LOAD = re.compile(r"Api::load\(Path::new\(LIBDAVE\)\)")
-LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b")
+ANY_LOAD = re.compile(r"Api::load\(")
+DEBUG_FIXTURE = re.compile(r"#\[cfg\(all\([^\n]*\bdebug_assertions\b[^\n]*\)\)\]\nmod fixture;")
+TEST_MODULE = re.compile(r"#\[cfg\(all\(test\b[^\n]*\)\)\]\nmod tests;")
+LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b|\bLibrary::new\(")
+LOADER_CRATE = "libloading"
+# glibc's x86-64 loader, the only interpreter the worker image ships.
+INTERPRETER = "/lib64/ld-linux-x86-64.so.2"
 PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
 # Rust string literals are not NUL-terminated, so a name may run into the next literal.
 SHARED_OBJECT = re.compile(rb"[\w./+-]*\.so(?:\.\d+)*")
@@ -126,6 +133,10 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
                 violations.append(f"Cargo.lock: {name!r} may not depend on {dependency!r}")
             elif name not in pending:
                 pending.append(name)
+    # Only the libdave bindings may link a runtime loader crate, under any alias.
+    for package in parents[LOADER_CRATE]:
+        if package["name"] != DAVE_BINDINGS or "source" in package:
+            violations.append(f"Cargo.lock: {package['name']!r} may not depend on {LOADER_CRATE!r}")
     return violations
 
 
@@ -144,6 +155,14 @@ def check(root: Path, workspace: dict) -> list[str]:
         violations.append(f"Cargo.lock: workspace and lockfile disagree about {WORKER}")
     violations.extend(check_lock(packages, re.compile("|".join(denylist["packages"])), approved))
     music_dirs = tuple(root / Path(MUSIC_MANIFESTS[name]).parent for name in approved)
+    dave_dir = root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent
+    # The loader ban covers every music crate, approved or not.
+    loader_dirs = (*music_dirs, *(path for path in (root / "crates").glob("music*") if path.is_dir()))
+    dave_lib = dave_dir / "src/lib.rs"
+    dave_root = dave_lib.read_text(encoding="utf-8") if dave_lib.is_file() else ""
+    # Test-only modules the compiler leaves out of a release build.
+    excluded = {dave_dir / "src/fixture.rs": DEBUG_FIXTURE.search(dave_root),
+                dave_dir / "src/tests.rs": TEST_MODULE.search(dave_root)}
     main_pattern = re.compile("|".join(denylist["rust"] + denylist["main_bot_rust"]))
     test_pattern = "|".join(denylist["rust"] + [MUSIC_RECEIVE])
     music_pattern = re.compile(f"{test_pattern}|{DECRYPT_CALL}")
@@ -158,11 +177,14 @@ def check(root: Path, workspace: dict) -> list[str]:
             # The compiler excludes this entire module from the release, even if a caller imports it.
             pattern = synthetic_test_pattern
         match = pattern.search(source)
-        if not match and path.is_relative_to(root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent) \
-                and "Library::new(" in source and not PINNED_LOAD.search(source):
-            match = LOADER_SOURCE.search(source)
-        if not match and any(path.is_relative_to(path_root) for path_root in music_dirs) \
-                and not path.is_relative_to(root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent):
+        if not match and path.is_relative_to(dave_dir):
+            # One library constructor, and every load but the pinned one in the debug-only fixture.
+            pinned = len(PINNED_LOAD.findall(source))
+            unpinned = len(ANY_LOAD.findall(source)) - pinned
+            if (source.count("Library::new(") > 1 or ("Library::new(" in source and not pinned)
+                    or (unpinned and not excluded.get(path))):
+                match = LOADER_SOURCE.search(source) or ANY_LOAD.search(source)
+        elif not match and any(path.is_relative_to(path_root) for path_root in loader_dirs):
             match = LOADER_SOURCE.search(source)
         if match:
             line = source.count("\n", 0, match.start()) + 1
@@ -190,11 +212,15 @@ def check_binary(binary: Path) -> list[str]:
         match = FORBIDDEN_SYMBOL.search(symbol) if kind != "FILE" else None
         if match:
             violations.add(f"music-worker ELF: disallowed symbol {match[0]}")
-    needed = re.findall(r"\((?:NEEDED|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\).*?\[([^\]]+)\]", elf.stdout)
+    for tag in sorted(set(re.findall(r"\((AUDIT|DEPAUDIT|FILTER|AUXILIARY|RPATH|RUNPATH)\)", elf.stdout))):
+        violations.add(f"music-worker ELF: disallowed dynamic tag {tag}")
+    needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf.stdout)
     for library in needed:
         if OPUS_LIBRARY.fullmatch(Path(library).name):
             violations.add(f"music-worker ELF: disallowed dynamic library {library!r}")
     interpreter = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", elf.stdout)
+    if any(path != INTERPRETER for path in interpreter):
+        violations.add(f"music-worker ELF: unexpected program interpreter {interpreter}")
     if any(LOADER_SYMBOL.search(symbol) for kind, symbol in SYMBOL_ROW.findall(elf.stdout) if kind != "FILE"):
         content = binary.read_bytes()
         allowed = [PINNED_LIBRARY, *(name.encode() for name in needed + interpreter)]

@@ -175,7 +175,9 @@ The worker's `#![cfg(test)]` module in `src/tests.rs` decrypts only synthetic RT
 The worker sets `self_deaf=true` on every Discord voice-state update.
 Launch requires a staging test with two people speaking and zero incoming frames received or decoded.
 The worker's ELF may use the runtime loader only through `music-worker-dave`, from one call site, and it may name no shared object besides
-the pinned `/opt/dave/lib/libdave.so` and its own dynamic dependencies.
+the pinned `/opt/dave/lib/libdave.so` and its own `NEEDED` libraries. It may carry no `AUDIT`, `FILTER`, `RPATH` or `RUNPATH` tag, and its
+interpreter must be `/lib64/ld-linux-x86-64.so.2`. In source, only `music-worker-dave` may use the loader, with one pinned load; its sole
+other load is a test fixture module that compiles only with debug assertions. Only that crate may depend on `libloading`.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".
 
 ## Recover a missing SBOM handoff on a Check retry

@@ -228,6 +228,48 @@ class AudioReceiveGuardTests(unittest.TestCase):
         (self.music_workspace() / "src/load.rs").write_text("use libloading::Library;\n")
         self.assert_blocked("crates/music-worker/src/load.rs:1:", "--music-worker-binary", extra)
 
+    def test_loader_source_is_confined_to_one_pinned_load(self):
+        self.music_workspace()
+        artifact = ("--music-worker-binary", self.compile_elf("encoder.c"))
+        # Sources outside the fixture workspace's members are still scanned.
+        workspace = self.root / "Cargo.toml"
+        workspace.write_text(workspace.read_text().replace(
+            "[workspace]\n", '[workspace]\nexclude = ["crates/music-worker-dave", "crates/music-core"]\n'))
+        dave = self.root / "crates/music-worker-dave/src"
+        dave.mkdir(parents=True)
+        pinned = "fn load(p: &Path) { Library::new(p); }\nfn new() { Api::load(Path::new(LIBDAVE)); }\n"
+        gate = '#[cfg(all(feature = "fixture", debug_assertions))]\nmod fixture;\n'
+        (dave / "lib.rs").write_text(pinned + gate)
+        (dave / "fixture.rs").write_text("fn load(path: &Path) { Api::load(path); }\n")
+        result = self.run_guard(*artifact)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source, reason in ((pinned + "fn other(p: &Path) { Api::load(p); }\n", "lib.rs:1:"),
+                               (pinned + "fn again(p: &Path) { Library::new(p); }\n", "lib.rs:1:"),
+                               (pinned + "mod fixture;\n", "fixture.rs:1:")):
+            with self.subTest(source=source):
+                (dave / "lib.rs").write_text(source)
+                self.assert_blocked(f"crates/music-worker-dave/src/{reason}", *artifact)
+        (dave / "lib.rs").write_text(pinned + gate)
+        core = self.root / "crates/music-core/src/lib.rs"
+        core.parent.mkdir(parents=True)
+        core.write_text("fn load(p: &Path) { Library::new(p); }\n")
+        self.assert_blocked("crates/music-core/src/lib.rs:1:", *artifact)
+
+    def test_only_the_bindings_may_depend_on_the_loader_crate(self):
+        deny = re.compile("|".join(load_toml(GUARD.with_name("audio-receive-denylist.toml"))["packages"]))
+        binding = {"name": "music-worker-dave", "version": "0.1.0", "dependencies": ["libloading"]}
+        approved = {"music-worker-dave": "0.1.0"}
+        self.assertEqual(check_lock([binding], deny, approved), [])
+        other = {"name": "fixture", "version": "0.1.0", "dependencies": ["libloading 0.8.9"]}
+        self.assertIn("Cargo.lock: 'fixture' may not depend on 'libloading'", check_lock([binding, other], deny, approved))
+
+    def test_binary_with_search_paths_or_another_interpreter_fails(self):
+        self.music_workspace()
+        runpath = self.compile_elf("encoder.c", "-Wl,-rpath,/tmp/music", "-Wl,--enable-new-dtags")
+        self.assert_blocked("disallowed dynamic tag RUNPATH", "--music-worker-binary", runpath)
+        interpreter = self.compile_elf("encoder.c", "-Wl,--dynamic-linker=/tmp/ld.so")
+        self.assert_blocked("unexpected program interpreter", "--music-worker-binary", interpreter)
+
     def test_stripped_binary_fails(self):
         self.music_workspace()
         self.assert_blocked("must retain its full symbol table", "--music-worker-binary", self.compile_elf("encoder.c", "-s"))
