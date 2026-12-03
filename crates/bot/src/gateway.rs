@@ -4713,11 +4713,6 @@ mod tests {
         }
     }
 
-    /// The worker itself — not just the error constructors — records a
-    /// dropped interaction completion as a typed error and skips the
-    /// checkpoint commit. This feeds a failing dispatch through the blocking
-    /// worker's per-dispatch step, so restoring a `panic!` at the completion
-    /// site fails here instead of slipping through constructor-only coverage.
     #[test]
     fn music_leave_purge_needs_exact_two_music_one() {
         assert!(music_leave_purge_enabled(Some("1")));
@@ -4761,6 +4756,11 @@ mod tests {
         );
     }
 
+    /// The worker itself — not just the error constructors — records a
+    /// dropped interaction completion as a typed error and skips the
+    /// checkpoint commit. This feeds a failing dispatch through the blocking
+    /// worker's per-dispatch step, so restoring a `panic!` at the completion
+    /// site fails here instead of slipping through constructor-only coverage.
     /// A `RESUMED` event keeps the funnel drain empty, isolating the
     /// completion site; the lazy pool below can never connect, so any commit
     /// attempt surfaces as a different error and fails this test outright.
