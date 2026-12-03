@@ -120,3 +120,15 @@ fn playback_after_the_idle_deadline_still_leaves() {
     timers.playing(44_999, true);
     assert_eq!(timers.tick(46_000), [Keepalive, check(1)]);
 }
+
+#[test]
+fn an_ending_due_with_a_keepalive_is_returned_alone() {
+    let mut timers = Timers::start(EPOCH, 0, IDLE_TIMEOUT);
+    timers.playing(0, true);
+    assert_eq!(run(&mut timers, 119_999, Unverifiable), []);
+    assert_eq!(timers.next_wake(), Some(120_000));
+    assert_eq!(
+        timers.tick(120_000),
+        [Occupancy(occupancy::Action::End(End::Unverified))]
+    );
+}
