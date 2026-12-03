@@ -243,8 +243,10 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
     pub fn observe(&self, event: &Event, cache: &DefaultInMemoryCache) {
         if let Event::InteractionCreate(interaction) = event {
             let job = self.accept(&interaction.0, cache);
+            // Autocomplete never takes the last slot, so a command can still answer.
+            let spare = matches!(job, Some(Job::Run(..))) || self.jobs.available_permits() > 1;
             let permit = Arc::clone(&self.jobs).try_acquire_owned();
-            if let (Some(job), Ok(permit)) = (job, permit) {
+            if let (Some(job), true, Ok(permit)) = (job, spare, permit) {
                 let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
                 let run = Self::run(music, replies, interaction.0.clone(), job);
                 tokio::spawn(async move {

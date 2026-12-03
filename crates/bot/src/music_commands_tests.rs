@@ -17,7 +17,10 @@ type Turn = (Option<u64>, u8);
 struct Fake(Vec<Song>, Option<Reply>, Mutex<Calls>);
 
 impl MusicControl for Fake {
-    fn search<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<Song>> {
+    /// Logs each search as a `Play` from a default invocation.
+    fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
+        let search = (Invocation::default(), Control::Play(query.to_owned()));
+        self.2.lock().unwrap().push(search);
         Box::pin(async { Ok(self.0.clone()) })
     }
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
@@ -27,9 +30,14 @@ impl MusicControl for Fake {
     }
 }
 
-/// Sent replies, the ordered calls, and whether `defer` fails.
+/// Sent replies, the ordered calls, whether `defer` fails, and a gate `complete` waits on.
 #[derive(Default)]
-struct Replies(Mutex<Vec<Sent>>, Mutex<Vec<&'static str>>, bool);
+struct Replies(
+    Mutex<Vec<Sent>>,
+    Mutex<Vec<&'static str>>,
+    bool,
+    Option<tokio::sync::Notify>,
+);
 
 impl InteractionReplies for Replies {
     async fn defer(&self, _: &Interaction) -> Done {
@@ -38,6 +46,9 @@ impl InteractionReplies for Replies {
     }
     async fn complete(&self, _: &Interaction, sent: Sent) -> Done {
         self.1.lock().unwrap().push("complete");
+        if let Some(gate) = &self.3 {
+            gate.notified().await;
+        }
         self.0.lock().unwrap().push(sent);
         Ok(())
     }
@@ -161,18 +172,55 @@ async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
         refused.accept(&skip, &cache(Some(20))).is_none(),
         "the dispatcher kept it"
     );
+    let gated = Replies(
+        Mutex::default(),
+        Mutex::default(),
+        false,
+        Some(Default::default()),
+    );
+    let commands = MusicCommands {
+        replies: Arc::new(gated),
+        ..commands
+    };
+    let event = |interaction| Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
     let np = interaction(2, "10", "music", json!({"name": "np", "type": 1}));
-    let event = Event::InteractionCreate(Box::new(InteractionCreate(np)));
-    let jobs = Arc::clone(&commands.jobs);
-    let busy = Arc::clone(&jobs).try_acquire_many_owned(8).unwrap();
-    commands.observe(&event, &cache(None));
-    tokio::task::yield_now().await;
-    assert!(commands.replies.0.lock().unwrap().is_empty());
+    let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
+    let play = json!({"name": "play", "type": 1, "options": [option]});
+    let suggest = interaction(4, "10", "music", play);
+    assert!(commands.accept(&suggest, &cache(None)).is_some());
+    let (jobs, replies) = (Arc::clone(&commands.jobs), Arc::clone(&commands.replies));
+    let busy = Arc::clone(&jobs).try_acquire_many_owned(7).unwrap();
+    commands.observe(&event(suggest), &cache(None));
+    assert_eq!(
+        jobs.available_permits(),
+        1,
+        "autocomplete leaves the last slot"
+    );
+    commands.observe(&event(np), &cache(None));
+    assert_eq!(jobs.available_permits(), 0);
+    let held = async {
+        while replies.1.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs.available_permits(),
+        0,
+        "the permit is held through the reply"
+    );
     drop(busy);
-    commands.observe(&event, &cache(None));
-    while jobs.available_permits() < JOBS || commands.replies.0.lock().unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
+    replies.3.as_ref().unwrap().notify_one();
+    let freed = async {
+        while jobs.available_permits() < JOBS || replies.0.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), freed)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -183,7 +231,7 @@ async fn play_text_resolves_the_top_local_match_for_the_member_channel() {
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let (sent, calls) = reply(fake, Some(20), 2, sub).await;
     assert_eq!(text(&sent), "Added to the queue.");
-    let (at, control) = &calls[0];
+    let (at, control) = &calls[1];
     assert_eq!((at.guild_id, at.channel_id, at.member_id), (10, 20, 7));
     assert_eq!(at.roles, [5]);
     assert_eq!(control, &Control::Play(MBID.into()));
@@ -195,7 +243,8 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     let option = json!({"name": "song", "type": 3, "value": "xx", "focused": true});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let fake = || Fake(songs.clone(), None, Mutex::default());
-    let (away, _) = reply(fake(), None, 4, sub.clone()).await;
+    let (away, searches) = reply(fake(), None, 4, sub.clone()).await;
+    assert!(searches.is_empty(), "no catalogue search outside voice");
     assert_eq!(away.data.unwrap().choices.unwrap().len(), 0);
     let (sent, _) = reply(fake(), Some(20), 4, sub).await;
     let choices = sent.data.unwrap().choices.unwrap();
@@ -445,7 +494,7 @@ async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
 async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
     let np = json!({"name": "np", "type": 1});
     let fake = Arc::new(Fake::default());
-    let failing = Replies(Mutex::default(), Mutex::default(), true);
+    let failing = Replies(Mutex::default(), Mutex::default(), true, None);
     let failed = answer(Arc::clone(&fake) as _, failing, (Some(20), 2), np.clone()).await;
     assert_eq!(*failed.1.lock().unwrap(), ["defer"]);
     assert!(fake.2.lock().unwrap().is_empty() && failed.0.lock().unwrap().is_empty());
