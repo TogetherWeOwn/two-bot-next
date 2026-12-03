@@ -1418,17 +1418,24 @@ replaces any dashboard-set plain var.
 1. `production-migrate.yml` for the music migration, then reapply the role
    plan; `two-bot db roles verify` must read 0.
 2. `deploy-music-production.yml` `staging`, then `production`, with the same
-   SHA: the dormant music Worker exists before two-bot binds to it. Drain the
-   staging pool, confirm its containers exited and disable staging routing.
-   Invite the three apps to production and point their Interactions Endpoint
-   URLs at the production music Worker.
+   SHA: the dormant music Worker exists before two-bot binds to it. Invite the
+   three apps to the production guild and set the production Worker secrets
+   and its public route (custom domain). The route is not in the checked-in
+   config. Leave the Interactions Endpoint URLs on staging for now: with pool
+   0, `/interactions/<n>` answers 404, so Discord's endpoint validation PING
+   would fail.
 3. A reviewed two-bot change adds the production `MUSIC_CONTROL` binding;
    `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
 4. Confirm the NNTune production prerequisites and the published privacy page.
-5. Activation is one reviewed change: production `MUSIC_POOL_SIZE = "3"` and
+5. Hand the apps over. Set staging's `MUSIC_POOL_SIZE` to 0, confirm in
+   Cloudflare that every staging music container has exited (the handoff
+   check sees only the pool) and disable staging routing.
+6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`,
+   shipped by `deploy-music-production.yml` `staging` and then `production`
+   with one SHA. Point the three Interactions Endpoint URLs at the production
+   route; Discord validates each one with a PING. Second,
    `TWO_MUSIC_ENABLED = "1"` (the checker changes with it), shipped by
-   `deploy-music-production.yml` `production` and then `deploy-production.yml`.
-   Watch for 30 minutes.
+   `deploy-production.yml`. Watch for 30 minutes.
 
 **First-launch rollback:** roll two-bot back to its version with
 `TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit

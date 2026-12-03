@@ -57,7 +57,7 @@ jobs:
           AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
         shell: python3 {0}
         run: |
-          import json, os, re, subprocess, sys, urllib.parse
+          import json, os, re, subprocess, sys
 
           repo, sha, action = os.environ["GITHUB_REPOSITORY"], os.environ["SHA"], os.environ["ACTION"]
           environment = "staging" if action == "staging" else "production"
@@ -112,15 +112,35 @@ jobs:
           current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest check.yml attempt")
           if current.get("head_sha") != sha or current.get("status") != "completed" or current.get("conclusion") != "success":
               refuse(f"the latest check.yml attempt on {sha} is not a completed success")
-          suite = current.get("check_suite_id")
-          if type(suite) is not int:
+          suite, attempt = current.get("check_suite_id"), current.get("run_attempt")
+          if type(suite) is not int or type(attempt) is not int or attempt < 1:
               refuse("could not verify the latest check.yml attempt; failing closed")
+          # Bind each required check to a job of exactly this attempt (as
+          # deploy-production.yml does), so an older attempt's green cannot count.
+          jobs = []
+          for page in range(1, 11):
+              batch = api(f"repos/{repo}/actions/runs/{current['id']}/attempts/{attempt}/jobs?per_page=100&page={page}",
+                          "the latest check.yml attempt's jobs").get("jobs")
+              if not isinstance(batch, list):
+                  refuse("could not enumerate the check.yml jobs; failing closed")
+              jobs += batch
+              if len(batch) < 100:
+                  break
+          else:
+              refuse("could not enumerate the check.yml jobs; failing closed")
           for name in REQUIRED_CHECKS:
-              checks = api(f"repos/{repo}/check-suites/{suite}/check-runs?check_name={urllib.parse.quote(name)}&filter=latest",
-                           f"the `{name}` check run").get("check_runs") or []
-              found = [c for c in checks if c.get("name") == name and (c.get("app") or {}).get("id") == ACTIONS_APP_ID]
-              if len(found) != 1 or found[0].get("head_sha") != sha or found[0].get("conclusion") != "success":
-                  refuse(f"`{name}` is not green in the latest check.yml attempt on {sha}")
+              selected = [job for job in jobs if job.get("name") == name]
+              if len(selected) != 1 or selected[0].get("run_attempt") != attempt or selected[0].get("head_sha") != sha \
+                      or selected[0].get("conclusion") != "success" or not selected[0].get("check_run_url"):
+                  refuse(f"`{name}` has no successful job in the latest check.yml attempt on {sha}")
+              check_path = str(selected[0]["check_run_url"]).removeprefix("https://api.github.com/")
+              if not re.fullmatch(rf"repos/{re.escape(repo)}/check-runs/[1-9][0-9]*", check_path):
+                  refuse(f"`{name}` has no verifiable check run")
+              check = api(check_path, f"the `{name}` check run")
+              if (check.get("name") != name or check.get("head_sha") != sha or check.get("conclusion") != "success"
+                      or (check.get("check_suite") or {}).get("id") != suite
+                      or (check.get("app") or {}).get("id") != ACTIONS_APP_ID):
+                  refuse(f"`{name}` has no successful GitHub Actions check run bound to the latest attempt")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"sha={sha}\n")
@@ -167,7 +187,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          python3 scripts/music-deploy.py live --env staging --sha "$SHA"
+          python3 scripts/music-deploy.py live --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID"
           {
             echo "### TWO Music $ACTION"
             echo "- \`$TARGET\` serves \`$SHA\` at 100%"
@@ -234,9 +254,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          pool=()
-          if [ "$ACTION" = drain ]; then pool=(--pool 0); fi
-          python3 scripts/music-deploy.py live --env production --sha "$SHA" "${pool[@]}"
+          pool=committed
+          if [ "$ACTION" = drain ]; then pool=0; fi
+          # This run's own upload, with the pool it was meant to serve.
+          python3 scripts/music-deploy.py live --env production --sha "$SHA" --pool "$pool" \
+            --run "music $ACTION run $GITHUB_RUN_ID"
           {
             echo "### TWO Music $ACTION"
             echo "- \`$TARGET\` serves \`$SHA\` at 100%"
