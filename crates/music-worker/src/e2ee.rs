@@ -11,15 +11,23 @@ pub struct Dave {
     session: Option<Session>,
     transition: Option<u16>,
     members: HashSet<NonZeroU64>,
+    /// User, channel and SSRC, kept so a sole-member reset can start a new group.
+    identity: Option<(u64, u64, u32)>,
+    /// The external sender package, which may arrive before the session exists.
+    sender: Option<Vec<u8>>,
 }
 
 impl Dave {
     pub fn start(&mut self, user: u64, channel: u64, ssrc: u32) -> Result<Message, Failure> {
+        self.identity = Some((user, channel, ssrc));
         let mut session = Session::new(user, channel, ssrc).map_err(|_| Failure::Dave)?;
         for &member in &self.members {
             session
                 .recognize(member.get(), true)
                 .map_err(|_| Failure::Dave)?;
+        }
+        if let Some(sender) = &self.sender {
+            session.external_sender(sender).map_err(|_| Failure::Dave)?;
         }
         let package = session.package().map_err(|_| Failure::Dave)?;
         self.session = Some(session);
@@ -42,7 +50,8 @@ impl Dave {
         Ok(())
     }
 
-    pub fn control(&mut self, op: u8, data: &Value) -> Result<(), Failure> {
+    /// Handles a JSON DAVE opcode, returning any reply to send.
+    pub fn control(&mut self, op: u8, data: &Value) -> Result<Option<Message>, Failure> {
         match op {
             11 => {
                 let users = data["user_ids"].as_array().ok_or(Failure::Protocol)?;
@@ -51,22 +60,44 @@ impl Dave {
                 }
             }
             13 => self.recognize(data["user_id"].as_str().ok_or(Failure::Protocol)?, false)?,
-            21 => return Err(Failure::Dave), // This staging path only plays with DAVE active.
+            // Only DAVE v1 is accepted: a downgrade transition ends the session.
+            21 if data["protocol_version"] != 1 => return Err(Failure::Dave),
+            21 => {
+                let id = data["transition_id"].as_u64().ok_or(Failure::Protocol)?;
+                let id = u16::try_from(id).map_err(|_| Failure::Protocol)?;
+                // Transition 0 (a sole-member reset) executes immediately.
+                if id != 0 {
+                    self.transition = Some(id);
+                    return Ok(Some(json_message(23, json!({"transition_id": id}))));
+                }
+            }
             22 => {
                 let transition = self.transition.take().ok_or(Failure::Dave)?;
                 if data["transition_id"].as_u64() != Some(u64::from(transition)) {
                     return Err(Failure::Dave);
                 }
             }
+            // Epoch 1 starts a new group: discard the old one and offer a fresh key package.
+            24 if data["epoch"] == 1 => {
+                let (user, channel, ssrc) = self.identity.ok_or(Failure::Protocol)?;
+                return self.start(user, channel, ssrc).map(Some);
+            }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn binary(&mut self, op: u8, data: &[u8]) -> Result<Option<Message>, Failure> {
+        if op == 25 {
+            // Discord may send this before op 4 creates the session.
+            self.sender = Some(data.to_vec());
+            if let Some(session) = self.session.as_mut() {
+                session.external_sender(data).map_err(|_| Failure::Dave)?;
+            }
+            return Ok(None);
+        }
         let session = self.session.as_mut().ok_or(Failure::Dave)?;
         match (op, data) {
-            (25, data) => session.external_sender(data).map_err(|_| Failure::Dave)?,
             (27, [0 | 1, ..]) => {
                 let output = session.proposals(data).map_err(|_| Failure::Dave)?;
                 if !output.is_empty() {

@@ -167,7 +167,7 @@ pub async fn play(
                             heartbeat.reset();
                         }
                         2 | 4 | 9 => return Err(Failure::Protocol),
-                        _ => dave.control(op, &d)?,
+                        _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
                     }
                     if let Some(cursor) = cursor { seq = i32::from(cursor); }
                 } else if message.is_binary() {

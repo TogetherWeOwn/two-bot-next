@@ -85,7 +85,9 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     let mut dave = e2ee::Dave::default();
     assert!(!dave.ready());
     assert!(matches!(dave.active_session(), Err(Failure::Dave)));
-    assert!(matches!(dave.binary(25, &[2]), Err(Failure::Dave)));
+    // An external sender before op 4 is kept for the session; other MLS input needs one.
+    assert!(matches!(dave.binary(25, &[2]), Ok(None)));
+    assert!(matches!(dave.binary(27, &[0]), Err(Failure::Dave)));
     assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
     assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
     assert!(dave.control(0, &Value::Null).is_ok());
@@ -102,7 +104,27 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
         Err(Failure::Protocol)
     ));
     assert!(matches!(dave.control(21, &Value::Null), Err(Failure::Dave)));
+    let downgrade = json!({"protocol_version": 0, "transition_id": 3});
+    assert!(matches!(dave.control(21, &downgrade), Err(Failure::Dave)));
     assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
+    // A sole-member reset: epoch 1 restarts the group, transition 0 executes at once.
+    assert!(matches!(dave.control(24, &json!({"epoch": 2})), Ok(None)));
+    assert!(matches!(
+        dave.control(24, &json!({"epoch": 1})),
+        Err(Failure::Protocol)
+    ));
+    let reset = json!({"protocol_version": 1, "transition_id": 0});
+    assert!(matches!(dave.control(21, &reset), Ok(None)));
+    let rekey = json!({"protocol_version": 1, "transition_id": 7});
+    let ready = dave.control(21, &rekey).unwrap().unwrap();
+    assert_eq!(
+        ready.as_text(),
+        Some(r#"{"op":23,"d":{"transition_id":7}}"#)
+    );
+    assert!(matches!(
+        dave.control(22, &json!({"transition_id": 7})),
+        Ok(None)
+    ));
 }
 
 #[tokio::test]
