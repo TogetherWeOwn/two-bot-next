@@ -1,6 +1,7 @@
 //! Outbound DAVE and UDP transport for the music worker.
 
 pub mod e2ee;
+pub mod gateway;
 pub mod udp;
 pub mod voice;
 
@@ -17,8 +18,21 @@ use twilight_model::{
     },
 };
 
+pub const LOG_FILTER: &str = "off,music_worker=info";
+
+/// Qualification counters for one container run (plan §4.4, Phase 4c).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Voice gateway closes with 4017 (DAVE required), retried or not.
+    pub close_4017: u32,
+    /// Inbound UDP datagrams other than keepalive echoes and discovery replies.
+    pub media_datagrams: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
+    Audio,
+    Config,
     Gateway,
     Timeout,
     Socket,

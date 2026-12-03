@@ -29,3 +29,13 @@ USER 65532:65532
 COPY --from=native-builder /openssl-runtime/ /
 COPY --from=native-builder /opt/dave/lib/libdave.so /opt/dave/lib/libdave.so
 COPY --from=native-builder /opt/dave/licenses /opt/dave/licenses
+
+FROM native-builder AS worker-builder
+WORKDIR /app
+COPY . .
+RUN CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked -p music-worker
+
+FROM native-runtime
+COPY --from=worker-builder /app/target/release/music-worker /music-worker
+EXPOSE 8080
+ENTRYPOINT ["/music-worker"]

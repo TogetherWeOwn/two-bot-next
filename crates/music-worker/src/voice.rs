@@ -11,7 +11,7 @@ use crate::{
     e2ee::Dave,
     json_message,
     udp::{VoiceUdp, MODE},
-    Failure,
+    Failure, Stats,
 };
 
 pub struct Join {
@@ -80,6 +80,7 @@ fn timer(period: Duration) -> time::Interval {
 pub async fn play(
     join: &Join,
     opus: &[Vec<u8>],
+    stats: &mut Stats,
     reaffirm_deafened: impl Fn() -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
     let uri = voice_url(&join.endpoint)?;
@@ -88,7 +89,7 @@ pub async fn play(
         "server_id": join.server.to_string(), "user_id": join.user.to_string(),
         "session_id": join.session.expose(), "token": join.token.expose(), "max_dave_protocol_version": 1,
     }))).await?;
-    let mut udp = None;
+    let mut udp: Option<VoiceUdp> = None;
     let mut dave = Dave::default();
     let mut seq = -1;
     let mut keyed = false;
@@ -110,6 +111,7 @@ pub async fn play(
                     closed => {
                         let code = closed.as_ref().and_then(|result| result.as_ref().ok())
                             .and_then(Message::as_close).map(|(code, _)| u16::from(code));
+                        if code == Some(4017) { stats.close_4017 += 1; }
                         if code == Some(4014) { return Err(Failure::Gateway); }
                         let resumable = code.is_none_or(|code| matches!(code, 4009 | 4015));
                         if resumed_once || !resumable || !keyed {
@@ -135,7 +137,7 @@ pub async fn play(
                                 return Err(Failure::Protocol);
                             }
                             send(&mut socket, json_message(15, json!({"any": 0}))).await?;
-                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut 0).await?;
+                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
                                 "address": address.ip().to_string(), "port": address.port(), "mode": MODE,
@@ -177,6 +179,12 @@ pub async fn play(
                 } else if message.is_ping() {
                     send(&mut socket, Message::pong(message.as_payload().clone())).await?;
                 }
+            }
+            // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
+            media = async {
+                match udp.as_ref() { Some(udp) => udp.ingress().await, None => std::future::pending().await }
+            } => {
+                if media? { stats.media_datagrams += 1; }
             }
             _ = heartbeat.tick() => {
                 if !acknowledged { return Err(Failure::Timeout); }
