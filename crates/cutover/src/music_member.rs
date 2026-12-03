@@ -3,7 +3,7 @@
 //! `/privacy delete` fulfillment and operator erasure purge favorites and the
 //! naming preference through the member erasure plan; [`erase_departed_member`]
 //! does the same on `GUILD_MEMBER_REMOVE`. Each also advances the member's
-//! cutoff in `music_member_erasure_fences`. [`write`] takes the same sorted
+//! cutoff in `music_member_erasure_fences`. [`write()`] takes the same sorted
 //! `SHARE ROW EXCLUSIVE` locks, so it commits wholly before a removal (which
 //! then deletes its row) or wholly after one, when its own checks refuse it.
 
