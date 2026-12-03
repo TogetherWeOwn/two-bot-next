@@ -41,6 +41,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       };
       export class FixtureCatalogue extends Catalogue {
         delay = null;
+        ranks = 0;
+        rank(query) {
+          this.ranks++;
+          return super.rank(query);
+        }
         async schedule(delay) {
           this.delay = delay;
           if (delay === 0) return super.schedule(60_000);
@@ -50,6 +55,10 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         async fetch(request) {
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
+            case "/fixture-ranks": return Response.json(this.ranks);
+            case "/fixture-block": // holds the input gate, as a slow search would
+              await this.ctx.blockConcurrencyWhile(() => new Promise((resolve) => setTimeout(resolve, 300)));
+              return Response.json(null);
             case "/fixture-step":
               await super.alarm();
               return Response.json(this.delay);
@@ -134,6 +143,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   }
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q: "rain", expires_at_ms: Date.now() + 5_000, x: 1 })))).status, 400);
   assert.equal((await expiring(Date.now() + 5_000)).status, 200);
+  // Searches queued behind a held input gate: the one that lapses while it
+  // waits is refused without ranking; the one still live is ranked.
+  const ranked = await fixture("ranks");
+  const held = fixture("block");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const [lapsed, live] = await Promise.all([expiring(Date.now() + 100), expiring(Date.now() + 5_000), held]);
+  assert.deepEqual([lapsed.status, live.status], [408, 200]);
+  assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
   assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
