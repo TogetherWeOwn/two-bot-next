@@ -62,6 +62,8 @@ def check_leg_tokens(shard_legs):
     for legs in shard_legs:
         for token in legs.split():
             leg, sep, part = token.partition(":")
+            if sep and leg == "sweep-extras":
+                raise ValueError(f"the sweep-extras shard cannot be partitioned: {token}")
             if not sep:
                 whole.append(leg)
                 continue

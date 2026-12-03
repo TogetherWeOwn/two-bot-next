@@ -46,20 +46,6 @@ FULL_LEGS = [
             "--skip settings_jobs::tests::ops_overrides_acceptance_tests:: "
             "--skip ticket_runtime::cursor_budget"
         ),
-        "supplemental_commands": [
-            "cargo llvm-cov --no-report --workspace --bin two-bot "
-            "--features two-bot-core/db --locked -- "
-            "settings_jobs::tests::ops_overrides_acceptance_tests:: "
-            "--test-threads=1 --skip regenerate_reference_docs",
-            "cargo llvm-cov --no-report --workspace --lib "
-            "--features two-bot-core/db --locked -- "
-            "voice_rooms::tests::name_filter_acceptance --test-threads=1",
-            "cargo llvm-cov --no-report --workspace --bin two-bot "
-            "--features two-bot-core/db --locked -- "
-            "ticket_runtime::cursor_budget --test-threads=1",
-            "cargo llvm-cov --no-report --workspace --lib --bins --tests "
-            "--features two-bot-core/db --locked -- property_",
-        ],
         "crates": list(ALL_CRATES),
     },
     {
@@ -114,7 +100,8 @@ FULL_LEGS = [
             "--skip pins_list_through_rate_limit_client_persists_metadata_only "
             "--skip blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting "
             "--skip persisted_rows_hold_ids_timestamps_enums_only "
-            "--skip resume_continues_from_persisted_cursors_per_family"
+            "--skip resume_continues_from_persisted_cursors_per_family "
+            "--skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals"
         ),
         "crates": list(ALL_CRATES),
     },
@@ -265,9 +252,32 @@ ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
 # Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min
 # build, so each sweep runs as SWEEP_PARTITIONS libtest partitions
 # ("<leg>:<k>/<n>", scripts/ci/coverage_partition.py). Sweep shard k runs
-# non-ignored k and ignored n-1-k, so the two partition-0 shards (which run the
-# extra steps) differ.
-SWEEP_PARTITIONS = 10
+# non-ignored k and ignored n-1-k. Each shard repeats the ~7 min build, so
+# more partitions buy little wall time but cost runner time.
+SWEEP_PARTITIONS = 8
+# The once-per-run steps (serial re-runs, doc tests, lifecycle check, metrics
+# RSS) run on their own shard: on partition 0 they made it the slowest shard.
+EXTRAS_LEG = "sweep-extras"
+# The sweep-extras shard's gating runs, in order. The first one builds every
+# sweep test target, so the property budget times tests, not the build.
+EXTRAS_COMMANDS = [
+    "cargo llvm-cov --no-report --workspace --lib --bins --tests "
+    "--features two-bot-core/db --locked -- "
+    "self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals "
+    "--exact --ignored --test-threads=1",
+    "cargo llvm-cov --no-report --workspace --bin two-bot "
+    "--features two-bot-core/db --locked -- "
+    "settings_jobs::tests::ops_overrides_acceptance_tests:: "
+    "--test-threads=1 --skip regenerate_reference_docs",
+    "cargo llvm-cov --no-report --workspace --lib "
+    "--features two-bot-core/db --locked -- "
+    "voice_rooms::tests::name_filter_acceptance --test-threads=1",
+    "cargo llvm-cov --no-report --workspace --bin two-bot "
+    "--features two-bot-core/db --locked -- "
+    "ticket_runtime::cursor_budget --test-threads=1",
+    "cargo llvm-cov --no-report --workspace --lib --bins --tests "
+    "--features two-bot-core/db --locked -- property_",
+]
 
 _CRATE_DIRS = {
     "core": "two-bot-core",
@@ -438,10 +448,12 @@ def partition_token(leg_id, index, count):
 
 
 def execution_shards(result, partitions=SWEEP_PARTITIONS):
-    """Runner layout: sweep partition shards first, then dedicated-leg shards.
+    """Runner layout: sweep partition shards, the sweep-extras shard, then
+    dedicated-leg shards.
 
     ``result["shards"]`` keeps the per-leg plan. Here each selected sweep is
     replaced by ``partitions`` partition tokens, one per sweep shard. The
+    once-per-run steps that follow the non-ignored sweep get one shard. The
     dedicated legs keep their planned shards and run without a sweep.
     """
     count = int(partitions)
@@ -457,6 +469,8 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
             shard.append(partition_token(sweep, part, count))
         if shard:
             shards.append(shard)
+    if "sweep-nonignored" in sweeps:
+        shards.append([EXTRAS_LEG])
     for planned in result["shards"]:
         dedicated = [leg for leg in planned if leg not in sweeps]
         if dedicated:
