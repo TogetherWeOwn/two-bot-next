@@ -126,6 +126,10 @@ fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
         reply,
         message(650, 99, 30, &created), // another bot's copy of our buttons
         json!({"id": "660", "author": {"id": "020"}, "channel_id": "30", "components": created["components"]}),
+        // `u64::from_str` accepts a leading `+`; a canonical snowflake never has one.
+        json!({"id": "110", "author": {"id": "+20"}, "channel_id": "30", "components": created["components"]}),
+        json!({"id": "120", "author": {"id": "20"}, "channel_id": "+30", "components": created["components"]}),
+        json!({"id": "+130", "author": {"id": "20"}, "channel_id": "30", "components": created["components"]}),
         json!({"id": "670", "author": {"id": "20"}, "channel_id": "30", "components": [{"type": 1,
             "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}), // a select menu
         message(640, 20, 31, &created), // our own card in another channel

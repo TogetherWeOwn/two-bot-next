@@ -113,7 +113,7 @@ pub fn recover(bot: u64, channel: u64, marker: &str, messages: &[Value]) -> Reco
     let id = |value: &Value| {
         value
             .as_str()
-            .filter(|id| !id.starts_with('0'))
+            .filter(|id| id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0'))
             .and_then(|id| id.parse::<u64>().ok())
     };
     let mut ids: Vec<u64> = messages

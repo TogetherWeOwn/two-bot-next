@@ -83,6 +83,94 @@ test("the fenced callback reaches only an already-running container", async () =
   assert.deepEqual(ports, [8080]);
 });
 
+test("a callback that expires at the real gate takes no ownership check and leaves no rejection", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let gate = held; // another caller holds the Durable Object's input gate
+  const checks: string[] = [];
+  const container = Object.assign(Object.create(TwoBotContainer.prototype), {
+    env: { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC }, defaultPort: 8080, id: () => "d",
+    initialization: Promise.resolve(), recoveryFailed: false, boundedStaging: () => false,
+    ctx: {
+      container: { running: true, getTcpPort: () => assert.fail("an expired callback must never dispatch") },
+      blockConcurrencyWhile: async <T>(run: () => Promise<T>) => {
+        const turn = gate.then(run);
+        gate = turn.then(() => {}, () => {});
+        return turn;
+      },
+    },
+    ownership: { require: async (id: string) => { checks.push(id); } },
+  }) as { musicCallback(request: Request): Promise<Response> };
+  // The gate's own fence read outlives the deadline: no staging admission or deployment read starts.
+  const staging: string[] = [];
+  const slow = Object.assign(Object.create(container), {
+    boundedStaging: () => true, requireStagingUse: async () => { staging.push("use"); return {}; },
+    ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => run() },
+    ownership: { require: async (id: string) => { checks.push(id); await new Promise((resolve) => setTimeout(resolve, 50)); } },
+  }) as { musicCallback(request: Request): Promise<Response> };
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  // AbortSignal.timeout's timer is unref'd on Node 22; keep the loop alive while a call waits only on it.
+  const keepAlive = setInterval(() => {}, 1_000);
+  try {
+    const queued = container.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 30) } }));
+    assert.equal((await queued).status, 503);
+    release();
+    await gate;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, unhandled], [[], []]);
+    const late = slow.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await late).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual([checks, staging, unhandled], [["d"], [], []]);
+    // Staging admission itself outlives the deadline: no second staging check follows.
+    const admission = Object.assign(Object.create(slow), {
+      ownership: { require: async (id: string) => { checks.push(id); } },
+      requireStagingUse: async () => { staging.push("use"); await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const admittedLate = admission.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await admittedLate).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual([checks, staging, unhandled], [["d", "d"], ["use"], []]);
+    checks.length = 0;
+    staging.length = 0;
+    // The gate resumes after the deadline but before the abort timer fires: the clock still refuses.
+    const stalled = Object.assign(Object.create(container), {
+      ctx: { ...(container as unknown as { ctx: object }).ctx, blockConcurrencyWhile: async <T>(run: () => Promise<T>) => {
+        for (const end = Date.now() + 40; Date.now() < end;); // the event loop cannot run the timer
+        return run();
+      } },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const resumed = stalled.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await resumed).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, staging, unhandled], [[], [], []]);
+    // The deadline passes during the deployment read while the abort timer is still pending.
+    const sends: string[] = [];
+    const readLate = Object.assign(Object.create(container), {
+      ctx: { ...(container as unknown as { ctx: object }).ctx,
+        container: { running: true, getTcpPort: () => recorder(() => (sends.push("send"), new Response(null, { status: 204 }))) } },
+      ownership: { require: async (id: string, caller?: string) => {
+        checks.push(id);
+        if (caller !== undefined) for (const end = Date.now() + 40; Date.now() < end;); // the timer cannot run
+      } },
+    }) as { musicCallback(request: Request): Promise<Response> };
+    const lateRead = readLate.musicCallback(new Request("http://c/internal/music/confirm",
+      { method: "POST", body: "{}", headers: { "x-two-music-deadline": String(Date.now() + 20) } }));
+    assert.equal((await lateRead).status, 503);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([checks, sends, unhandled], [["d", "d"], [], []]);
+  } finally {
+    clearInterval(keepAlive);
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 test("the container's own fetch routes the music prefix to the fenced callback", async () => {
   const routed: string[] = [];
   const container = Object.assign(Object.create(TwoBotContainer.prototype), {

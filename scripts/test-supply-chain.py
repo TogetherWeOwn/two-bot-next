@@ -31,9 +31,13 @@ SHA = "a" * 40
 
 
 def workflow_uses(node):
-    """Every `uses` value anywhere in a parsed workflow, whatever its YAML form."""
+    """Every `uses` value anywhere in a parsed workflow, whatever its YAML form.
+
+    Only a scalar is an action reference: a mapping under `uses` (a
+    workflow_dispatch input of that name) is walked like any other node.
+    """
     if isinstance(node, dict):
-        return [v for k, v in node.items() if k == "uses"] + workflow_uses(list(node.values()))
+        return [v for k, v in node.items() if k == "uses" and isinstance(v, str)] + workflow_uses(list(node.values()))
     return [u for item in node for u in workflow_uses(item)] if isinstance(node, list) else []
 
 
@@ -282,6 +286,10 @@ class SupplyChainTests(unittest.TestCase):
                 'b:\n  - uses: >-\n      e/f@v3\n  - uses:\n      g/h@v4 # uses: i@j\n')
         self.assertEqual(sorted(workflow_uses(yaml.load(text, Loader=yaml.BaseLoader))),
                          ["a/b@v1", "c/d@v2", "docker://x:1", "e/f@v3", "g/h@v4"])
+        inputs = ("on:\n  workflow_dispatch:\n    inputs:\n      uses:\n        description: x\n"
+                  "        nested:\n          - uses: m/n@v6\njobs:\n  j:\n    uses: k/l@v5\n")
+        # A mapping under `uses` is not a reference, but references beneath it still count.
+        self.assertEqual(sorted(workflow_uses(yaml.load(inputs, Loader=yaml.BaseLoader))), ["k/l@v5", "m/n@v6"])
 
     def test_all_remote_workflow_actions_are_sha_pinned(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):
