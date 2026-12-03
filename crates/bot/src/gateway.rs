@@ -957,6 +957,15 @@ impl CheckpointLiveness {
         }
     }
 
+    /// The writer skipped a presence update of this session at or below `sequence`.
+    fn skipped_at_or_below(&self, session_id: &str, sequence: u64) -> bool {
+        self.skipped_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(session, lowest)| session == session_id && *lowest <= sequence)
+    }
+
     /// The shutdown cursor, only when the writer applied that very presence
     /// update and skipped none at or below it in the same session; a skipped
     /// one (Draining, or a stale transport generation) must replay after the
@@ -972,14 +981,7 @@ impl CheckpointLiveness {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let skipped_below = self
-            .skipped_presence
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|(session, lowest)| {
-                *session == cursor.session_id && *lowest <= cursor.sequence
-            });
+        let skipped_below = self.skipped_at_or_below(&cursor.session_id, cursor.sequence);
         (!skipped_below && applied.as_ref() == Some(&(cursor.session_id.clone(), cursor.sequence)))
             .then_some(cursor)
     }
@@ -1328,6 +1330,7 @@ fn apply_dispatch<I: InviteSource>(
     acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
     committed: Option<tokio::sync::oneshot::Sender<()>>,
     group: Option<&mut Option<PendingGatewayCommit>>,
+    presence_outcome: Option<&CheckpointLiveness>,
 ) -> Result<(), sqlx::Error> {
     // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
     // and lobby-card enrichment. They stay in gateway
@@ -1340,13 +1343,26 @@ fn apply_dispatch<I: InviteSource>(
         ..
     }) = dispatch.as_deref()
     {
-        if let Some(voice) = worker_voice.as_ref() {
-            // Serialize intake with the receiver's transport generation bump.
-            let transport = worker_state.blocking_read();
-            if *transport != GatewayState::Draining
-                && generation.load(Ordering::Acquire) == observed_generation
-            {
-                voice.presence(update);
+        let applied = match worker_voice.as_ref() {
+            Some(voice) => {
+                // Serialize intake with the receiver's transport generation bump.
+                let transport = worker_state.blocking_read();
+                let intake = *transport != GatewayState::Draining
+                    && generation.load(Ordering::Acquire) == observed_generation;
+                if intake {
+                    voice.presence(update);
+                }
+                intake
+            }
+            None => true,
+        };
+        // Recorded where intake is decided, so a later Draining or generation
+        // change cannot reclassify an applied update.
+        if let Some(liveness) = presence_outcome {
+            if applied {
+                liveness.presence_applied(checkpoint.session_id.clone(), checkpoint.sequence);
+            } else {
+                liveness.presence_skipped(checkpoint.session_id.clone(), checkpoint.sequence);
             }
         }
         return Ok(());
@@ -2540,6 +2556,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     ))
                 }
                 ReceivedWork::Advance(deadline, cursor) => {
+                    // Writer intake skips presence updates once Draining
+                    // starts or the transport generation moves; an ACK
+                    // advance queued behind one must not commit past it.
+                    if *worker_state.blocking_read() == GatewayState::Draining
+                        || writer_liveness.skipped_at_or_below(&cursor.session_id, cursor.sequence)
+                    {
+                        return Ok(());
+                    }
                     let advanced = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
@@ -2594,50 +2618,31 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     generation: observed_generation,
                     acknowledgement,
                     committed,
-                } => {
-                    let presence = dispatch
-                        .as_deref()
-                        .is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))
-                        .then(|| (checkpoint.session_id.clone(), checkpoint.sequence));
-                    let applied = apply_dispatch(
-                        &handle,
-                        &worker_state,
-                        &generation,
-                        &checkpoint_failures,
-                        &pipeline,
-                        &store,
-                        automod.clone(),
-                        command_runtime.clone(),
-                        worker_voice.clone(),
-                        writer_onboarding.clone(),
-                        Arc::clone(&writer_live),
-                        Arc::clone(&writer_signal),
-                        dispatch,
-                        edit,
-                        lifecycle_message,
-                        extra_capture,
-                        checkpoint,
-                        deadline,
-                        observed_generation,
-                        acknowledgement,
-                        committed,
-                        group,
-                    );
-                    // Draining is sticky and the generation only grows, so a
-                    // presence the writer fed to voice still sees both
-                    // unchanged here; without voice there is nothing to skip.
-                    if let (Ok(()), Some((session_id, sequence))) = (&applied, presence) {
-                        if worker_voice.is_none()
-                            || (*worker_state.blocking_read() != GatewayState::Draining
-                                && generation.load(Ordering::Acquire) == observed_generation)
-                        {
-                            writer_liveness.presence_applied(session_id, sequence);
-                        } else {
-                            writer_liveness.presence_skipped(session_id, sequence);
-                        }
-                    }
-                    applied
-                }
+                } => apply_dispatch(
+                    &handle,
+                    &worker_state,
+                    &generation,
+                    &checkpoint_failures,
+                    &pipeline,
+                    &store,
+                    automod.clone(),
+                    command_runtime.clone(),
+                    worker_voice.clone(),
+                    writer_onboarding.clone(),
+                    Arc::clone(&writer_live),
+                    Arc::clone(&writer_signal),
+                    dispatch,
+                    edit,
+                    lifecycle_message,
+                    extra_capture,
+                    checkpoint,
+                    deadline,
+                    observed_generation,
+                    acknowledgement,
+                    committed,
+                    group,
+                    Some(&*writer_liveness),
+                ),
             };
 
             let operation = (|| {
@@ -4688,6 +4693,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -4781,6 +4787,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let outcome =
@@ -4865,6 +4872,7 @@ mod tests {
                     // times out; nothing under test waits on it.
                     std::time::Duration::from_millis(100),
                     observed,
+                    None,
                     None,
                     None,
                     None,
@@ -4983,6 +4991,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -5531,6 +5540,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         });
         assert!(
@@ -5666,6 +5676,7 @@ mod tests {
                 checkpoint,
                 CHECKPOINT_IO_MAX,
                 0,
+                None,
                 None,
                 None,
                 None,
