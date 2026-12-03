@@ -35,7 +35,7 @@ UPSERT_OUTCOMES = ("created", "updated")
 
 
 class QualifyError(Exception):
-    """A misconfiguration that stops the run before any request."""
+    pass
 
 
 def canonical(timestamp, nonce, body):
@@ -70,7 +70,6 @@ _OPENER = no_redirect_opener()
 
 
 def post(secret, body, timestamp, nonce, idempotency_key):
-    """Send one signed request; return (status, parsed JSON answer or None)."""
     request = urllib.request.Request(STAGING_ORIGIN + ACTIONS_PATH, data=body, method="POST", headers={
         "Content-Type": "application/json",
         "User-Agent": USER_AGENT,
@@ -95,7 +94,6 @@ def post(secret, body, timestamp, nonce, idempotency_key):
 
 
 def observe(name, status, answer, want_status, want_code):
-    """Project an answer to safe evidence fields and judge it."""
     error = (answer or {}).get("error")
     code = error.get("code") if isinstance(error, dict) else None
     ok = (answer or {}).get("ok")
@@ -118,30 +116,18 @@ def observe(name, status, answer, want_status, want_code):
     }
 
 
-def qualify(secret, run_id, send=post, now=None, clock=time.time, nonce=None, idem=None):
+def qualify(secret, run_id, send=post, now=None, clock=time.time):
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    nonce = nonce or (lambda: secrets.token_hex(16))
-    idem = idem or (lambda: str(uuid.uuid4()))
-    checks = []
-
-    def stamp():
-        return str(int(clock()))
-
-    wrong_secret = secrets.token_hex(32)
-    status, answer = send(wrong_secret, cancel_body(run_id), stamp(), nonce(), idem())
-    checks.append(observe("wrong_secret", status, answer, 401, "unauthorized"))
-
-    status, answer = send(secret, cancel_body(run_id), stamp(), nonce(), idem())
-    checks.append(observe("unmapped_cancel", status, answer, 403, "action_not_allowed"))
-
+    stamp, nonce, cancel = (lambda: str(int(clock()))), (lambda: secrets.token_hex(16)), cancel_body(run_id)
+    checks = [observe("wrong_secret", *send(secrets.token_hex(32), cancel, stamp(), nonce(), str(uuid.uuid4())),
+                      401, "unauthorized"),
+              observe("unmapped_cancel", *send(secret, cancel, stamp(), nonce(), str(uuid.uuid4())),
+                      403, "action_not_allowed")]
     # A rerun keeps the run id, so it reuses this key and replays the stored
     # receipt instead of minting a second claim and a second staging event.
-    body, ts, upsert_nonce, key = upsert_body(run_id, now), stamp(), nonce(), f"web-jobs-qualify-{run_id}-upsert"
-    status, answer = send(secret, body, ts, upsert_nonce, key)
-    checks.append(observe("upsert", status, answer, 200, None))
-
-    status, answer = send(secret, body, ts, upsert_nonce, key)
-    checks.append(observe("replay", status, answer, 409, "replayed"))
+    upsert = (secret, upsert_body(run_id, now), stamp(), nonce(), f"web-jobs-qualify-{run_id}-upsert")
+    checks.append(observe("upsert", *send(*upsert), 200, None))
+    checks.append(observe("replay", *send(*upsert), 409, "replayed"))
     return {"schema": "two-bot-staging-web-jobs-qualify.v1", "key_id": KEY_ID, "run_id": run_id,
             "checks": checks, "passed": all(check["passed"] for check in checks)}
 

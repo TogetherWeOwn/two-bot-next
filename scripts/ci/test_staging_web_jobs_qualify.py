@@ -18,7 +18,6 @@ NOW = datetime.datetime(2026, 12, 3, 18, 30, tzinfo=datetime.timezone.utc)
 
 
 class FakeReceiver:
-    """Mimics the receiver: verifies HMAC, refuses unmapped cancels, burns nonces."""
 
     def __init__(self, upsert_status=200, receipt=None):
         self.receipt = {"outcome": "created", "event_id": "123456789012345678"} if receipt is None else receipt
@@ -54,7 +53,6 @@ class SigningTest(unittest.TestCase):
         body = b"{}"
         mac = hmac.new(SECRET.encode(), qualify.canonical("1", "f" * 32, body).encode(), hashlib.sha256)
         self.assertEqual(qualify.sign(SECRET, "1", "f" * 32, body), "sha256=" + mac.hexdigest())
-        self.assertEqual(len(qualify.sign(SECRET, "1", "f" * 32, body)), 71)
 
     def test_upsert_is_run_scoped_and_in_the_future(self):
         body = json.loads(qualify.upsert_body("123", NOW))
