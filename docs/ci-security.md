@@ -179,8 +179,8 @@ the pinned `/opt/dave/lib/libdave.so` and its own `NEEDED` libraries, which must
 since Rust literals run together). It may carry no `AUDIT`, `DEPAUDIT`, `FILTER`, `AUXILIARY`, `RPATH` or `RUNPATH` tag, and its one
 `PT_INTERP` must be exactly `/lib64/ld-linux-x86-64.so.2`. In source, only `music-worker-dave` may use the loader. Its release sources
 have one unaliased `libloading` import and one path-free constructor, `Library::new(LIBDAVE)`, with `LIBDAVE` the pinned path and named
-nowhere else. They have one symbol lookup, which takes only literal export names. Other loads live only in files whose own inner `cfg`
-requires `test` or `debug_assertions`, and the release profile may not enable debug assertions. Only that crate may depend on `libloading`.
+nowhere else. They have one symbol lookup, which takes only literal names from the audited export list. Other loads live only in files
+that open with `#![cfg(test)]` or `#![cfg(debug_assertions)]`, and no release profile may enable debug assertions. Only that crate may depend on `libloading`.
 No workspace source and no worker ELF may name the libdave decryptor (`daveDecryptor*`), so no symbol lookup can reach it.
 Inbound datagrams are read into a 75-byte buffer: enough to recognize control traffic, so at most 75 bytes of any media are copied.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".

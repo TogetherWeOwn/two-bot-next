@@ -50,24 +50,33 @@ FORBIDDEN_SYMBOL = re.compile(
 # libdave. A second call site could load a path chosen at run time.
 LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
 LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+)?>")
-# music-worker-dave's release sources open one library, the pinned path, through a
-# path-free constructor. Other loads live only in files whose own inner `cfg`
-# requires `test` or `debug_assertions`, so a release build never compiles them.
+# music-worker-dave's release sources open only the pinned path, through a path-free
+# constructor. Other loads live only in files gated by their own inner test-only `cfg`.
 RELEASE_LOADER = {
     # Exactly one constructor, and it takes the pinned constant.
-    r"\bLibrary::new\(": 1, r"\bLibrary::new\(LIBDAVE\)": 1,
+    r"\bLibrary::new\b": 1, r"\bLibrary::new\(LIBDAVE\)": 1,
     # The constant's declaration and that one use: a shadowing binding adds a name.
     r"\bLIBDAVE\b": 2, r'^const LIBDAVE: &str = "/opt/dave/lib/libdave\.so";$': 1,
     # One import, unaliased, so no other name can reach the constructor.
     r"\blibloading\b": 1, r"^use libloading::Library;$": 1,
     # One symbol lookup, and its name is a literal from the audited export list.
-    r"\.get::<": 1, r"\.get::<\$signature>\(\$symbol\)": 1, r"\$symbol:literal\b": 1,
+    r"\.get\b": 1, r"\.get::<\$signature>\(\$symbol\)": 1, r"\$symbol:literal\b": 1,
 }
+# The send-only exports: every byte string in the release sources.
+EXPORTS = frozenset("""
+daveSetLogSinkCallback daveSessionCreate daveSessionDestroy daveSessionInit daveSessionAddRecognizedUser
+daveSessionRemoveRecognizedUser daveSessionSetExternalSender daveSessionGetMarshalledKeyPackage
+daveSessionProcessProposals daveSessionProcessCommit daveCommitResultIsFailed daveCommitResultIsIgnored
+daveCommitResultDestroy daveSessionProcessWelcome daveWelcomeResultDestroy daveSessionGetKeyRatchet
+daveKeyRatchetDestroy daveEncryptorCreate daveEncryptorDestroy daveEncryptorSetKeyRatchet
+daveEncryptorSetPassthroughMode daveEncryptorAssignSsrcToCodec daveEncryptorGetMaxCiphertextByteSize
+daveEncryptorEncrypt daveFree
+""".split())
 RELEASE_LOADER_BANNED = re.compile(
     r"\b(?:dlopen|dlmopen|__libc_dlopen_mode|dlsym|dlvsym)\b|\bos::(?:unix|windows)::Library\b"
-    r"|\bLibrary::(?:open|this)\b|\bget_singlethreaded\b|=\s*Library\b"
+    r"|\bLibrary::(?:open|this|get)\b|\bget_singlethreaded\b|=\s*Library\b"
 )
-TEST_ONLY_FILE = re.compile(r"\A(?://[^\n]*\n)*#!\[cfg\((.*)\)\]\n")
+TEST_ONLY_FILE = re.compile(r"\A(?://[^\n]*\n)*#!\[cfg\((?:test|debug_assertions)\)\]\n")
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b|\bLibrary::new\(")
 LOADER_CRATE = "libloading"
 # libdave also exports its decryptor. Naming it anywhere would let a symbol lookup reach it.
@@ -156,18 +165,6 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
     return violations
 
 
-def requires(predicate: str, flag: str) -> bool:
-    """Whether a `cfg` predicate is false whenever `flag` is: the flag itself, or an
-    `all(...)` whose terms before the flag are simple (conservative: no nesting)."""
-    return bool(re.fullmatch(rf"{flag}|all\((?:[^()]*,)?{flag}(?:,.*)?\)", predicate.replace(" ", "")))
-
-
-def test_only(source: str) -> bool:
-    """Whether the file's own inner `cfg` keeps it out of a release build, however it is included."""
-    gate = TEST_ONLY_FILE.match(source)
-    return bool(gate) and (requires(gate[1], "test") or requires(gate[1], "debug_assertions"))
-
-
 def check(root: Path, workspace: dict) -> list[str]:
     denylist = load_toml(DENYLIST)
     packages = load_toml(root / "Cargo.lock")["package"]
@@ -186,7 +183,7 @@ def check(root: Path, workspace: dict) -> list[str]:
     dave_dir = root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent
     release_loader = []
     profile = load_toml(root / "Cargo.toml").get("profile", {}).get("release", {})
-    if profile.get("debug-assertions"):
+    if any(p.get("debug-assertions") for p in (profile, *profile.get("package", {}).values())):
         violations.append("Cargo.toml: the release profile may not enable debug assertions")
     main_pattern = re.compile("|".join(denylist["rust"] + denylist["main_bot_rust"]))
     test_pattern = "|".join(denylist["rust"] + [MUSIC_RECEIVE])
@@ -203,9 +200,11 @@ def check(root: Path, workspace: dict) -> list[str]:
             pattern = synthetic_test_pattern
         match = pattern.search(source)
         if not match and path.is_relative_to(dave_dir):
-            if not test_only(source):
+            # A file's own inner `cfg` keeps it out of a release build, however it is included.
+            if not TEST_ONLY_FILE.match(source):
                 release_loader.append(source)
-                match = RELEASE_LOADER_BANNED.search(source)
+                match = RELEASE_LOADER_BANNED.search(source) or next(
+                    (m for m in re.finditer(r'\bbr?#*"([^"]*)"', source) if m[1] not in EXPORTS), None)
         elif not match:
             # Every other workspace source, including the worker's own dependencies.
             match = LOADER_SOURCE.search(source)
@@ -245,7 +244,9 @@ def check_binary(binary: Path) -> list[str]:
             violations.add(f"music-worker ELF: disallowed symbol {match[0]}")
     for tag in sorted(set(re.findall(r"\((AUDIT|DEPAUDIT|FILTER|AUXILIARY|RPATH|RUNPATH)\)", elf.stdout))):
         violations.add(f"music-worker ELF: disallowed dynamic tag {tag}")
-    needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf.stdout)
+    needed = re.findall(r"^\s+NEEDED\s+(.*)$", subprocess.run(
+        ["objdump", "-p", str(binary.resolve())], check=True, capture_output=True, text=True,
+        errors="replace", timeout=60, env={**os.environ, "LC_ALL": "C"}).stdout, re.MULTILINE)
     for library in needed:
         if OPUS_LIBRARY.fullmatch(Path(library).name) or "/" in library:
             violations.add(f"music-worker ELF: disallowed dynamic library {library!r}")
@@ -291,11 +292,10 @@ def program_interpreters(content: bytes) -> list[bytes]:
 
 
 def named(name: bytes, allowed: list[bytes]) -> bool:
-    """Whether a shared-object name found in the raw bytes is an allowed one.
-
-    This is a heuristic: Rust literals are not NUL-terminated and run together, so an
-    allowed name may follow another literal's text, but never a path separator."""
-    return any(name == path or (name.endswith(path) and b"/" not in name[:-len(path)]) for path in allowed)
+    """A heuristic, as Rust literals run together: an allowed absolute path may follow other
+    text without a path separator, but a bare name must match exactly (`xlibc.so.6` differs)."""
+    return any(name == path or (path.startswith(b"/") and name.endswith(path) and b"/" not in name[:-len(path)])
+               for path in allowed)
 
 
 def build_worker(root: Path, target_dir: Path) -> Path:

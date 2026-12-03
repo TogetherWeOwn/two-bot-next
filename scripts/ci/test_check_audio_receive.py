@@ -228,7 +228,7 @@ class AudioReceiveGuardTests(unittest.TestCase):
         extra = self.compile_elf("pinned_loader.c", "-ldl", '-DEXTRA="libopus.so.0"')
         self.assert_blocked(loader + ", found ['libopus.so.0']", "--music-worker-binary", extra)
         # A needed library's name in another directory, or a bare name, is still another library.
-        for name in ("/tmp/libc.so.6", "codec.so"):
+        for name in ("/tmp/libc.so.6", "codec.so", "xlibc.so.6"):
             with self.subTest(name=name):
                 other = self.compile_elf("pinned_loader.c", "-ldl", f'-DEXTRA="{name}"')
                 self.assert_blocked(loader + f", found ['{name}']", "--music-worker-binary", other)
@@ -236,6 +236,12 @@ class AudioReceiveGuardTests(unittest.TestCase):
         subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-shared", "-fPIC", "-o", str(bare)], check=True, timeout=15)
         path_needed = self.compile_elf("encoder.c", "-Wl,--no-as-needed", str(bare))
         self.assert_blocked(f"disallowed dynamic library '{bare}'", "--music-worker-binary", path_needed)
+        # A relative path whose first component has a "]" is read in full.
+        (self.root / "d]x").mkdir()
+        bare.rename(self.root / "d]x/libbare.so")
+        subprocess.run(["cc", str(FIXTURE / "encoder.c"), "-o", "music-worker", "-Wl,--no-as-needed", "d]x/libbare.so"],
+                       cwd=self.root, check=True, timeout=15)
+        self.assert_blocked("disallowed dynamic library 'd]x/libbare.so'", "--music-worker-binary", path_needed)
         (self.music_workspace() / "src/load.rs").write_text("use libloading::Library;\n")
         self.assert_blocked("crates/music-worker/src/load.rs:1:", "--music-worker-binary", extra)
 
@@ -255,28 +261,31 @@ class AudioReceiveGuardTests(unittest.TestCase):
         (dave / "lib.rs").write_text(pinned)
         fixture = "fn load(path: &Path) { bind(Library::new(path)); }\n"
         expects = "music-worker-dave: release loader expects"
-        for gate, passes in (("#![cfg(debug_assertions)]\n", 1), ("// The fixture.\n#![cfg(all(test, unix))]\n", 1),
-                             ('#![cfg(all(debug_assertions, any(test, feature = "fixture")))]\n', 1),
-                             ("", 0), ("#![cfg(not(debug_assertions))]\n", 0), ("#![cfg(any(test, unix))]\n", 0),
-                             ("#![cfg(all(not(test), unix))]\n", 0), ("// #![cfg(test)]\n", 0), ("use x;\n#![cfg(test)]\n", 0)):
+        for gate, passes in (("#![cfg(debug_assertions)]\n", 1), ("// The fixture.\n#![cfg(test)]\n", 1), ("", 0),
+                             ("#![cfg(not(test))]\n", 0), ("#![cfg(any(test, unix))]\n", 0), ("#![cfg(all(test, unix))]\n", 0),
+                             ("// #![cfg(test)]\n", 0), ("use x;\n#![cfg(test)]\n", 0)):
             with self.subTest(gate=gate):
                 (dave / "fixture.rs").write_text(gate + fixture)
                 result = self.run_guard(*artifact)
                 self.assertEqual(result.returncode, 1 - passes, result.stderr)
                 if not passes:
-                    self.assertIn(expects + r" 1 of /\bLibrary::new\(/, found 2", result.stderr)
+                    self.assertIn(expects + r" 1 of /\bLibrary::new\b/, found 2", result.stderr)
         (dave / "fixture.rs").write_text("#![cfg(test)]\n" + fixture)
         for source, reason in (
-                ("fn other(p: &Path) { Library::new(p); }\n", r"1 of /\bLibrary::new\(/, found 2"),
+                ("fn other(p: &Path) { Library::new(p); }\n", r"1 of /\bLibrary::new\b/, found 2"),
                 ("fn shadow() { let LIBDAVE = env!(\"PATH\"); }\n", r"2 of /\bLIBDAVE\b/, found 3"),
                 ("use libloading::Library as Open;\n", r"1 of /\blibloading\b/, found 2"),
-                ("macro_rules! open { ($p:expr) => { Library::new($p) } }\n", r"1 of /\bLibrary::new\(/, found 2"),
-                ("fn find(l: &Library, n: &[u8]) { l.get::<u8>(n); }\n", r"1 of /\.get::</, found 2"),
+                ("macro_rules! open { ($p:expr) => { Library::new($p) } }\n", r"1 of /\bLibrary::new\b/, found 2"),
+                ("fn find(l: &Library, n: &[u8]) { l.get::<u8>(n); }\n", r"1 of /\.get\b/, found 2"),
+                ("fn two() { Library::new::<&str>(\"x\"); }\n", r"1 of /\bLibrary::new\b/, found 2"),
+                ("fn find(l: &Library) { let f: u8 = *l.get(b\"daveFree\"); }\n", r"1 of /\.get\b/, found 2"),
+                ("fn find(l: &Library) { Library::get(l, n); }\n", "crates/music-worker-dave/src/lib.rs:7:"),
+                ('api! { stats: (u8) => b"daveEncryptorGetStats" }\n', "crates/music-worker-dave/src/lib.rs:7:"),
                 ("type Open = Library;\n", "crates/music-worker-dave/src/lib.rs:7:"),
                 ("fn raw() { dlsym(); }\n", "crates/music-worker-dave/src/lib.rs:7:")):
             with self.subTest(source=source):
                 (dave / "lib.rs").write_text(pinned + source)
-                self.assert_blocked(source.startswith(("type", "fn raw")) and reason or f"{expects} {reason}", *artifact)
+                self.assert_blocked(reason if reason.startswith("crates/") else f"{expects} {reason}", *artifact)
         (dave / "lib.rs").write_text(pinned.replace("/opt/dave/lib", "/tmp"))
         self.assert_blocked(expects + " 1 of /^const LIBDAVE", *artifact)
         (dave / "lib.rs").write_text(pinned)
@@ -285,8 +294,12 @@ class AudioReceiveGuardTests(unittest.TestCase):
         core.write_text("fn load(p: &Path) { Library::new(p); }\n")
         self.assert_blocked("crates/music-core/src/lib.rs:1:", *artifact)
         core.write_text("fn main() {}\n")
-        workspace.write_text(workspace.read_text() + "[profile.release]\ndebug-assertions = true\n")
-        self.assert_blocked("the release profile may not enable debug assertions", *artifact)
+        original = workspace.read_text()
+        for profile in ("[profile.release]\ndebug-assertions = true\n",
+                        '[profile.release.package.music-worker-dave]\ndebug-assertions = true\n'):
+            with self.subTest(profile=profile):
+                workspace.write_text(original + profile)
+                self.assert_blocked("the release profile may not enable debug assertions", *artifact)
 
     def test_loader_or_decryptor_names_fail_in_any_crate(self):
         self.music_workspace()
