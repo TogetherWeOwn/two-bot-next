@@ -72,7 +72,10 @@ async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
 }
 
 /// `GUILD_MEMBER_REMOVE`: purge music rows, record the departure [`write()`]
-/// checks and fence later writes in one transaction.
+/// checks and fence later writes in one transaction. A privacy-suppressed
+/// member (a `privacy_opt_outs` row) only loses music rows: like the gateway
+/// projection, no departure time or fence digest is recorded for them. The
+/// `members` lock conflicts with an opt-out's, so the check cannot race one.
 pub async fn erase_departed_member(
     pool: &PgPool,
     guild: &str,
@@ -80,18 +83,25 @@ pub async fn erase_departed_member(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, true).await?;
-    sqlx::query(
+    let suppressed: bool = sqlx::query_scalar(
         "WITH favorites AS (DELETE FROM public.music_favorites
                             WHERE guild_id = $1 AND member_user_id = $2),
+              settings AS (DELETE FROM public.music_member_settings
+                           WHERE guild_id = $1 AND member_user_id = $2),
+              suppressed AS (SELECT EXISTS (SELECT FROM public.privacy_opt_outs
+                                            WHERE guild_id = $1 AND member_id = $2) AS held),
               departed AS (UPDATE public.members SET left_at = clock_timestamp()
-                           WHERE guild_id = $1 AND member_id = $2 AND left_at IS NULL)
-         DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
+                           WHERE guild_id = $1 AND member_id = $2 AND left_at IS NULL
+                           AND NOT (SELECT held FROM suppressed))
+         SELECT held FROM suppressed",
     )
     .bind(guild)
     .bind(member)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    fence_erased_member(&mut tx, guild, member).await?;
+    if !suppressed {
+        fence_erased_member(&mut tx, guild, member).await?;
+    }
     tx.commit().await
 }
 

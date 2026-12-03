@@ -1196,6 +1196,17 @@ fn hold_cursor_on_facts_poison(
     true
 }
 
+/// Music leave purge runs only with exact `TWO_MUSIC=1`, the gate
+/// `music_commands::from_vars` uses. With music off it writes nothing, so no
+/// `left_at` or fence row commits outside the checkpoint transaction (#3030).
+static MUSIC_LEAVE_PURGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    music_leave_purge_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
+});
+
+fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
+    two_music == Some("1")
+}
+
 /// Serial retention lifecycle for one gateway dispatch, ahead of the
 /// checkpoint commit. A real `GUILD_DELETE` queues a guild-data purge with
 /// the dispatch's `unavailable` flag preserved (`None`/available queues,
@@ -1221,7 +1232,11 @@ fn hold_cursor_on_facts_poison(
 /// warning (TOG-25067). The replay is conditional: a later rejoin means the
 /// guild is live and the insert must be skipped, per the privacy.md ordering
 /// check.
-async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Option<sqlx::Error> {
+async fn retention_lifecycle(
+    store: &GatewaySessionStore,
+    event: &Event,
+    music_enabled: bool,
+) -> Option<sqlx::Error> {
     let pool = store.pool();
     let write = match event {
         Event::GuildDelete(deleted) => {
@@ -1243,8 +1258,10 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
                 Ok(())
             }
         }
-        // Music leave purge; any failure, even a missing grant, holds the cursor.
-        Event::MemberRemove(removed) if !removed.user.bot => {
+        // Music leave purge, only with music on. A missing grant (`42501`) or
+        // any non-schema error holds the cursor; a missing table (`42P01`)
+        // takes the schema-gap skip below.
+        Event::MemberRemove(removed) if music_enabled && !removed.user.bot => {
             two_bot_cutover::music_member::erase_departed_member(
                 pool,
                 &removed.guild_id.get().to_string(),
@@ -1523,7 +1540,7 @@ fn apply_dispatch<I: InviteSource>(
                 failures,
                 deadline,
                 async {
-                    match retention_lifecycle(store, &dispatch.event).await {
+                    match retention_lifecycle(store, &dispatch.event, *MUSIC_LEAVE_PURGE).await {
                         Some(error) => Err(error),
                         None => Ok(()),
                     }
@@ -4690,6 +4707,49 @@ mod tests {
                 "delivered completion must pass through"
             );
         }
+    }
+
+    #[test]
+    fn music_leave_purge_needs_exact_two_music_one() {
+        assert!(music_leave_purge_enabled(Some("1")));
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some(" 1"),
+            Some("1 "),
+        ] {
+            assert!(!music_leave_purge_enabled(off), "TWO_MUSIC={off:?}");
+        }
+    }
+
+    /// #3030: with music off, the lifecycle write for a human member leave
+    /// skips the music purge (no `left_at` or fence write). The lazy pool can
+    /// never connect, so any write attempt returns an error; with music on the
+    /// same leave reaches the database.
+    #[tokio::test]
+    async fn member_leave_with_music_off_skips_music_purge() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .expect("lazy pool");
+        let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
+        let leave = Event::MemberRemove(
+            serde_json::from_value(serde_json::json!({
+                "guild_id": "22",
+                "user": {"id": "33", "username": "member", "discriminator": "0", "avatar": null},
+            }))
+            .expect("real MemberRemove payload"),
+        );
+        assert!(
+            retention_lifecycle(&store, &leave, false).await.is_none(),
+            "music off: the leave must skip the music purge"
+        );
+        assert!(
+            retention_lifecycle(&store, &leave, true).await.is_some(),
+            "music on: the leave purge must reach the database"
+        );
     }
 
     /// The worker itself — not just the error constructors — records a
