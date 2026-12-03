@@ -218,8 +218,9 @@ fn only_a_32_byte_lowercase_key_is_accepted() {
 fn search_requests_carry_a_to_music_envelope_over_the_exact_target() {
     let key: [u8; 32] = rand::random();
     let music = SignedMusic::new(&hex::encode(key)).unwrap();
-    let target = "/internal/search?q=a+b%26c";
-    let request = music.signed_get(target, 1_000).unwrap();
+    let target = "/internal/search";
+    let body = br#"{"q":"a b&c"}"#;
+    let request = music.signed_post(target, body.to_vec(), 1_000).unwrap();
     assert_eq!(
         request.uri().to_string(),
         format!("http://music.internal{target}")
@@ -228,36 +229,61 @@ fn search_requests_carry_a_to_music_envelope_over_the_exact_target() {
     let mut nonce = [0; 16];
     hex::decode_to_slice(header("x-music-nonce"), &mut nonce).unwrap();
     let envelope = Envelope {
-        method: "GET",
+        method: "POST",
         target,
-        body: b"",
+        body,
         timestamp: header("x-music-timestamp").parse().unwrap(),
         nonce,
     };
     let tag = hex::decode(header("x-music-signature")).unwrap();
     assert!(envelope.verify(&key, Direction::ToMusic, 1_000, &tag, |_, _| true));
     assert!(!envelope.verify(&key, Direction::ToBot, 1_000, &tag, |_, _| true));
-    let again = music.signed_get(target, 1_000).unwrap();
+    let again = music.signed_post(target, body.to_vec(), 1_000).unwrap();
     assert_ne!(again.headers()["x-music-nonce"], header("x-music-nonce"));
+}
+
+fn complete(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "));
+    body.len() >= length.and_then(|value| value.parse().ok()).unwrap_or(0)
 }
 
 /// Serve one canned HTTP response and return the request it received.
 async fn serve(status: &str, body: String) -> (SignedMusic, tokio::task::JoinHandle<String>) {
+    let length = body.len();
+    let reply =
+        format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}");
+    serve_raw(reply, Duration::ZERO).await
+}
+
+/// Write `reply`, then hold the connection open for `hold` before closing it.
+async fn serve_raw(
+    reply: String,
+    hold: Duration,
+) -> (SignedMusic, tokio::task::JoinHandle<String>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hex::encode(rand::random::<[u8; 32]>());
     let mut music = SignedMusic::new(&key).unwrap();
     music.origin = format!("http://{}", listener.local_addr().unwrap());
-    let reply = format!(
-        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
     let served = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; 4096];
-        let read = socket.read(&mut request).await.unwrap();
-        socket.write_all(reply.as_bytes()).await.unwrap();
-        String::from_utf8_lossy(&request[..read]).into_owned()
+        // Read the whole request: headers, then `content-length` body bytes.
+        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+        while !complete(&request) {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let _ = socket.write_all(reply.as_bytes()).await;
+        tokio::time::sleep(hold).await;
+        String::from_utf8_lossy(&request).into_owned()
     });
     (music, served)
 }
@@ -267,14 +293,23 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
     let (music, served) = serve("200 OK", format!("[{}]", [row; 25].join(","))).await;
     let over = Err(ControlError::Unavailable);
+    // 81 supplementary characters are 162 UTF-16 units but only 81 scalars.
+    let notes = |count| "🎵".repeat(count);
     assert_eq!(
-        music.search(&"あ".repeat(161)).await,
+        music.search(&notes(81)).await,
         over,
         "refused before any request"
     );
-    assert_eq!(music.search("a b&c").await.map(|songs| songs.len()), Ok(25));
+    assert_eq!(
+        music.search(&notes(80)).await.map(|songs| songs.len()),
+        Ok(25)
+    );
     let request = served.await.unwrap();
-    assert!(request.starts_with("GET /internal/search?q=a+b%26c HTTP/1.1\r\n"));
+    assert!(request.starts_with("POST /internal/search HTTP/1.1\r\n"));
+    assert!(
+        request.ends_with(&format!(r#"{{"q":"{}"}}"#, notes(80))),
+        "the query travels intact and only in the signed body"
+    );
     assert!(request.contains("x-music-signature: "));
     let control = music.control(Invocation::default(), Control::Skip).await;
     assert_eq!(control, Err(ControlError::Unavailable));
@@ -289,13 +324,35 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     }
 }
 
-#[test]
-fn search_text_is_cut_to_whole_characters_within_the_worker_query_limit() {
-    assert_eq!(
-        bounded_query(&"a".repeat(160)),
-        format!("q={}", "a".repeat(160))
-    );
-    let query = bounded_query(&"あ".repeat(160));
-    assert!(query.len() < MAX_QUERY);
-    assert_eq!(query, format!("q={}", "%E3%81%82".repeat(113)));
+#[tokio::test]
+async fn search_refuses_positional_repeated_and_oversized_answers() {
+    // Three values fill Song's three fields, so only the object rule refuses it.
+    let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A"]]"#.to_owned();
+    let repeated = r#"[{"mbid":"m","mbid":"n","title":"T","artist":"A"}]"#.to_owned();
+    // One valid row of exactly `bytes`, so only the 64 KiB cap decides.
+    let sized = |bytes: usize| {
+        let pad = bytes - r#"[{"mbid":"m","title":"","artist":"A"}]"#.len();
+        format!(
+            r#"[{{"mbid":"m","title":"{}","artist":"A"}}]"#,
+            "T".repeat(pad)
+        )
+    };
+    let (music, _served) = serve("200 OK", sized(65_536)).await;
+    assert_eq!(music.search("x").await.map(|songs| songs.len()), Ok(1));
+    for body in [positional, repeated, sized(65_537)] {
+        let (music, _served) = serve("200 OK", body).await;
+        assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
+    }
+}
+
+/// Real time, so the headers and the first body byte arrive before the stall.
+#[tokio::test]
+async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
+    let stalled = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n[".to_owned();
+    let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(music.search("x").await, Err(ControlError::Unavailable));
+    let waited = started.elapsed();
+    let window = Duration::from_secs(2)..Duration::from_millis(2_900);
+    assert!(window.contains(&waited), "{waited:?}");
 }

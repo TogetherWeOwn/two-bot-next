@@ -6,7 +6,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, Request};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
@@ -31,7 +31,6 @@ use crate::voice_rooms::InteractionReplies;
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
-const MAX_QUERY: usize = 1024;
 const MAX_ROWS: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -89,7 +88,7 @@ pub trait MusicControl: Send + Sync {
 pub struct SignedMusic {
     origin: String,
     key: Secret<[u8; 32]>,
-    client: Client<HttpConnector, Empty<Bytes>>,
+    client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl SignedMusic {
@@ -114,51 +113,36 @@ impl SignedMusic {
         })
     }
 
-    fn signed_get(&self, target: &str, now: u64) -> Option<Request<Empty<Bytes>>> {
+    /// POST `body` to `target`, signing the exact bytes sent (query text never in the URL).
+    fn signed_post(&self, target: &str, body: Vec<u8>, now: u64) -> Option<Request<Full<Bytes>>> {
         let mut nonce = [0; 16];
         SysRng.try_fill_bytes(&mut nonce).ok()?;
         let envelope = Envelope {
-            method: "GET",
+            method: "POST",
             target,
-            body: b"",
+            body: &body,
             timestamp: now,
             nonce,
         };
         let signature = envelope.sign(self.key.expose(), Direction::ToMusic);
-        Request::get(format!("{}{target}", self.origin))
+        Request::post(format!("{}{target}", self.origin))
+            .header("content-type", "application/json")
             .header("x-music-timestamp", now.to_string())
             .header("x-music-nonce", hex::encode(nonce))
             .header("x-music-signature", hex::encode(signature))
-            .body(Empty::new())
+            .body(Full::new(Bytes::from(body)))
             .ok()
     }
 
-    async fn get(&self, target: &str) -> Option<Bytes> {
+    async fn post(&self, target: &str, body: Vec<u8>) -> Option<Bytes> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let request = self.signed_get(target, u64::try_from(now).ok()?)?;
+        let request = self.signed_post(target, body, u64::try_from(now).ok()?)?;
         let response = self.client.request(request).await.ok()?;
         if response.status() != hyper::StatusCode::OK {
             return None;
         }
         let body = Limited::new(response.into_body(), MAX_RESPONSE);
         Some(body.collect().await.ok()?.to_bytes())
-    }
-}
-
-/// `q=<text>` cut to whole characters within the Worker's 1,024-byte query limit.
-fn bounded_query(text: &str) -> String {
-    let mut end = text.len();
-    loop {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("q", &text[..end])
-            .finish();
-        if query.len() < MAX_QUERY {
-            return query;
-        }
-        end = text[..end]
-            .char_indices()
-            .last()
-            .map_or(0, |(index, _)| index);
     }
 }
 
@@ -175,7 +159,7 @@ impl<'de> serde::Deserialize<'de> for Rows {
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Rows, A::Error> {
                 let mut songs = Vec::new();
-                while let Some(song) = seq.next_element()? {
+                while let Some(Row(song)) = seq.next_element()? {
                     if songs.len() == MAX_ROWS {
                         return Err(serde::de::Error::invalid_length(MAX_ROWS + 1, &self));
                     }
@@ -188,14 +172,36 @@ impl<'de> serde::Deserialize<'de> for Rows {
     }
 }
 
+/// A song read only from a JSON object: a positional array would decode into
+/// mislabeled fields. Duplicate fields stay refused.
+struct Row(Song);
+
+impl<'de> serde::Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Row;
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("a song object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Row, M::Error> {
+                let map = serde::de::value::MapAccessDeserializer::new(map);
+                <Song as serde::Deserialize>::deserialize(map).map(Row)
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
 impl MusicControl for SignedMusic {
     fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
             if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
                 return Err(ControlError::Unavailable);
             }
-            let target = format!("/internal/search?{}", bounded_query(query));
-            let body = tokio::time::timeout(TIMEOUT, self.get(&target)).await;
+            let request = serde_json::to_vec(&serde_json::json!({ "q": query }));
+            let request = request.map_err(|_| ControlError::Unavailable)?;
+            let body = tokio::time::timeout(TIMEOUT, self.post("/internal/search", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
             let Rows(songs) =
                 serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;
