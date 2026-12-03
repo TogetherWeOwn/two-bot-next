@@ -205,6 +205,24 @@ fails or the footprint does not fit `basic`. The numbers below decide.
 
 Run log: link the staging run record here when the Operator card completes.
 
+## Phase 4c qualification run (send-only worker)
+
+`deploy-music-staging.yml` runs the transport half of the Phase 4c gate on `two-
+music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
+`channel_id`. It refuses unless `deploy-music-production.yml` never ran a
+production or drain action and `two-music-production` does not exist in the
+account serving `two-bot-next-production` (the apps are shared). It uploads
+staging armed (S1/S2 tokens, pool 2, a per-run `MUSIC_SMOKE_AUTH` and
+workers.dev on), sends one keyed `POST /smoke` per join (lease, launch, epoch-
+checked `/receipt`, confirmed stop, release) and applies
+`scripts/ci/music_gate.py`: every join recorded, at least 98 % delivered, zero
+close 4017, zero inbound media, every stop confirmed. A join that fails after
+connecting has no counters, so the gate fails: diagnose the driver before retry.
+It always re-uploads disarmed from the committed config (pool 0, key replaced,
+tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
+that disarm. Audibility, rekeys and sustained playback still need a person in
+the channel.
+
 ## TWO Music control path (Phase 5a)
 
 Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;

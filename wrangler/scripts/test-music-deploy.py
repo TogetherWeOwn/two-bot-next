@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Offline tests for music-deploy.py and the committed production music config."""
 
+import contextlib
 import importlib.util
+import io
 import tomllib
 import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -94,6 +99,51 @@ class MusicDeployTest(unittest.TestCase):
             self.assertEqual(music.main(live + ["--pool", "committed"]), 1)  # production commits 0
         finally:
             music.served = served
+
+    def test_qualify_arms_staging_only_while_production_was_never_uploaded(self):
+        absent = music.production_absent
+        try:
+            for missing, code in [(True, 0), (False, 1)]:
+                music.production_absent = lambda missing=missing: missing
+                self.assertEqual(music.main(["qualify"]), code)
+        finally:
+            music.production_absent = absent
+
+    def test_only_a_structured_404_10007_proves_production_absent(self):
+        def answer(status, body):
+            def urlopen(request):
+                if request.full_url.endswith("/workers/scripts/two-bot-next-production/settings"):
+                    return contextlib.nullcontext()
+                self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
+                if status == 200:
+                    return contextlib.nullcontext()
+                raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
+            return urlopen
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
+                 (404, '{"errors":[{"code":10000}]}', False), (404, '{"errors":[{"code":10007},{"code":1}]}', False)]
+        for status, body, expected in cases:
+            with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "_open", answer(status, body)):
+                self.assertEqual(music.production_absent(), expected)
+        for status, body in [(403, '{"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json")]:
+            with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "_open", answer(status, body)), self.assertRaises(music.Refused):
+                music.production_absent()
+        def other_account(request):
+            raise urllib.error.HTTPError(request.full_url, 404, "x", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
+                self.assertRaises(music.Refused):
+            music.production_absent()  # no two-bot-next-production here: the wrong account
+        for token in ("", "t" * 40 + "\n", "Bearer " + "t" * 40):
+            with mock.patch.dict("os.environ", {**env, "CLOUDFLARE_API_TOKEN": token}), self.assertRaises(music.Refused):
+                music.production_absent()
+        with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(music.Refused):
+            music.production_absent()
+
+    def test_the_cloudflare_client_never_follows_a_redirect(self):
+        request = urllib.request.Request("https://api.cloudflare.com/x", headers={"Authorization": "Bearer t"})
+        self.assertIsNone(music._NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere.invalid/"))
 
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
