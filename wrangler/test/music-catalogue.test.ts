@@ -126,7 +126,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const step = () => fixture("step");
   const route = "/internal/search";
   const ask = (body: string) => signed(route, "POST", undefined, body);
-  const search = (q: string) => mf.dispatchFetch(`https://worker${route}`, ask(JSON.stringify({ q })));
+  const live = (q: string) => JSON.stringify({ q, expires_at_ms: Date.now() + 5_000 });
+  const search = (q: string) => mf.dispatchFetch(`https://worker${route}`, ask(live(q)));
   assert.equal((await mf.dispatchFetch(`https://public${route}`, ask('{"q":"rain"}'))).status, 404);
   // Search text never rides in a URL: GET and query strings are not routes.
   const query = `${route}?q=rain`;
@@ -135,11 +136,12 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${query}`, signed(query, "POST", undefined, '{"q":"rain"}'))).status, 404);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, { method: "POST", body: '{"q":"rain"}' })).status, 401);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, signed(route, "POST", 0, '{"q":"rain"}'))).status, 401);
-  const replay = ask('{"q":"rain"}');
+  const replay = ask(live("rain"));
   const race = await Promise.all([0, 1].map(() => mf.dispatchFetch(`https://worker${route}`, replay)));
   assert.deepEqual(race.map((response) => response.status).sort(), [200, 401]);
-  assert.equal((await mf.dispatchFetch(`https://worker${route}`, { ...ask('{"q":"rain"}'), body: '{"q":"changed"}' })).status, 401);
-  for (const body of ["", "rain", '{"q":1}', '{"q":"rain","x":1}', '["rain"]', "null"]) {
+  assert.equal((await mf.dispatchFetch(`https://worker${route}`, { ...ask(live("rain")), body: live("changed") })).status, 401);
+  // Every search names its expiry: a bare query is refused before ranking.
+  for (const body of ["", "rain", '{"q":"rain"}', '{"q":1}', '{"q":"rain","x":1}', '["rain"]', "null"]) {
     assert.equal((await mf.dispatchFetch(`https://worker${route}`, ask(body))).status, 400, body);
   }
   assert.equal(await fixture("schedule"), 0); // First authorized search bootstraps the alarm.

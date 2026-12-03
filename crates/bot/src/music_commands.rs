@@ -86,7 +86,9 @@ pub enum ControlError {
 
 /// The music Worker as two-bot sees it; tests substitute a fixture double.
 pub trait MusicControl: Send + Sync {
-    fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>>;
+    /// Ranks `query`, waiting at most `wait`; the catalogue refuses the search
+    /// once that wait has passed.
+    fn search<'a>(&'a self, query: &'a str, wait: Duration) -> Pending<'a, Vec<Song>>;
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply>;
 }
 
@@ -200,14 +202,17 @@ impl<'de> serde::Deserialize<'de> for Row {
 }
 
 impl MusicControl for SignedMusic {
-    fn search<'a>(&'a self, query: &'a str) -> Pending<'a, Vec<Song>> {
+    fn search<'a>(&'a self, query: &'a str, wait: Duration) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
+            let wait = wait.min(TIMEOUT);
             if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
                 return Err(ControlError::Unavailable);
             }
-            let request = serde_json::to_vec(&serde_json::json!({ "q": query }));
-            let request = request.map_err(|_| ControlError::Unavailable)?;
-            let body = tokio::time::timeout(TIMEOUT, self.post("/internal/search", request)).await;
+            let expires =
+                expires_at_ms(SystemTime::now(), wait).ok_or(ControlError::Unavailable)?;
+            let request = serde_json::json!({ "q": query, "expires_at_ms": expires });
+            let request = serde_json::to_vec(&request).map_err(|_| ControlError::Unavailable)?;
+            let body = tokio::time::timeout(wait, self.post("/internal/search", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
             let Rows(songs) =
                 serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;
@@ -359,7 +364,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                     .min(now + SUGGEST);
                 let songs = match text {
                     Some(text) if search > now => {
-                        tokio::time::timeout_at(search, music.search(&text))
+                        tokio::time::timeout_at(search, music.search(&text, search - now))
                             .await
                             .map_or_else(|_| Vec::new(), Result::unwrap_or_default)
                     }
@@ -426,7 +431,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
             return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
         }
         Control::Play(song) if song.trim().is_empty() => return "Name a song to play.".to_owned(),
-        Control::Play(song) if !is_mbid(&song) => match music.search(&song).await {
+        Control::Play(song) if !is_mbid(&song) => match music.search(&song, TIMEOUT).await {
             Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
                 Some(song) => Control::Play(song.mbid),
                 None => return "No song matches that search.".to_owned(),
@@ -478,6 +483,19 @@ fn line(song: &Song, units: usize) -> String {
     }
     fit + "…"
 }
+
+/// The catalogue's signed expiry for a search sent at `now` and awaited for
+/// `wait`: Unix milliseconds, never past the relay's ten-second window. None for
+/// no wait or a clock before 1970, so the search is not sent.
+fn expires_at_ms(now: SystemTime, wait: Duration) -> Option<u64> {
+    let wait = wait.min(MAX_SEARCH_TTL);
+    let expires = now.checked_add(wait)?.duration_since(UNIX_EPOCH).ok()?;
+    (!wait.is_zero()).then(|| u64::try_from(expires.as_millis()).ok())?
+}
+
+/// The music Worker's `MAX_SEARCH_TTL_MS`: it refuses a later expiry.
+const MAX_SEARCH_TTL: Duration = Duration::from_secs(10);
+const _: () = assert!(TIMEOUT.as_millis() < MAX_SEARCH_TTL.as_millis());
 
 /// Time left in Discord's three-second autocomplete window, timed from the
 /// interaction ID's creation so gateway delay counts.
