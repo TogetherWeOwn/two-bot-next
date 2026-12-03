@@ -10,7 +10,13 @@ use twilight_model::id::{
 };
 use two_bot_core::Secret;
 
-use crate::{voice, voice::Join, voice_state, Failure, Stats};
+use tokio::sync::watch;
+
+use crate::{
+    voice,
+    voice::{Join, Role},
+    voice_state, Failure, Stats,
+};
 
 /// Ready, and the credentials for each join, must arrive within this time.
 const JOIN_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -40,6 +46,24 @@ pub async fn play(
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
     play_with(config(token).build(), guild, channel, opus, stats).await
+}
+
+/// Join as the qualification listener (`Role::Listen`) until `stop` turns true.
+pub async fn listen(
+    token: &Secret<String>,
+    guild: u64,
+    channel: u64,
+    stop: watch::Receiver<bool>,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    run_with(
+        config(token).build(),
+        guild,
+        channel,
+        Role::Listen(stop),
+        stats,
+    )
+    .await
 }
 
 /// The shard, which must not be polled again once it has ended.
@@ -84,11 +108,21 @@ pub(crate) async fn play_with(
     opus: &[Vec<u8>],
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
-    let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
     if opus.is_empty() {
         return Err(Failure::Config);
     }
+    run_with(config, guild, channel, Role::Play(opus), stats).await
+}
+
+async fn run_with(
+    config: Config,
+    guild: u64,
+    channel: u64,
+    role: Role<'_>,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
+    let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut link = Link {
         shard: Shard::with_config(ShardId::ONE, config),
@@ -118,7 +152,8 @@ pub(crate) async fn play_with(
         let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
                 Ok(Ok(join)) => {
-                    let (result, confirmed) = session(&mut link, &target, &join, opus, stats).await;
+                    let (result, confirmed) =
+                        session(&mut link, &target, &join, role.clone(), stats).await;
                     (result, confirmed, true)
                 }
                 Ok(Err(failure)) => (Err(failure), false, false),
@@ -180,13 +215,13 @@ async fn session(
     link: &mut Link,
     target: &Target,
     join: &Join,
-    opus: &[Vec<u8>],
+    role: Role<'_>,
     stats: &mut Stats,
 ) -> (Result<usize, Failure>, bool) {
     let sender = link.shard.sender();
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
-    let mut play = Box::pin(voice::play(join, opus, stats, departure, |rejoin| {
+    let mut play = Box::pin(voice::run(join, role, stats, departure, |rejoin| {
         leaving.set(!rejoin);
         let channel = rejoin.then_some(target.channel);
         sender

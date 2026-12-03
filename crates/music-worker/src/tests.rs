@@ -158,7 +158,9 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.binary(25, &[2]), Ok(None)));
     assert!(matches!(dave.binary(27, &[0]), Ok(None)));
     assert!(matches!(dave.binary(29, &[0, 1]), Err(Failure::Dave)));
+    assert!(dave.alone());
     assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
+    assert!(!dave.alone());
     assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
     assert!(dave.control(0, &Value::Null).is_ok());
     assert!(matches!(
@@ -462,7 +464,7 @@ async fn voice_session_keys_plays_resumes_and_drains() {
 
 #[tokio::test]
 async fn voice_session_failures_end_with_their_cause() {
-    use voice_server::{bad_ready, hello, keyed, Step::*};
+    use voice_server::{bad_ready, hello, keyed, unkeyed, Step::*};
 
     type Script = fn(Value) -> Vec<voice_server::Step>;
     let cases: [(Script, &str); 11] = [
@@ -502,6 +504,13 @@ async fn voice_session_failures_end_with_their_cause() {
             },
             "Timeout",
         ),
+        // Keyed for transport with nobody else in the call: DAVE can never key, so fail fast.
+        (|ready| unkeyed(ready, []), "Alone"),
+        // With another member listed, the player waits for the group instead.
+        (
+            |ready| unkeyed(ready, [Send(11, json!({"user_ids": ["5"]}))]),
+            "Timeout",
+        ),
     ];
     for (case, (script, failure)) in cases.into_iter().enumerate() {
         let run = voice_server::play(script, false).await;
@@ -513,6 +522,21 @@ async fn voice_session_failures_end_with_their_cause() {
         assert_eq!(run.stats.close_4017, u32::from(case == 1), "case {case}");
         run.server.abort();
     }
+}
+
+#[tokio::test]
+async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
+    use voice_server::{keyed, Step::*};
+    // Keyed, it neither speaks nor stalls out (the player's 1 s stall) before its stop.
+    let script = |ready| keyed(ready, [Media, Quiet(1500), Until]);
+    let run = voice_server::listen(script, 1800).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(run.stats.media_datagrams, 1);
+    assert!(!run.stats.unobserved);
+    assert_eq!(run.updates, [false]);
+    let seen = run.server.await.unwrap();
+    assert_eq!(seen.frames, 0);
+    assert!(!seen.ops.contains(&5), "a listener never sends speaking");
 }
 
 #[tokio::test]

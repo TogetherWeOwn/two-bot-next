@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,11 +13,16 @@ DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_
 # Failure receipts: before connecting the counters are zero; after, they are null.
 FAILED = {**DELIVERED, "status": "503", "opus_frames_sent": 0}
 UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
+HEARD = {"ok": True, "failure": None, "media_datagrams": 2750, "close_4017": 0}
 
 
-def gate(receipts, joins=50):
+def gate(receipts, joins=50, listener="", result=HEARD):
     lines = "".join(json.dumps(receipt) + "\n" for receipt in receipts)
-    result = subprocess.run([sys.executable, str(GATE), str(joins)], input=lines, capture_output=True, text=True, timeout=30)
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch, "listener")
+        path.write_text(listener + json.dumps({"listener": result}) + "\n" if result is not None else listener)
+        result = subprocess.run([sys.executable, str(GATE), str(joins), str(path)], input=lines, capture_output=True,
+                                text=True, timeout=30)
     summary = json.loads(result.stdout)
     if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
@@ -44,6 +50,14 @@ class MusicGateTests(unittest.TestCase):
         self.assertFalse(gate([DELIVERED] * 49))
         self.assertFalse(gate([DELIVERED] * 50 + [FAILED]))
         self.assertTrue(gate([DELIVERED], joins=1))
+
+    def test_the_listener_must_stay_and_hear_the_player(self):
+        # Its tracing lines come first; only its last line is the result.
+        self.assertTrue(gate([DELIVERED], joins=1, listener='{"level":"INFO"}\n'))
+        for result in [None, {**HEARD, "ok": False, "failure": "Gateway"}, {**HEARD, "media_datagrams": 0},
+                       {**HEARD, "media_datagrams": None}, {**HEARD, "close_4017": 1}, {}]:
+            with self.subTest(result=result):
+                self.assertFalse(gate([DELIVERED] * 50, result=result))
 
 
 if __name__ == "__main__":

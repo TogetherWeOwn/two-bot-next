@@ -238,6 +238,21 @@ pub fn keyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
     script.into_iter().chain(then).collect()
 }
 
+/// The server's script up to the transport key, then `then`, with no DAVE welcome.
+pub fn unkeyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    use Step::*;
+    let script = [
+        Accept,
+        Expect(0),
+        Send(2, ready),
+        Discover,
+        Expect(1),
+        Send(4, key()),
+        Expect(26),
+    ];
+    script.into_iter().chain(then).chain([Until]).collect()
+}
+
 /// The server's script with one field of its op 2 payload replaced.
 pub fn bad_ready(mut ready: Value, field: &str, value: Value) -> Vec<Step> {
     ready[field] = value;
@@ -288,6 +303,41 @@ pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Pla
     });
     let timeout = std::time::Duration::from_secs(10);
     let result = tokio::time::timeout(timeout, result).await.unwrap();
+    Played {
+        result,
+        stats,
+        updates: updates.into_inner(),
+        server,
+    }
+}
+
+/// Listen (`Role::Listen`) against `script` until `stop_after`, with the leave confirmed at once.
+pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) -> Played {
+    music_worker_dave::use_fixture().unwrap();
+    let server = VoiceServer::bind().await;
+    let join = join_at(&server.endpoint);
+    let script = script(server.ready());
+    let server = tokio::spawn(server.run(script));
+    let (left, departure) = tokio::sync::watch::channel(false);
+    let (stopper, stop) = tokio::sync::watch::channel(false);
+    let updates = std::cell::RefCell::new(Vec::new());
+    let mut stats = crate::Stats::default();
+    let role = crate::voice::Role::Listen(stop);
+    let result = crate::voice::run(&join, role, &mut stats, departure, |rejoin| {
+        updates.borrow_mut().push(rejoin);
+        let _ = left.send(!rejoin);
+        Ok(())
+    });
+    let stopping = async {
+        tokio::time::sleep(std::time::Duration::from_millis(stop_after)).await;
+        let _ = stopper.send(true);
+        std::future::pending::<()>().await;
+    };
+    let timeout = std::time::Duration::from_secs(10);
+    let result = tokio::select! {
+        result = tokio::time::timeout(timeout, result) => result.unwrap(),
+        () = stopping => unreachable!(),
+    };
     Played {
         result,
         stats,

@@ -184,6 +184,11 @@ impl Dave {
         Ok(json_message(23, json!({"transition_id": id})))
     }
 
+    /// Unkeyed with no other member in the call: no group can ever key it.
+    pub fn alone(&self) -> bool {
+        self.members.is_empty() && !self.session.as_ref().is_some_and(Session::ready)
+    }
+
     pub fn ready(&self) -> bool {
         self.transition.is_none() && self.session.as_ref().is_some_and(Session::ready)
     }

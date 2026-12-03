@@ -3,7 +3,7 @@ use std::future::Future;
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
-    playback::{play_fixture, Played},
+    playback::{listen, play_fixture, Played},
     Failure, LOG_FILTER,
 };
 
@@ -13,6 +13,19 @@ async fn main() -> Result<(), Failure> {
         .with_env_filter(LOG_FILTER)
         .json()
         .init();
+    // The qualification listener runs on the CI runner, not behind MusicBot: no receipt server.
+    if std::env::var("MUSIC_ROLE").as_deref() == Ok("listen") {
+        let (result, stats) = listen(|key| std::env::var(key).ok()).await;
+        println!(
+            "{}",
+            serde_json::json!({"listener": {
+                "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
+                "media_datagrams": stats.map(|stats| stats.media_datagrams),
+                "close_4017": stats.map(|stats| stats.close_4017),
+            }})
+        );
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
@@ -48,6 +61,7 @@ fn receipt_app(
             let status = result.map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK);
             let receipt = serde_json::json!({
                 "self_deaf": true, "opus_frames_sent": result.unwrap_or(0),
+                "failure": result.err().map(|failure| format!("{failure:?}")),
                 "close_4017": stats.map(|stats| stats.close_4017),
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
             });
@@ -105,6 +119,7 @@ mod tests {
             let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(receipt["self_deaf"], true);
             assert_eq!(receipt["opus_frames_sent"], frames);
+            assert_eq!(receipt["failure"].is_null(), status == StatusCode::OK);
             // `get`: a missing key must not pass as an explicit null.
             assert_eq!(receipt.get("close_4017"), Some(&closes));
             assert_eq!(receipt.get("media_datagrams"), Some(&media));

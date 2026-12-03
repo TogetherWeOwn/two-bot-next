@@ -2,11 +2,14 @@ use std::{net::IpAddr, time::Duration};
 
 /// Setup, DAVE readiness and a resume must each let a frame out within this time.
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// A player still alone in the call by then fails: DAVE never keys a sole member.
+/// Counted from the transport key (op 4), after which Discord has listed the call's members.
+const ALONE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, time};
+use tokio::{net::TcpStream, sync::watch, time};
 use tokio_websockets::{
     ClientBuilder, Error as WsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
@@ -27,6 +30,16 @@ pub struct Join {
     pub(crate) endpoint: String,
     pub(crate) session: Secret<String>,
     pub(crate) token: Secret<String>,
+}
+
+/// What a voice session does once DAVE has keyed it.
+#[derive(Clone)]
+pub enum Role<'a> {
+    /// Send these frames, then leave.
+    Play(&'a [Vec<u8>]),
+    /// The qualification listener: the second DAVE member a player needs. It
+    /// sends no audio, only counts ingress, and leaves once `stop` turns true.
+    Listen(watch::Receiver<bool>),
 }
 
 #[derive(Deserialize)]
@@ -76,12 +89,26 @@ pub async fn play(
     join: &Join,
     opus: &[Vec<u8>],
     stats: &mut Stats,
-    left: tokio::sync::watch::Receiver<bool>,
+    left: watch::Receiver<bool>,
+    voice_state: impl Fn(bool) -> Result<(), Failure>,
+) -> Result<usize, Failure> {
+    run(join, Role::Play(opus), stats, left, voice_state).await
+}
+
+pub async fn run(
+    join: &Join,
+    role: Role<'_>,
+    stats: &mut Stats,
+    left: watch::Receiver<bool>,
     // Self-deafened voice state: true rejoins this channel, false leaves it.
     voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
     let mut draining = false;
-    let result = session(join, opus, stats, left, voice_state, &mut draining).await;
+    let (opus, stop) = match role {
+        Role::Play(opus) => (opus, None),
+        Role::Listen(stop) => (&[][..], Some(stop)),
+    };
+    let result = session(join, opus, stop, stats, left, voice_state, &mut draining).await;
     // Once the leave is sent the audio has played; a later failure only cuts the ingress count short.
     if draining && result.is_err() {
         stats.unobserved = true;
@@ -93,8 +120,9 @@ pub async fn play(
 async fn session(
     join: &Join,
     opus: &[Vec<u8>],
+    mut stop: Option<watch::Receiver<bool>>,
     stats: &mut Stats,
-    mut left: tokio::sync::watch::Receiver<bool>,
+    mut left: watch::Receiver<bool>,
     voice_state: impl Fn(bool) -> Result<(), Failure>,
     draining: &mut bool,
 ) -> Result<usize, Failure> {
@@ -120,8 +148,12 @@ async fn session(
     let mut hello = false;
     // The voice WebSocket closed while draining; only the gateway can confirm the leave now.
     let mut socket_closed = false;
+    let listening = stop.is_some();
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
+    let alone = time::sleep(ALONE);
+    tokio::pin!(alone);
+    let mut alone_check = false;
     // After the last frame, leave and keep counting ingress until Discord confirms it.
     let drain = time::sleep(Duration::from_secs(86_400));
     tokio::pin!(drain);
@@ -185,6 +217,8 @@ async fn session(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
+                            alone.as_mut().reset(time::Instant::now() + ALONE);
+                            alone_check = !listening;
                             send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
@@ -246,8 +280,19 @@ async fn session(
                 stats.unobserved = true;
                 return Ok(opus.len());
             }
-            () = &mut stall, if !*draining => return Err(Failure::Timeout),
-            _ = frame.tick(), if !resuming && !*draining && dave.ready() => {
+            () = &mut stall, if !*draining && !listening => return Err(Failure::Timeout),
+            () = &mut alone, if alone_check => {
+                alone_check = false;
+                if dave.alone() { return Err(Failure::Alone); }
+            }
+            _ = async {
+                match stop.as_mut() { Some(stop) => { let _ = stop.wait_for(|stop| *stop).await; } None => std::future::pending().await }
+            }, if listening && !*draining => {
+                *draining = true;
+                voice_state(false)?;
+                drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
+            }
+            _ = frame.tick(), if !listening && !resuming && !*draining && dave.ready() => {
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
                 if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
                 let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
