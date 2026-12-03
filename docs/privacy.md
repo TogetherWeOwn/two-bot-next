@@ -13,8 +13,8 @@ are outside this implementation's scope.
   favorite is picked. It defaults to off. Both tables are covered by
   guild-scoped member erasure. `/privacy delete`, operator erasure and leaving
   each delete both and advance the `music_member_erasure_fences` cutoff. A
-  music write needs a current member, an interaction after that cutoff and the
-  current join, and no pending or later-completed deletion request.
+  music write needs a current member, a fresh interaction after that cutoff
+  and the current join, and no pending or later deletion request.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions

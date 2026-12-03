@@ -9,8 +9,7 @@
 
 use sqlx::{PgConnection, PgPool};
 
-/// Sorted. Every member-erasure lock list adds these, so erasures and
-/// fenced writes lock in one order.
+/// Sorted; every member-erasure lock list adds these, for one lock order.
 pub(crate) const LOCK_TABLES: [&str; 3] = [
     "music_favorites",
     "music_member_erasure_fences",
@@ -31,12 +30,13 @@ pub enum MusicWrite<'a> {
 /// Why a fenced music write did not commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteRefusal {
-    /// The interaction is not after the member's latest erasure or leave.
+    /// The interaction is outside Discord's 15-minute interaction window, or
+    /// not at least 1 s (clock skew) after the member's latest erasure or leave.
     Fenced,
     /// A deletion request is pending, or completed after the interaction.
     DeletionRequested,
-    /// The `members` projection shows no membership covering the interaction
-    /// (none, left, or rejoined after it), or the guild is queued for purge.
+    /// The `members` projection shows no known join covering the interaction
+    /// (none, unknown, left, or rejoined after it), or the guild is purging.
     NotMember,
 }
 
@@ -115,17 +115,18 @@ pub async fn write(
     lock(&mut tx, false).await?;
     let (fenced, deletion, current): (bool, bool, bool) = sqlx::query_as(
         "WITH interaction AS (SELECT to_timestamp($3::double precision / 1000) AS at)
-         SELECT
-           EXISTS (SELECT FROM public.music_member_erasure_fences, interaction
+         SELECT (SELECT at NOT BETWEEN clock_timestamp() - interval '15 minutes'
+                             AND clock_timestamp() + interval '5 seconds' FROM interaction)
+           OR EXISTS (SELECT FROM public.music_member_erasure_fences, interaction
                    WHERE guild_id = $1
                      AND member_key = sha256(convert_to($1 || ':' || $2::text, 'UTF8'))
-                     AND fenced_at >= interaction.at),
+                     AND fenced_at + interval '1 second' >= interaction.at),
            EXISTS (SELECT FROM public.retention_deletion_requests, interaction
                    WHERE guild_id = $1 AND user_id = $2
                      AND (status = 'pending' OR completed_at >= interaction.at)),
            EXISTS (SELECT FROM public.members, interaction
                    WHERE guild_id = $1 AND member_id = $2 AND left_at IS NULL
-                     AND (joined_at IS NULL OR joined_at <= interaction.at))
+                     AND joined_at <= interaction.at)
              AND NOT EXISTS (SELECT FROM public.retention_guild_purge_queue WHERE guild_id = $1)",
     )
     .bind(guild)

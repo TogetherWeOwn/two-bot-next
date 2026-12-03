@@ -33,12 +33,11 @@ async fn database() -> Option<TestDatabase> {
     )
 }
 
-/// A Discord interaction created now by the database clock, after the clock
-/// has moved past any cutoff written so far.
+/// An interaction now by the database clock, past any earlier cutoff's 1 s margin.
 async fn interaction(pool: &PgPool) -> u64 {
     let ms: i64 = sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
-         FROM (SELECT pg_sleep(0.01)) AS pause",
+         FROM (SELECT pg_sleep(1.1)) AS pause",
     )
     .fetch_one(pool)
     .await
