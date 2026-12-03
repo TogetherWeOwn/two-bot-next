@@ -17,3 +17,4 @@ two-bot-voice-probe = { version = "0.4.0", path = "../voice-probe" }
 [dev-dependencies]
 serde_json.workspace = true
 two-bot-music-audio = { version = "0.4.0", path = "../music-audio" }
+tokio = { workspace = true, features = ["test-util"] }

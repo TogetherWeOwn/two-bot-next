@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 import os
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -49,12 +50,24 @@ FORBIDDEN_SYMBOL = re.compile(
 # libdave. A second call site could load a path chosen at run time.
 LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
 LOADER_REFERENCE = re.compile(r"<(?:__libc_dlopen_mode|dlopen|dlmopen)(?:@[\w.]+)?>")
-# music-worker-dave's only production load is the pinned path. Its one other
-# load site is the test fixture module, which compiles only with debug assertions.
-PINNED_LOAD = re.compile(r"Api::load\(Path::new\(LIBDAVE\)\)")
-ANY_LOAD = re.compile(r"Api::load\(")
-# The pinned path, as the bindings declare it.
-PINNED_CONSTANT = re.compile(r'^const LIBDAVE: &str = "/opt/dave/lib/libdave\.so";$', re.MULTILINE)
+# music-worker-dave's release sources open one library, the pinned path, through a
+# path-free constructor. Other loads live only in files whose own inner `cfg`
+# requires `test` or `debug_assertions`, so a release build never compiles them.
+RELEASE_LOADER = {
+    # Exactly one constructor, and it takes the pinned constant.
+    r"\bLibrary::new\(": 1, r"\bLibrary::new\(LIBDAVE\)": 1,
+    # The constant's declaration and that one use: a shadowing binding adds a name.
+    r"\bLIBDAVE\b": 2, r'^const LIBDAVE: &str = "/opt/dave/lib/libdave\.so";$': 1,
+    # One import, unaliased, so no other name can reach the constructor.
+    r"\blibloading\b": 1, r"^use libloading::Library;$": 1,
+    # One symbol lookup, and its name is a literal from the audited export list.
+    r"\.get::<": 1, r"\.get::<\$signature>\(\$symbol\)": 1, r"\$symbol:literal\b": 1,
+}
+RELEASE_LOADER_BANNED = re.compile(
+    r"\b(?:dlopen|dlmopen|__libc_dlopen_mode|dlsym|dlvsym)\b|\bos::(?:unix|windows)::Library\b"
+    r"|\bLibrary::(?:open|this)\b|\bget_singlethreaded\b|=\s*Library\b"
+)
+TEST_ONLY_FILE = re.compile(r"\A(?://[^\n]*\n)*#!\[cfg\((.*)\)\]\n")
 LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b|\bLibrary::new\(")
 LOADER_CRATE = "libloading"
 # libdave also exports its decryptor. Naming it anywhere would let a symbol lookup reach it.
@@ -144,31 +157,15 @@ def check_lock(packages: list, package_pattern: re.Pattern, approved: dict) -> l
 
 
 def requires(predicate: str, flag: str) -> bool:
-    """Whether a `cfg` predicate is false whenever `flag` is: the flag itself,
-    or an `all(...)` with the flag as one of its top-level terms."""
-    predicate = predicate.replace(" ", "")
-    if predicate == flag:
-        return True
-    if not (predicate.startswith("all(") and predicate.endswith(")")):
-        return False
-    terms, depth, term = [], 0, ""
-    for char in predicate[4:-1]:
-        depth += (char == "(") - (char == ")")
-        if char == "," and depth == 0:
-            terms.append(term)
-            term = ""
-        else:
-            term += char
-    return flag in [*terms, term]
+    """Whether a `cfg` predicate is false whenever `flag` is: the flag itself, or an
+    `all(...)` whose terms before the flag are simple (conservative: no nesting)."""
+    return bool(re.fullmatch(rf"{flag}|all\((?:[^()]*,)?{flag}(?:,.*)?\)", predicate.replace(" ", "")))
 
 
-def gated(root_source: str, module: str, flag: str) -> bool:
-    """Whether every declaration of `module` is compiled only when `flag` holds."""
-    declarations = re.findall(rf"((?:#\[[^\n]*\]\n)*)mod {module};", root_source)
-    return bool(declarations) and all(
-        any(requires(cfg, flag) for cfg in re.findall(r"#\[cfg\((.*)\)\]", attributes))
-        for attributes in declarations
-    )
+def test_only(source: str) -> bool:
+    """Whether the file's own inner `cfg` keeps it out of a release build, however it is included."""
+    gate = TEST_ONLY_FILE.match(source)
+    return bool(gate) and (requires(gate[1], "test") or requires(gate[1], "debug_assertions"))
 
 
 def check(root: Path, workspace: dict) -> list[str]:
@@ -187,12 +184,10 @@ def check(root: Path, workspace: dict) -> list[str]:
     violations.extend(check_lock(packages, re.compile("|".join(denylist["packages"])), approved))
     music_dirs = tuple(root / Path(MUSIC_MANIFESTS[name]).parent for name in approved)
     dave_dir = root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent
-    dave_lib = dave_dir / "src/lib.rs"
-    dave_root = dave_lib.read_text(encoding="utf-8") if dave_lib.is_file() else ""
-    # Test-only modules the compiler leaves out of a release build.
-    excluded = {dave_dir / "src/fixture.rs": gated(dave_root, "fixture", "debug_assertions"),
-                dave_dir / "src/tests.rs": gated(dave_root, "tests", "test")}
-    pinned_loads, constructors = 0, 0
+    release_loader = []
+    profile = load_toml(root / "Cargo.toml").get("profile", {}).get("release", {})
+    if profile.get("debug-assertions"):
+        violations.append("Cargo.toml: the release profile may not enable debug assertions")
     main_pattern = re.compile("|".join(denylist["rust"] + denylist["main_bot_rust"]))
     test_pattern = "|".join(denylist["rust"] + [MUSIC_RECEIVE])
     music_pattern = re.compile(f"{test_pattern}|{DECRYPT_CALL}")
@@ -208,14 +203,9 @@ def check(root: Path, workspace: dict) -> list[str]:
             pattern = synthetic_test_pattern
         match = pattern.search(source)
         if not match and path.is_relative_to(dave_dir):
-            # One library constructor, and every load but the pinned one in the debug-only fixture.
-            pinned = len(PINNED_LOAD.findall(source))
-            unpinned = len(ANY_LOAD.findall(source)) - pinned
-            if not excluded.get(path):
-                pinned_loads += pinned
-                constructors += source.count("Library::new(")
-            if unpinned and not excluded.get(path):
-                match = ANY_LOAD.search(source)
+            if not test_only(source):
+                release_loader.append(source)
+                match = RELEASE_LOADER_BANNED.search(source)
         elif not match:
             # Every other workspace source, including the worker's own dependencies.
             match = LOADER_SOURCE.search(source)
@@ -224,12 +214,12 @@ def check(root: Path, workspace: dict) -> list[str]:
         if match:
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{filename}:{line}: disallowed audio-receive marker")
-    # Across the bindings' release sources: one constructor, reached by one pinned load.
-    if (constructors or pinned_loads) and (constructors, pinned_loads) != (1, 1):
-        violations.append(f"{DAVE_BINDINGS}: expected one library constructor and one pinned load, "
-                          f"found {constructors} and {pinned_loads}")
-    if pinned_loads and not PINNED_CONSTANT.search(dave_root):
-        violations.append(f"{DAVE_BINDINGS}: LIBDAVE must be {PINNED_LIBRARY.decode()}")
+    # Across the bindings' release sources, the loader has exactly the audited shape.
+    if any(re.search(r"\bLibrary\b|\blibloading\b", source) for source in release_loader):
+        for rule, expected in RELEASE_LOADER.items():
+            found = sum(len(re.findall(rule, source, re.MULTILINE)) for source in release_loader)
+            if found != expected:
+                violations.append(f"{DAVE_BINDINGS}: release loader expects {expected} of /{rule}/, found {found}")
     return violations
 
 
@@ -257,18 +247,18 @@ def check_binary(binary: Path) -> list[str]:
         violations.add(f"music-worker ELF: disallowed dynamic tag {tag}")
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf.stdout)
     for library in needed:
-        if OPUS_LIBRARY.fullmatch(Path(library).name):
+        if OPUS_LIBRARY.fullmatch(Path(library).name) or "/" in library:
             violations.add(f"music-worker ELF: disallowed dynamic library {library!r}")
-    interpreter = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", elf.stdout)
-    if any(path != INTERPRETER for path in interpreter):
-        violations.add(f"music-worker ELF: unexpected program interpreter {interpreter}")
     content = binary.read_bytes()
+    interpreter = program_interpreters(content)
+    if interpreter != [INTERPRETER.encode()]:
+        violations.add(f"music-worker ELF: unexpected program interpreter {interpreter}")
     for name in sorted({name.decode() for name in re.findall(rb"daveDecryptor\w*", content)}):
         violations.add(f"music-worker ELF: names the libdave decryptor {name}")
     if any(LOADER_SYMBOL.search(symbol) for kind, symbol in SYMBOL_ROW.findall(elf.stdout) if kind != "FILE"):
-        allowed = [PINNED_LIBRARY, *(name.encode() for name in needed + interpreter)]
+        allowed = [PINNED_LIBRARY, INTERPRETER.encode(), *(name.encode() for name in needed)]
         unpinned = sorted({name.decode("ascii", "replace") for name in SHARED_OBJECT.findall(content)
-                           if (b"/" in name or b"lib" in name) and not name.endswith(tuple(allowed))})
+                           if not named(name, allowed)})
         code = subprocess.run(["objdump", "--disassemble", "--no-show-raw-insn", str(binary.resolve())],
                               check=True, capture_output=True, text=True, errors="replace", timeout=300,
                               env={**os.environ, "LC_ALL": "C"}).stdout
@@ -284,6 +274,28 @@ def check_binary(binary: Path) -> list[str]:
         if PINNED_LIBRARY not in content or unpinned:
             violations.add(f"music-worker ELF: runtime loader may name only {PINNED_LIBRARY.decode()}, found {unpinned}")
     return sorted(violations)
+
+
+def program_interpreters(content: bytes) -> list[bytes]:
+    """Every PT_INTERP path in an ELF64 little-endian file, read in full to its NUL."""
+    if content[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("music-worker artifact must be a 64-bit little-endian ELF")
+    offset, size, count = struct.unpack_from("<Q", content, 0x20)[0], *struct.unpack_from("<HH", content, 0x36)
+    paths = []
+    for index in range(count):
+        kind, _, start, _, _, length = struct.unpack_from("<IIQQQQ", content, offset + index * size)
+        if kind == 3:  # PT_INTERP
+            path = content[start:start + length]
+            paths.append(path[:-1] if path.endswith(b"\0") and b"\0" not in path[:-1] else path)
+    return paths
+
+
+def named(name: bytes, allowed: list[bytes]) -> bool:
+    """Whether a shared-object name found in the raw bytes is an allowed one.
+
+    This is a heuristic: Rust literals are not NUL-terminated and run together, so an
+    allowed name may follow another literal's text, but never a path separator."""
+    return any(name == path or (name.endswith(path) and b"/" not in name[:-len(path)]) for path in allowed)
 
 
 def build_worker(root: Path, target_dir: Path) -> Path:

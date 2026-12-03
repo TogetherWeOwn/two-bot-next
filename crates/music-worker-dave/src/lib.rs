@@ -3,7 +3,6 @@
 use std::{
     cell::Cell,
     ffi::{c_char, c_int, c_uint, c_void, CString},
-    path::Path,
     ptr::{self, NonNull},
     rc::Rc,
     slice,
@@ -28,11 +27,16 @@ macro_rules! api {
         struct Api { _library: Library, $( $name: $signature ),+ }
 
         impl Api {
-            unsafe fn load(path: &Path) -> Result<Self, Error> {
+            /// Opens the image's pinned libdave: the only library a release build opens.
+            unsafe fn load() -> Result<Self, Error> {
+                // SAFETY: the pinned library has this ABI.
+                unsafe { Self::bind(Library::new(LIBDAVE).map_err(|_| Error)?) }
+            }
+
+            unsafe fn bind(library: Library) -> Result<Self, Error> {
                 // SAFETY: the caller supplies the pinned library or a trusted
                 // test fixture with the same ABI. The library stays loaded.
                 unsafe {
-                    let library = Library::new(path).map_err(|_| Error)?;
                     $(let $name = *library.get::<$signature>($symbol).map_err(|_| Error)?;)+
                     Ok(Self { _library: library, $($name),+ })
                 }
@@ -136,7 +140,7 @@ impl Session {
         let api = API
             .get_or_init(|| {
                 // SAFETY: only the pinned image build installs this absolute path.
-                let api = unsafe { Api::load(Path::new(LIBDAVE)) }.ok()?;
+                let api = unsafe { Api::load() }.ok()?;
                 // SAFETY: the process-wide sink is installed once, before sessions.
                 unsafe { (api.log_sink)(discard_log) };
                 Some(api)
