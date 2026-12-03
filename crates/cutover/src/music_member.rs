@@ -60,30 +60,35 @@ pub(crate) async fn fence_erased_member(
     Ok(())
 }
 
-async fn lock(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+/// `members` sorts first, matching the erasure paths that lock it too.
+async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
+    let tables = members.then_some("members").into_iter().chain(LOCK_TABLES);
     let sql = format!(
         "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
          LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE;",
-        LOCK_TABLES
+        tables
             .map(|table| format!("public.{table}"))
+            .collect::<Vec<_>>()
             .join(", ")
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(tx).await?;
     Ok(())
 }
 
-/// `GUILD_MEMBER_REMOVE`: purge the member's favorites and naming preference
-/// and fence later writes, in one transaction.
+/// `GUILD_MEMBER_REMOVE`: purge music rows, record the departure [`write()`]
+/// checks and fence later writes in one transaction.
 pub async fn erase_departed_member(
     pool: &PgPool,
     guild: &str,
     member: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    lock(&mut tx).await?;
+    lock(&mut tx, true).await?;
     sqlx::query(
         "WITH favorites AS (DELETE FROM public.music_favorites
-                            WHERE guild_id = $1 AND member_user_id = $2)
+                            WHERE guild_id = $1 AND member_user_id = $2),
+              departed AS (UPDATE public.members SET left_at = clock_timestamp()
+                           WHERE guild_id = $1 AND member_id = $2 AND left_at IS NULL)
          DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
     )
     .bind(guild)
@@ -107,7 +112,7 @@ pub async fn write(
     let interaction_ms = i64::try_from((interaction_id >> 22) + DISCORD_EPOCH_MS)
         .map_err(|_| sqlx::Error::InvalidArgument("invalid interaction id".into()))?;
     let mut tx = pool.begin().await?;
-    lock(&mut tx).await?;
+    lock(&mut tx, false).await?;
     let (fenced, deletion, current): (bool, bool, bool) = sqlx::query_as(
         "WITH interaction AS (SELECT to_timestamp($3::double precision / 1000) AS at)
          SELECT

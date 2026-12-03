@@ -33,15 +33,6 @@ async fn database() -> Option<TestDatabase> {
     )
 }
 
-async fn sql(pool: &PgPool, query: &str, member: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(query.to_owned()))
-        .bind(GUILD)
-        .bind(member)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
 /// A Discord interaction created now by the database clock, after the clock
 /// has moved past any cutoff written so far.
 async fn interaction(pool: &PgPool) -> u64 {
@@ -56,9 +47,11 @@ async fn interaction(pool: &PgPool) -> u64 {
 }
 
 async fn join(pool: &PgPool, member: &str) {
-    let query = "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, clock_timestamp())
-         ON CONFLICT (guild_id, member_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL";
-    sql(pool, query, member).await;
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, clock_timestamp())
+         ON CONFLICT (guild_id, member_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL",
+    )
+    .bind(GUILD).bind(member).execute(pool).await.unwrap();
 }
 
 /// The member's music rows, then whether a fence exists for them.
@@ -102,11 +95,8 @@ async fn remove(pool: &PgPool, removal: Removal, member: &str) {
             };
             erase_member(pool, GUILD, member, mode).await.unwrap();
         }
-        Removal::MemberRemove => {
-            let leave = "UPDATE members SET left_at = clock_timestamp() WHERE guild_id = $1 AND member_id = $2";
-            sql(pool, leave, member).await;
-            erase_departed_member(pool, GUILD, member).await.unwrap();
-        }
+        // The purge itself records the leave; the gateway projects it later.
+        Removal::MemberRemove => erase_departed_member(pool, GUILD, member).await.unwrap(),
     }
 }
 
@@ -161,6 +151,7 @@ async fn prove(removal: Removal) {
             .await
             .unwrap()
     });
+    let mut queued = false;
     for _ in 0..400 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'music_favorites'::regclass",
@@ -168,11 +159,16 @@ async fn prove(removal: Removal) {
         .fetch_one(pool)
         .await
         .unwrap();
-        if waiting == 2 {
+        queued = waiting == 2;
+        if queued {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert!(
+        queued,
+        "{removal:?}: removal and write must both wait on the music locks"
+    );
     gate.commit().await.unwrap();
     purge.await.unwrap();
     assert!(matches!(racer.await.unwrap(), Ok(()) | Err(_)));
