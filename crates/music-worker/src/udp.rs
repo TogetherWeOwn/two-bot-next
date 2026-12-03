@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
 use music_worker_dave::Session;
 use tokio::net::UdpSocket;
-use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_LEN};
+use two_bot_voice_probe::discovery::{decode_response, encode_request};
 
 use crate::Failure;
 
@@ -17,7 +17,12 @@ pub struct VoiceUdp {
 }
 
 impl VoiceUdp {
-    pub async fn discover(peer: SocketAddr, ssrc: u32) -> Result<(Self, SocketAddr), Failure> {
+    /// IP discovery. Any other datagram that arrives first counts in `media` and is dropped.
+    pub async fn discover(
+        peer: SocketAddr,
+        ssrc: u32,
+        media: &mut u64,
+    ) -> Result<(Self, SocketAddr), Failure> {
         let bind = if peer.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -26,13 +31,19 @@ impl VoiceUdp {
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(peer).await?;
         socket.send(&encode_request(ssrc)).await?;
-        let mut reply = [0; DISCOVERY_LEN + 1];
-        let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut reply))
-            .await
-            .map_err(|_| Failure::Socket)??;
-        let address = decode_response(&reply[..size], ssrc)
-            .map_err(|_| Failure::Protocol)?
-            .source;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut datagram = [0; 1500];
+        let address = loop {
+            let size = tokio::time::timeout_at(deadline, socket.recv(&mut datagram))
+                .await
+                .map_err(|_| Failure::Socket)??;
+            let datagram = &datagram[..size];
+            match decode_response(datagram, ssrc) {
+                Ok(reply) => break reply.source,
+                _ if datagram == ssrc.to_be_bytes() => {}
+                _ => *media += 1,
+            }
+        };
         Ok((
             Self {
                 socket,

@@ -135,7 +135,7 @@ pub async fn play(
                                 return Err(Failure::Protocol);
                             }
                             send(&mut socket, json_message(15, json!({"any": 0}))).await?;
-                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc).await?;
+                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut 0).await?;
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
                                 "address": address.ip().to_string(), "port": address.port(), "mode": MODE,

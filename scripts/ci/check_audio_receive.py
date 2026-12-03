@@ -39,11 +39,18 @@ DECODER = (
 MUSIC_RECEIVE = DECODER + r"|\bopusic_(?:c|sys)\s*::[^;]*\b(?:Decoder|decoder)\b"
 DECRYPT_CALL = r"(?:\.|::)\s*decrypt\b"
 FORBIDDEN_SYMBOL = re.compile(
-    DECODER + r"|\b(?:__libc_dlopen_mode|dlopen|dlmopen|daveDecryptor\w*)\b"
+    DECODER + r"|\bdaveDecryptor\w*\b"
     r"|\b(?:VoiceTick|VoicePacket|VoiceData|VoiceReceiver|OpusDecoder)\b"
     # Rust v0 demangles inherent methods as <crate[hash]::Type>::method.
     r"|\bdavey(?:\[[0-9a-f]+\])?::(?:\w+::)*DaveSession>?::decrypt\b"
 )
+# The worker may load a library at run time only through music-worker-dave,
+# and its ELF may name no shared object besides the pinned libdave.
+LOADER_SYMBOL = re.compile(r"\b(?:__libc_dlopen_mode|dlopen|dlmopen)\b")
+LOADER_SOURCE = re.compile(r"\b(?:libloading|dlopen|dlmopen|__libc_dlopen_mode)\b")
+PINNED_LIBRARY = b"/opt/dave/lib/libdave.so"
+# Rust string literals are not NUL-terminated, so a name may run into the next literal.
+SHARED_OBJECT = re.compile(rb"[\w./+-]*\.so(?:\.\d+)*")
 OPUS_LIBRARY = re.compile(r"(?:lib)?opus[\w.-]*\.so(?:\..*)?", re.IGNORECASE)
 SYMBOL_ROW = re.compile(r"^[ \t]*\d+:[ \t]+(?:\S+[ \t]+){2}(\S+)[ \t]+(?:\S+[ \t]+){3}(.+)$", re.MULTILINE)
 BUILD_TARGET = "x86_64-unknown-linux-gnu"
@@ -147,6 +154,9 @@ def check(root: Path, workspace: dict) -> list[str]:
             # The compiler excludes this entire module from the release, even if a caller imports it.
             pattern = synthetic_test_pattern
         match = pattern.search(source)
+        if not match and any(path.is_relative_to(path_root) for path_root in music_dirs) \
+                and not path.is_relative_to(root / Path(MUSIC_MANIFESTS[DAVE_BINDINGS]).parent):
+            match = LOADER_SOURCE.search(source)
         if match:
             line = source.count("\n", 0, match.start()) + 1
             violations.append(f"{filename}:{line}: disallowed audio-receive marker")
@@ -157,7 +167,7 @@ def check_binary(binary: Path) -> list[str]:
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("music-worker artifact is missing or is not executable")
     elf = subprocess.run(
-        ["readelf", "--wide", "--file-header", "--syms", "--dynamic", "--demangle", str(binary.resolve())],
+        ["readelf", "--wide", "--file-header", "--program-headers", "--syms", "--dynamic", "--demangle", str(binary.resolve())],
         check=True, capture_output=True, text=True, errors="replace", timeout=60,
         env={**os.environ, "LC_ALL": "C"},
     )
@@ -173,9 +183,18 @@ def check_binary(binary: Path) -> list[str]:
         match = FORBIDDEN_SYMBOL.search(symbol) if kind != "FILE" else None
         if match:
             violations.add(f"music-worker ELF: disallowed symbol {match[0]}")
-    for library in re.findall(r"\((?:NEEDED|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\).*?\[([^\]]+)\]", elf.stdout):
+    needed = re.findall(r"\((?:NEEDED|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\).*?\[([^\]]+)\]", elf.stdout)
+    for library in needed:
         if OPUS_LIBRARY.fullmatch(Path(library).name):
             violations.add(f"music-worker ELF: disallowed dynamic library {library!r}")
+    interpreter = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", elf.stdout)
+    if any(LOADER_SYMBOL.search(symbol) for kind, symbol in SYMBOL_ROW.findall(elf.stdout) if kind != "FILE"):
+        content = binary.read_bytes()
+        allowed = [PINNED_LIBRARY, *(name.encode() for name in needed + interpreter)]
+        unpinned = sorted({name.decode("ascii", "replace") for name in SHARED_OBJECT.findall(content)
+                           if (b"/" in name or b"lib" in name) and not name.endswith(tuple(allowed))})
+        if PINNED_LIBRARY not in content or unpinned:
+            violations.add(f"music-worker ELF: runtime loader may name only {PINNED_LIBRARY.decode()}, found {unpinned}")
     return sorted(violations)
 
 
