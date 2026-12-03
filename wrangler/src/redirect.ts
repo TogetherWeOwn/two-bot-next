@@ -41,8 +41,10 @@
  *   case-insensitive, tolerates leading/trailing slashes, percent-decodes
  *   (malformed escape → 404). Disabled campaigns still redirect.
  * - Privacy (docs/PRIVACY.md in two-bot): a click is a campaign + timestamp.
- *   No cookies, IP, UA, referrer — nothing about the visitor is stored,
- *   logged, or set. Caller keys stay only in the isolate's rate-limit buckets.
+ *   No cookies, IP, UA, referrer — this code stores, logs or sets nothing
+ *   about the visitor. Caller keys stay only in the isolate's rate-limit
+ *   buckets. Cloudflare's sampled traces still keep path, UA and coarse
+ *   location (docs/redirect-configuration.md).
  */
 
 export interface Campaign {

@@ -64,7 +64,11 @@ or `internal` (everything else, including non-`Error` throws and errors whose
 `wrangler/src/redirect.ts`). Arbitrary thrown strings, error names/messages/stacks,
 connection strings, visitor IP, query string, user agent and referrer are not
 included. Invalid stored codes and click-write failures also use class-only
-diagnostics.
+diagnostics. Separately, Cloudflare Workers Observability retains platform
+request metadata: sampled traces (all in staging, 10% in production) record
+the path, User-Agent and Cloudflare-derived city/region for seven days, with
+query strings removed. Privacy Policy V12 discloses this; the redirect code
+itself stores nothing about the visitor.
 
 Divergence from legacy `b62ff28`: the Node service also logged
 `invite_redirect_decode_failed` with the raw request path when a percent-escape
