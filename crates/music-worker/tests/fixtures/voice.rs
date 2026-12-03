@@ -32,6 +32,8 @@ pub enum Step {
     Quiet(u64),
     /// Send a binary frame over the worker's 256 KiB payload limit.
     Oversize,
+    /// Send a WebSocket ping.
+    Ping,
     /// Close the WebSocket with this code.
     Close(u16),
     /// Keep the connection open without reading it again.
@@ -129,6 +131,10 @@ impl VoiceServer {
                             }
                         }
                     }
+                }
+                Step::Ping => {
+                    let ws = ws.as_mut().unwrap();
+                    ws.send(Message::ping(vec![1])).await.unwrap();
                 }
                 Step::Oversize => {
                     let ws = ws.as_mut().unwrap();
@@ -237,4 +243,41 @@ pub fn hello(ms: u32) -> Step {
 /// Op 4: the transport key, the AEAD mode and DAVE v1.
 pub fn key() -> Value {
     json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1})
+}
+
+/// A finished `voice::play` run against a scripted server.
+pub struct Played {
+    pub result: Result<usize, crate::Failure>,
+    pub stats: crate::Stats,
+    /// The voice-state requests: true rejoins, false leaves.
+    pub updates: Vec<bool>,
+    pub server: tokio::task::JoinHandle<Seen>,
+}
+
+/// Play one frame against `script`. With `confirm`, the gateway confirms a leave at once.
+pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Played {
+    music_worker_dave::use_fixture().unwrap();
+    let server = VoiceServer::bind().await;
+    let join = join_at(&server.endpoint);
+    let script = script(server.ready());
+    let server = tokio::spawn(server.run(script));
+    let (left, departure) = tokio::sync::watch::channel(false);
+    let updates = std::cell::RefCell::new(Vec::new());
+    let mut stats = crate::Stats::default();
+    let opus = [vec![1, 2, 3]];
+    let result = crate::voice::play(&join, &opus, &mut stats, departure, |rejoin| {
+        updates.borrow_mut().push(rejoin);
+        if confirm {
+            let _ = left.send(!rejoin);
+        }
+        Ok(())
+    });
+    let timeout = std::time::Duration::from_secs(10);
+    let result = tokio::time::timeout(timeout, result).await.unwrap();
+    Played {
+        result,
+        stats,
+        updates: updates.into_inner(),
+        server,
+    }
 }

@@ -415,67 +415,53 @@ mod voice_server;
 
 #[tokio::test]
 async fn voice_session_keys_plays_resumes_and_drains() {
-    use std::{cell::RefCell, time::Duration};
-    use voice_server::{hello, key, Step::*, VoiceServer};
-
-    music_worker_dave::use_fixture().unwrap();
-    let server = VoiceServer::bind().await;
-    let join = voice_server::join_at(&server.endpoint);
-    let ready = server.ready();
-    let script = vec![
-        Accept,
-        hello(250),
-        Expect(0),
-        Send(2, ready),
-        Expect(15),
-        Discover,
-        Media,
-        Expect(1),
-        Send(4, key()),
-        Expect(26),
-        // Keyed for transport, but no audio before DAVE is ready.
-        Quiet(100),
-        // The external sender (seq 1), then a welcome with transition 0 (seq 2): DAVE is ready.
-        Binary(vec![0, 1, 25, 4]),
-        Binary(vec![0, 2, 30, 0, 0, 1]),
-        Expect(5),
-        Frames(2),
-        Close(4015),
-        Accept,
-        Expect(7),
-        Send(9, Value::Null),
-        // No audio until the resume heartbeat is acknowledged.
-        Quiet(100),
-        Frames(6),
-    ];
-    let server = tokio::spawn(server.run(script));
-    let (left, departure) = tokio::sync::watch::channel(false);
-    let updates = RefCell::new(Vec::new());
-    let mut stats = Stats::default();
-    let opus = [vec![1, 2, 3]];
-    let played = voice::play(&join, &opus, &mut stats, departure, |rejoin| {
-        updates.borrow_mut().push(rejoin);
-        // Discord confirms the leave at once.
-        let _ = left.send(!rejoin);
-        Ok(())
-    });
-    let played = tokio::time::timeout(Duration::from_secs(10), played).await;
-    assert!(matches!(played, Ok(Ok(1))), "{played:?}");
-    let seen = server.await.unwrap();
-    assert_eq!(seen.frames, 6);
-    assert_eq!(seen.resume_ack, Some(2));
-    for op in [0, 15, 1, 26, 5, 7, 3] {
-        assert!(seen.ops.contains(&op), "op {op} in {:?}", seen.ops);
-    }
-    assert_eq!(*updates.borrow(), [true, false]);
-    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
-    assert!(!stats.unobserved);
+    use voice_server::{hello, key, Step::*};
+    let script = |ready| {
+        vec![
+            Accept,
+            hello(250),
+            Expect(0),
+            Send(2, ready),
+            Expect(15),
+            Discover,
+            Media,
+            Expect(1),
+            Send(4, key()),
+            Expect(26),
+            // Keyed for transport, but no audio before DAVE is ready.
+            Quiet(100),
+            // The external sender (seq 1), then a welcome with transition 0 (seq 2): DAVE is ready.
+            Binary(vec![0, 1, 25, 4]),
+            Binary(vec![0, 2, 30, 0, 0, 1]),
+            Expect(5),
+            Ping,
+            Frames(2),
+            Close(4015),
+            Accept,
+            Expect(7),
+            Send(9, Value::Null),
+            // No audio until the resume heartbeat is acknowledged.
+            Quiet(100),
+            Frames(6),
+        ]
+    };
+    let run = voice_server::play(script, true).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(1)");
+    let seen = run.server.await.unwrap();
+    assert_eq!((seen.frames, seen.resume_ack), (6, Some(2)));
+    let ops = [0, 15, 1, 26, 5, 7, 3];
+    assert!(ops.iter().all(|op| seen.ops.contains(op)), "{:?}", seen.ops);
+    assert_eq!(run.updates, [true, false]);
+    let stats = run.stats;
+    assert_eq!(
+        (stats.close_4017, stats.media_datagrams, stats.unobserved),
+        (0, 1, false)
+    );
 }
 
 #[tokio::test]
 async fn voice_session_failures_end_with_their_cause() {
-    use std::time::Duration;
-    use voice_server::{bad_ready, hello, keyed, Step::*, VoiceServer};
+    use voice_server::{bad_ready, hello, keyed, Step::*};
 
     type Script = fn(Value) -> Vec<voice_server::Step>;
     let cases: [(Script, &str); 11] = [
@@ -516,54 +502,35 @@ async fn voice_session_failures_end_with_their_cause() {
             "Timeout",
         ),
     ];
-    music_worker_dave::use_fixture().unwrap();
     for (case, (script, failure)) in cases.into_iter().enumerate() {
-        let server = VoiceServer::bind().await;
-        let join = voice_server::join_at(&server.endpoint);
-        let script = script(server.ready());
-        let server = tokio::spawn(server.run(script));
-        let mut stats = Stats::default();
-        let (_left, departure) = tokio::sync::watch::channel(false);
-        let opus = [vec![1]];
-        let played = voice::play(&join, &opus, &mut stats, departure, |_| Ok(()));
-        let played = tokio::time::timeout(Duration::from_secs(10), played).await;
+        let run = voice_server::play(script, false).await;
         assert_eq!(
-            format!("{:?}", played.unwrap()),
+            format!("{:?}", run.result),
             format!("Err({failure})"),
             "case {case}"
         );
-        assert_eq!(stats.close_4017, u32::from(case == 1), "case {case}");
-        server.abort();
+        assert_eq!(run.stats.close_4017, u32::from(case == 1), "case {case}");
+        run.server.abort();
     }
 }
 
 #[tokio::test]
 async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
-    use std::time::Duration;
-    use voice_server::{Step::*, VoiceServer};
-
-    music_worker_dave::use_fixture().unwrap();
-    let server = VoiceServer::bind().await;
-    let join = voice_server::join_at(&server.endpoint);
-    let script = voice_server::keyed(
-        server.ready(),
-        [
-            Frames(6),
-            // Ingress during the drain is still counted.
-            Media,
-            // The voice server drops the session, but the gateway never confirms the leave.
-            Close(4014),
-            Hold,
-        ],
-    );
-    let server = tokio::spawn(server.run(script));
-    let (_left, departure) = tokio::sync::watch::channel(false);
-    let mut stats = Stats::default();
-    let opus = [vec![1, 2, 3]];
-    let played = voice::play(&join, &opus, &mut stats, departure, |_| Ok(()));
-    let played = tokio::time::timeout(Duration::from_secs(10), played).await;
-    assert!(matches!(played, Ok(Ok(1))), "{played:?}");
-    assert!(stats.unobserved);
-    assert_eq!(stats.media_datagrams, 1);
-    server.abort();
+    use voice_server::{keyed, Step::*};
+    // Ingress during the drain is counted; then the voice server drops the session,
+    // but the gateway never confirms the leave.
+    let script = |ready| keyed(ready, [Frames(6), Media, Close(4014), Hold]);
+    let run = voice_server::play(script, false).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(1)");
+    assert_eq!((run.stats.media_datagrams, run.stats.unobserved), (1, true));
+    run.server.abort();
+    // A failure after the leave only cuts the count short: the audio has played, so no retry.
+    let run = voice_server::play(
+        |ready| keyed(ready, [Frames(6), Binary(vec![0]), Hold]),
+        false,
+    )
+    .await;
+    assert_eq!(format!("{:?}", run.result), "Ok(1)");
+    assert!(run.stats.unobserved);
+    run.server.abort();
 }

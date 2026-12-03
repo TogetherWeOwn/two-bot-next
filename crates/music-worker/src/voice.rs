@@ -76,9 +76,27 @@ pub async fn play(
     join: &Join,
     opus: &[Vec<u8>],
     stats: &mut Stats,
-    mut left: tokio::sync::watch::Receiver<bool>,
+    left: tokio::sync::watch::Receiver<bool>,
     // Self-deafened voice state: true rejoins this channel, false leaves it.
     voice_state: impl Fn(bool) -> Result<(), Failure>,
+) -> Result<usize, Failure> {
+    let mut draining = false;
+    let result = session(join, opus, stats, left, voice_state, &mut draining).await;
+    // Once the leave is sent the audio has played; a later failure only cuts the ingress count short.
+    if draining && result.is_err() {
+        stats.unobserved = true;
+        return Ok(opus.len());
+    }
+    result
+}
+
+async fn session(
+    join: &Join,
+    opus: &[Vec<u8>],
+    stats: &mut Stats,
+    mut left: tokio::sync::watch::Receiver<bool>,
+    voice_state: impl Fn(bool) -> Result<(), Failure>,
+    draining: &mut bool,
 ) -> Result<usize, Failure> {
     let uri = voice_url(&join.endpoint)?;
     let mut socket = connect(&uri).await?;
@@ -107,7 +125,6 @@ pub async fn play(
     // After the last frame, leave and keep counting ingress until Discord confirms it.
     let drain = time::sleep(Duration::from_secs(86_400));
     tokio::pin!(drain);
-    let mut draining = false;
     loop {
         tokio::select! {
             message = socket.next(), if !socket_closed => {
@@ -117,7 +134,7 @@ pub async fn play(
                         let code = closed.as_ref().and_then(|result| result.as_ref().ok())
                             .and_then(Message::as_close).map(|(code, _)| u16::from(code));
                         if code == Some(4017) { stats.close_4017 += 1; }
-                        if draining {
+                        if *draining {
                             // Discord closes the socket after the leave; wait for the gateway to confirm it.
                             socket_closed = true;
                             continue;
@@ -192,6 +209,9 @@ pub async fn play(
                     let [high, low, op, payload @ ..] = &message.as_payload()[..] else { return Err(Failure::Protocol); };
                     if let Some(response) = dave.binary(*op, payload)? { send(&mut socket, response).await?; }
                     seq = i32::from(u16::from_be_bytes([*high, *low]));
+                } else if message.is_ping() {
+                    // Write the library's queued pong before reading more, so pongs cannot pile up.
+                    time::timeout(Duration::from_secs(3), socket.flush()).await.map_err(|_| Failure::Timeout)?.map_err(|_| Failure::Socket)?;
                 }
             }
             // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
@@ -209,17 +229,17 @@ pub async fn play(
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
             }
-            confirmed = left.wait_for(|left| *left), if draining => {
+            confirmed = left.wait_for(|left| *left), if *draining => {
                 // A dropped sender is no confirmation.
                 stats.unobserved |= confirmed.is_err();
                 return Ok(opus.len());
             }
-            () = &mut drain, if draining => {
+            () = &mut drain, if *draining => {
                 stats.unobserved = true;
                 return Ok(opus.len());
             }
-            () = &mut stall, if !draining => return Err(Failure::Timeout),
-            _ = frame.tick(), if !resuming && !draining && dave.ready() => {
+            () = &mut stall, if !*draining => return Err(Failure::Timeout),
+            _ = frame.tick(), if !resuming && !*draining && dave.ready() => {
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
                 if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
                 let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
@@ -227,7 +247,7 @@ pub async fn play(
                 sent += 1;
                 stall.as_mut().reset(time::Instant::now() + STALL);
                 if sent == opus.len() + 5 {
-                    draining = true;
+                    *draining = true;
                     voice_state(false)?;
                     drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
                 }
