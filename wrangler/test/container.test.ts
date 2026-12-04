@@ -3353,7 +3353,9 @@ test("Worker and DO private scrape preserve the bounded REST guard fixture", asy
   for (const [path, auth, expected] of [
     ["/metrics", `Bearer ${token}`, 404],
     ["/ops/metrics", "", 401],
+    ["/ops/metrics?view=event-store", "", 401],
     ["/ops/metrics", `Bearer ${token}`, 200],
+    ["/ops/metrics?view=event-store", `Bearer ${token}`, 200],
   ] as const) {
     const response = await worker.fetch(new Request(`https://worker.invalid${path}`, {
       headers: auth ? { authorization: auth } : {},
@@ -3367,7 +3369,9 @@ test("Worker and DO private scrape preserve the bounded REST guard fixture", asy
       assert.equal(upstream.mock.callCount(), 0, "public/unauthenticated calls never reach the container");
     }
   }
-  assert.equal(upstream.mock.callCount(), 1);
+  assert.deepEqual(upstream.mock.calls.map(call => call.arguments[0]), [
+    "http://c/metrics", "http://c/metrics?view=event-store",
+  ]);
 });
 
 for (const path of ["/ops/summary", "/ops/gateway", "/ops/backfill", "/ops/backfill/progress"]) {

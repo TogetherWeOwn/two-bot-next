@@ -133,23 +133,20 @@ The reader has a two-second deadline and does not run as a background job.
 
 ### Sizing telemetry
 
-`/metrics` and the authenticated Worker route `/ops/metrics` publish the
-`two_bot_event_store_` metrics below. The sampler reads every 15 minutes
-while Statbot capture is configured with retention in execute mode. With
-capture off, every sizing series reads zero and the sampler stays off.
+Scrape `/metrics?view=event-store` or the authenticated Worker route
+`/ops/metrics?view=event-store` for the `two_bot_event_store_` metrics below.
+The sampler reads every 15 minutes with capture and retention execute
+enabled, and serves zeros without sampling when capture is off.
 
 | Metric suffix | Reading |
 | --- | --- |
-| `capture_enabled`, `sample_timestamp_seconds` | Capture gate and time of the last successful storage sample. |
+| `capture_enabled`, `sample_timestamp_seconds` | Configured capture and retention gates, and time of the last successful storage sample. |
 | `rows_estimate{kind}` | Table-wide live row estimate apportioned using PostgreSQL ANALYZE frequencies. `other` includes kinds outside the metric vocabulary and rows the catalog could not attribute. Rare kinds can appear as zero. |
 | `table_bytes`, `index_bytes` | Allocated table bytes including TOAST, and allocated index bytes. Add them for total size. |
 | `growth_bytes_per_day` | Signed net change in allocated bytes normalized to a day, over up to a day of samples since boot. The first sample has no rate. |
-| `backfill_lag_seconds`, `backfill_lag_observed` | Age of the latest committed history page cursor for the configured guild. It also grows while a completed or paused backfill is idle. |
-| `rollup_calls`, `rollup_latency_seconds` | Calls and mean execution time of the tagged analytics query under the bot's database login, where `pg_stat_statements` is available. |
+| `backfill_lag_seconds`, `backfill_lag_observed` | Age of the latest committed history page cursor for the configured guild, observed when the cursor table has at most 1,024 rows. |
+| `rollup_calls`, `rollup_latency_seconds`, `rollup_latency_observed` | Calls and mean execution time since the last stats reset, once `pg_stat_statements` observes the tagged `analytics-rollup` CLI query under the bot's database login. |
 | `rollup_cpu_seconds`, `rollup_cpu_observed` | Cumulative execution CPU where `pg_stat_kcache` provides it. PlanetScale exposes CPU and latency through Query Insights under the `two_bot_query=event_store_rollup` tag. |
-
-Use the optloop readout seven days after live activation. Compare fresh
-storage samples and include the provider's seven-day rollup totals.
 
 ### Lag threshold
 

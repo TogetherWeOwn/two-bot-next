@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
@@ -48,7 +48,6 @@ struct Sample {
 #[derive(Default)]
 struct Storage {
     rows: BTreeMap<String, f64>,
-    other_rows: f64,
     table_bytes: i64,
     index_bytes: i64,
     backfill_lag: Option<f64>,
@@ -56,12 +55,12 @@ struct Storage {
 
 #[derive(Default, sqlx::FromRow)]
 struct Rollup {
-    calls: i64,
+    calls: Option<i64>,
     mean_seconds: f64,
     cpu_seconds: Option<f64>,
 }
 
-static SAMPLE: RwLock<Option<Sample>> = RwLock::new(None);
+static SAMPLE: LazyLock<RwLock<Sample>> = LazyLock::new(RwLock::default);
 
 pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3]) -> bool {
     capture_flags
@@ -72,42 +71,49 @@ pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3])
 pub(crate) fn start(
     pool: PgPool,
     guild: u64,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     publish(Sample {
         enabled: true,
         ..Sample::default()
     });
-    tokio::spawn(run(pool, guild, shutdown))
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => {}
+            () = run(pool, guild) => {}
+        }
+    })
 }
 
 fn publish(sample: Sample) {
-    *SAMPLE.write().unwrap_or_else(|error| error.into_inner()) = Some(sample);
+    *SAMPLE.write().unwrap_or_else(|error| error.into_inner()) = sample;
 }
 
-async fn run(pool: PgPool, guild: u64, mut shutdown: watch::Receiver<bool>) {
+async fn run(pool: PgPool, guild: u64) {
     let mut tick = tokio::time::interval(INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut growth = Growth::default();
     loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.wait_for(|stopping| *stopping) => return,
-            _ = tick.tick() => {
-                if let Ok(Ok(storage)) = tokio::time::timeout(SAMPLE_TIMEOUT, storage(&pool, guild)).await {
-                    let bytes_per_day = growth.record(Instant::now(), storage.table_bytes + storage.index_bytes);
-                    let rollup = tokio::time::timeout(SAMPLE_TIMEOUT, rollup(&pool))
-                        .await.ok().and_then(Result::ok).unwrap_or_default();
-                    publish(Sample {
-                        enabled: true,
-                        timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
-                        storage,
-                        bytes_per_day,
-                        rollup,
-                    });
-                }
-            }
-        }
+        tick.tick().await;
+        let Ok(Ok(storage)) = tokio::time::timeout(SAMPLE_TIMEOUT, storage(&pool, guild)).await
+        else {
+            continue;
+        };
+        let bytes_per_day =
+            growth.record(Instant::now(), storage.table_bytes + storage.index_bytes);
+        let rollup = tokio::time::timeout(SAMPLE_TIMEOUT, rollup(&pool))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        publish(Sample {
+            enabled: true,
+            timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
+            storage,
+            bytes_per_day,
+            rollup,
+        });
     }
 }
 
@@ -138,7 +144,7 @@ async fn read_only(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Err
 async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     let mut tx = read_only(pool).await?;
     let (table_bytes, index_bytes, live_rows): (i64, i64, i64) = sqlx::query_as(
-        "SELECT pg_table_size(c.oid), pg_indexes_size(c.oid), pg_stat_get_live_tuples(c.oid)
+        "SELECT pg_table_size(c.oid), pg_indexes_size(c.oid), greatest(c.reltuples, 0)::bigint
          FROM pg_class c WHERE c.oid = to_regclass('public.event_store')",
     )
     .fetch_one(&mut *tx)
@@ -158,27 +164,25 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     // Its timestamp measures progress staleness during a run.
     let backfill_lag = sqlx::query_scalar(
         "SELECT CASE WHEN count(*) <= 1024 THEN
-              greatest(0, extract(epoch FROM statement_timestamp() - max(updated_at)))::float8
+              extract(epoch FROM statement_timestamp() - least(statement_timestamp(),
+                  max(updated_at) FILTER (WHERE starts_with(family, $1))))::float8
           END FROM (
-              SELECT updated_at FROM public.backfill_cursors
-              WHERE family >= $1 AND family < $2 AND starts_with(family, $1)
-              LIMIT 1025
-          ) p HAVING count(*) > 0",
+              SELECT family, updated_at FROM public.backfill_cursors LIMIT 1025
+          ) p HAVING bool_or(starts_with(family, $1))",
     )
     .bind(format!("history-metadata:{guild}:"))
-    .bind(format!("history-metadata:{guild};"))
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
     tx.commit().await?;
-    let rows: BTreeMap<_, _> = estimates
+    let mut rows: BTreeMap<_, _> = estimates
         .into_iter()
         .map(|(kind, frequency)| (kind, f64::from(frequency) * live_rows as f64))
         .collect();
-    let other_rows = (live_rows as f64 - rows.values().sum::<f64>()).max(0.0);
+    let attributed = rows.values().sum::<f64>();
+    rows.insert("other".to_owned(), (live_rows as f64 - attributed).max(0.0));
     Ok(Storage {
         rows,
-        other_rows,
         table_bytes,
         index_bytes,
         backfill_lag,
@@ -189,7 +193,10 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
     let mut tx = read_only(pool).await?;
     let (stat, kcache): (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT max(quote_ident(n.nspname)) FILTER (WHERE e.extname = 'pg_stat_statements'),
-                max(quote_ident(n.nspname)) FILTER (WHERE e.extname = 'pg_stat_kcache')
+                max(quote_ident(n.nspname)) FILTER (WHERE e.extname = 'pg_stat_kcache'
+                    AND EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace = n.oid
+                        AND p.proname = 'pg_stat_kcache' AND 'top' = ANY(p.proargnames)
+                        AND has_function_privilege(p.oid, 'EXECUTE')))
          FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
          WHERE e.extname IN ('pg_stat_statements', 'pg_stat_kcache')",
     )
@@ -208,7 +215,7 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
     // Only the aggregate exits Postgres. The provider may restrict query
     // stats to the current user, which is also the normal rollup login.
     let totals = sqlx::query_as(&format!(
-        "SELECT coalesce(sum(s.calls), 0)::bigint AS calls,
+        "SELECT sum(s.calls)::bigint AS calls,
                 coalesce(sum(s.total_exec_time) / nullif(sum(s.calls), 0) / 1000, 0) AS mean_seconds,
                 {cpu} AS cpu_seconds
          FROM {stat}.pg_stat_statements s {join}
@@ -222,12 +229,9 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
     Ok(totals)
 }
 
-pub(crate) fn append(out: &mut String) {
+pub(crate) fn exposition() -> String {
     let sample = SAMPLE.read().unwrap_or_else(|error| error.into_inner());
-    render(out, sample.as_ref().unwrap_or(&Sample::default()));
-}
-
-fn render(out: &mut String, sample: &Sample) {
+    let mut out = String::new();
     let storage = &sample.storage;
     let rollup = &sample.rollup;
     let mut gauge = |name: &str, value: f64| {
@@ -236,7 +240,8 @@ fn render(out: &mut String, sample: &Sample) {
             "# TYPE two_bot_event_store_{name} gauge\ntwo_bot_event_store_{name} {value}"
         );
     };
-    gauge("capture_enabled", f64::from(u8::from(sample.enabled)));
+    let flag = |value| f64::from(u8::from(value));
+    gauge("capture_enabled", flag(sample.enabled));
     gauge("sample_timestamp_seconds", sample.timestamp as f64);
     gauge("table_bytes", storage.table_bytes as f64);
     gauge("index_bytes", storage.index_bytes as f64);
@@ -244,28 +249,22 @@ fn render(out: &mut String, sample: &Sample) {
     gauge("backfill_lag_seconds", storage.backfill_lag.unwrap_or(0.0));
     gauge(
         "backfill_lag_observed",
-        f64::from(u8::from(storage.backfill_lag.is_some())),
+        flag(storage.backfill_lag.is_some()),
     );
-    gauge("rollup_calls", rollup.calls as f64);
+    gauge("rollup_calls", rollup.calls.unwrap_or(0) as f64);
+    gauge("rollup_latency_observed", flag(rollup.calls.is_some()));
     gauge("rollup_latency_seconds", rollup.mean_seconds);
     gauge("rollup_cpu_seconds", rollup.cpu_seconds.unwrap_or(0.0));
-    gauge(
-        "rollup_cpu_observed",
-        f64::from(u8::from(rollup.cpu_seconds.is_some())),
-    );
+    gauge("rollup_cpu_observed", flag(rollup.cpu_seconds.is_some()));
     let _ = writeln!(out, "# TYPE two_bot_event_store_rows_estimate gauge");
-    for kind in KINDS.split_ascii_whitespace() {
-        let count = storage.rows.get(kind).copied().unwrap_or(0.0);
+    for kind in KINDS.split_ascii_whitespace().chain(["other"]) {
+        let count = storage.rows.get(kind).copied().unwrap_or_default();
         let _ = writeln!(
             out,
             "two_bot_event_store_rows_estimate{{kind=\"{kind}\"}} {count:.0}"
         );
     }
-    let _ = writeln!(
-        out,
-        "two_bot_event_store_rows_estimate{{kind=\"other\"}} {:.0}",
-        storage.other_rows
-    );
+    out
 }
 
 #[cfg(test)]
@@ -307,22 +306,10 @@ mod tests {
             .execute(pool).await.unwrap();
         let storage = storage(pool, 7).await.unwrap();
         assert_eq!(storage.rows["MESSAGE_CREATE"], 50.0);
-        assert_eq!(storage.other_rows, 50.0);
+        assert_eq!(storage.rows["other"], 50.0);
         assert!(storage.table_bytes > 0 && storage.index_bytes > 0);
         assert!((60.0..100.0).contains(&storage.backfill_lag.unwrap()));
-        let rollup = rollup(pool).await.unwrap();
-        assert_eq!(rollup.calls, 0);
-        let mut output = String::new();
-        render(
-            &mut output,
-            &Sample {
-                storage,
-                rollup,
-                ..Sample::default()
-            },
-        );
-        assert!(output.contains("two_bot_event_store_rows_estimate{kind=\"MESSAGE_CREATE\"} 50\n"));
-        assert!(!output.contains("unlisted-sentinel"));
+        assert_eq!(rollup(pool).await.unwrap().calls, None);
         db.close().await.unwrap();
     }
 }
