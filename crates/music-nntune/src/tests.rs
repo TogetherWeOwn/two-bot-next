@@ -78,7 +78,9 @@ async fn refuses_a_stream_at_another_nntune_origin() {
         .and_then(|client| client.with_stream("https://other.nntune.com", None))
         .unwrap();
     let frame = tape.requests[0].clone();
-    client.capture = Some(Box::new(move |_| frame.response().ok_or(Error::Transport)));
+    client.capture = Some(Box::new(move |_| {
+        frame.clone().response().ok_or(Error::Transport)
+    }));
     let track = tape.canary_queue().start_next().unwrap().clone();
     let mut playback = Playback::new(Arc::new(client));
     assert_eq!(playback.advance(&track).await, Err(Error::Contract));
