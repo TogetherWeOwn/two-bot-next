@@ -91,11 +91,8 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
         false,
     );
     let staff = |permissions, options| {
-        let mut interaction = from_member(
-            slash("stats", Some(CHANNEL), options),
-            200000000000000001,
-            permissions,
-        );
+        let command = slash("stats", Some(CHANNEL), options);
+        let mut interaction = from_member(command, 200000000000000001, permissions);
         set_guild(&mut interaction, Some(Id::new(guild_id)));
         interaction
     };
@@ -105,24 +102,16 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
     set_guild(&mut foreign, None);
     runtime.on_interaction(&foreign).await;
     assert!(mock.requests().is_empty());
-    runtime
-        .on_interaction(&staff(Permissions::empty(), Vec::new()))
-        .await;
-    runtime
-        .on_interaction(&staff(Permissions::MANAGE_GUILD, Vec::new()))
-        .await;
-    runtime
-        .on_interaction(&staff(
-            Permissions::ADMINISTRATOR,
-            vec![option("range", CommandOptionValue::String("month".into()))],
-        ))
-        .await;
-    runtime
-        .on_interaction(&staff(
-            Permissions::ADMINISTRATOR,
-            vec![option("range", CommandOptionValue::Integer(7))],
-        ))
-        .await;
+    let month = option("range", CommandOptionValue::String("month".into()));
+    let wrong_type = option("range", CommandOptionValue::Integer(7));
+    for (permissions, options) in [
+        (Permissions::empty(), vec![]),
+        (Permissions::MANAGE_GUILD, vec![]),
+        (Permissions::ADMINISTRATOR, vec![month]),
+        (Permissions::ADMINISTRATOR, vec![wrong_type]),
+    ] {
+        runtime.on_interaction(&staff(permissions, options)).await;
+    }
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 7);

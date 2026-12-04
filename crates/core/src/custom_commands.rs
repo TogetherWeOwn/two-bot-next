@@ -1859,11 +1859,11 @@ mod tests {
         // `templateassistant`, `lockdown-preview`, and `automod-preview` are
         // unpublished until their slices land, but the names stay squatted:
         // reservations cover the publish set plus those three held names and
-        // `music`. Capacity math counts only the publishable set, so unused
+        // `music` and `stats`. Capacity math counts only the publishable set, so unused
         // slots keep accepting custom commands; the held names rejoin the
         // budget when published.
         assert!(published.is_subset(&reserved));
-        assert_eq!(reserved.len(), published.len() + 4);
+        assert_eq!(reserved.len(), published.len() + 5);
         assert!(reserved.contains("music") && !published.contains("music"));
         assert!(reserved.contains("templateassistant"));
         assert!(reserved.contains("lockdown-preview"));
