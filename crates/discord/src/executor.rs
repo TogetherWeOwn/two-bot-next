@@ -42,6 +42,7 @@ pub use crate::executor_metrics::InteractionAck;
 pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
+use crate::help_navigation::DiscoveryCallbackKind;
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -4305,6 +4306,7 @@ impl ActionExecutor {
             response,
             Instant::now() + self.inner.moderation_timeout,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4318,6 +4320,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         let interaction_id =
             Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
@@ -4342,7 +4345,11 @@ impl ActionExecutor {
             204 => {}
             _ => return Err(throw_for_status(&res)),
         }
+        let discovery_ack = discovery.map(|(kind, received)| (kind, received.elapsed()));
         InteractionAck::confirmed(interaction_id.get());
+        if let Some((kind, elapsed)) = discovery_ack {
+            kind.record_accepted(&response, elapsed);
+        }
         res.complete().await;
         Ok(())
     }
@@ -4475,6 +4482,28 @@ impl ActionExecutor {
             response,
             received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
             CallbackAdmission::StopAtCutoff,
+            None,
+        )
+        .await
+    }
+
+    /// Send a Help callback on the gateway receipt budget. A discovery kind
+    /// marks a rendered page eligible for a receipt after Discord accepts it.
+    pub async fn answer_help_since_receipt(
+        &self,
+        interaction_id: u64,
+        interaction_token: &str,
+        response: &twilight_model::http::interaction::InteractionResponse,
+        received: Instant,
+        discovery: Option<DiscoveryCallbackKind>,
+    ) -> Result<(), DiscordError> {
+        self.answer_interaction_retry_until(
+            interaction_id,
+            interaction_token,
+            response,
+            received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
+            CallbackAdmission::StopAtCutoff,
+            discovery.map(|kind| (kind, received)),
         )
         .await
     }
@@ -4494,6 +4523,7 @@ impl ActionExecutor {
             response,
             deadline,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4505,6 +4535,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         self.retry_admission_blocked_before(
             deadline,
@@ -4516,6 +4547,7 @@ impl ActionExecutor {
                     response,
                     deadline.min(Instant::now() + timeout),
                     callback_admission,
+                    discovery,
                 )
             },
         )
