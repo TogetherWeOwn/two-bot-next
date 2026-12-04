@@ -554,7 +554,12 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             "welcome-preview",
             "Privately preview the current welcome for a synthetic newcomer. No delivery.",
         )
-        .permissions(PERM_MANAGE_GUILD),
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "check-delivery",
+            "Check where the bot can post the welcome without sending it",
+            CommandOptionType::Boolean,
+        )]),
         // Optional browse selectors only: every call stays scoped to the
         // invoking guild; there is deliberately no guild, member or
         // live-guild override. The page ceiling mirrors
