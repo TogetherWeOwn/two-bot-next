@@ -89,7 +89,7 @@ pub(crate) async fn play_with(
     if opus.is_empty() {
         return Err(Failure::Config);
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut link = Link {
         shard: Shard::with_config(ShardId::ONE, config),
         ended: false,
