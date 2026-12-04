@@ -135,6 +135,7 @@ TWO staff with Manage Server or Administrator can use `/stats` in the
 home guild. It uses the existing guild command registry and responds
 privately. The command appears when message, membership and voice capture
 are all on and retention is executing. It defaults to Week.
+The built-in takes precedence over a saved custom command named `stats`.
 
 The overview reads captured activity for the past 24 hours, 7 days or 30
 days. It counts distinct message IDs, membership joins and leaves, and

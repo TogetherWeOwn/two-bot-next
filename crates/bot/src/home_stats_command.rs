@@ -92,7 +92,7 @@ fn render(report: &Overview, range: Range) -> String {
         &report.voice_channels,
         minutes,
     );
-    reply.push_str("\nActive members sent a message or had recorded voice time. Voice totals use completed spans.");
+    reply.push_str("\nActive members sent a message or had recorded voice time. Counts may include bots and webhooks. Voice totals use observed spans up to 12 hours.");
     reply
 }
 
