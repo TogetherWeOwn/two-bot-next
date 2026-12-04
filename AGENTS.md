@@ -85,13 +85,14 @@ For cleanup use `rm -r -- "$dir"` or `rm -- "$file"` without force flags.
 ## Before pushing Rust changes
 
 Run `python3 scripts/check_affected_rust.py` after committing and before pushing.
-It checks formatting, Clippy and tests for packages affected by the diff from
-`origin/main`. Use `--base REF` for another base, `--plan` to see the packages,
-or `--fmt-only` while editing. On T3, builds run on guarded Boat compute from
-committed source. Database-backed tests use the disposable test service. Actions
-runs the full workspace and CI-only checks.
-After pushing, use `watch_pull_request` and end the turn. Continue when the PR
-watch delivers a check or review update.
+It checks formatting and Clippy for packages affected by the diff from
+`origin/main` and runs tests when four or fewer packages are selected. Use
+`--base REF` for another base, `--plan` to see the packages, or `--fmt-only`
+while editing. On T3, builds run on guarded Boat compute from committed source.
+Database-backed tests use the disposable test service. Actions runs the full
+workspace and CI-only checks. When Boat is unavailable, use Actions.
+In T3, call `watch_pull_request` after pushing and end the turn. Continue when
+the PR watch delivers a check or review update.
 
 ## Verification
 

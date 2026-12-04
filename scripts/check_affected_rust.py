@@ -19,6 +19,7 @@ SCRIPTS = Path(__file__).resolve().parent
 BOAT_OFFLOAD = Path("/home/ubuntu/t3-handoff/bin/t3-boat-offload")
 CONTROLLER_POOL = Path("/paperclip/.cache/two-bot-next-bounded")
 CHECK_TIMEOUT = 1800
+MAX_TEST_PACKAGES = 4
 
 # These cross-package test inputs have no Cargo dependency edge.
 SHARED_INPUTS = {
@@ -106,17 +107,20 @@ def commands(packages):
     fmt = ["cargo", "fmt", *flags, "--", "--check"]
     clippy = ["cargo", "clippy", *flags, "--locked", "--quiet", "--all-features", "--all-targets",
               "--", "-D", "warnings"]
-    tests = ["cargo", "test", *flags, "--locked", "--quiet"]
-    if "two-bot-core" in packages:
-        tests.extend(["--features", "two-bot-core/db"])
-    tests.extend(["--", "--test-threads=1"])
-    database_tests = bool(DATABASE_TEST_PACKAGES.intersection(packages))
-    if database_tests:
-        for package in packages:
-            if package in CI_ONLY_DATABASE_TESTS:
-                tests.extend(["--skip", CI_ONLY_DATABASE_TESTS[package]])
-        tests = ["python3", "scripts/local_testdb.py", "exec", "--", *tests]
-    checks = [clippy, tests]
+    checks = [clippy]
+    database_tests = False
+    if len(packages) <= MAX_TEST_PACKAGES:
+        tests = ["cargo", "test", *flags, "--locked", "--quiet"]
+        if "two-bot-core" in packages:
+            tests.extend(["--features", "two-bot-core/db"])
+        tests.extend(["--", "--test-threads=1"])
+        database_tests = bool(DATABASE_TEST_PACKAGES.intersection(packages))
+        if database_tests:
+            for package in packages:
+                if package in CI_ONLY_DATABASE_TESTS:
+                    tests.extend(["--skip", CI_ONLY_DATABASE_TESTS[package]])
+            tests = ["python3", "scripts/local_testdb.py", "exec", "--", *tests]
+        checks.append(tests)
     if {"two-bot", "two-bot-core"}.intersection(packages):
         checks.insert(0, ["python3", "scripts/generate_command_reference.py"])
     return fmt, checks, database_tests
@@ -160,7 +164,7 @@ def main(argv=None):
         head = capture(["git", "rev-parse", "HEAD"], root).strip()
         paths = changed_paths(root, args.base)
         if any(path in WORKSPACE_INPUTS or path.startswith(".cargo/") for path in paths):
-            print("Shared Cargo input changed. Use Actions for workspace checks.")
+            print("Shared Cargo input changed. Actions handles verification. No local checks ran.")
             return 0
         if not paths:
             print("No changes to check.")
@@ -184,9 +188,11 @@ def main(argv=None):
         if len(packages) == workspace_size:
             print("All workspace packages are affected. Use Actions for Clippy and tests.")
             return 0
+        if len(packages) > MAX_TEST_PACKAGES:
+            print(f"Actions handles tests for selections over {MAX_TEST_PACKAGES} packages.", flush=True)
         if BOAT_OFFLOAD.is_file():
             run_offloaded(root, head, checks, database_tests)
-        elif database_tests or CONTROLLER_POOL.exists():
+        elif DATABASE_TEST_PACKAGES.intersection(packages) or CONTROLLER_POOL.exists():
             raise ValueError("these packages require the guarded Boat offloader or GitHub Actions")
         else:
             # Keep tests that use an optional database from inheriting a live URL.
@@ -195,7 +201,8 @@ def main(argv=None):
             local_env["CARGO_TERM_QUIET"] = "true"
             for check in checks:
                 subprocess.run(check, cwd=root, env=local_env, check=True, timeout=CHECK_TIMEOUT)
-        print("Scoped Clippy and tests passed.")
+        passed = "Scoped Clippy passed." if len(packages) > MAX_TEST_PACKAGES else "Scoped Clippy and tests passed."
+        print(passed)
         return 0
     except subprocess.CalledProcessError as error:
         print(f"Affected Rust checks failed (exit {error.returncode}).", file=sys.stderr)

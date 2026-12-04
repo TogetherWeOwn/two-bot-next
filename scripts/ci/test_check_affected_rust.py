@@ -87,3 +87,25 @@ class AffectedRustTests(unittest.TestCase):
                 _, checks, _ = check.commands([package])
                 tests = checks[-1]
                 self.assertEqual([tests[i + 1] for i, flag in enumerate(tests) if flag == "--skip"], expected)
+
+    def test_broad_selection_keeps_clippy_and_defers_the_test_sweep(self):
+        packages = ["music-worker", "two-bot", "two-bot-core", "two-bot-cutover", "two-bot-store"]
+        _, checks, database_tests = check.commands(packages[:-1])
+        self.assertTrue(database_tests)
+        self.assertEqual(checks[-1][:4], ["python3", "scripts/local_testdb.py", "exec", "--"])
+
+        _, (generate, clippy), database_tests = check.commands(packages)
+        self.assertFalse(database_tests)
+        self.assertEqual(generate, ["python3", "scripts/generate_command_reference.py"])
+        self.assertEqual([clippy[i + 1] for i, flag in enumerate(clippy) if flag == "-p"], packages)
+
+    def test_offload_requires_the_selected_commit_and_a_clean_worktree(self):
+        for status, head in [("?? scratch.rs", "selected"), ("", "other")]:
+            with (
+                self.subTest(status=status, head=head),
+                mock.patch.object(check, "capture", side_effect=[status, head]),
+                mock.patch.object(check.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "commit the worktree"):
+                    check.run_offloaded(Path("/fixture"), "selected", [], False)
+                run.assert_not_called()

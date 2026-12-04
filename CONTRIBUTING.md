@@ -599,10 +599,10 @@ runs scoped pre-push checks and sends builds from the shared host to guarded Boa
 Do not execute a local full suite or CI mirror, including
 `python3 scripts/local_testdb.py test`, workspace-wide Cargo test/Clippy/build
 commands, or a `bin/local-ci.sh` wrapper. This repository has no tracked
-`bin/local-ci.sh`. The affected package command runs Postgres-backed package
-tests inside a disposable Boat sandbox using the testdb runner's `exec` mode.
-Actions runs the backup publication and game-activity report tests that require
-dedicated database inputs.
+`bin/local-ci.sh`. When four or fewer packages are affected, the command runs
+Postgres-backed tests in a disposable Boat sandbox using the testdb runner's
+`exec` mode. Actions runs tests for broader selections and fixtures requiring
+dedicated database inputs, including backup publication and game-activity reports.
 
 ### Focused failure reproduction only
 
