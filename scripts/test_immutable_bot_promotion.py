@@ -559,6 +559,8 @@ class AdmittedArtifactRenderTests(unittest.TestCase):
         code, result, _ = self.render(extra=extra)
         self.assertEqual((code, result), (1, None))
         config = CONFIG.replace("[env.production.vars]", '[env.production.vars]\nTWO_RETENTION_MODE = "execute"')
+        config = config.replace('[env.production.vars]', '[env.production.vars]\nTWO_EVENT_STORE_CAPTURE = "1"')
+        self.assertNotIn("TWO_EVENT_STORE_CAPTURE", self.render(config=config)[1]["env"]["production"]["vars"])
         code, result, error = self.render(config=config, extra=extra)
         self.assertEqual(code, 0, error)
         for flag in production_deploy.CAPTURE_FLAGS:

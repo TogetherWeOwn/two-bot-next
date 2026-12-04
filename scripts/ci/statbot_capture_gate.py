@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from production_schema_gate import verify_binding
 from schema_gate_common import Refused
 
 INDEX_SQL = """
@@ -20,13 +21,12 @@ SELECT EXISTS (
       AND i.indpred IS NULL AND am.amname = 'gin'
       AND i.indnatts = 1
       AND pg_get_expr(i.indexprs, i.indrelid) = 'ARRAY[actor_id, target_id, user_id, inviter_id]'
-);
+), EXISTS (SELECT FROM public.gateway_boot_directives
+           WHERE guild_id = '326474832151838730' AND shard_id = 0 AND consumed_at IS NULL);
 """
 
 
 def verify_index():
-    from production_schema_gate import verify_binding
-
     url = os.environ["TWO_BOT_PRODUCTION_PLAN_DATABASE_URL"]
     host, db, _ = verify_binding(url, *(os.environ["TWO_BOT_PRODUCTION_" + key]
                                        for key in ("HOST", "DATABASE", "BRANCH_ID")))
@@ -41,8 +41,9 @@ def verify_index():
     }
     result = subprocess.run(["psql", "-XAtwq", "-v", "ON_ERROR_STOP=1"], input=INDEX_SQL,
                             env=connection, capture_output=True, text=True, timeout=15, check=True)
-    if result.stdout != "t\n":
+    if result.stdout not in ("t|t\n", "t|f\n"):
         raise ValueError("event-store member index missing, invalid, or mismatched")
+    return result.stdout == "t|t\n"
 
 
 def exchanges(report, enabled):
@@ -75,8 +76,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "index":
-            verify_index()
-            print("Production event-store member identity index is valid.")
+            print("identify_armed=" + ("true" if verify_index() else "false"))
         else:
             print(verify_budget(*(json.loads(path.read_text()) for path in args.reports)))
     except (Refused, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):

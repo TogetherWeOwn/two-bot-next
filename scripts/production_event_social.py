@@ -102,12 +102,16 @@ def main(env):
         root = Path(env["RUNNER_TEMP"])
         snapshot = json.loads((root / "production-rollback-snapshot.json").read_text())
         if capture_state(client, snapshot, env["ENABLE_STATBOT_CAPTURE"] == "true"):
+            require(env.get("STATBOT_IDENTIFY_ARMED") == "true", "statbot_first_identify_not_armed")
             (root / "statbot-fresh-required").touch()
         active = expected_binding_state(client, env.get("ENABLE_EVENT_SOCIAL") == "true")
         print("true" if active else "false")
         return 0
-    except (GateError, OSError, ValueError, KeyError):
-        print("Production capture or event-social binding check refused", file=sys.stderr)
+    except GateError as error:
+        print(f"Production bindings check refused ({error})", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError):
+        print("Production binding evidence is unavailable", file=sys.stderr)
         return 1
 
 

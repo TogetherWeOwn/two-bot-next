@@ -1131,6 +1131,8 @@ jobs:
 
   capture-index:
     needs: guard
+    outputs:
+      identify_armed: ${{ steps.index.outputs.identify_armed }}
     if: needs.guard.outputs.enable_statbot_capture == 'true'
     environment: production-migrate-plan
     permissions:
@@ -1142,12 +1144,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Require the valid production member identity index
+        id: index
         env:
           TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
           TWO_BOT_PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
           TWO_BOT_PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
           TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
-        run: python3 scripts/ci/statbot_capture_gate.py index
+        run: python3 scripts/ci/statbot_capture_gate.py index >> "$GITHUB_OUTPUT"
 
   # Pre-deploy role-drift gate: a production database whose grants lag the
   # migrations fails this job (and, through `needs`, the deploy below)
@@ -1797,6 +1800,7 @@ jobs:
       ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
       ENABLE_EVENT_SOCIAL: ${{ needs.guard.outputs.enable_event_social }}
       ENABLE_STATBOT_CAPTURE: ${{ needs.guard.outputs.enable_statbot_capture }}
+      STATBOT_IDENTIFY_ARMED: ${{ needs.capture-index.outputs.identify_armed }}
     defaults:
       run:
         working-directory: wrangler

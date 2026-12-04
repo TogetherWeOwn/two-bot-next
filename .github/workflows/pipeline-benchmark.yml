@@ -132,8 +132,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Measure capture-off and capture-on SQL exchanges
-        env:
+      - env:
           SOURCE_SHA: ${{ github.sha }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_pipeline_bench
           TWO_RETENTION_MODE: execute
@@ -142,6 +141,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
+          grep -Fq "statbot_capture_active:" crates/bot/src/server.rs
           cargo build -p two-bot --example pipeline_capture_bench --locked
           bench=target/debug/examples/pipeline_capture_bench
           "$bench" > "$RUNNER_TEMP/capture-off.json"

@@ -3170,13 +3170,6 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("image_vars", rendered["env"]["staging"]["containers"][0])
         self.assertNotIn("image_vars", rendered["containers"][0])
 
-    def test_pinned_capture_vars_cannot_silently_enable_an_ordinary_deploy(self):
-        config = WRANGLER_TOML.read_text().replace(
-            "[env.production.vars]", '[env.production.vars]\nTWO_EVENT_STORE_CAPTURE = "1"')
-        code, rendered = self.render(config=config)
-        self.assertEqual(code, 0)
-        self.assertNotIn("TWO_EVENT_STORE_CAPTURE", rendered["env"]["production"]["vars"])
-
     def test_capture_budget_refuses_excess_and_missing_capture(self):
         sys.path.insert(0, str(ROOT / "scripts/ci"))
         from statbot_capture_gate import verify_budget
