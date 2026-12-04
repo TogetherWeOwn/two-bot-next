@@ -1,7 +1,7 @@
 //! Onboarding wire rendering; all I/O belongs to the shared ActionExecutor.
 
 use twilight_model::channel::message::{
-    component::{ActionRow, SelectMenu, SelectMenuOption, SelectMenuType},
+    component::{ActionRow, Button, ButtonStyle, SelectMenu, SelectMenuOption, SelectMenuType},
     AllowedMentions, Component, EmojiReactionType, MessageFlags,
 };
 use twilight_model::http::interaction::{
@@ -9,8 +9,29 @@ use twilight_model::http::interaction::{
 };
 use two_bot_core::onboarding::{
     preselected_game_keys, MentionPolicy, PickerKind, SessionPick, GAME_PICKS,
-    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID,
+    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID, START_GAME_SELECT_ID,
+    START_SESSION_SELECT_ID,
 };
+
+pub const START_BUTTON_ID: &str = "two:onboarding:start:open";
+pub const START_ENTRY_CONTENT: &str =
+    "Missed the welcome? Open your private onboarding picker to get started.";
+
+pub fn start_entry_components() -> [Component; 1] {
+    [Component::ActionRow(ActionRow {
+        id: None,
+        components: vec![Component::Button(Button {
+            id: None,
+            custom_id: Some(START_BUTTON_ID.to_owned()),
+            disabled: false,
+            emoji: None,
+            label: Some("Open onboarding".to_owned()),
+            style: ButtonStyle::Primary,
+            url: None,
+            sku_id: None,
+        })],
+    })]
+}
 
 pub fn allowed_mentions(policy: MentionPolicy) -> AllowedMentions {
     AllowedMentions {
@@ -84,12 +105,43 @@ pub fn picker_components(
     member_roles: &[&str],
     session_picks: &[SessionPick],
 ) -> Vec<Component> {
+    picker_components_with_ids(
+        picker,
+        member_roles,
+        session_picks,
+        GAME_SELECT_ID,
+        SESSION_SELECT_ID,
+    )
+}
+
+/// Render the same private picker while preserving start-channel provenance on apply.
+pub fn start_picker_components(
+    picker: PickerKind,
+    member_roles: &[&str],
+    session_picks: &[SessionPick],
+) -> Vec<Component> {
+    picker_components_with_ids(
+        Some(picker),
+        member_roles,
+        session_picks,
+        START_GAME_SELECT_ID,
+        START_SESSION_SELECT_ID,
+    )
+}
+
+fn picker_components_with_ids(
+    picker: Option<PickerKind>,
+    member_roles: &[&str],
+    session_picks: &[SessionPick],
+    game_select_id: &str,
+    session_select_id: &str,
+) -> Vec<Component> {
     match picker {
         None => vec![],
         Some(PickerKind::Games) => {
             let selected = preselected_game_keys(member_roles);
             let apply = select_row(
-                GAME_SELECT_ID,
+                game_select_id,
                 "Apply game roles (unselected are removed)",
                 0,
                 10,
@@ -123,7 +175,7 @@ pub fn picker_components(
             vec![apply, preview]
         }
         Some(PickerKind::Session) => vec![select_row(
-            SESSION_SELECT_ID,
+            session_select_id,
             "What do you want to do right now?",
             1,
             2,

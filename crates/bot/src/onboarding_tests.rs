@@ -343,6 +343,108 @@ fn component(custom_id: &str, values: &[&str]) -> OnboardingJob {
     OnboardingJob::Interaction(Box::new(interaction))
 }
 
+fn start_interaction(custom_id: &str, component_type: u8, author: &str, flags: u64) -> Interaction {
+    let guild = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    serde_json::from_value(json!({
+        "application_id":"999", "authorizing_integration_owners":{"0":guild},
+        "id":"333", "token":"mock-callback", "type":3, "version":1,
+        "guild_id":guild, "attachment_size_limit":10485760,
+        "member":{"user":{"id":"44","username":"member","discriminator":"0"},"roles":[],"deaf":false,"mute":false,"flags":0},
+        "message":{"id":"98","channel_id":"12","type":0,"author":{"id":author,"username":"bot","discriminator":"0","bot":true},
+            "content":"","timestamp":"2026-12-04T00:00:00Z","edited_timestamp":null,"tts":false,
+            "mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"flags":flags},
+        "data":{"custom_id":custom_id,"component_type":component_type,"values":if component_type == 3 { json!(["find-players"]) } else { json!([]) }}
+    })).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
+async fn start_entry_opens_and_completes_the_private_picker() {
+    use std::sync::atomic::AtomicBool;
+    use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    use two_bot_discord::onboarding_messages::START_BUTTON_ID;
+
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let guild = TWO_STAGING_GUILD_ID;
+        let pending = Arc::new(AtomicBool::new(true));
+        let discord_pending = Arc::clone(&pending);
+        let mock = MockRest::with_responder(move |request| {
+            let path = request.path.strip_prefix("/api/v10").unwrap();
+            match (request.method.as_str(), path) {
+                ("POST", path) if path.ends_with("/callback") => ScriptedResponse::status(204),
+                ("PATCH", path) if path.ends_with("/messages/@original") => {
+                    ScriptedResponse::json(200, json!({"id":"98"}))
+                }
+                ("GET", path) if path.ends_with("/members/44") => ScriptedResponse::json(
+                    200,
+                    json!({"user":{"id":"44"},"roles":[],"pending":discord_pending.load(Ordering::Relaxed)}),
+                ),
+                ("GET", path) if path.ends_with("/roles") => ScriptedResponse::json(
+                    200,
+                    json!([{"id":guild,"permissions":"1024"}]),
+                ),
+                ("GET", "/channels/10") => ScriptedResponse::json(
+                    200,
+                    json!({"id":"10","guild_id":guild,"type":0,"permission_overwrites":[]}),
+                ),
+                ("GET", path) if path == format!("/guilds/{guild}") => {
+                    ScriptedResponse::json(200, json!({"id":guild,"owner_id":"888"}))
+                }
+                _ => panic!("unexpected start-entry request: {} {path}", request.method),
+            }
+        })
+        .await;
+        ensure_crypto_provider();
+        let executor = ActionExecutor::with_proxy("onboarding-test-only-token".into(), Some(mock.origin())).unwrap();
+        let mut settings = vars("session", false);
+        settings.remove("DISCORD_GUILD_ID");
+        let runtime = OnboardingRuntime::new(db.pool.clone(), executor, &settings, guild.parse().unwrap(), 999).unwrap();
+        let metric = |name| {
+            let output = two_bot_core::metrics::global().render(None);
+            output.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().parse::<u64>().unwrap()
+        };
+        let opens = "two_bot_onboarding_start_opens_total ";
+        let completions = "two_bot_onboarding_start_completions_total ";
+        let before = (metric(opens), metric(completions));
+
+        let button = start_interaction(START_BUTTON_ID, 2, "999", 0);
+        let mut foreign = button.clone();
+        foreign.guild_id = Some(twilight_model::id::Id::new(22));
+        assert!(!runtime.accepts_interaction(&foreign));
+        assert!(!runtime.accepts_interaction(&start_interaction(START_BUTTON_ID, 2, "55", 0)));
+        assert!(!runtime.accepts_interaction(&start_interaction(START_BUTTON_ID, 3, "999", 0)));
+        assert!(!runtime.accepts_interaction(&start_interaction(START_SESSION_SELECT_ID, 3, "999", 0)));
+
+        runtime.handle(OnboardingJob::Interaction(Box::new(button.clone())), NOW).await.unwrap();
+        let refusal: Value = serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+        assert!(refusal["content"].as_str().unwrap().contains("Accept the server rules"));
+        assert_eq!((metric(opens), metric(completions)), before);
+        pending.store(false, Ordering::Relaxed);
+
+        let start = mock.requests().len();
+        runtime.handle(OnboardingJob::Interaction(Box::new(button)), NOW + 1).await.unwrap();
+        let after_open = mock.requests();
+        let defer: Value = serde_json::from_slice(&after_open[start].body).unwrap();
+        assert_eq!(defer["data"]["flags"], 64);
+        let reply: Value = serde_json::from_slice(&after_open.last().unwrap().body).unwrap();
+        assert_eq!(reply["components"][0]["components"][0]["custom_id"], START_SESSION_SELECT_ID);
+        assert_eq!((metric(opens), metric(completions)), (before.0 + 1, before.1));
+
+        let select = start_interaction(START_SESSION_SELECT_ID, 3, "999", 64);
+        runtime.handle(OnboardingJob::Interaction(Box::new(select)), NOW + 2).await.unwrap();
+        let completion: Value = serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+        assert!(completion["content"]
+            .as_str().unwrap().contains(&format!("/channels/{guild}/10")));
+        assert_eq!((metric(opens), metric(completions)), (before.0 + 1, before.1 + 1));
+        assert!(posts(&mock).is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    result.unwrap();
+}
+
 fn posts(mock: &MockRest) -> Vec<RestRequest> {
     mock.requests()
         .into_iter()

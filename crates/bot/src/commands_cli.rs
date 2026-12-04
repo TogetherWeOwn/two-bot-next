@@ -3,6 +3,7 @@
 // Operator CLI intentionally emits diff/publish reports and help to stdout.
 #![allow(clippy::print_stdout)]
 
+mod onboarding_entry;
 mod report;
 
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,9 @@ pub const USAGE: &str = "\
       when unset), the shared send-admission Postgres. No database is opened for
       loopback DISCORD_API_BASE fixtures, and no gateway is started.
       See docs/command-publish.md before applying a cutover.
+  two-bot commands onboarding-entry CHANNEL_ID [--apply] [--allow-live-guild]
+      Inspect or publish the TWO onboarding button in #start-here.
+      See docs/onboarding-operator-guide.md before applying.
 ";
 
 /// Top-level `--help` surface: the registry usage plus the sibling CLI
@@ -217,6 +221,15 @@ pub async fn dispatch(args: &[String]) -> i32 {
         return 0;
     }
     let vars: HashMap<String, String> = std::env::vars().collect();
+    if let Some(("onboarding-entry", options)) = args
+        .split_first()
+        .map(|(verb, options)| (verb.as_str(), options))
+    {
+        return match onboarding_entry::dispatch(options, &vars).await {
+            Ok(()) => 0,
+            Err(error) => configuration_failure(false, &error),
+        };
+    }
     let options = match parse(args, &vars) {
         Ok(options) => options,
         Err(error) => return configuration_failure(json, &error),

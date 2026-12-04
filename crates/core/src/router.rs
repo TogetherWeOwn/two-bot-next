@@ -70,7 +70,10 @@ use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
 };
 use super::moderation::{ModerationAction, ModerationGates};
-use super::onboarding::{GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID};
+use super::onboarding::{
+    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID, START_GAME_SELECT_ID,
+    START_SESSION_SELECT_ID,
+};
 use super::voice_rooms::voice_commands;
 
 /// Names of the voice command set, computed once: the router consults them on
@@ -1012,12 +1015,15 @@ impl InteractionRouter {
         if self.lobby_beacon.get().is_some() && custom_id.starts_with("two:beacon:") {
             return ComponentOutcome::Ignore;
         }
-        let handler = if custom_id == GAME_SELECT_ID || custom_id == GAME_PREVIEW_SELECT_ID {
+        let handler = if matches!(
+            custom_id,
+            GAME_SELECT_ID | GAME_PREVIEW_SELECT_ID | START_GAME_SELECT_ID
+        ) {
             if !self.gates.onboarding_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::GamePicker
-        } else if custom_id == SESSION_SELECT_ID {
+        } else if matches!(custom_id, SESSION_SELECT_ID | START_SESSION_SELECT_ID) {
             if !self.gates.session_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
