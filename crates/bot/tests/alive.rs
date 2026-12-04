@@ -865,41 +865,33 @@ async fn lifecycle(
             })
             .cloned()
             .collect();
-        // Boot performs three registry-sync requests before gateway connect,
-        // all awaited before Identify so the boot-0 slice is exact: the
-        // custom-command bootstrap identity, the ordered-interaction boot-sync
-        // identity, then the boot-sync publication. The mock withholds READY
-        // until the release below, so no READY/RESUMED publish can appear in
-        // boot 0's slice. Boot 1's slice may additionally carry boot 0's
-        // READY-time republication at its head; only its trailing three are
-        // asserted.
+        // Each boot looks up the application once and publishes its registry
+        // before gateway connect. The second boot may also see the first
+        // boot's READY-time publication at the start of this slice.
         let fresh = &requests[consumed..];
-        let sync = if boot == 0 {
-            assert_eq!(
-                fresh.len(),
-                3,
-                "registry sync on each boot: two identities plus one publication"
-            );
-            fresh
+        let sync = if boot == 1 && fresh.len() == 3 {
+            let prior = &fresh[0];
+            assert_eq!(prior.method, "PUT", "READY-time publication method");
+            assert_eq!(prior.path, COMMANDS_PATH, "READY-time publication route");
+            &fresh[1..]
         } else {
-            assert!(
-                fresh.len() >= 3,
-                "registry sync on each boot: two identities plus one publication"
-            );
-            &fresh[fresh.len() - 3..]
+            fresh
         };
+        assert_eq!(
+            sync.len(),
+            2,
+            "boot {boot} must perform one identity lookup and one registry publication"
+        );
         assert!(
-            sync.iter()
+            fresh
+                .iter()
                 .all(|request| request.header("authorization") == Some(authorization.as_str())),
             "registry sync must use the fixture's synthetic identity on both boots"
         );
-        let bootstrap_identity = &sync[0];
-        assert_eq!(bootstrap_identity.method, "GET");
-        assert_eq!(bootstrap_identity.path, "/api/v10/applications/@me");
-        let identity = &sync[1];
+        let identity = &sync[0];
         assert_eq!(identity.method, "GET");
         assert_eq!(identity.path, "/api/v10/applications/@me");
-        let publish = &sync[2];
+        let publish = &sync[1];
         assert_eq!(publish.method, "PUT");
         assert_eq!(publish.path, COMMANDS_PATH);
         let commands: Vec<Value> = serde_json::from_slice(&publish.body).unwrap();
@@ -929,7 +921,7 @@ async fn lifecycle(
         );
         if boot == 1 {
             assert_eq!(
-                publish.body, requests[2].body,
+                publish.body, requests[1].body,
                 "same registry on RESUMED boot"
             );
         }

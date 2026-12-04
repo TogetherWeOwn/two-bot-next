@@ -486,7 +486,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertLess(order.index("mode"), order.index("select"))
         outputs = jobs["job-inputs"]["outputs"]
         self.assertEqual(outputs["reuse"], "${{ steps.mode.outputs.reuse }}")
-        self.assertEqual(outputs["full-suite"], "${{ steps.mode.outputs.full-suite }}")
+        self.assertEqual(outputs["full-suite"], "${{ steps.select.outputs.full-suite }}")
         plan = next(step for step in jobs["coverage-plan"]["steps"] if step.get("id") == "plan")
         self.assertEqual(plan["env"]["PLAN_FULL"], "${{ needs.job-inputs.outputs.full-suite }}")
         self.assertIn('"${full[@]}"', plan["run"])
