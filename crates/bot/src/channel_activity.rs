@@ -9,7 +9,7 @@ use twilight_model::{
     id::{marker::GenericMarker, Id},
     util::Timestamp,
 };
-use two_bot_core::metrics::{self, ChannelActivityDropReason};
+use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
 use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
 
 type Snowflake = Id<GenericMarker>;
@@ -96,6 +96,7 @@ struct Row {
 pub struct Capture {
     guild: Snowflake,
     sender: mpsc::Sender<Row>,
+    metrics: &'static Metrics,
 }
 
 impl Capture {
@@ -109,8 +110,16 @@ impl Capture {
         }
         let guild = Snowflake::new_checked(guild)?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let task = tokio::spawn(write_batches(pool, guild.to_string(), receiver));
-        Some((Self { guild, sender }, task))
+        let metrics = metrics::global();
+        let task = tokio::spawn(write_batches(pool, guild.to_string(), receiver, metrics));
+        Some((
+            Self {
+                guild,
+                sender,
+                metrics,
+            },
+            task,
+        ))
     }
 
     /// Returns whether a valid guild-scoped partial edit was recognized, even
@@ -137,8 +146,9 @@ impl Capture {
                     TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
                     TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
                 };
-                metrics::global().channel_activity_drop(reason, rows.len() as u64);
-                metrics::global().db_error("other");
+                self.metrics
+                    .channel_activity_drop(reason, rows.len() as u64);
+                self.metrics.db_error("other");
             }
         }
         kind == Kind::MessageUpdate
@@ -217,14 +227,19 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
     })
 }
 
-async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver<Row>) {
+async fn write_batches(
+    pool: PgPool,
+    guild: String,
+    mut receiver: mpsc::Receiver<Row>,
+    metrics: &Metrics,
+) {
     let mut rows = Vec::with_capacity(BATCH);
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if !matches!(result, Ok(Ok(()))) {
-            metrics::global()
+            metrics
                 .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
-            metrics::global().db_error("other");
+            metrics.db_error("other");
         }
         rows.clear();
     }
@@ -299,6 +314,7 @@ mod tests {
     use futures_util::FutureExt;
     use serde_json::{json, Value};
     use std::pin::pin;
+    use std::sync::LazyLock;
     use tokio::time::{advance, Instant};
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
@@ -320,7 +336,14 @@ mod tests {
     fn queue(capacity: usize) -> (Capture, mpsc::Receiver<Row>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let guild = GUILD.parse().unwrap();
-        (Capture { guild, sender }, receiver)
+        (
+            Capture {
+                guild,
+                sender,
+                metrics: metrics::global(),
+            },
+            receiver,
+        )
     }
 
     fn enqueue(capture: &Capture, sequences: std::ops::Range<u64>) {
@@ -389,7 +412,9 @@ mod tests {
 
     #[tokio::test]
     async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
-        let (capture, receiver) = queue(2);
+        static DROP_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
+        let (mut capture, receiver) = queue(2);
+        capture.metrics = &DROP_METRICS;
         enqueue(&capture, 0..1);
         let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
             {"id": "5", "owner_id": USER},
@@ -412,15 +437,13 @@ mod tests {
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
             .await
             .unwrap();
-        let (capture, writer) =
-            Capture::start(db.pool().clone(), GUILD.parse().unwrap(), Some("1")).unwrap();
+        let (capture, receiver) = queue(QUEUE);
         enqueue(&capture, 0..3);
         drop(capture);
-        let result = writer.await;
+        write_batches(db.pool().clone(), GUILD.to_owned(), receiver, &DROP_METRICS).await;
         db.close().await.unwrap();
-        result.unwrap();
 
-        let text = metrics::global().render(None);
+        let text = DROP_METRICS.render(None);
         let samples: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_channel_activity_dropped_rows_total"))
