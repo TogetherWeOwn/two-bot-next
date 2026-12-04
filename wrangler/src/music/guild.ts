@@ -6,6 +6,9 @@ import type { Press } from "./interactions.ts";
 import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
+import { SNOWFLAKE } from "./discord-ids.ts";
+
+export { SNOWFLAKE } from "./discord-ids.ts";
 
 export interface MusicEnv extends NntuneEnv {
   LISTENBRAINZ_TOKEN?: string;
@@ -71,7 +74,6 @@ const STOP_CLAIM_MS = 2 * MINUTE;
 // An unanswered stop is a failed stop.
 const STOP_TIMEOUT_MS = 30_000;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
-export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
 const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PAGE_SIZE = 5;
 // Ephemeral refusals for a card press.
