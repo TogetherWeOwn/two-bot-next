@@ -844,6 +844,7 @@ pub async fn serve(
         let autoplay = tokio::spawn(shared.clone().run_autoplay(client.clone()));
         let publisher = cards.clone().map(|config| {
             let shared = shared.clone();
+            let card_state = shared.clone();
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(SESSION, shared.key.expose().clone());
             headers.insert("x-music-epoch", epoch.clone());
@@ -853,7 +854,7 @@ pub async fn serve(
                 client.clone(),
                 move || Some(shared.session.lock().ok()?.card_view()),
                 move |body, revision, play| {
-                    let shared = shared.clone();
+                    let card_state = card_state.clone();
                     let request = http
                         .post("https://music.internal/card")
                         .headers(headers.clone())
@@ -868,7 +869,7 @@ pub async fn serve(
                             response.headers().get("retry-after"),
                         );
                         if delivery == Delivery::Delivered {
-                            if let Ok(mut session) = shared.lock() {
+                            if let Ok(mut session) = card_state.lock() {
                                 session.published_card = Some((revision, play));
                             }
                         }

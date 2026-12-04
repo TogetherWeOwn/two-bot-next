@@ -71,6 +71,7 @@ const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PAGE_SIZE = 5;
 // Ephemeral refusals for a card press.
 export const ENDED = "This player has ended.";
+export const STALE = "This card is out of date. Use the newest one.";
 export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
 
@@ -390,15 +391,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (now >= press.until || !this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
     const marker = control(press.customId)?.marker;
     if (!marker) return ENDED;
-    const live = (epoch?: number) => this.#rows<Slot>(
-      `SELECT slots.* FROM slots JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch
+    const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
+      `SELECT slots.*, cards.message AS card_message FROM slots
+       LEFT JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch AND cards.marker = ? AND cards.ended IS NULL
        WHERE slots.identity = ? AND slots.channel = ? AND slots.expires > ? AND slots.stopping = 0
-         AND slots.identity <= ? AND slots.epoch = coalesce(?, slots.epoch)
-         AND cards.marker = ? AND cards.message = ? AND cards.ended IS NULL`,
-      press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null, marker, press.message)[0];
+         AND slots.identity <= ? AND slots.epoch = coalesce(?, slots.epoch)`,
+      marker, press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
     const slot = live();
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
+    if (slot.card_message !== press.message) return STALE;
     if (!token) return UNAVAILABLE;
     // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
     const signal = AbortSignal.timeout(Math.min(10_000, press.until - now));
@@ -413,7 +415,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (state?.user_id !== press.user || state.channel_id !== slot.channel) return NOT_LISTENING;
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
-    return current ? this.#bot(press.identity).press(slot.epoch, press, Math.min(press.until, current.expires!)) : ENDED;
+    if (!current) return ENDED;
+    if (current.card_message !== press.message) return STALE;
+    return this.#bot(press.identity).press(slot.epoch, press, Math.min(press.until, current.expires!));
   }
 
   async #play(body: Uint8Array): Promise<Response> {

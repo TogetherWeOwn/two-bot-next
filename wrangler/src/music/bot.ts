@@ -1,6 +1,6 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
@@ -10,7 +10,6 @@ import { listenMetadata, playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
-const STALE = "This card is out of date. Use the newest one.";
 const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";

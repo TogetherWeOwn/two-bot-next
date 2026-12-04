@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
-import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, UNAVAILABLE } from "../src/music/guild.ts";
+import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
@@ -215,10 +215,10 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
     ? Response.json({ user_id: USER, channel_id: voice.channel }) : status(voice.status)());
   assert.equal(await music.press(fresh()), ENDED); // no session yet
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
-  assert.equal(await music.press(fresh()), ENDED); // the card has not been posted
+  assert.equal(await music.press(fresh()), STALE); // the card has not been posted
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
   await music.cardSettled(1, 1, MARKER, MESSAGE);
-  assert.equal(await music.press(fresh({ message: OTHER })), ENDED);
+  assert.equal(await music.press(fresh({ message: OTHER })), STALE);
   assert.equal(await music.press(fresh({ channel: OTHER })), ENDED); // a card from another channel
   assert.equal(await music.press(fresh({ identity: 2 })), ENDED);
   assert.equal(lookups.length, 0);
