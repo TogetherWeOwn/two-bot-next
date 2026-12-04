@@ -95,6 +95,12 @@ class TreeReuseReportTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         sleep.assert_called_once_with(1)
 
+    def test_api_rejects_ambiguous_json(self):
+        duplicate = subprocess.CompletedProcess([], 0, '{"total_count": 1, "total_count": 2}', "")
+        with patch.object(report.subprocess, "run", return_value=duplicate):
+            with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+                report.api("actions/runs", "2m")
+
     def test_cli_rejects_bad_cutoff_and_out_of_bound_limit(self):
         for flag, value in [("--until", "yesterday"), ("--until", "2026-02-31T00:00:00Z"), ("--limit", "101")]:
             with self.subTest(flag=flag, value=value):

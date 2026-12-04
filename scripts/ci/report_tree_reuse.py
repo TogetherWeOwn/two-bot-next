@@ -13,12 +13,17 @@ import argparse
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import re
 from statistics import median
 import subprocess
 import sys
 from time import sleep
 from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from script_intake import decode_json
+sys.path.pop(0)
 
 
 REPO = "TogetherWeOwn/two-bot-next"
@@ -53,7 +58,7 @@ def api(path, cache, *, log=False):
     for delay in (1, 3, 0):
         result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
         if not result.returncode:
-            return result.stdout if log else json.loads(result.stdout)
+            return result.stdout if log else decode_json(result.stdout, max_depth=32)
         status = re.search(r"\(HTTP (\d{3})\)", result.stderr)
         code = status[1] if status else None
         if log and code in {"404", "410"}:
@@ -215,7 +220,7 @@ def main():
         print(json.dumps({"repository": REPO, "created_through": args.until,
                           "summary": summarize(pushes, volume), "pushes": pushes,
                           "latest_completed_schedule": inspect_run(scheduled[0]) if scheduled else None}, indent=2))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.TimeoutExpired) as exc:
         print(f"Tree reuse report failed: {exc}", file=sys.stderr)
         return 1
     return 0
