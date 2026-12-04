@@ -2402,9 +2402,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(Event::from).filter(|event| {
-                            !multi_guild.as_mut().is_some_and(|guilds| guilds.route(event))
-                        }).map(|event| {
+                        let mut event = parsed.map(Event::from);
+                        if event.as_ref().is_some_and(|event| multi_guild.as_mut().is_some_and(|guilds| guilds.route(event))) {
+                            if matches!(event, Some(Event::PresenceUpdate(_))) {
+                                liveness.skipped(&checkpoint, !activity.is_empty());
+                                continue;
+                            }
+                            event = None;
+                        }
+                        let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
                             Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })

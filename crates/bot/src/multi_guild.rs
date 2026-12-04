@@ -113,8 +113,10 @@ impl MultiGuild {
                     .guild_name(id.get())
                     .await
                     .map_err(|_| invalid_config())?;
-                let runtime = guild_automations(&pool, &executor, config.application, id);
-                guilds.insert(id, GuildCommands::new(name, runtime));
+                guilds.insert(
+                    id,
+                    GuildCommands::new(name, &pool, &executor, config.application, id),
+                );
             }
             for guild in guilds.values() {
                 guild.runtime.sync_registry().await.map_err(|_| {
@@ -166,10 +168,16 @@ impl MultiGuild {
 }
 
 impl GuildCommands {
-    fn new(name: String, runtime: CustomCommandRuntime) -> Self {
+    fn new(name: String, pool: &PgPool, executor: &ActionExecutor, app: u64, id: GuildId) -> Self {
         Self {
             name,
-            runtime,
+            runtime: CustomCommandRuntime::for_guild_automations(
+                pool.clone(),
+                executor.clone(),
+                app,
+                id,
+                false,
+            ),
             tasks: JoinSet::new(),
         }
     }
@@ -182,6 +190,8 @@ impl GuildCommands {
         }
         if self.tasks.len() < MAX_GUILD_TASKS {
             self.tasks.spawn(work);
+        } else {
+            tracing::debug!("additional guild command capacity reached");
         }
     }
 
@@ -219,15 +229,6 @@ impl GuildCommands {
             _ => {}
         }
     }
-}
-
-fn guild_automations(
-    pool: &PgPool,
-    executor: &ActionExecutor,
-    app: u64,
-    id: GuildId,
-) -> CustomCommandRuntime {
-    CustomCommandRuntime::for_guild_automations(pool.clone(), executor.clone(), app, id, false)
 }
 
 #[cfg(test)]
@@ -274,7 +275,8 @@ mod tests {
         let config = parse("1", "staging", 1111, r#"["2222","7777"]"#)
             .unwrap()
             .unwrap();
-        let executor = ActionExecutor::new("multi-guild-fixture".to_owned()).unwrap();
+        let proxy = Some("http://127.0.0.1:9".into());
+        let executor = ActionExecutor::with_proxy("multi-guild-fixture".into(), proxy).unwrap();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1/unused")
             .unwrap();
@@ -287,8 +289,10 @@ mod tests {
                 let mut commands = two_bot_discord::publish_commands(&[definition]);
                 commands[0].id = Some(Id::new(id.get() + 1));
                 identities.replace_guild(1111, id.get(), &commands).unwrap();
-                let runtime = guild_automations(&pool, &executor, 1111, id);
-                (id, GuildCommands::new(id.to_string(), runtime))
+                (
+                    id,
+                    GuildCommands::new(id.to_string(), &pool, &executor, 1111, id),
+                )
             })
             .collect();
         let mut router = MultiGuild {
