@@ -16,7 +16,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "scripts/fixtures/commit-parser"
 FIXTURE_REL = "scripts/fixtures/commit-parser"
-PIN = "17.6.0"
+PIN = "17.9.0"
 WORKFLOWS = (
     ROOT / ".github/workflows/check.yml",
     ROOT / ".github/workflows/supply-chain.yml",
@@ -75,6 +75,19 @@ class FixtureManifestTest(unittest.TestCase):
                 version = tuple(int(part) for part in entry["version"].split("."))
                 with self.subTest(package=path, version=entry["version"]):
                     self.assertFalse((7, 0, 0) <= version < (11, 0, 1))
+
+    def test_locked_packages_exclude_glob_and_minimatch_advisories(self):
+        vulnerable_ranges = {
+            "glob": ((0, 0, 0), (14, 0, 6)),
+            "minimatch": ((11, 0, 6), (11, 0, 10)),
+        }
+        for path, entry in load("package-lock.json")["packages"].items():
+            package = path.rsplit("/", 1)[-1]
+            if package in vulnerable_ranges:
+                version = tuple(int(part) for part in entry["version"].split("."))
+                lower, upper = vulnerable_ranges[package]
+                with self.subTest(package=path, version=entry["version"]):
+                    self.assertFalse(lower <= version < upper)
 
 
 class WorkflowInstallTest(unittest.TestCase):
