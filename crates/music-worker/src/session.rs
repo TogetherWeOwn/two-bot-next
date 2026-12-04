@@ -12,7 +12,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use chacha20poly1305::aead::{OsRng, RngCore};
+use chacha20poly1305::aead::rand_core::{OsRng, RngCore};
 use futures_util::FutureExt;
 use music_core::card::Status;
 use music_core::queue::{Limits, Queue, Track};

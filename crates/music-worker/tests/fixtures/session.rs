@@ -39,19 +39,24 @@ pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Opt
     );
 }
 
-pub(super) fn router() -> Router {
-    app(Arc::new(Shared {
-        session: Mutex::new(Session::new()),
+fn shared(session: Session, endpoint: String) -> Shared {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    Shared {
+        session: Mutex::new(session),
         ready: Notify::new(),
         key: Secret::new(HeaderValue::from_static(KEY)),
         autoplay: (
-            reqwest::Client::new(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
             HeaderValue::from_static("7"),
             100,
-            String::new(),
+            endpoint,
         ),
         settled: Notify::new(),
-    }))
+    }
+}
+
+pub(super) fn router() -> Router {
+    app(Arc::new(shared(Session::new(), String::new())))
 }
 
 pub(super) fn post(
@@ -125,18 +130,7 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
         ("reserved", false),
         ("reserved", true),
     ] {
-        let shared = Arc::new(Shared {
-            session: Mutex::new(Session::new()),
-            ready: Notify::new(),
-            key: Secret::new(HeaderValue::from_static(KEY)),
-            settled: Notify::new(),
-            autoplay: (
-                reqwest::Client::builder().no_proxy().build().unwrap(),
-                HeaderValue::from_static("7"),
-                100,
-                endpoint.clone(),
-            ),
-        });
+        let shared = Arc::new(shared(Session::new(), endpoint.clone()));
         let router = app(shared.clone());
         let command = json!({
             "action": "autoplay_pick",
@@ -235,11 +229,7 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
     });
-    let shared = Shared {
-        session: Mutex::new(session),
-        ready: Notify::new(),
-        key: Secret::new(HeaderValue::from_static(KEY)),
-    };
+    let shared = shared(session, String::new());
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
     let runner = tokio::runtime::Handle::current();
