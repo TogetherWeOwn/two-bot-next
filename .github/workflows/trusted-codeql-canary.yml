@@ -19,7 +19,7 @@ jobs:
           CARGO_HOME: ${{ runner.temp }}/canary-cargo
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap cmake
+          sudo apt-get install -y --no-install-recommends bubblewrap cmake nodejs
           sudo apparmor_parser -r <<'PROFILE'
           abi <abi/4.0>,
           include <tunables/global>
@@ -28,7 +28,7 @@ jobs:
           }
           PROFILE
           bwrap --unshare-user --disable-userns --ro-bind /usr /usr \
-            --ro-bind /lib /lib --ro-bind /lib64 /lib64 -- /usr/bin/cmake --version
+            --ro-bind /lib /lib --ro-bind /lib64 /lib64 -- /usr/bin/sh -ec '/usr/bin/cmake --version && /usr/bin/node --version'
           rustup toolchain install 1.100.0 --profile minimal --component rust-src
           rustup run 1.100.0 cargo fetch --locked
           rustup run 1.100.0 cargo fetch --locked --manifest-path fuzz/Cargo.toml
