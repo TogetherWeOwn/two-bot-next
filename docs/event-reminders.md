@@ -62,9 +62,7 @@ nonce-deduplication window. Inspect the event channel and audit facts instead.
 Rolling back the code stops reminder scans; preserve the audit rows. No schema,
 permission, command publication or production-enable changes accompany this slice.
 
-## Guild Plus entitlement intake
-
-The internal stub for reusable event templates requires `TWO_GUILD_PLUS=1` and a
-valid `TWO_GUILD_PLUS_SKU_ID`. Intake is scoped to `GUILD_ID` and the bot token's
-application. The cache refreshes at boot, on reconnect and every five minutes.
-Access expires at Discord's entitlement end or after 15 minutes without confirmation.
+The internal Guild Plus stub requires `TWO_GUILD_PLUS=1` and a valid
+`TWO_GUILD_PLUS_SKU_ID`. The cache is scoped to `GUILD_ID` and the bot application,
+refreshes at boot, on reconnect and every five minutes, and expires grants at
+Discord's entitlement end or after 15 minutes without confirmation.

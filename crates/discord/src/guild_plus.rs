@@ -20,7 +20,7 @@ use crate::ActionExecutor;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const PAGE_SIZE: usize = 100;
-const MAX_PAGES: usize = 10;
+const MAX_WINDOWS: usize = 1_000;
 
 type Windows = HashMap<Id<EntitlementMarker>, Window>;
 
@@ -33,10 +33,6 @@ struct Window {
 impl Window {
     fn is_current(&self, now: i64) -> bool {
         self.verified.elapsed() < MAX_AGE && now < self.ends_at
-    }
-
-    fn is_active(&self, now: i64) -> bool {
-        self.is_current(now) && self.starts_at <= now
     }
 }
 
@@ -88,10 +84,12 @@ impl GuildPlus {
 
     fn is_guild_plus_at(&self, guild: Id<GuildMarker>, now: i64) -> bool {
         guild == self.guild
-            && self
-                .cache
-                .lock()
-                .is_ok_and(|cache| cache.windows.values().any(|window| window.is_active(now)))
+            && self.cache.lock().is_ok_and(|cache| {
+                cache
+                    .windows
+                    .values()
+                    .any(|window| window.starts_at <= now && window.is_current(now))
+            })
     }
 
     pub(crate) fn observe(&self, event: &Event) {
@@ -116,17 +114,14 @@ impl GuildPlus {
 
     fn window(entitlement: &Entitlement, now: i64) -> Option<Window> {
         let ends_at = entitlement.ends_at.map_or(i64::MAX, Timestamp::as_micros);
-        if entitlement.deleted
-            || entitlement.kind != EntitlementType::ApplicationSubscription
-            || ends_at <= now
-        {
-            return None;
-        }
-        Some(Window {
-            starts_at: entitlement.starts_at.map_or(i64::MIN, Timestamp::as_micros),
-            ends_at,
-            verified: Instant::now(),
-        })
+        (!entitlement.deleted
+            && entitlement.kind == EntitlementType::ApplicationSubscription
+            && ends_at > now)
+            .then(|| Window {
+                starts_at: entitlement.starts_at.map_or(i64::MIN, Timestamp::as_micros),
+                ends_at,
+                verified: Instant::now(),
+            })
     }
 
     fn observe_entitlement(&self, entitlement: &Entitlement, deleted: bool) {
@@ -140,7 +135,7 @@ impl GuildPlus {
         let now = now_micros();
         cache.windows.retain(|_, window| window.is_current(now));
         cache.windows.remove(&entitlement.id);
-        if !deleted && cache.windows.len() < PAGE_SIZE * MAX_PAGES {
+        if !deleted && cache.windows.len() < MAX_WINDOWS {
             if let Some(window) = Self::window(entitlement, now) {
                 cache.windows.insert(entitlement.id, window);
             }
@@ -148,7 +143,6 @@ impl GuildPlus {
     }
 
     /// Reconcile at boot, after reconnects and periodically to recover missed revocations.
-    /// The caller supervises cancellation alongside the other bot workers.
     pub async fn reconcile(&self, executor: &ActionExecutor) {
         let mut tick = tokio::time::interval(REFRESH_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -164,43 +158,45 @@ impl GuildPlus {
     }
 
     async fn refresh(&self, executor: &ActionExecutor) -> Option<()> {
-        let revision = self.cache.lock().ok()?.revision;
-        let windows = self.list_windows(executor).await?;
-        self.publish(revision, windows);
+        for _ in 0..2 {
+            let revision = self.cache.lock().ok()?.revision;
+            if self.publish(revision, self.list_windows(executor).await?) {
+                break;
+            }
+        }
         Some(())
     }
 
-    fn publish(&self, revision: u64, windows: Windows) {
-        // A gateway update received during paging wins over the REST snapshot.
+    // A gateway update received during paging wins over the REST snapshot.
+    fn publish(&self, revision: u64, windows: Windows) -> bool {
         let Ok(mut cache) = self.cache.lock() else {
-            return;
+            return false;
         };
-        if cache.revision == revision {
-            cache.windows = windows;
+        if cache.revision != revision {
+            return false;
         }
+        cache.windows = windows;
+        true
     }
 
     async fn list_windows(&self, executor: &ActionExecutor) -> Option<Windows> {
         let skus = [self.sku];
         let mut windows = Windows::new();
-        let mut after = None;
-        for _ in 0..MAX_PAGES {
-            let mut list = executor
+        let mut after = Id::new(1);
+        for _ in 0..=MAX_WINDOWS / PAGE_SIZE {
+            let list = executor
                 .request_factory()
                 .entitlements(self.application)
                 .guild_id(self.guild)
                 .sku_ids(&skus)
-                .exclude_ended(true);
-            if let Some(cursor) = after {
-                list = list.after(cursor);
-            }
+                .exclude_ended(true)
+                .after(after);
             let request = ActionExecutor::request_of(list).ok()?;
-            let mut response = executor.call_once_raw_paced(request, &[200]).await.ok()?;
+            let response = executor.call_once_raw_paced(request, &[200]).await.ok()?;
             let page: Vec<Entitlement> = serde_json::from_slice(&response.body).ok()?;
-            if page.len() > PAGE_SIZE || page.iter().any(|item| Some(item.id) <= after) {
+            if page.len() > PAGE_SIZE || page.iter().any(|item| item.id <= after) {
                 return None;
             }
-            response.complete().await;
             let now = now_micros();
             windows.extend(
                 page.iter()
@@ -208,9 +204,9 @@ impl GuildPlus {
                     .filter_map(|item| Self::window(item, now).map(|window| (item.id, window))),
             );
             if page.len() < PAGE_SIZE {
-                return Some(windows);
+                return (windows.len() <= MAX_WINDOWS).then_some(windows);
             }
-            after = page.iter().map(|item| item.id).max();
+            after = page.iter().map(|item| item.id).max()?;
         }
         None
     }
@@ -320,10 +316,11 @@ mod tests {
             assert!(query.contains("exclude_ended=true"));
             Json(if list_empty.load(Ordering::Relaxed) {
                 Vec::new()
-            } else if query.contains("after=100") {
-                vec![entitlement(101)]
+            } else if query.contains("after=101") {
+                vec![entitlement(102)]
             } else {
-                (1..=100)
+                assert!(query.split('&').any(|part| part == "after=1"));
+                (2..=101)
                     .map(|id| Entitlement {
                         guild_id: None,
                         ..entitlement(id)
@@ -343,9 +340,9 @@ mod tests {
         let revision = cache.cache.lock().unwrap().revision;
         let windows = cache.list_windows(&executor).await.unwrap();
         cache.observe(&Event::EntitlementDelete(EntitlementDelete(entitlement(
-            101,
+            102,
         ))));
-        cache.publish(revision, windows);
+        assert!(!cache.publish(revision, windows));
         assert!(!cache.is_guild_plus(GUILD));
         cache.refresh(&executor).await.unwrap();
         assert!(cache.is_guild_plus(GUILD));

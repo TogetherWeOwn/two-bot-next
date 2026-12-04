@@ -951,12 +951,14 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             )
                         })?,
                     };
+                    let mut intents = intents_from_env(&activation);
                     if let Some(guild_plus) = two_bot_discord::guild_plus::GuildPlus::from_config(
                         std::env::var("TWO_GUILD_PLUS").ok().as_deref(),
                         std::env::var("TWO_GUILD_PLUS_SKU_ID").ok().as_deref(),
                         activation.application_id(),
                         guild_id,
                     ) {
+                        intents.insert(twilight_gateway::Intents::GUILD_SCHEDULED_EVENTS);
                         let guild_plus = Arc::new(guild_plus);
                         pipeline.set_guild_plus(Arc::clone(&guild_plus));
                         let executor = raid_executor.clone();
@@ -1125,7 +1127,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         channel_activity,
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                     };
-                    let intents = shard_state.intents(intents_from_env(&activation));
+                    let intents = shard_state.intents(intents);
                     // Voice-room game names need GUILD_PRESENCES; record
                     // whether this boot requested it so a missing game
                     // rename is diagnosable from logs alone (the flag may
