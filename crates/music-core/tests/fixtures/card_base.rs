@@ -38,6 +38,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         marker: MARKER,
         revision: REVISION,
         status,
+        accent: Accent::default(),
         track,
         ends_at: Some(1_800_000_245),
         up_next: &UP_NEXT,

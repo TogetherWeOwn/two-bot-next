@@ -703,3 +703,97 @@ async fn one_member_holds_one_slot_and_another_member_still_answers() {
     commands.observe(&from(8, 2, np), &cache(None));
     assert_eq!(commands.jobs.available_permits(), JOBS - 3);
 }
+
+/// Records staff changes and answers with fixed settings.
+#[derive(Default)]
+struct Staffed(Mutex<Vec<(u64, Setting)>>);
+
+impl MusicControl for Staffed {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        unreachable!("settings never search")
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        unreachable!("settings never reach a session")
+    }
+    fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
+        self.0.lock().unwrap().push((guild_id, setting));
+        let saved = Settings {
+            autoplay: true,
+            accent: Accent::Cover,
+        };
+        Box::pin(async move { Ok(saved) })
+    }
+}
+
+/// Runs a staff subcommand from a member holding `permissions`, outside any voice channel.
+async fn staff(permissions: Option<&str>, sub: Json) -> (Option<String>, Vec<(u64, Setting)>) {
+    let music = Arc::new(Staffed::default());
+    let commands = commands(Arc::clone(&music) as _);
+    let mut at = interaction(2, "10", "music", sub);
+    let mut member = json!(at.member.take());
+    member["permissions"] = json!(permissions);
+    at.member = serde_json::from_value(member).unwrap();
+    let Some(job) = commands.accept(&at, &cache(None)) else {
+        return (None, Vec::new());
+    };
+    MusicCommands::run(commands.music, Arc::clone(&commands.replies), at, job).await;
+    let sent = commands.replies.0.lock().unwrap().pop().expect("one reply");
+    let calls = music.0.lock().unwrap().drain(..).collect();
+    (Some(text(&sent).to_owned()), calls)
+}
+
+#[tokio::test]
+async fn only_manage_server_changes_guild_settings_and_needs_no_voice() {
+    let autoplay = json!({"name": "autoplay", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
+    let accent = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "cover"}]});
+    let saved = "Saved: favorites autoplay on, card accent cover color.";
+    for (permissions, sub, setting) in [
+        ("32", &autoplay, Setting::Autoplay(true)),
+        ("8", &accent, Setting::Accent(Accent::Cover)),
+    ] {
+        let (text, calls) = staff(Some(permissions), sub.clone()).await;
+        assert_eq!(text.as_deref(), Some(saved));
+        assert_eq!(calls, [(10, setting)]);
+    }
+    for permissions in [None, Some("0"), Some("16")] {
+        let (text, calls) = staff(permissions, autoplay.clone()).await;
+        assert_eq!(
+            text.as_deref(),
+            Some("Only members with Manage Server can change music settings.")
+        );
+        assert!(calls.is_empty());
+    }
+    let off_menu = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "red"}]});
+    let crossed = json!({"name": "np", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
+    let bare = json!({"name": "autoplay", "type": 1});
+    for sub in [off_menu, crossed, bare] {
+        assert_eq!(staff(Some("32"), sub).await, (None, Vec::new()));
+    }
+}
+
+#[tokio::test]
+async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
+    let (music, served) = serve("200 OK", r#"{"autoplay":false,"accent":"cover"}"#.into()).await;
+    let answer = music.configure(10, Setting::Accent(Accent::Cover)).await;
+    assert_eq!(answer.map(|saved| saved.accent), Ok(Accent::Cover));
+    let request = served.await.unwrap();
+    assert!(request.starts_with("POST /internal/settings HTTP/1.1\r\n"));
+    assert!(request.contains("x-music-signature: "));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    // The Worker accepts only these exact bytes: guild first, then the one setting.
+    assert_eq!(body, r#"{"guild_id":"10","accent":"cover"}"#);
+    // A positional, repeated, unknown, missing or out-of-range field fails
+    // closed, and so does an answer that doesn't show the requested change.
+    for body in [
+        r#"[true,"state"]"#,
+        r#"{"autoplay":false,"accent":"state"}"#,
+        r#"{"autoplay":true,"autoplay":true,"accent":"state"}"#,
+        r#"{"autoplay":true,"accent":"red"}"#,
+        r#"{"autoplay":true}"#,
+        r#"{"autoplay":true,"accent":"state","actor":"7"}"#,
+    ] {
+        let (music, _served) = serve("200 OK", body.into()).await;
+        let answer = music.configure(10, Setting::Autoplay(true)).await;
+        assert_eq!(answer, Err(ControlError::Unavailable));
+    }
+}

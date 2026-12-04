@@ -31,9 +31,8 @@ pub struct Join {
 
 /// What a voice session does once DAVE has keyed it.
 #[derive(Clone)]
-pub enum Role<'a> {
-    /// Send these frames, then leave.
-    Play(&'a [Vec<u8>]),
+pub enum Role {
+    Play,
     /// The qualification listener: the second DAVE member a player needs. It
     /// sends no audio, counts only ingress from this player user's announced
     /// SSRC, and leaves once `stop` turns true.
@@ -83,46 +82,54 @@ fn timer(period: Duration) -> time::Interval {
     timer
 }
 
+pub enum Frame {
+    Audio(Vec<u8>),
+    Idle,
+    /// Begin the terminal silence and leave sequence.
+    End,
+}
+
 pub async fn play(
     join: &Join,
-    opus: &[Vec<u8>],
+    next: &mut impl FnMut(usize) -> Frame,
     stats: &mut Stats,
     left: watch::Receiver<bool>,
     voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
-    run(join, Role::Play(opus), stats, left, voice_state).await
+    run(join, next, Role::Play, stats, left, voice_state).await
 }
 
 pub async fn run(
     join: &Join,
-    role: Role<'_>,
+    next: &mut impl FnMut(usize) -> Frame,
+    role: Role,
     stats: &mut Stats,
     left: watch::Receiver<bool>,
     // Self-deafened voice state: true rejoins this channel, false leaves it.
     voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
-    let mut draining = false;
-    let (opus, stop) = match role {
-        Role::Play(opus) => (opus, None),
-        Role::Listen(stop, player) => (&[][..], Some((stop, player))),
+    let mut draining = None;
+    let listen = match role {
+        Role::Play => None,
+        Role::Listen(stop, player) => Some((stop, player)),
     };
-    let result = session(join, opus, stop, stats, left, voice_state, &mut draining).await;
+    let result = session(join, next, listen, stats, left, voice_state, &mut draining).await;
     // Once the leave is sent the audio has played; a later failure only cuts the ingress count short.
-    if draining && result.is_err() {
+    if let (Err(_), Some(sent)) = (&result, draining) {
         stats.unobserved = true;
-        return Ok(opus.len());
+        return Ok(sent);
     }
     result
 }
 
 async fn session(
     join: &Join,
-    opus: &[Vec<u8>],
+    next: &mut impl FnMut(usize) -> Frame,
     listen: Option<(watch::Receiver<bool>, u64)>,
     stats: &mut Stats,
     mut left: watch::Receiver<bool>,
     voice_state: impl Fn(bool) -> Result<(), Failure>,
-    draining: &mut bool,
+    draining: &mut Option<usize>,
 ) -> Result<usize, Failure> {
     let uri = voice_url(&join.endpoint)?;
     let mut socket = connect(&uri).await?;
@@ -143,6 +150,7 @@ async fn session(
     let mut nonce = 0_u64;
     let mut acknowledged = true;
     let mut sent = 0;
+    let mut silence = 0;
     let mut hello = false;
     // The voice WebSocket closed while draining; only the gateway can confirm the leave now.
     let mut socket_closed = false;
@@ -164,7 +172,7 @@ async fn session(
                         let code = closed.as_ref().and_then(|result| result.as_ref().ok())
                             .and_then(Message::as_close).map(|(code, _)| u16::from(code));
                         if code == Some(4017) { stats.close_4017 += 1; }
-                        if *draining {
+                        if draining.is_some() {
                             // Discord closes the socket after the leave; wait for the gateway to confirm it.
                             // A transport error instead of a close cuts the ingress count short.
                             stats.unobserved |= matches!(closed, Some(Err(_)));
@@ -261,7 +269,7 @@ async fn session(
                     // Write the library's queued pong before reading more, so pongs cannot pile up.
                     // A write error is a dropped link, left to the read side like a heartbeat's.
                     let flushed = time::timeout(Duration::from_secs(3), socket.flush()).await.map_err(|_| Failure::Timeout)?;
-                    stats.unobserved |= *draining && flushed.is_err();
+                    stats.unobserved |= draining.is_some() && flushed.is_err();
                 }
             }
             // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
@@ -284,37 +292,47 @@ async fn session(
                 acknowledged = false;
                 // A failed write is a dropped link: the read side reports it and decides on the resume.
                 let sent = send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await;
-                stats.unobserved |= *draining && sent.is_err();
+                stats.unobserved |= draining.is_some() && sent.is_err();
             }
             _ = keepalive.tick(), if !resuming => {
                 if let Some(udp) = udp.as_ref() { udp.keepalive().await?; }
             }
-            confirmed = left.wait_for(|left| *left), if *draining => {
+            confirmed = left.wait_for(|left| *left), if draining.is_some() => {
                 // A dropped sender is no confirmation.
                 stats.unobserved |= confirmed.is_err();
-                return Ok(opus.len());
+                return Ok(sent);
             }
-            () = &mut drain, if *draining => {
+            () = &mut drain, if draining.is_some() => {
                 stats.unobserved = true;
-                return Ok(opus.len());
+                return Ok(sent);
             }
-            () = &mut stall, if !*draining && !listening => return Err(Failure::Timeout),
+            () = &mut stall, if !listening && draining.is_none() => return Err(Failure::Timeout),
             _ = async {
                 match stop.as_mut() { Some(stop) => { let _ = stop.wait_for(|stop| *stop).await; } None => std::future::pending().await }
-            }, if listening && !*draining => {
-                *draining = true;
+            }, if listening && draining.is_none() => {
+                *draining = Some(sent);
                 voice_state(false)?;
                 drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
             }
-            _ = frame.tick(), if !listening && !resuming && !*draining && dave.ready() => {
-                let udp = udp.as_mut().ok_or(Failure::Protocol)?;
-                if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
-                let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
-                udp.send_opus(dave.active_session()?, payload).await?;
-                sent += 1;
+            _ = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
-                if sent == opus.len() + 5 {
-                    *draining = true;
+                let frame = if silence == 0 { next(sent) } else { Frame::End };
+                let packet = match frame {
+                    Frame::Idle => continue,
+                    Frame::Audio(packet) => packet,
+                    Frame::End => {
+                        silence += 1;
+                        vec![0xF8, 0xFF, 0xFE]
+                    }
+                };
+                let udp = udp.as_mut().ok_or(Failure::Protocol)?;
+                if sent == 0 && silence <= 1 {
+                    send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?;
+                }
+                udp.send_opus(dave.active_session()?, &packet).await?;
+                sent += usize::from(silence == 0);
+                if silence == 5 {
+                    *draining = Some(sent);
                     voice_state(false)?;
                     drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
                 }

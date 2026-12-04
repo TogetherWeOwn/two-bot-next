@@ -101,6 +101,7 @@ pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static
         number: Some((3, 11)),
         duration: Duration::from_secs(4 * 60 + 5),
         art,
+        cover_dominant_color: None,
         source,
     })
 }

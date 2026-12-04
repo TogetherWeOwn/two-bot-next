@@ -1,6 +1,6 @@
 use std::{cell::Cell, time::Duration};
 
-use tokio::time::timeout;
+use tokio::{sync::watch, time::timeout};
 use twilight_gateway::{
     Config, ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt,
 };
@@ -11,11 +11,9 @@ use twilight_model::id::{
 };
 use two_bot_core::Secret;
 
-use tokio::sync::watch;
-
 use crate::{
     voice,
-    voice::{Join, Role},
+    voice::{Frame, Join, Role},
     voice_state, Failure, Stats,
 };
 
@@ -31,7 +29,7 @@ const EVENTS: EventTypeFlags = EventTypeFlags::RESUMED
 
 /// The shard settings: voice-state events only, on Discord's gateway.
 /// Only unit tests route a shard elsewhere, through `play_with`.
-pub(crate) fn config(token: &Secret<String>) -> ConfigBuilder {
+pub fn config(token: &Secret<String>) -> ConfigBuilder {
     ConfigBuilder::new(token.expose().clone(), Intents::GUILD_VOICE_STATES)
 }
 
@@ -69,7 +67,16 @@ pub(crate) async fn listen_with(
     player: u64,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    run_with(config, guild, channel, Role::Listen(stop, player), stats).await
+    run_with(
+        config,
+        guild,
+        channel,
+        |_| Frame::End,
+        stats,
+        true,
+        Role::Listen(stop, player),
+    )
+    .await
 }
 
 /// The shard, which must not be polled again once it has ended.
@@ -104,7 +111,6 @@ struct Target {
 }
 
 impl Target {
-    /// Join `channel`, or leave with `None`, with this role's flags.
     fn state(&self, channel: Option<Id<ChannelMarker>>) -> UpdateVoiceState {
         if self.listening {
             UpdateVoiceState::new(self.guild, channel, false, true)
@@ -113,7 +119,6 @@ impl Target {
         }
     }
 
-    /// Whether a voice state carries this role's deafen flag.
     fn flags(&self, self_deaf: bool) -> bool {
         self_deaf != self.listening
     }
@@ -133,15 +138,29 @@ pub(crate) async fn play_with(
     if opus.is_empty() {
         return Err(Failure::Config);
     }
-    run_with(config, guild, channel, Role::Play(opus), stats).await
+    let next = |sent: usize| opus.get(sent).cloned().map_or(Frame::End, Frame::Audio);
+    run(config, guild, channel, next, stats, true).await
+}
+
+pub async fn run(
+    config: Config,
+    guild: u64,
+    channel: u64,
+    next: impl FnMut(usize) -> Frame,
+    stats: &mut Stats,
+    replayable: bool,
+) -> Result<usize, Failure> {
+    run_with(config, guild, channel, next, stats, replayable, Role::Play).await
 }
 
 async fn run_with(
     config: Config,
     guild: u64,
     channel: u64,
-    role: Role<'_>,
+    mut next: impl FnMut(usize) -> Frame,
     stats: &mut Stats,
+    replayable: bool,
+    role: Role,
 ) -> Result<usize, Failure> {
     let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
     let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
@@ -168,7 +187,6 @@ async fn run_with(
     };
     let mut retried = false;
     loop {
-        // A listener stopped before it joins never joins.
         if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
             return Ok(0);
         }
@@ -180,7 +198,7 @@ async fn run_with(
             match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
                 Ok(Ok(join)) => {
                     let (result, confirmed) =
-                        session(&mut link, &target, &join, role.clone(), stats).await;
+                        session(&mut link, &target, &join, &mut next, role.clone(), stats).await;
                     (result, confirmed, true)
                 }
                 Ok(Err(failure)) => (Err(failure), false, false),
@@ -194,7 +212,7 @@ async fn run_with(
             result,
             Err(Failure::Socket | Failure::Dave | Failure::Timeout)
         );
-        if retryable && paired && confirmed && !retried {
+        if retryable && paired && confirmed && !retried && replayable {
             retried = true;
             continue;
         }
@@ -242,13 +260,14 @@ async fn session(
     link: &mut Link,
     target: &Target,
     join: &Join,
-    role: Role<'_>,
+    next: &mut impl FnMut(usize) -> Frame,
+    role: Role,
     stats: &mut Stats,
 ) -> (Result<usize, Failure>, bool) {
     let sender = link.shard.sender();
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
-    let mut play = Box::pin(voice::run(join, role, stats, departure, |rejoin| {
+    let mut play = Box::pin(voice::run(join, next, role, stats, departure, |rejoin| {
         leaving.set(!rejoin);
         let channel = rejoin.then_some(target.channel);
         sender

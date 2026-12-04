@@ -259,6 +259,11 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   The expiry is the first refused millisecond. Both clocks are the host's: a
   bot clock behind the Worker's by more than the wait fails the search closed,
   and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
+- `/music autoplay` and `/music accent` (Manage Server or Administrator, no
+  voice needed) send `POST /internal/settings` with `{"guild_id", "autoplay"}`
+  or `{"guild_id", "accent": "state"|"cover"}`. The `MUSIC_GUILD_ID` guild's
+  `GuildMusic` verifies it, refuses any other shape or guild with 400, stores
+  no actor and answers the saved settings.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
@@ -277,6 +282,30 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   two-bot's reverse binding lands once `two-music-staging` exists, because
   Cloudflare refuses a binding to a missing Worker; until then the handler
   answers 503.
+
+### Application emojis (Phase 8.3)
+
+The card uses a separate emoji inventory per Discord application. Keep each
+inventory with the application ID as staging identities are renamed for
+production. In the approved rollout window, run this once per identity with
+its bot token injected as `MUSIC_DISCORD_BOT_TOKEN`.
+
+```sh
+python3 scripts/provision_music_emojis.py "$application_id" --apply "$asset_dir"
+```
+
+Use the reviewed asset directory with the filenames listed in
+[`provision_music_emojis.py`](../scripts/provision_music_emojis.py). The
+exports are 128 × 128 PNGs plus the animated `nt_playing.gif`, up to 256 KiB
+each. The tool checks the token's application, creates only missing assets
+and verifies the resulting inventory before emitting the app ID, emoji IDs
+and animation flags as JSON. Run one instance at a time for each application.
+If Discord refuses an upload, fix the cause and rerun. The next run inventories
+the application again before deciding what to upload.
+
+Omit `--apply` to verify the inventory before rollout. That mode performs
+reads and exits unsuccessfully if the inventory is incomplete or ambiguous.
+The map contains public IDs. Keep the bot token in the credential channel.
 
 ### Session leases (Phase 5a.1)
 
@@ -330,3 +359,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   deploy config must route it to ops before music is enabled.
 - Guild settings: favorites autoplay (default off) and card accent (`state` or
   `cover`, default `state`). two-bot checks Manage Server first.
+- The Rust card renderer can take that accent choice and NNTune's optional
+  `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
+  to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord
+  reference surfaces. Missing or invalid artwork or color uses the playback
+  state color. The playback session owns passing live settings and metadata to
+  the renderer and refreshing active cards after a setting change.
