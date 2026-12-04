@@ -161,7 +161,8 @@ import {
 import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
-import { REQUEST_ID_HEADER, ensureRequestId, withRequestId } from "./request-id.ts";
+import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
+import { withRequestId } from "./worker-request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,

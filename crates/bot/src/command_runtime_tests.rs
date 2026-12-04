@@ -3712,8 +3712,10 @@ async fn dispatch_remaining_keeps_rsvp_replies_and_registry_with_the_ordered_own
             }
         }
         // Unowned sticky refusals must still use detached shared dispatch.
+        let sticky = slash("sticky-remove", Some(CHANNEL), Vec::new());
+        let reference = two_bot_core::reference::Reference::from_snowflake(sticky.id.get());
         runtime.dispatch_remaining(&Event::InteractionCreate(Box::new(InteractionCreate(
-            slash("sticky-remove", Some(CHANNEL), Vec::new()),
+            sticky,
         ))));
         wait_for(|| !mock.requests().is_empty(), "remaining sticky refusal").await;
         let requests = mock.requests();
@@ -3725,7 +3727,10 @@ async fn dispatch_remaining_keeps_rsvp_replies_and_registry_with_the_ordered_own
         let reply: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(reply["type"], 4);
         assert_eq!(reply["data"]["flags"], 64);
-        assert_eq!(reply["data"]["content"], AUTOMATIONS_DISABLED_REPLY);
+        assert_eq!(
+            reply["data"]["content"],
+            format!("{AUTOMATIONS_DISABLED_REPLY}\n-# Ref: {reference}")
+        );
         mock.shutdown().await;
     }
 }
@@ -3917,7 +3922,11 @@ async fn saturated_interaction_lane_still_answers_a_moderator_command() {
     assert_eq!(reply["type"], 4);
     assert_eq!(
         reply["data"]["content"],
-        RouterRefusal::ModerationDisabled.message(),
+        format!(
+            "{}\n-# Ref: {}",
+            RouterRefusal::ModerationDisabled.message(),
+            two_bot_core::reference::Reference::from_snowflake(900)
+        ),
         "the router, not admission, answered the command"
     );
     mock.shutdown().await;

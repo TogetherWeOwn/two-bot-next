@@ -4,7 +4,7 @@ import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
-import { withRequestId } from "../request-id.ts";
+import { withRequestId } from "../worker-request-id.ts";
 
 export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";

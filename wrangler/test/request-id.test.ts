@@ -14,8 +14,8 @@ import {
   ensureRequestId,
   isRequestId,
   newRequestId,
-  withRequestId,
 } from "../src/request-id.ts";
+import { withRequestId } from "../src/worker-request-id.ts";
 
 // Hand-built 26-char Crockford fixture (no I/L/O/U, no lowercase).
 const FIXTURE = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
