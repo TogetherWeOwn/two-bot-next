@@ -17,6 +17,10 @@ fn enable(router: &InteractionRouter, application: &str, disabled_setting: Optio
     });
 }
 
+fn content(response: &Value) -> &str {
+    response["content"].as_str().expect("interaction content")
+}
+
 #[test]
 fn publication_requires_capture_and_the_home_guild_identity() {
     let published = |guild: &str, app, setting| {
@@ -124,10 +128,7 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
         |index: usize| serde_json::from_slice::<Value>(&requests[index].body).expect("REST JSON");
     assert_eq!(body(0)["type"], 4);
     assert_eq!(body(0)["data"]["flags"], 64);
-    assert!(body(0)["data"]["content"]
-        .as_str()
-        .expect("refusal")
-        .contains("Manage Server"));
+    assert!(content(&body(0)["data"]).contains("Manage Server"));
     for index in [1, 3, 5] {
         assert_eq!(body(index)["type"], 5);
         assert_eq!(body(index)["data"]["flags"], 64);
@@ -135,19 +136,13 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
         assert_eq!(body(index + 1)["allowed_mentions"]["parse"], json!([]));
     }
     let week = body(2);
-    let overview = week["content"].as_str().expect("overview");
+    let overview = content(&week);
     assert!(overview.contains("Last 7 days"));
     assert!(overview.contains("Messages: 1"));
     assert!(overview.contains("<#300000000000000002>"));
     assert!(!overview.contains("200000000000000001"));
-    assert!(body(4)["content"]
-        .as_str()
-        .expect("month")
-        .contains("Last 30 days"));
-    assert!(body(6)["content"]
-        .as_str()
-        .expect("correction")
-        .contains("Choose Day, Week or Month"));
+    assert!(content(&body(4)).contains("Last 30 days"));
+    assert!(content(&body(6)).contains("Choose Day, Week or Month"));
     mock.shutdown().await;
     fixture.close().await.expect("drop disposable database");
 }
