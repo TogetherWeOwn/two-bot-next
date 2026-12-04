@@ -13154,6 +13154,9 @@ for (const optIn of ["false", "true"]) {
                         expected = {"contents": "read", "actions": "read", "checks": "read", "deployments": "write"}
                     elif (name, job_id) == ("deploy-production.yml", "guard"):
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif (name, job_id) == ("production-statbot-backfill.yml", "guard"):
+                        # Read the Environment and branch policies without checking out code.
+                        expected = {"actions": "read"}
                     elif (name, job_id) == ("deploy-music-production.yml", "guard"):
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
