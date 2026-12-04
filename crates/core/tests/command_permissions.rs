@@ -419,11 +419,9 @@ fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
             configured_guild,
             ..all_on()
         });
-        let definitions = router.publish_set(&[]).unwrap();
-        assert_eq!(
-            definitions.iter().any(|def| def.name == "next-event"),
-            enabled
-        );
+        let published = router.publish_set(&[]).unwrap();
+        let listed = published.iter().any(|def| def.name == "next-event");
+        assert_eq!(listed, enabled);
         for guild_id in [configured_guild, None, Some(3333)] {
             let outcome = router.route_slash(&SlashContext {
                 name: "next-event",

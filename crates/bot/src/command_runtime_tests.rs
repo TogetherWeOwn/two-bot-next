@@ -981,7 +981,8 @@ async fn activation_boot_resumed_uses_current_clearance_and_checks_identity() {
                     "privacy",
                     "reopen",
                     "welcome-preview",
-                    "game-mix"
+                    "game-mix",
+                    "next-event"
                 ],
                 "unrelated core commands remain; uncleared surfaces are replaced"
             );
@@ -1105,7 +1106,8 @@ async fn activation_boot_from_env_fixture() {
                 "privacy",
                 "reopen",
                 "welcome-preview",
-                "game-mix"
+                "game-mix",
+                "next-event"
             ]
         );
         assert!(!runtime.router().gates().moderation);

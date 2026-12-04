@@ -4,24 +4,17 @@ use serde_json::{json, Value};
 
 const FIRST: u64 = 123_456_789_012_345_671;
 
-fn ok(body: Value) -> RestResponse {
-    RestResponse {
-        body: Some(body.to_string()),
-        ..RestResponse::status(200)
-    }
-}
-
-fn event(guild: &str, index: u64, status: u64, entity_type: u64, channel: Value) -> RestResponse {
-    ok(json!({
+fn event(guild: &str, index: u64, status: u64, kind: u64, channel: Option<&str>) -> RestResponse {
+    scripted_json(json!({
         "id": (FIRST + index).to_string(), "guild_id": guild, "status": status,
-        "privacy_level": 2, "entity_type": entity_type, "channel_id": channel,
+        "privacy_level": 2, "entity_type": kind, "channel_id": channel,
         "scheduled_start_time": format!("2099-01-01T{index:02}:00:00Z"),
         "name": "Private fixture title", "description": "Private fixture description"
     }))
 }
 
 fn channel(guild: &str, id: &str, kind: u64, deny: &str) -> RestResponse {
-    ok(json!({
+    scripted_json(json!({
         "id": id, "guild_id": guild, "type": kind,
         "permission_overwrites": [{"id": guild, "type": 0, "allow": "0", "deny": deny}]
     }))
@@ -46,24 +39,24 @@ async fn next_event_checks_five_live_candidates_and_edits_only_the_private_reply
     .execute(&db.pool)
     .await
     .unwrap();
-    for (allow, external) in [(true, false), (false, false), (true, true)] {
-        let last_kind = if external { 3 } else { 2 };
-        let last_channel = json!((!external).then_some("104"));
+    let permissions = ((1 << 10) | (1 << 20)).to_string();
+    for (allow, destination) in [(true, Some("104")), (false, Some("104")), (true, None)] {
+        let kind = if destination.is_some() { 2 } else { 3 };
         let mut script = vec![
             RestResponse::status(204),
-            event(guild, 0, 4, 3, Value::Null),
-            event(guild, 1, 1, 2, json!("101")),
-            event(guild, 2, 1, 1, json!("102")),
-            event(GUILD_S, 3, 1, 3, Value::Null),
-            event(guild, 4, 1, last_kind, last_channel),
-            ok(json!({"id": guild, "owner_id": "10"})),
-            ok(json!([{"id": guild, "permissions": ((1 << 10) | (1 << 20)).to_string()}])),
-            ok(json!({"user": {"id": "88"}, "roles": [], "pending": false})),
+            event(guild, 0, 4, 3, None),
+            event(guild, 1, 1, 2, Some("101")),
+            event(guild, 2, 1, 1, Some("102")),
+            event(GUILD_S, 3, 1, 3, None),
+            event(guild, 4, 1, kind, destination),
+            scripted_json(json!({"id": guild, "owner_id": "10"})),
+            scripted_json(json!([{"id": guild, "permissions": permissions}])),
+            scripted_json(json!({"user": {"id": "88"}, "roles": [], "pending": false})),
             channel(guild, "101", 2, "1048576"),
             channel(guild, "102", 13, "1024"),
         ];
-        if !external {
-            script.push(channel(guild, "104", 2, if allow { "0" } else { "1024" }));
+        if let Some(id) = destination {
+            script.push(channel(guild, id, 2, if allow { "0" } else { "1024" }));
         }
         let (mock, origin) = MockRest::start_script(script).await;
         let runtime = CommandRuntime::new(
@@ -83,7 +76,7 @@ async fn next_event_checks_five_live_candidates_and_edits_only_the_private_reply
         }
         runtime.on_interaction(&interaction).await;
         let requests = mock.requests();
-        assert_eq!(requests.len(), if external { 12 } else { 13 });
+        assert_eq!(requests.len(), 12 + usize::from(destination.is_some()));
         assert!(requests[0].path.ends_with("/callback"));
         let ack: Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(ack["type"], 5);
@@ -100,11 +93,10 @@ async fn next_event_checks_five_live_candidates_and_edits_only_the_private_reply
         assert_eq!(edit.method, "PATCH");
         assert!(edit.path.ends_with("/messages/@original"));
         let body: Value = serde_json::from_slice(&edit.body).unwrap();
-        let link = format!("<https://discord.com/events/{guild}/{}>", FIRST + 4);
         let expected = if allow {
-            link.as_str()
+            format!("<https://discord.com/events/{guild}/{}>", FIRST + 4)
         } else {
-            "I couldn't find an upcoming event you can open."
+            "I couldn't find an upcoming event you can open.".to_owned()
         };
         assert_eq!(body["content"], expected);
         mock.shutdown().await;
