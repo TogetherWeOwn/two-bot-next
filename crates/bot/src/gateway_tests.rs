@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinHandle;
 use tokio_websockets::{Message, ServerBuilder};
+use tracing::{instrument::WithSubscriber as _, Instrument as _};
 use twilight_gateway::{ConfigBuilder, Intents, Shard, ShardId};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession, SESSION_MAX_AGE_MS};
@@ -664,7 +665,7 @@ async fn spawn_runner_with_automod_until_shutdown(
         None,
     ));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
-    let task = tokio::spawn(run_shard(
+    let runner = run_shard(
         shard,
         pipeline,
         state.clone(),
@@ -675,7 +676,8 @@ async fn spawn_runner_with_automod_until_shutdown(
         automod,
         None,
         shutdown,
-    ));
+    );
+    let task = tokio::spawn(runner.in_current_span().with_current_subscriber());
     (task, state)
 }
 
@@ -769,7 +771,16 @@ async fn gateway_resume_after_restart_has_no_duplicate_funnel_rows_and_is_ready(
         .execute(&db.pool)
         .await
         .expect("mock URL");
-    let (runner, state) = spawn_runner(&db, "ws://127.0.0.1:1").await;
+    let capture = crate::logging::Capture::default();
+    let subscriber = tracing::Dispatch::new(crate::logging::capture_subscriber(capture.clone()));
+    let run = tracing::dispatcher::with_default(&subscriber, crate::logging::run_span);
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let (runner, state) = spawn_runner_until_shutdown(&db, "ws://127.0.0.1:1", None, async move {
+        shutdown.await.unwrap();
+    })
+    .instrument(run)
+    .with_subscriber(subscriber)
+    .await;
     let auth = second.authentication().await;
     assert_eq!(auth["op"], 6);
     assert_eq!(auth["d"]["seq"], 2);
@@ -777,8 +788,26 @@ async fn gateway_resume_after_restart_has_no_duplicate_funnel_rows_and_is_ready(
     wait_sequence(&db.store, 3).await;
     assert_eq!(db.count().await, 1);
     wait_connected(&state).await;
-    runner.abort();
-    let _ = runner.await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), runner)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let lines = capture.lines();
+    let event = |name| lines.iter().find(|line| line["msg"] == name).unwrap();
+    let open = event("gateway_deploy_open");
+    let replay = event("gateway_deploy_replay");
+    let departed = event("gateway_socket_dropped");
+    assert!(open["run_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(replay["run_id"], open["run_id"]);
+    assert_eq!(departed["run_id"], open["run_id"]);
+    assert_eq!(replay["session_digest"], departed["session_digest"]);
+    assert_eq!(replay["offered_sequence"], 2);
+    assert_eq!(replay["resumed_sequence"], 3);
+    assert_eq!(replay["replayed_events"], 0);
+    assert_eq!(replay["sequence_gaps"], 0);
+    assert_eq!(departed["last_received_sequence"], 3);
     second.task.abort();
     db.close().await;
 }

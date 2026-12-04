@@ -329,6 +329,7 @@ pub struct CommandRuntime {
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
+    game_price: OnceLock<two_bot::game_price::PriceLookup>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -426,6 +427,7 @@ impl CommandRuntime {
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
+            game_price: OnceLock::new(),
             live_override: Mutex::new(None),
         })
     }
@@ -436,6 +438,12 @@ impl CommandRuntime {
 
     pub(crate) fn enable_music(&self) {
         self.interactions.router.enable_music();
+    }
+
+    pub(crate) fn enable_game_price(&self, lookup: two_bot::game_price::PriceLookup) {
+        if self.game_price.set(lookup).is_ok() {
+            self.interactions.router.enable_game_price();
+        }
     }
 
     pub(crate) fn set_automod(&self, activation: Arc<crate::automod_gateway::ProductionAutomod>) {
@@ -590,9 +598,16 @@ impl CommandRuntime {
         } else {
             None
         };
-        Some(Self::from_gates(
+        let runtime = Self::from_gates(
             pool, executor, gates, self_roles, tickets, member, onboarding, activation,
-        ))
+        );
+        if let Some(lookup) = two_bot::game_price::PriceLookup::from_settings(
+            std::env::var("TWO_GAME_PRICE").ok().as_deref(),
+            std::env::var("GAME_DATA_API_KEY").ok(),
+        ) {
+            runtime.enable_game_price(lookup);
+        }
+        Some(runtime)
     }
 
     /// Composition seam shared by boot and mock-Discord tests. Only narrowed
@@ -924,7 +939,7 @@ impl CommandRuntime {
         };
         let admitted = self.spawn_first(
             lanes,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
+            two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work)),
         );
         if !admitted {
             self.reply_busy(busy, deadline, ack);
@@ -971,7 +986,7 @@ impl CommandRuntime {
             return;
         };
         let runtime = Arc::clone(self);
-        let flow = target.flow.clone();
+        let flow = target.flow;
         let work = async move {
             // Shedding load is a member-visible failure: the busy reply
             // carries the flow's reference like any other error.
@@ -999,10 +1014,14 @@ impl CommandRuntime {
                 );
             }
         };
-        self.spawn(
+        if !self.spawn(
             LANE_BUSY,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
-        );
+            two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
+        ) {
+            if let (Some(ack), Some(flow)) = (ack, flow) {
+                ack.record_unanswered(&flow);
+            }
+        }
     }
 
     /// Shares this runtime's pool, executor/pacing and onboarding gates with
@@ -1229,8 +1248,10 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let interaction = interaction.into_owned();
-                let ack =
-                    ingress.and_then(|(received, _)| self.interaction_ack(&interaction, received));
+                let application = self.application_id.load(Ordering::Relaxed);
+                let ack = ingress
+                    .filter(|_| application == 0 || application == interaction.application_id.get())
+                    .and_then(|(received, _)| self.interaction_ack(&interaction, received));
                 let is_ticket = matches!(
                     interaction.data.as_ref(),
                     Some(twilight_model::application::interaction::InteractionData::MessageComponent(component))
@@ -1248,13 +1269,11 @@ impl CommandRuntime {
                     let user = interaction.author_id().map(|id| id.get());
                     let flow = two_bot_discord::flow::interaction_meta(&interaction);
                     let admitted = tickets.try_spawn_component(user, |permit| {
-                        InteractionAck::track(
-                            ack,
-                            two_bot_discord::flow::in_flow(flow, async move {
-                                let _permit = permit;
-                                runtime.on_interaction(&interaction).await;
-                            }),
-                        )
+                        let work = async move {
+                            let _permit = permit;
+                            runtime.on_interaction(&interaction).await;
+                        };
+                        two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work))
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);
@@ -1377,8 +1396,11 @@ impl CommandRuntime {
             // removed option): one expired-control reply, zero mutation.
             // Malformed input stays silent.
             if service.stale_component(interaction) {
-                self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-                    .await;
+                self.answer(
+                    interaction,
+                    with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+                )
+                .await;
             }
             return;
         };
@@ -1420,8 +1442,11 @@ impl CommandRuntime {
         if author_is_bot(interaction) {
             return;
         }
-        self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-            .await;
+        self.answer(
+            interaction,
+            with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+        )
+        .await;
     }
 
     async fn ready_tickets_after_resume(&self) {
@@ -1568,6 +1593,9 @@ impl CommandRuntime {
             .publish_guild_commands(application_id, self.guild_id, &commands)
             .await
             .map_err(|_| RegistrySyncError::Publish)?;
+        self.interactions
+            .router
+            .confirm_game_price_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -1761,6 +1789,7 @@ impl CommandRuntime {
             response_for_slash(&outcome)
         };
         if let Some(response) = response {
+            let response = with_refusal_reference(response);
             if name == "automod-preview" {
                 self.answer_preview(
                     interaction.id.get(),
@@ -1777,6 +1806,22 @@ impl CommandRuntime {
         let SlashOutcome::Handled { handler } = outcome else {
             return;
         };
+        if handler == HandlerId::GamePrice {
+            let Some(title) = game_price_title(interaction) else {
+                self.answer(interaction, ephemeral("Enter a full game title."))
+                    .await;
+                return;
+            };
+            if let Some(lookup) = self.game_price.get() {
+                if self
+                    .defer(interaction, two_bot_core::commands::GAME_PRICE_COMMAND)
+                    .await
+                {
+                    self.finish(interaction, lookup.reply(title).await).await;
+                }
+            }
+            return;
+        }
         if handler == HandlerId::AutomodPreview {
             let result = handle_automod_preview(
                 self.automod.get().map(Arc::as_ref),
@@ -3496,6 +3541,22 @@ pub(crate) fn feed_list_page_request(interaction: &Interaction) -> FeedListPage 
     }
 }
 
+fn game_price_title(interaction: &Interaction) -> Option<&str> {
+    let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+        return None;
+    };
+    if data.kind != twilight_model::application::command::CommandType::ChatInput {
+        return None;
+    }
+    let [option] = data.options.as_slice() else {
+        return None;
+    };
+    match (option.name.as_str(), &option.value) {
+        ("title", CommandOptionValue::String(title)) => Some(title),
+        _ => None,
+    }
+}
+
 /// Strict `/game-mix` browse selectors, decoded before any storage read.
 ///
 /// Every option must be one of the published selectors, appear at most
@@ -3700,6 +3761,19 @@ fn preview_response(text: impl Into<String>) -> InteractionResponse {
     text_response(InteractionReply::new(text, true))
 }
 
+/// A routed refusal can carry its reference without counting as a failed command.
+fn with_refusal_reference(mut response: InteractionResponse) -> InteractionResponse {
+    use two_bot_core::interaction_scope::{current_reference, with_reference};
+
+    if let (Some(reference), Some(data)) = (current_reference(), response.data.as_mut()) {
+        data.content = Some(with_reference(
+            data.content.as_deref().unwrap_or_default(),
+            reference,
+        ));
+    }
+    response
+}
+
 /// Ephemeral channel-message reply (same shape the router's refusal builder
 /// produces).
 pub(crate) fn ephemeral(text: impl Into<String>) -> InteractionResponse {
@@ -3843,7 +3917,7 @@ pub(crate) fn publication_definitions(
     gates: RouterGates,
     custom: Option<&[two_bot_core::CustomCommand]>,
 ) -> Result<Option<Vec<two_bot_core::CommandDefinition>>, RegistrySyncError> {
-    if gates.automations && custom.is_none() {
+    if (gates.automations || router.game_price_enabled()) && custom.is_none() {
         warn!("registry publication deferred: custom-command store unavailable");
         return Ok(None);
     }

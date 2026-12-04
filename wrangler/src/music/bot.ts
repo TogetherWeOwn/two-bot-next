@@ -2,7 +2,7 @@ import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
-import { boundedBody, PLAYER_ACTIONS, type PlayerAction } from "./control.ts";
+import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
@@ -23,7 +23,7 @@ const RECEIPT_MS = 125_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
-type PlayerCommand = { action: PlayerAction } | { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string };
+type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true };
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -150,7 +150,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
-  async enqueue(room: Session, member: string, recording: string, duration: number, expires: number): Promise<number> {
+  async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false): Promise<number> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
@@ -166,18 +166,20 @@ export class MusicBot extends Container<MusicEnv> {
       await this.commandLaunch.ready;
     }
     const response = await MusicBot.#playerCommand(this, room, member,
-      { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member }, expires);
+      { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member, ...(playNext && { play_next: true }) }, expires);
     void response.body?.cancel().catch(() => {});
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
   }
 
   /** Control a running lease without starting a stopped container. */
-  async command(room: Session, member: string, action: PlayerAction, expires: number): Promise<Response> {
-    if (!PLAYER_ACTIONS.includes(action)) return new Response(null, { status: 400 });
-    return MusicBot.#playerCommand(this, room, member, { action }, expires);
+  async command(room: Session, member: string, command: PlayerCommand, expires: number): Promise<Response> {
+    const { action, ...fields } = command;
+    const valid: PlayerCommand | undefined = action === "status" && !Object.keys(fields).length ? { action } : playerCommand(action, fields);
+    if (!valid) return new Response(null, { status: 400 });
+    return MusicBot.#playerCommand(this, room, member, valid, expires);
   }
 
-  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand, expires: number): Promise<Response> {
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
     const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];

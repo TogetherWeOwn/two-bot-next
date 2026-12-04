@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
-import { boundedBody, claimNonce, PLAYER_ACTIONS, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
+import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
 import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
@@ -412,11 +412,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
-    const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires } = data ?? {};
+    const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires, play_next = false, ...extra } = data ?? {};
     if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
       || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
       || typeof recording !== "string" || !RECORDING.test(recording)
-      || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS || Object.keys(data).length !== 5) return reply(400);
+      || typeof play_next !== "boolean" || Object.keys(extra).length
+      || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
     if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
@@ -429,7 +430,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
-      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration, Math.min(expires, slot.expires!)));
+      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration, Math.min(expires, slot.expires!), play_next));
     } catch { return reply(503); }
   }
 
@@ -442,20 +443,20 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     try {
       const { guild_id: guild, channel_id: channel, member_id: member, action, page, expires_at_ms: expires, ...extra } =
         data ?? {};
+      const read = action === "np" || action === "queue";
+      const command = read && !Object.keys(extra).length ? { action: "status" as const } : playerCommand(action, extra);
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
-        || typeof member !== "string" || !SNOWFLAKE.test(member) || Object.keys(extra).length
-        || ![...PLAYER_ACTIONS.filter((action) => action !== "status"), "queue", "np"].includes(action)
+        || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
         || (action === "queue" ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
         || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
-      const read = action === "np" || action === "queue";
       if (!slot) return read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
       if (slot.expires! <= Date.now() || slot.stopping !== 0 || slot.identity > poolSize(this.env)) return reject(409);
       const { identity, epoch } = slot;
       const until = Math.min(expires, slot.expires!);
-      const response = await this.#bot(identity).command({ guild, channel, epoch, identity }, member, read ? "status" : action, until);
+      const response = await this.#bot(identity).command({ guild, channel, epoch, identity }, member, command, until);
       if (read && response.status === 200) {
         const remaining = until - Date.now();
         const bytes = remaining > 0 ? await boundedBody(response, 8192, AbortSignal.timeout(remaining)) : undefined;

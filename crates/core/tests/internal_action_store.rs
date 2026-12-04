@@ -922,6 +922,7 @@ async fn voice_snapshot_attendance_boundary_moves_only_on_accepted_recovery() {
         )
         .await
         .unwrap();
+        assert_attendance_recovery_boundary(&db, "missing", None).await;
         upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
             .await
             .unwrap();
@@ -963,6 +964,66 @@ async fn voice_snapshot_attendance_boundary_moves_only_on_accepted_recovery() {
         .await
         .unwrap();
     assert_attendance_recovery_boundary(&db, "cancelled", Some(recovered_again)).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn older_snapshot_queued_behind_mutation_preserves_newer_mirror_and_evidence() {
+    use two_bot_core::{
+        event_instance_store::lock_event,
+        scheduled_events::EventStatus,
+        website_store::{replace_events, upsert_event},
+    };
+
+    let db = TestDb::new().await;
+    let mut snapshot = snapshot_event_fixture(&db, EventStatus::Active).await;
+    let mut mutation = snapshot.clone();
+    mutation.name = "newer mutation".to_owned();
+    snapshot.status = EventStatus::Scheduled;
+    let poll_stamp = "2026-11-03T10:01:00.000Z";
+    let mutation_stamp = "2026-11-03T10:02:00.000Z";
+
+    // Hold the event lock so the mutation writes the mirror and then waits
+    // inside its guild transaction before persisting lifecycle evidence.
+    let mut event_lock = db.pool.begin().await.unwrap();
+    lock_event(&mut event_lock, SNAPSHOT_EVENT).await.unwrap();
+    let pool = db.pool.clone();
+    let mutation = tokio::spawn(async move {
+        upsert_event(&pool, SNAPSHOT_GUILD, mutation_stamp, &mutation).await
+    });
+    wait_for_query_lock(&db, "event_instance:").await;
+
+    let pool = db.pool.clone();
+    let poll = tokio::spawn(async move {
+        replace_events(&pool, SNAPSHOT_GUILD, poll_stamp, &[snapshot]).await
+    });
+    wait_for_query_lock(&db, "event_instance_windows:").await;
+    event_lock.commit().await.unwrap();
+    mutation.await.unwrap().unwrap();
+    assert_eq!(poll.await.unwrap().unwrap(), None);
+
+    let state: (String, String, String, String, String) = sqlx::query_as(
+        "SELECT s.name, s.updated_at, w.status, w.observed_at, c.epoch
+         FROM scheduled_events s
+         JOIN event_instance_windows w USING (guild_id, event_id)
+         JOIN scheduled_events_claim c USING (guild_id)
+         WHERE s.guild_id = $1 AND s.event_id = $2 AND w.is_current",
+    )
+    .bind(SNAPSHOT_GUILD)
+    .bind(SNAPSHOT_EVENT)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        (
+            "newer mutation".to_owned(),
+            mutation_stamp.to_owned(),
+            "active".to_owned(),
+            mutation_stamp.to_owned(),
+            poll_stamp.to_owned(),
+        )
+    );
     db.cleanup().await;
 }
 
@@ -1523,16 +1584,16 @@ async fn staged_authentication_refuses_persisted_db_clock_rollback_after_restart
     db.cleanup().await;
 }
 
-async fn wait_for_uniqueness_lock(db: &TestDb, table: &str) {
-    // Observe only this owned test database's sessions. Bounded synchronization
-    // proves the VALUES clock was sampled before rollback; no timing-only sleep.
+async fn wait_for_query_lock(db: &TestDb, query_fragment: &str) {
+    // Observe only this owned test database's sessions. Wait for the expected
+    // statement to block before releasing the transaction it depends on.
     for _ in 0..100 {
         let blocked: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 \
              AND wait_event_type = 'Lock' AND query LIKE '%' || $2 || '%')",
         )
         .bind(db.fixture.name())
-        .bind(table)
+        .bind(query_fragment)
         .fetch_one(&db.pool)
         .await
         .unwrap();
@@ -1541,7 +1602,7 @@ async fn wait_for_uniqueness_lock(db: &TestDb, table: &str) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("test writer did not reach the expected unique-index lock");
+    panic!("test writer did not block on a query containing {query_fragment}");
 }
 
 #[tokio::test]
@@ -1564,7 +1625,7 @@ async fn rollback_wait_starts_retention_and_staleness_after_winning_insert() {
     let offered_nonce = nonce.clone();
     let attempt = db_now_secs(&db.pool).await.to_string();
     let burn = tokio::spawn(async move { writer.burn_nonce(&offered_nonce, &attempt).await });
-    wait_for_uniqueness_lock(&db, "internal_nonces").await;
+    wait_for_query_lock(&db, "internal_nonces").await;
     let release: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&db.pool)
         .await
@@ -1599,7 +1660,7 @@ async fn rollback_wait_starts_retention_and_staleness_after_winning_insert() {
     let writer = store.clone();
     let offered_id = id.clone();
     let claim = tokio::spawn(async move { writer.claim(&offered_id, &subject()).await });
-    wait_for_uniqueness_lock(&db, "internal_idempotency").await;
+    wait_for_query_lock(&db, "internal_idempotency").await;
     let release: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&db.pool)
         .await
@@ -1806,7 +1867,7 @@ async fn stale_wait_cannot_win_second_nonce_burn() {
     let writer = store.clone();
     let offered = nonce.clone();
     let burn = tokio::spawn(async move { writer.burn_nonce(&offered, &attempt).await });
-    wait_for_uniqueness_lock(&db, "internal_nonces").await;
+    wait_for_query_lock(&db, "internal_nonces").await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     blocker.rollback().await.unwrap();
     assert_eq!(

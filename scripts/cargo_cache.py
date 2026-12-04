@@ -384,6 +384,7 @@ def run_cargo(pool, args, cargo='cargo', interval=1, _before_stop=None):
             json.dump({'workspace': str(workspace), 'workspace_subdir': ws_name,
                        'wrapper_pid': os.getpid(), 'started_at': time.time()}, output)
         env = os.environ.copy()
+        env.setdefault('CARGO_TERM_QUIET', 'true')
         # Repository tests prefer PAPERCLIP_RUN_SCRATCH_DIR over temp_dir
         # (crates/core/src/mac.rs), so repository scratch selectors must also
         # point at the worktree lease scratch. Child-only overrides; the

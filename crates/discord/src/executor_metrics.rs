@@ -8,7 +8,10 @@ use twilight_model::application::{
     command::CommandType,
     interaction::{Interaction, InteractionData, InteractionType},
 };
-use two_bot_core::metrics::{self, InteractionCommandKind};
+use two_bot_core::{
+    interaction_scope::{self, FlowMeta},
+    metrics::{self, InteractionCommandKind},
+};
 
 /// One gateway receipt carried by the task that owns the initial callback.
 #[derive(Clone, Copy)]
@@ -47,9 +50,16 @@ impl InteractionAck {
 
     pub async fn track<T>(ack: Option<Self>, work: impl Future<Output = T>) -> T {
         match ack {
-            Some(ack) => INTERACTION_ACK.scope(Cell::new(Some(ack)), work).await,
+            Some(ack) => {
+                interaction_scope::observe_ack(ack.metrics);
+                INTERACTION_ACK.scope(Cell::new(Some(ack)), work).await
+            }
             None => work.await,
         }
+    }
+
+    pub fn record_unanswered(self, flow: &FlowMeta) {
+        interaction_scope::record_unanswered(self.metrics, flow);
     }
 
     pub(crate) fn confirmed(interaction_id: u64) {
@@ -59,8 +69,10 @@ impl InteractionAck {
                 .filter(|ack| ack.interaction_id == interaction_id)
             {
                 slot.set(None);
+                let elapsed = ack.received.elapsed();
                 ack.metrics
-                    .interaction_ack_latency(ack.command_kind, ack.received.elapsed());
+                    .interaction_ack_latency(ack.command_kind, elapsed);
+                interaction_scope::confirm_ack(interaction_id, elapsed);
             }
         });
     }

@@ -696,6 +696,17 @@ mod tests {
     }
 
     #[test]
+    fn game_price_publication_requires_the_gateway_catalog() {
+        let mut env = vars();
+        env.insert("TWO_GAME_PRICE".into(), "1".into());
+        env.insert("GAME_DATA_API_KEY".into(), "fixture-key".into());
+        assert!(desired_definitions(2222, &env)
+            .expect("registry")
+            .iter()
+            .all(|def| def.name != two_bot_core::commands::GAME_PRICE_COMMAND));
+    }
+
+    #[test]
     fn desired_registry_gates_lfg_edit_only_on_announcements() {
         for (announcements, other_features, expected_count) in
             [("0", "0", 0), ("0", "1", 0), ("1", "0", 1), ("1", "1", 1)]

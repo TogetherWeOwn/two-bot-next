@@ -354,9 +354,9 @@ export async function handleEventsubIngress(
   clientKey: string,
   forward: (sanitized: Request) => Promise<Response>,
   release: unknown = UNKNOWN_RELEASE,
+  requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   if (!isEventsubRequest(request)) return notFound();
-  const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
   const verdict = eventsubBuckets.take(clientKey);
   if (!verdict.allowed) {
     return refuse(429, "rate_limited", true, { "retry-after": String(verdict.retryAfter) }, requestId, release);

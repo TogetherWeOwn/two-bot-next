@@ -111,7 +111,7 @@ test("player controls never start the container or cross a replacement epoch dur
   let replacement = false;
   Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
     assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
-    assert.deepEqual(JSON.parse(String(init.body)), { action: "pause" });
+    assert.deepEqual(JSON.parse(String(init.body)), { action: "move", from: 6, to: 1 });
     return new Response(null, { status: 204 });
   } }) });
   t.mock.method(globalThis, "fetch", async () => {
@@ -119,11 +119,12 @@ test("player controls never start the container or cross a replacement epoch dur
     return Response.json({ user_id: member, channel_id: A });
   });
   const expires = Date.now() + 5_000;
-  assert.equal((await live.instance.command(room, member, "pause", expires)).status, 204);
+  const command = { action: "move", from: 6, to: 1 } as const;
+  assert.equal((await live.instance.command(room, member, command, expires)).status, 204);
   replacement = true;
-  assert.equal((await live.instance.command(room, member, "pause", expires)).status, 409);
+  assert.equal((await live.instance.command(room, member, command, expires)).status, 409);
   const cold = bot(undefined, false);
-  assert.equal((await cold.instance.command(room, member, "status", expires)).status, 409);
+  assert.equal((await cold.instance.command(room, member, { action: "status" }, expires)).status, 409);
   assert.deepEqual(cold.calls, []);
 });
 

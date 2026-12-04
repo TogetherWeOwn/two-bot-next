@@ -13,7 +13,7 @@ use twilight_model::{
 };
 
 use crate::{
-    backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError, MAX_AGE_DAYS},
+    backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError, MAX_AGE_DAYS, PAGE_SIZE},
     RestClient,
 };
 
@@ -75,24 +75,10 @@ pub async fn run(
     }
     prove_public(pool, rest, scope).await?;
     for _ in 0..max_pages.min(MAX_PAGES_PER_RUN) {
-        let page: Vec<WireMessage> = rest
-            .history_page(scope.channel, cursor)
-            .await
-            .map_err(|_| BackfillError::Unreadable)?
-            .ok_or(BackfillError::Unreadable)?;
-        if page.is_empty() {
+        let messages = fetch_page(rest, scope, cursor, PAGE_SIZE).await?;
+        if messages.is_empty() {
             return Ok(true);
         }
-        if page.iter().any(|row| row.channel_id != scope.channel) {
-            return Err(BackfillError::Unreadable);
-        }
-        let messages: Vec<_> = page
-            .into_iter()
-            .map(|row| HistoricalMessage {
-                id: row.id,
-                author: (!row.author.bot && row.webhook_id.is_none()).then_some(row.author.id),
-            })
-            .collect();
         // Recheck after the GET and before committing or reading the next page.
         prove_public(pool, rest, scope).await?;
         let next = scope.record_page(pool, cursor, &messages).await?;
@@ -102,6 +88,69 @@ pub async fn run(
         cursor = Some(next);
     }
     Ok(false)
+}
+
+pub async fn read_bounded_page(
+    pool: &PgPool,
+    rest: &RestClient,
+    scope: HistoryChannel,
+    cursor: Option<Id<MessageMarker>>,
+    limit: u16,
+) -> Result<Vec<HistoricalMessage>, BackfillError> {
+    if !(1..=PAGE_SIZE).contains(&limit) {
+        return Err(BackfillError::Unreadable);
+    }
+    if cursor
+        .and_then(|id| crate::snowflake_to_date_ms(&id.to_string()))
+        .is_some_and(|ms| {
+            i128::from(ms)
+                < (time::OffsetDateTime::now_utc() - time::Duration::days(i64::from(MAX_AGE_DAYS)))
+                    .unix_timestamp_nanos()
+                    / 1_000_000
+        })
+    {
+        return Ok(Vec::new());
+    }
+    prove_public(pool, rest, scope).await?;
+    let page = fetch_page(rest, scope, cursor, limit).await?;
+    prove_public(pool, rest, scope).await?;
+    Ok(page)
+}
+
+async fn fetch_page(
+    rest: &RestClient,
+    scope: HistoryChannel,
+    cursor: Option<Id<MessageMarker>>,
+    limit: u16,
+) -> Result<Vec<HistoricalMessage>, BackfillError> {
+    let page: Vec<WireMessage> = rest
+        .history_page(scope.channel, cursor, limit)
+        .await
+        .map_err(|_| BackfillError::Unreadable)?
+        .ok_or(BackfillError::Unreadable)?;
+    validate_page(page, scope.channel, cursor, limit)
+}
+
+fn validate_page(
+    page: Vec<WireMessage>,
+    channel: Id<ChannelMarker>,
+    cursor: Option<Id<MessageMarker>>,
+    limit: u16,
+) -> Result<Vec<HistoricalMessage>, BackfillError> {
+    if page.len() > usize::from(limit)
+        || cursor.is_some_and(|bound| page.first().is_some_and(|row| row.id >= bound))
+        || page.windows(2).any(|pair| pair[0].id <= pair[1].id)
+        || page.iter().any(|row| row.channel_id != channel)
+    {
+        return Err(BackfillError::Unreadable);
+    }
+    Ok(page
+        .into_iter()
+        .map(|row| HistoricalMessage {
+            id: row.id,
+            author: (!row.author.bot && row.webhook_id.is_none()).then_some(row.author.id),
+        })
+        .collect())
 }
 
 pub(crate) async fn prove_public(
@@ -204,4 +253,45 @@ fn channel_is_public(channel: &Channel, guild: Id<GuildMarker>, mut everyone: Pe
         }
     }
     everyone.contains(public)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: u64, channel: u64) -> WireMessage {
+        WireMessage {
+            id: Id::new(id),
+            channel_id: Id::new(channel),
+            author: WireAuthor {
+                id: Id::new(1),
+                bot: false,
+            },
+            webhook_id: None,
+        }
+    }
+
+    #[test]
+    fn history_page_enforces_the_requested_channel_bounds_and_order() {
+        let channel = Id::new(1);
+        let page = validate_page(vec![row(2, 1), row(1, 1)], channel, Some(Id::new(3)), 2).unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|message| message.id.get())
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        for (page, before, limit) in [
+            (vec![row(2, 1), row(1, 1)], 3, 1),
+            (vec![row(2, 1)], 2, 1),
+            (vec![row(1, 1), row(2, 1)], 3, 2),
+            (vec![row(2, 1), row(2, 1)], 3, 2),
+            (vec![row(1, 2)], 3, 1),
+        ] {
+            assert!(matches!(
+                validate_page(page, channel, Some(Id::new(before)), limit),
+                Err(BackfillError::Unreadable)
+            ));
+        }
+    }
 }

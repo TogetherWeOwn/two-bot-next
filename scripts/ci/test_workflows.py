@@ -20,8 +20,9 @@ from unittest.mock import Mock, patch
 import yaml
 
 from runner_policy import (
-    CHECK_PR_GATES, IGNORED_DB_RUNTIME_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT,
-    PUBLIC_RUNNER, RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
+    BENCHMARK_RUNNER, CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
+    IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
+    RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -4201,11 +4202,6 @@ def staging_callee_window_errors(name, workflow, consumer):
     steps = window.get("steps") or []
     output_name = None
     kind = "voice" if consumer == "synthetic" else "help"
-    if kind == "voice":
-        clock = {"id": "clock", "run": 'printf \'checked_at=%s\\n\' "$(date +%s)" >> "$GITHUB_OUTPUT"'}
-        if steps[-1:] != [clock]:
-            errors.append(f"{name}:staging-window: must record the clock after the receipt")
-        steps = steps[:-1]
     if len(steps) != 5:
         errors.append(f"{name}:staging-window: must be checkout, setup-node, standalone begin, "
                       "inherited ready, always receipt upload")
@@ -4252,8 +4248,6 @@ def staging_callee_window_errors(name, workflow, consumer):
                           "with a 45 minute window")
         outputs = window.get("outputs")
         expected_outputs = {"expires_at": f"${{{{ steps.{step_id}.outputs.expires_at }}}}"}
-        if kind == "voice":
-            expected_outputs["checked_at"] = "${{ steps.clock.outputs.checked_at }}"
         if not step_id or outputs != expected_outputs:
             errors.append(f"{name}:staging-window: must export exactly the begin step's expires_at")
         else:
@@ -4364,26 +4358,30 @@ def voice_synthetic_errors(workflow):
         if key in job:
             errors.append(f"{name}:synthetic: must not set {key}")
     steps = job.get("steps") or []
-    bindings = {"GRANT_EXPIRES_AT": "${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}",
-                "VOICE_JOB_ANCHOR": "${{ needs.staging-window.outputs.checked_at }}"}
+    grant_binding = {"GRANT_EXPIRES_AT": "${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}"}
     voice = None
     if len(steps) != 4:
         errors.append(f"{name}:synthetic: must be budget check, checkout, one Run step of the reviewed script, evidence upload")
     else:
         budget, checkout, voice, upload = steps
         if (set(budget) - {"name"} != {"id", "env", "run"} or budget.get("id") != "budget"
-                or budget.get("env") != {**bindings, "VOICE_SYNTHETIC_REQUIRED": "${{ vars.VOICE_SYNTHETIC_REQUIRED }}"}):
-            errors.append(f"{name}:synthetic: must check the original grant and predecessor clock before checkout")
-        if "GITHUB_" in budget.get("run", ""):
-            errors.append(f"{name}:synthetic: budget check must not access Actions command files")
+                or budget.get("env") != {**grant_binding, "VOICE_SYNTHETIC_REQUIRED": "${{ vars.VOICE_SYNTHETIC_REQUIRED }}"}):
+            errors.append(f"{name}:synthetic: must check the original grant before checkout")
+        anchor_output = 'now=$(date +%s)\nprintf \'started_at=%s\\n\' "$now" >> "$GITHUB_OUTPUT"\n'
+        budget_run = budget.get("run", "")
+        if not budget_run.startswith("set -euo pipefail\n" + anchor_output):
+            errors.append(f"{name}:synthetic: must record the runner clock at the start of the first step")
+        if "GITHUB_" in budget_run.replace(anchor_output, "", 1):
+            errors.append(f"{name}:synthetic: budget check must only write the start time to Actions command files")
         if checkout != {"uses": STAGING_CHECKOUT_USES,
                         "with": {"persist-credentials": "false", "fetch-depth": "1",
                                  "sparse-checkout": "/scripts/staging_voice_synthetic.py\n"
                                                     "/scripts/script_intake.py\n",
                                  "sparse-checkout-cone-mode": "false"}}:
             errors.append(f"{name}:synthetic: checkout must be pinned, sparse and wait for the budget check")
+        bindings = {**grant_binding, "VOICE_JOB_ANCHOR": "${{ steps.budget.outputs.started_at }}"}
         if any(voice.get("env", {}).get(k) != v for k, v in bindings.items()):
-            errors.append(f"{name}:synthetic: must use the original grant and predecessor clock")
+            errors.append(f"{name}:synthetic: must use the original grant and the first step's clock")
         run = voice.get("run", "")
         if "scripts/staging_voice_synthetic.py" not in run or {"if", "continue-on-error"} & voice.keys():
             errors.append(f"{name}:synthetic: must run the reviewed script after successful setup")
@@ -8651,17 +8649,28 @@ for (const optIn of ["false", "true"]) {
             if step is voice and token:
                 env["TWO_VOICE_SYNTHETIC_BOT_TOKEN"] = token
             fake = ('date() { printf "%s\n" "$NOW"; }; '
-                    'timeout() { printf "voice invoked\n"; return 90; };\n')
+                    'timeout() { printf "%s\n" "voice invoked" "$@"; };\n')
             return subprocess.run(["/bin/bash", "-c", fake + step["run"]], env=env,
                                   capture_output=True, text=True, timeout=5, check=False)
 
+        # A runner assigned five minutes after the predecessor still gets its
+        # own budget, provided the original grant has room for the attempt.
+        admitted = run(budget, 1300, 4000000, anchor=1000)
+        self.assertEqual(admitted.returncode, 0, admitted.stdout)
+        self.assertEqual(admitted.stdout, "started_at=1300\n")
+        started = admitted.stdout.strip().removeprefix("started_at=")
+        exercised = run(voice, 1304, 4000000, anchor=started)
+        self.assertEqual(exercised.returncode, 0, exercised.stdout)
+        self.assertEqual(exercised.stdout.splitlines(), [
+            "voice invoked", "-s", "KILL", "450s", "python3", "scripts/staging_voice_synthetic.py",
+            "--evidence", "voice-synthetic-1-1.json", "exercised=true",
+        ])
+        self.assertEqual(run(budget, 1300, 1752000, anchor=1000).returncode, 1)
+
         # Actions' default success guard skips checkout and Run on refusal.
-        for now, anchor, grant in ((1135, 1000, 4000000), (1088, 1000, 4000000),
-                                   (1000, 1000, 1000000), (1000, 1000, 1452000),
-                                   (1000, 1001, 4000000), (1000, "", 4000000),
-                                   (1000, 1000, "4e6")):
-            with self.subTest(now=now, anchor=anchor, grant=grant):
-                refused = run(budget, now, grant, anchor=anchor)
+        for grant in (1000000, 1452000, "4e6"):
+            with self.subTest(grant=grant):
+                refused = run(budget, 1000, grant)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
                 self.assertNotIn("voice invoked", refused.stdout)
@@ -8670,11 +8679,14 @@ for (const optIn of ["false", "true"]) {
         # Checkout can consume the remaining margin. Early admission conveys
         # no authority to the Run step, which checks the original grant again.
         self.assertEqual(run(budget, 1000, 1453000).returncode, 0)
-        refused = run(voice, 1001, 1453000)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
-        self.assertNotIn("voice invoked", refused.stdout)
-        self.assertNotIn("exercised=true", refused.stdout)
+        for now, anchor, grant in ((1001, 1000, 1453000), (1388, 1300, 4000000),
+                                   (1000, 1001, 4000000), (1000, "", 4000000)):
+            with self.subTest(now=now, anchor=anchor, grant=grant):
+                refused = run(voice, now, grant, anchor=anchor)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
+                self.assertNotIn("voice invoked", refused.stdout)
+                self.assertNotIn("exercised=true", refused.stdout)
         self.assertEqual(run(budget, 1135, 4000000, required="false").returncode, 0)
         optional = run(voice, 1135, 4000000, required="false", token="")
         self.assertEqual(optional.returncode, 0, optional.stderr)
@@ -12425,12 +12437,13 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        self.assertTrue(runner_allowed("container", self.workflows["check.yml"]["jobs"]["container"]["runs-on"]))
-        for runs_on in (LEGACY_ROUTED_RUNNER.format(job="worker"),
+        job_id = "audio-receive"
+        self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
+        for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
                         "${{ vars.CI_OVERFLOW_RUNNER }}", "${{ matrix.runner }}"):
             with self.subTest(runs_on=runs_on):
-                self.assertFalse(runner_allowed("worker", runs_on))
+                self.assertFalse(runner_allowed(job_id, runs_on))
 
     def test_rust_tests_boat_is_scoped_to_rust_tests(self):
         weakened_fork_guard = RUST_TESTS_RUNNER.replace(
@@ -12569,6 +12582,81 @@ for (const optIn of ["false", "true"]) {
         ))
         self.assertNotIn("runs-on", size_jobs["pr-size-weekly"].get("with", {}))
 
+    def test_heavy_blacksmith_routes_by_scope_and_budget(self):
+        label = "blacksmith-2vcpu-ubuntu-2404"
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.repository": repository,
+            "github.event_name": "pull_request",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.base_ref": "main",
+            "github.ref": "refs/pull/42/merge",
+            "vars.CI_BLACKSMITH_HEAVY": "true",
+            "vars.CI_BLACKSMITH_2VCPU": label,
+            "inputs.allow_blacksmith": True,
+        }
+        cases = (
+            ("same-repository PR to main", {}, label),
+            ("fork PR", {"github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("missing PR source", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
+            ("stacked PR", {"github.base_ref": "topic"}, PUBLIC_RUNNER),
+            ("other repository", {"github.repository": "fork/two-bot-next",
+                                  "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            ("disabled opt-in", {"vars.CI_BLACKSMITH_HEAVY": "false"}, PUBLIC_RUNNER),
+            ("unset allocation", {"vars.CI_BLACKSMITH_2VCPU": ""}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("different size", {"vars.CI_BLACKSMITH_2VCPU": "blacksmith-4vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("tag push", {"github.event_name": "push", "github.ref": "refs/tags/v1"}, PUBLIC_RUNNER),
+            ("merge queue", {"github.event_name": "merge_group", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+            ("privileged PR trigger", {"github.event_name": "pull_request_target", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+        )
+        for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image"),
+                              ("check.yml", "container")):
+            with self.subTest(workflow=workflow, job=job):
+                expression = self.workflows[workflow]["jobs"][job]["runs-on"]
+                pr_only = job == "container"
+                expected = {"container": IMAGE_SMOKE_RUNNER, "image": SBOM_IMAGE_RUNNER}
+                self.assertEqual(expression, expected.get(job, HEAVY_BLACKSMITH_RUNNER))
+                main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
+                                    PUBLIC_RUNNER if pr_only else label)
+                                   for event in ("push", "schedule", "workflow_dispatch"))
+                self.assert_runner_cases(expression, defaults, cases + main_cases)
+
+        sbom = self.workflows["sbom.yml"]
+        opt_in = sbom["on"]["workflow_call"]["inputs"]["allow_blacksmith"]
+        self.assertEqual(opt_in["type"], "boolean")
+        self.assertEqual(opt_in["default"], "false")
+        self.assertEqual(self.workflows["check.yml"]["jobs"]["supply-chain"]["with"]["allow_blacksmith"], "true")
+        self.assertNotIn("allow_blacksmith", self.workflows["release.yml"]["jobs"]["release-sbom"]["with"])
+        self.assert_runner_cases(sbom["jobs"]["image"]["runs-on"], defaults, (
+            ("release dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                                  "inputs.allow_blacksmith": False}, PUBLIC_RUNNER),
+        ))
+
+        benchmark = self.workflows["pipeline-benchmark.yml"]
+        probe = benchmark["on"]["workflow_dispatch"]["inputs"]["blacksmith_probe"]
+        self.assertEqual((probe["type"], probe["default"]), ("boolean", "false"))
+        job = benchmark["jobs"]["benchmark"]
+        self.assertEqual(job["runs-on"], BENCHMARK_RUNNER)
+        defaults = {**defaults, "github.event_name": "workflow_dispatch",
+                    "github.ref": "refs/heads/main", "inputs.blacksmith_probe": True}
+        self.assert_runner_cases(job["runs-on"], defaults, (
+            ("main pilot probe", {}, label),
+            ("ordinary main dispatch", {"inputs.blacksmith_probe": False}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            *((event, {"github.event_name": event}, PUBLIC_RUNNER)
+              for event in ("pull_request", "schedule", "push")),
+        ))
+        comparison = next(step for step in job["steps"] if step.get("name") == "Compare committed baseline")
+        self.assertEqual(comparison["if"],
+                         "!(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+                         "&& inputs.blacksmith_probe) "
+                         "&& hashFiles('docs/pipeline-benchmark-baseline.json') != ''")
+
     def assert_runner_cases(self, expression, defaults, cases):
         expression = expression.removeprefix("${{").removesuffix("}}").strip()
         for name, overrides, expected in cases:
@@ -12578,7 +12666,7 @@ for (const optIn of ["false", "true"]) {
                 # the spelling of the label returned from the variable.
                 text = re.sub(r"toJSON\((github\.[\w.]+)\)",
                               lambda match: repr(json.dumps(context[match[1]])), expression)
-                text = re.sub(r"\b(?:github|vars)\.[\w.]+",
+                text = re.sub(r"\b(?:github|vars|inputs)\.[\w.]+",
                               lambda match: repr(context[match[0]]), text)
                 tree = ast.parse(text.replace("&&", " and ").replace("||", " or "), mode="eval")
                 allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,
@@ -12901,6 +12989,12 @@ for (const optIn of ["false", "true"]) {
         job = self.workflows["reusable-rust-nextest.yml"]["jobs"]["nextest"]
         # BaseLoader keeps scalars as strings; "45" is the 45-minute ceiling.
         self.assertEqual(job.get("timeout-minutes"), "45")
+
+    def test_nightly_sweep_runs_once_a_week(self):
+        self.assertEqual(
+            self.workflows["nightly.yml"]["on"]["schedule"],
+            [{"cron": "17 3 * * 2"}],
+        )
 
     def test_nightly_sweep_timeout_ceilings_are_pinned(self):
         # Schedule/dispatch get 180 minutes for the serial ignored sweep;

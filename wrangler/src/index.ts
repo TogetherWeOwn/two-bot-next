@@ -162,6 +162,7 @@ import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
 import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
+import { withRequestId } from "./worker-request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,
@@ -199,6 +200,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_MUSIC_ENABLED?: string;
   /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
   MUSIC_CONTROL_HMAC?: string;
+  TWO_GAME_PRICE?: string;
+  GAME_DATA_API_KEY?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
   CF_VERSION_METADATA?: { id: string };
   /** Dedicated control bearer secret; absent means no control operations. */
@@ -496,7 +499,8 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 // Prometheus exposition is small; cap the proxied body so a compromised or
 // wedged container cannot exhaust the isolate reading it.
-const MAX_METRICS_BODY_BYTES = 64 * 1024;
+const MAX_OPS_BODY_BYTES = 64 * 1024;
+const MAX_METRICS_BODY_BYTES = 96 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -654,11 +658,10 @@ async function deadlineFetch(work: Promise<Response>, signal: AbortSignal): Prom
   return abortable(request, signal);
 }
 
-/** Read at most `limit` bytes; cancel oversize/failed bodies without buffering. */
-async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
-  fatal = false): Promise<string | null> {
+/** Read at most `limit` bytes; cancel oversize/failed bodies. */
+async function readBoundedBytes(response: Response, limit: number, signal?: AbortSignal): Promise<ArrayBuffer | null> {
   const reader = response.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new ArrayBuffer(0);
   const chunks: Uint8Array[] = [];
   let size = 0;
   let complete = false;
@@ -674,12 +677,18 @@ async function readBoundedText(response: Response, limit: number, signal?: Abort
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return new TextDecoder("utf-8", { fatal, ignoreBOM: false }).decode(bytes);
+    return bytes.buffer;
   } finally {
     // A hostile cancel hook can itself stall or reject. Do not await it.
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
+  fatal = false): Promise<string | null> {
+  const bytes = await readBoundedBytes(response, limit, signal);
+  return bytes === null ? null : new TextDecoder("utf-8", { fatal, ignoreBOM: false }).decode(bytes);
 }
 
 export interface ProbeDetail {
@@ -799,6 +808,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  if (env.TWO_GAME_PRICE === "1" && env.GAME_DATA_API_KEY) {
+    vars["TWO_GAME_PRICE"] = "1";
+    vars["GAME_DATA_API_KEY"] = env.GAME_DATA_API_KEY;
+  }
   // The cutover is deployment configuration and cannot be an ops override.
   if (env.V12_EFFECTIVE_AT !== undefined) {
     vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;
@@ -1438,7 +1451,7 @@ export class TwoBotContainer extends Container<Env> {
         }
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
-          return this.proxyOpsBody("http://c/metrics", OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n");
+          return this.proxyOpsBody("http://c/metrics", OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
         }
         // The summary roll-up serves the scrape bearer and the dashboard page
         // alike. Readiness is meaningful data for the dashboard, so the
@@ -1516,44 +1529,44 @@ export class TwoBotContainer extends Container<Env> {
           return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", signed);
         }
         // Bound the entire probe, including auto-start, below the 30s DO gate.
-        // The deadline covers the fetch AND rejected-body consumption: a
-        // sub-cap stall cannot extend caller settlement, and late or
-        // abort-shaped bodies are released best-effort without replacing
-        // the fixed refusal.
+        // Read the entire bounded response before replying so a body deadline
+        // can still produce the fixed refusal.
         const probeSignal = AbortSignal.timeout(6000);
         const probe = new Request(request, { signal: probeSignal, redirect: preview ? "manual" : request.redirect });
         if (preview) admitted = await this.previewUse(request);
         for (const name of [PREVIEW_HEADER, "authorization"]) probe.headers.delete(name);
-        let probeResponse: Response;
         try {
-          probeResponse = await deadlineFetch(this.containerFetch(probe), probeSignal);
-        } catch {
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-        }
-        if (probeSignal.aborted) {
-          releaseBody(probeResponse);
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-        }
-        try {
-          // SDK startup failures arrive as responses rather than rejections.
-          // Bound the discard like the keepalive read: small error text drains
-          // so the SDK proxy pipe settles, oversize cancels via the reader.
-          if (!isBotProbeResponse(probeResponse)) {
-            await readBoundedText(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal).catch(() => null);
-            return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-          }
-          if (probeSignal.aborted) {
+          const probeResponse = await deadlineFetch(this.fetchPublicProbe(probe), probeSignal);
+          if (probeSignal.aborted || !isBotProbeResponse(probeResponse)) {
             releaseBody(probeResponse);
             return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
           }
+          const body = await readBoundedBytes(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal);
+          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
           await this.armKeepalive();
-          return probeResponse;
+          return new Response(probeResponse.body ? body : null, probeResponse);
         } catch {
           return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
         }
       });
       return admitted && response.status === 200 ? await this.stagingPreview(request, admitted, response) : response;
     } catch (error) { return refused(error); }
+  }
+
+  private async fetchPublicProbe(request: Request): Promise<Response> {
+    const container = this.ctx.container!;
+    const state = await this.getState();
+    request.signal.throwIfAborted();
+    if (!container.running || state.status !== "healthy") {
+      await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
+    }
+    request.signal.throwIfAborted();
+    this.renewActivityTimeout();
+    // The SDK proxy leaves rejected pipeTo promises unhandled. These bounded
+    // reads cancel the upstream body directly while still using fenced startup.
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    return container.getTcpPort(this.defaultPort).fetch(new Request(url, request));
   }
 
   private async previewUse(request: Request): Promise<StagingUse> {
@@ -1671,7 +1684,7 @@ export class TwoBotContainer extends Container<Env> {
    * a string URL builds a bare request and drops container-authenticated
    * headers (x-two-*), turning every signed call into a 504.
    */
-  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers): Promise<Response> {
+  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
     const unavailable = (status: number) =>
       new Response(unavailableBody, {
@@ -1703,13 +1716,13 @@ export class TwoBotContainer extends Container<Env> {
     }
     if (!upstream.ok) {
       // Cancel without reading: a huge non-2xx body must not bypass
-      // the 64 KiB cap by being drained here.
+      // the body cap by being drained here.
       releaseBody(upstream);
       return unavailable(504);
     }
     let body: string | null;
     try {
-      body = await readBoundedText(upstream, MAX_METRICS_BODY_BYTES, fetchSignal);
+      body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
       return unavailable(504);
     }
@@ -2850,11 +2863,12 @@ export class MusicCallback extends WorkerEntrypoint<Env> {
   }
 }
 
-export default {
+const worker = {
   async fetch(
     request: Request,
     env: Env,
     ctx: ExecutionContext,
+    requestId: string,
   ): Promise<Response> {
     const url = new URL(request.url);
 
@@ -2915,6 +2929,7 @@ export default {
         env.CONTAINER_RELEASE,
         liveSnapshotScope(env)?.keyId,
         webJobsSigning(env)?.keyId,
+        requestId,
       );
     }
 
@@ -2931,6 +2946,7 @@ export default {
           return env.TWO_BOT.getByName(SINGLETON_NAME).fetch(sanitized);
         },
         env.CONTAINER_RELEASE,
+        requestId,
       );
     }
 
@@ -3036,22 +3052,19 @@ export default {
       try {
         deployment = deploymentId(env.CF_VERSION_METADATA?.id);
       } catch (error) { return refused(error); }
-      const probeId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
       let response: Response;
       try {
         const sanitized = new Request(clean.toString(), {
           method: request.method,
-          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: probeId },
+          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: requestId },
         });
         if (preview) {
           sanitized.headers.set(PREVIEW_HEADER, request.headers.get(PREVIEW_HEADER)!);
           sanitized.headers.set("authorization", request.headers.get("authorization")!);
         }
         const upstream = await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(sanitized);
-        // SDK startup failures arrive as responses rather than rejections.
-        // Cancel without reading: a huge non-bot body must not bypass the
-        // probe cap by being drained here. Best-effort: a stalling cancel
-        // hook must not hold the fixed refusal.
+        // Release an unrecognized DO response without reading its body.
+        // A stalling cancel hook must not hold the fixed refusal.
         if (!isBotProbeResponse(upstream)) {
           releaseBody(upstream);
           response = containerUnavailable(env.CF_VERSION_METADATA?.id);
@@ -3278,5 +3291,11 @@ export default {
       status: result.status,
       headers: result.headers,
     });
+  },
+};
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId));
   },
 };

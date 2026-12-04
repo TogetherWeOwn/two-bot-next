@@ -7,6 +7,10 @@ on:
         description: Exact source SHA or published release tag to inventory
         required: true
         type: string
+      allow_blacksmith:
+        description: Permit the CI runner pilot for this scan. Release inventories use the default.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -16,7 +20,16 @@ jobs:
     permissions:
       contents: read
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ inputs.allow_blacksmith && github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.base_ref == 'main'
+      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main')
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 40
     env:
       # Runners share a Docker daemon; never scan or remove a sibling's tag.
