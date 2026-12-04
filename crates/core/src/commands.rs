@@ -394,16 +394,20 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 .autocomplete(),
             ]),
             sub("clear-favorites", "Remove every song from your favorites"),
-            sub(
-                "autoplay",
-                "Staff: play members' favorites when the queue ends",
-            )
-            .sub_options(vec![CommandOption::new(
-                "enabled",
-                "Turn favorites autoplay on or off",
-                CommandOptionType::Boolean,
-            )
-            .required()]),
+            sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
+                CommandOption::new("mode", "24/7 mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![choice("On", "on"), choice("Off", "off")]),
+            ]),
+            sub("autoplay", "Staff: choose what plays when the queue ends").sub_options(vec![
+                CommandOption::new("mode", "Autoplay mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![
+                        choice("Off", "off"),
+                        choice("Similar", "similar"),
+                        choice("Community Radio", "radio"),
+                    ]),
+            ]),
             sub("accent", "Staff: save the card accent preference").sub_options(vec![
                 CommandOption::new(
                     "style",

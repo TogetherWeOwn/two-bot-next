@@ -40,7 +40,12 @@ class CleanupError extends Error {}
 function fail(reason: string): never {
   throw new CleanupError(reason);
 }
-export type MusicSettings = { autoplay: boolean; accent: "state" | "cover" };
+export const SETTINGS_ROUTE = "/internal/settings/v2";
+export const LEGACY_SETTINGS = "/internal/settings";
+type AutoplayMode = "off" | "similar" | "radio";
+export type MusicSettings = {
+  stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "state" | "cover";
+};
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -77,14 +82,20 @@ export function poolSize(env: MusicEnv): number {
 }
 
 /** A guild then one setting, byte for byte as two-bot writes it: no repeated or escaped key. */
-function settingsChange(body: Uint8Array): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
+function settingsChange(body: Uint8Array, legacy: boolean): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body); // a BOM stays and fails
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    const { guild_id: guild, autoplay, accent } = parsed as Record<string, unknown>;
-    const change = autoplay === undefined ? { guild_id: guild, accent } : { guild_id: guild, autoplay };
-    if (typeof guild === "string" && (autoplay ?? accent) !== undefined && JSON.stringify(change) === text) return change as { guild_id: string } & Partial<MusicSettings>;
+    const { guild_id, ...change } = parsed as Record<string, unknown>;
+    const [key, extra] = Object.keys(change);
+    if (typeof guild_id !== "string" || !key || extra || JSON.stringify({ guild_id, ...change }) !== text) return;
+    if (legacy && key === "autoplay" && typeof change.autoplay === "boolean") {
+      return { guild_id, autoplay_mode: change.autoplay ? "radio" : "off" };
+    }
+    if (key === "accent" || (!legacy && ["autoplay_mode", "stay_247", "pause_when_empty"].includes(key))) {
+      return { guild_id, ...change };
+    }
   } catch { /* malformed */ }
 }
 
@@ -171,6 +182,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ]) this.sql.exec(ddl);
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    }
+    for (const [column, type] of [["stay_247", "INTEGER NOT NULL DEFAULT 0"], ["pause_when_empty", "INTEGER NOT NULL DEFAULT 1"], ["autoplay_mode", "TEXT"]] as const) {
+      if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = ?", column).length) {
+        this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} ${type}`);
+      }
     }
     // Card tables from earlier revisions gain later columns in place.
     for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
@@ -485,13 +501,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /**
-   * two-bot's signed staff change, `{"guild_id": "...", "autoplay": true}` or
-   * `{"guild_id": "...", "accent": "cover"}`, answered with the guild's settings.
+   * two-bot's signed staff change, answered with the guild's settings.
    * two-bot checks Manage Server before it signs.
    */
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "POST" || !["/internal/settings", RESERVE, PLAY_ROUTE, SESSION_ROUTE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
+    if (request.method !== "POST" || ![LEGACY_SETTINGS, SETTINGS_ROUTE, RESERVE, PLAY_ROUTE, SESSION_ROUTE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
     if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
     if (url.pathname === PLAY_ROUTE) return this.#play(signed.body);
@@ -507,11 +522,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const accepted = await this.#bot(turn.identity).reserveAutoplay(turn.epoch, body, turn.expires);
       return accepted ? Response.json(turn.attempt, { headers: { "cache-control": "no-store" } }) : new Response(null, { status: 409 });
     }
-    const change = settingsChange(signed.body);
+    const legacy = url.pathname === LEGACY_SETTINGS;
+    const change = settingsChange(signed.body, legacy);
     if (!change) return new Response(null, { status: 400 });
     try {
       const settings = await this.updateSettings(change.guild_id, change);
-      return Response.json(settings, { headers: { "cache-control": "no-store" } });
+      return Response.json(legacy ? { autoplay: settings.autoplay_mode === "radio", accent: settings.accent } : settings,
+        { headers: { "cache-control": "no-store" } });
     } catch (error) {
       if (error instanceof RangeError) return new Response(null, { status: 400 });
       throw error;
@@ -519,8 +536,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async settings(): Promise<MusicSettings> {
-    const row = this.sql.exec<{ autoplay: number; accent: "state" | "cover" }>("SELECT autoplay, accent FROM settings").one();
-    return { autoplay: row.autoplay === 1, accent: row.accent };
+    const row = this.sql.exec<{ stay_247: number; pause_when_empty: number; autoplay: number; autoplay_mode: AutoplayMode | null; accent: MusicSettings["accent"] }>(
+      "SELECT stay_247, pause_when_empty, autoplay, autoplay_mode, accent FROM settings").one();
+    return { stay_247: row.stay_247 === 1, pause_when_empty: row.pause_when_empty === 1,
+      autoplay_mode: row.autoplay_mode ?? (row.autoplay === 1 ? "radio" : "off"), accent: row.accent };
   }
 
   autoplayRevision(identity: number, epoch: number): number | null {
@@ -530,6 +549,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
+    // Similar has no candidates until the local catalogue picker is wired.
     return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = 1")[0]?.revision ?? null;
   }
 
@@ -558,18 +578,25 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
     this.#bind(guild);
-    const { autoplay, accent } = change;
-    if (autoplay !== undefined && typeof autoplay !== "boolean") throw RangeError("invalid autoplay");
+    const { autoplay_mode, stay_247, pause_when_empty, accent } = change;
+    if (autoplay_mode !== undefined && autoplay_mode !== "off" && autoplay_mode !== "similar" && autoplay_mode !== "radio") throw RangeError("invalid autoplay");
+    if (stay_247 !== undefined && typeof stay_247 !== "boolean") throw RangeError("invalid 24/7 mode");
+    if (pause_when_empty !== undefined && typeof pause_when_empty !== "boolean") throw RangeError("invalid pause mode");
     if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
-    const turn = autoplay === undefined ? undefined : this.#autoplayTurn();
+    const turn = autoplay_mode === undefined ? undefined : this.#autoplayTurn();
     if (turn) {
       this.#switchWriters++;
       try { await this.#waitForTurn(turn); } finally { this.#switchWriters--; }
     }
-    if (autoplay !== undefined && this.#autoplayTurn()) throw RangeError("another autoplay turn");
-    const enabled = autoplay === undefined ? null : Number(autoplay);
-    this.sql.exec("UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)), autoplay = coalesce(?, autoplay), accent = coalesce(?, accent)",
-      enabled, enabled, accent ?? null);
+    if (autoplay_mode !== undefined && this.#autoplayTurn()) throw RangeError("another autoplay turn");
+    const mode = autoplay_mode ?? null;
+    const enabled = mode === null ? null : Number(mode === "radio");
+    this.sql.exec(`UPDATE settings SET revision = revision + (coalesce(autoplay_mode, CASE autoplay WHEN 1 THEN 'radio' ELSE 'off' END)
+      IS NOT coalesce(?, autoplay_mode, CASE autoplay WHEN 1 THEN 'radio' ELSE 'off' END)),
+      autoplay_mode = coalesce(?, autoplay_mode), autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
+      pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent)`,
+      mode, mode, enabled, stay_247 === undefined ? null : Number(stay_247),
+      pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null);
     return this.settings();
   }
 
