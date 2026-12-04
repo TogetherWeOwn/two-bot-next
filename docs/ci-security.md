@@ -712,16 +712,21 @@ missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation, CI SBOM image scanning and the pipeline benchmark can use
-this route on same-repository PRs into `main` and on `main` pushes, schedules
+Fuzz compilation and CI SBOM image scanning can use this route on
+same-repository PRs into `main` and on `main` pushes, schedules
 and dispatches. Only `check.yml` opts into SBOM image scan routing. SBOMs for
 release publication, main image builds, the SBOM verifier and protected staging
 and production jobs use GitHub runners. Container smoke can use Blacksmith on
 the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
 `ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
-the account-wide cutoff. Compare benchmark timings and timeouts with a hosted
-control before enabling the pilot. The committed latency baseline came from
-`ubuntu-latest`.
+the account-wide cutoff.
+
+The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
+runs so the committed latency baseline uses the same runner class. A main-branch
+dispatch with `blacksmith_probe=true` collects timings on Blacksmith when both
+switches permit it and omits the hosted-baseline comparison. Check the actual
+runner label before using a probe result because a closed cutoff falls back to
+GitHub runners.
 
 Fuzz compilation uses sccache for Rust compiler outputs on the existing trusted
 cache scope. Each PR's writes stay on its merge ref. A failed cache startup

@@ -48,10 +48,11 @@ HEAVY_BLACKSMITH_RUNNER = (
 )
 IMAGE_SMOKE_RUNNER = HEAVY_BLACKSMITH_PREFIX + "&& " + HEAVY_BLACKSMITH_PR + HEAVY_BLACKSMITH_SUFFIX
 SBOM_IMAGE_RUNNER = HEAVY_BLACKSMITH_RUNNER.replace("${{ ", "${{ inputs.allow_blacksmith && ", 1)
-HEAVY_BLACKSMITH_JOBS = {
-    ("check.yml", "fuzz-compile"),
-    ("pipeline-benchmark.yml", "benchmark"),
-}
+BENCHMARK_RUNNER = (
+    HEAVY_BLACKSMITH_PREFIX
+    + "&& github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+    "&& inputs.blacksmith_probe " + HEAVY_BLACKSMITH_SUFFIX
+)
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
@@ -62,6 +63,7 @@ SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
 CHECK_RUNNERS = {
     **dict.fromkeys(CHECK_PR_GATES, PR_GATE_RUNNER),
     "container": IMAGE_SMOKE_RUNNER,
+    "fuzz-compile": HEAVY_BLACKSMITH_RUNNER,
     "rust-tests": RUST_TESTS_RUNNER,
     "ignored-db-runtime": IGNORED_DB_RUNTIME_RUNNER,
 }
@@ -70,8 +72,8 @@ CHECK_RUNNERS = {
 def expected_runner(workflow, job_id):
     if (workflow, job_id) == ("sbom.yml", "image"):
         return SBOM_IMAGE_RUNNER
-    if (workflow, job_id) in HEAVY_BLACKSMITH_JOBS:
-        return HEAVY_BLACKSMITH_RUNNER
+    if (workflow, job_id) == ("pipeline-benchmark.yml", "benchmark"):
+        return BENCHMARK_RUNNER
     if workflow == "check.yml":
         return CHECK_RUNNERS.get(job_id, PUBLIC_RUNNER)
     if workflow == "supply-chain.yml" and job_id in SUPPLY_CHAIN_PR_GATES:

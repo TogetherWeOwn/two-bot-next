@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from runner_policy import (
-    CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
+    BENCHMARK_RUNNER, CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
     IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
     RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
@@ -12601,7 +12601,7 @@ for (const optIn of ["false", "true"]) {
             ("privileged PR trigger", {"github.event_name": "pull_request_target", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
         )
         for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image"),
-                              ("pipeline-benchmark.yml", "benchmark"), ("check.yml", "container")):
+                              ("check.yml", "container")):
             with self.subTest(workflow=workflow, job=job):
                 expression = self.workflows[workflow]["jobs"][job]["runs-on"]
                 pr_only = job == "container"
@@ -12622,6 +12622,28 @@ for (const optIn of ["false", "true"]) {
             ("release dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
                                   "inputs.allow_blacksmith": False}, PUBLIC_RUNNER),
         ))
+
+        benchmark = self.workflows["pipeline-benchmark.yml"]
+        probe = benchmark["on"]["workflow_dispatch"]["inputs"]["blacksmith_probe"]
+        self.assertEqual((probe["type"], probe["default"]), ("boolean", "false"))
+        job = benchmark["jobs"]["benchmark"]
+        self.assertEqual(job["runs-on"], BENCHMARK_RUNNER)
+        defaults = {**defaults, "github.event_name": "workflow_dispatch",
+                    "github.ref": "refs/heads/main", "inputs.blacksmith_probe": True}
+        self.assert_runner_cases(job["runs-on"], defaults, (
+            ("main pilot probe", {}, label),
+            ("ordinary main dispatch", {"inputs.blacksmith_probe": False}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            *((event, {"github.event_name": event}, PUBLIC_RUNNER)
+              for event in ("pull_request", "schedule", "push")),
+        ))
+        comparison = next(step for step in job["steps"] if step.get("name") == "Compare committed baseline")
+        self.assertEqual(comparison["if"],
+                         "!(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+                         "&& inputs.blacksmith_probe) "
+                         "&& hashFiles('docs/pipeline-benchmark-baseline.json') != ''")
 
     def assert_runner_cases(self, expression, defaults, cases):
         expression = expression.removeprefix("${{").removesuffix("}}").strip()

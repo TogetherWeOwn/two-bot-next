@@ -3,6 +3,11 @@ name: pipeline benchmark
 # Evidence job, deliberately not a required PR check. Reused by nightly.
 on:
   workflow_dispatch:
+    inputs:
+      blacksmith_probe:
+        description: Collect pilot measurements without comparing the GitHub-hosted baseline
+        type: boolean
+        default: false
   workflow_call:
   pull_request:
     paths:
@@ -30,11 +35,9 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next'
       && vars.CI_BLACKSMITH_HEAVY == 'true'
-      && (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.base_ref == 'main'
-      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main')
+      && github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/main'
+      && inputs.blacksmith_probe
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 20
@@ -106,7 +109,9 @@ jobs:
         run: python3 scripts/pipeline_bench_profile.py pipeline-benchmark.json pipeline-benchmark.json
       - name: Compare committed baseline
         # The first evidence run bootstraps the measured baseline; no invented numbers.
-        if: hashFiles('docs/pipeline-benchmark-baseline.json') != ''
+        if: >-
+          !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.blacksmith_probe)
+          && hashFiles('docs/pipeline-benchmark-baseline.json') != ''
         run: python3 scripts/compare_pipeline_bench.py pipeline-benchmark.json
       - name: Record actual source and separate PR head
         if: always()
