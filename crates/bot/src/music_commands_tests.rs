@@ -441,7 +441,11 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         songs: (0..25).map(long).collect(),
     };
     let listed = said("queue", Json::Null, Some(full)).await;
-    assert!(listed.contains("\n25. 24🎵") && listed.encode_utf16().count() <= 2000);
+    assert_eq!(listed.lines().count(), 26);
+    for (index, row) in listed.lines().skip(1).enumerate() {
+        assert!(row.starts_with(&format!("{}. {index}🎵", index + 1)));
+    }
+    assert!(listed.encode_utf16().count() <= 2000);
     let playing = said("np", Json::Null, Some(Reply::NowPlaying(Some(long(0))))).await;
     assert!(playing.ends_with('…') && playing.encode_utf16().count() <= 2000);
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
