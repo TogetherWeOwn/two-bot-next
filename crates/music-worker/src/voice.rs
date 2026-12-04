@@ -217,7 +217,9 @@ async fn session(
                             if ready.port == 0 || !(public(ready.ip) || cfg!(test) && ready.ip.is_loopback()) || !ready.modes.iter().any(|mode| mode == MODE) {
                                 return Err(Failure::Protocol);
                             }
-                            send(&mut socket, json_message(15, json!({"any": 0}))).await?;
+                            // The send-only player asks the relay to suppress incoming streams.
+                            // The qualification listener needs the relay's default delivery.
+                            if !listening { send(&mut socket, json_message(15, json!({"any": 0}))).await?; }
                             let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
                             if !listening { stats.ssrc = Some(ready.ssrc); }
                             udp = Some(transport);
@@ -244,7 +246,7 @@ async fn session(
                             heartbeat = timer(Duration::from_secs_f64(ms / 1000.0));
                         }
                         9 if resuming && resume_ack.is_none() => {
-                            send(&mut socket, json_message(15, json!({"any": 0}))).await?;
+                            if !listening { send(&mut socket, json_message(15, json!({"any": 0}))).await?; }
                             // Keep UDP paused while the new socket drains buffered events.
                             nonce += 1;
                             acknowledged = false;
