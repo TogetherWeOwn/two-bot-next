@@ -59,6 +59,7 @@ pub struct SharedState {
     /// receiver's `handle`.
     pub backfill_ring: crate::ops_backfill::SharedRing,
     event_permission_readback: Option<Arc<crate::event_permission_readback::Readback>>,
+    music_callback: Option<Arc<crate::music_callback::Readback>>,
     /// Resolved staging-drill injection (see
     /// [`gateway_failure_injection_active`]); false unless production wiring
     /// attaches the fenced env read. The gateway itself keeps running —
@@ -83,6 +84,7 @@ impl SharedState {
             failure: FailureSlot::default(),
             backfill_ring: crate::ops_backfill::SharedRing::empty(),
             event_permission_readback: None,
+            music_callback: None,
             gateway_fail_injected: false,
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
             privileged_intent_grants: Arc::default(),
@@ -100,6 +102,14 @@ impl SharedState {
         readback: Option<crate::event_permission_readback::Readback>,
     ) -> Self {
         self.event_permission_readback = readback.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn with_music_callback(
+        mut self,
+        readback: Option<crate::music_callback::Readback>,
+    ) -> Self {
+        self.music_callback = readback.map(Arc::new);
         self
     }
 
@@ -139,6 +149,8 @@ pub(crate) fn router_with_guard(
         state.event_permission_readback.clone(),
         Arc::clone(&state.gateway),
     );
+    let music =
+        crate::music_callback::router(state.music_callback.clone(), Arc::clone(&state.gateway));
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(health))
@@ -152,6 +164,7 @@ pub(crate) fn router_with_guard(
         .with_state((state.clone(), jobs.clone()))
         .layer(axum::Extension(Arc::clone(&guard)))
         .merge(readback)
+        .merge(music)
         // Metrics and readiness sample the same guard as production executors.
         .merge(crate::metrics_http::router_with_guard(Arc::clone(&guard)))
         // Read-only operator roll-ups; the Worker gates off-container reads

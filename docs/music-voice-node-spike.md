@@ -242,8 +242,12 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   the music Worker's `TWO_BOT` binding to two-bot's `MusicCallback`
   entrypoint, the fenced `TwoBotContainer` route and the Rust receiver.
   One deadline, stamped at the entrypoint, covers admission and forwarding.
-  Callbacks never start the container. The Rust receiver lands in Phase 9a.2;
-  until then the transport must stay dark.
+  Callbacks never start the container. The Phase 9a.2 Rust receiver serves
+  `POST /internal/music/channel-members` for the configured guild. It returns
+  only non-bot IDs from a complete, connected voice cache and marks the response
+  `no-store`. Autoplay must verify each member's current voice state before
+  looking up favorites. The music flag and the shared control key gate the
+  transport.
 - Member-typed search text travels only in the signed body of
   `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
   characters). No control

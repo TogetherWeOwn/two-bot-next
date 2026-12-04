@@ -111,6 +111,7 @@ mod metrics_http;
 mod moderation_cli;
 mod moderation_recent_command;
 mod moderation_release_cli;
+mod music_callback;
 mod music_capture;
 mod n8n_webhook;
 #[cfg(test)]
@@ -514,9 +515,15 @@ async fn run(cli_args: &[String]) {
     // never saw reads `null`, never a fabricated start.
     let voice_cache = voice_snapshot::new_shared_cache();
     let voice_clock = voice_snapshot::VoiceOccupancyClock::new();
-    let state = state.with_event_permission_readback(
-        event_permission_readback::Readback::from_env(config.guild_id, Arc::clone(&voice_cache)),
-    );
+    let state = state
+        .with_event_permission_readback(event_permission_readback::Readback::from_env(
+            config.guild_id,
+            Arc::clone(&voice_cache),
+        ))
+        .with_music_callback(music_callback::Readback::from_env(
+            config.guild_id,
+            Arc::clone(&voice_cache),
+        ));
     // Capture the authoritative pool before the gateway's async move owns it.
     // Bind privately before starting tasks; enabled failures never fall back.
     let mut live_snapshot_owner = None;
