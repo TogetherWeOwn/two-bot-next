@@ -17,7 +17,8 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 
 | Metric | Meaning |
 | --- | --- |
-| `two_bot_process_incarnation{part}` | Nonzero random process-lifetime identity in four unsigned 32-bit numeric parts (`0`, `1`, `2`, `3`), emitted with the counters in the same scrape; no PID, timestamp, build or identity-valued label. Stable across renders and new on process replacement. Optional for older containers; partial, duplicate, mislabeled or invalid parts invalidate the scrape. Used only to attribute gateway pairing windows, not as recovery or health evidence |
+| `two_bot_process_incarnation{part}` | Nonzero random process-lifetime identity in four unsigned 32-bit numeric parts (`0`, `1`, `2`, `3`), emitted with the counters in the same scrape. Stable across renders and new on process replacement. Used to attribute gateway pairing windows and distinguish command counter resets under the same deploy ID |
+| `two_bot_build_info{deploy_id}` | Constant 1 with the compiled deployment ID from the same process as the samples, or `unknown` on unstamped builds |
 | `two_bot_gateway_latency_seconds` | Last heartbeat round-trip from Twilight's completed ACK sample |
 | `two_bot_gateway_reconnects_total` | New HELLOs after the first HELLO in the running loop (successful transport reconnections, not failed dial attempts) |
 | `two_bot_gateway_resumes_total` | Received RESUMED dispatches |
@@ -30,6 +31,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_automod_previews_total{result,filter,mode}` | AutoMod preview outcomes. Counts once before callback dispatch, including explicit guild and disabled refusals; a successful audited replay does not count. Audit failures count only as `unavailable`. See the 24 fixed label tuples below |
 | `two_bot_handler_duration_seconds` | Cumulative histogram over nonduplicate dispatch parse/pipeline/durable commit, including failures; seconds |
 | `two_bot_interaction_ack_seconds{kind}` | Time from gateway receipt of `INTERACTION_CREATE` to Discord's first confirmed initial callback for a slash command or component handled by the shared command runtime. Includes discovery help, custom commands, and busy replies. Separate voice, onboarding, and ordered RSVP runtimes use their own callback paths |
+| `two_bot_interaction_outcomes_total{kind,command,outcome}` | Terminal shared-runtime slash and component results. One `handled` or `errored` count per observed interaction, plus `missed_3s_deadline` when the initial callback was unconfirmed or confirmed after 3 seconds. Labels are compiled command names and fixed component families, with custom commands and unknown labels grouped under `other` |
 | `two_bot_rest_requests_total{route,result}` | Executor HTTP sends, including retries; result `2xx`, `3xx`, `4xx`, `429`, `5xx` at response headers or `transport` (failure/cancellation/timeout before headers); later body failures do not hide 429/5xx |
 | `two_bot_rest_guard_invalid_requests_total` | Shared guard observations of 401, 403 or 429 response headers, across guarded REST callers |
 | `two_bot_rest_guard_rejected_requests_total` | Shared guard local refusals from `admit` or `check_now`, before any REST wire attempt; excludes admission timeout/cancellation |
@@ -160,8 +162,7 @@ stuck](runbook.md#alert-rest-global-responses-stuck); the breaker-opens and
 global-pause counters ticket through `rest_breaker_opens` and
 `rest_global_pauses` below. Breaker closes, the in-window counter and the
 paused/remaining gauges have no alert rule (a live deadline is healthy
-backpressure; see the stuck rule's runbook). The export leaves the existing
-Worker authentication gate and 64 KiB scrape cap intact.
+backpressure; see the stuck rule's runbook).
 
 ## Job coverage and outcomes
 
@@ -234,10 +235,10 @@ REST clients are not silently claimed as covered.
 - Body: Prometheus text exposition 0.0.4. Every family has a `# TYPE` line;
   `# HELP` is optional. Samples use one line each, with a trailing newline.
   All families render from process start at zero/`NaN`, before any gateway
-  event or job completion. The byte-budget regression saturates EventSub,
-  AutoMod preview, pool and REST-guard samples and reserves 1 KiB for other
-  value growth under the 64 KiB cap. It does not bound every possible
-  combination of process counters at their maxima.
+  event or job completion. Per-command outcome series are added on first use,
+  with `other` emitted from boot for each kind. The byte-budget regression
+  saturates EventSub, AutoMod preview, pool, REST guard and interaction
+  samples, with 1 KiB headroom under the 96 KiB metrics body cap.
 
 ## Label allowlists (stable)
 
@@ -571,8 +572,23 @@ as dynamic labels.
   `0.001`, `0.005`, `0.01`, `0.05`, `0.1`, `0.5`, `1`, `5`, `+Inf`, plus
   `_sum` and `_count`.
 - `two_bot_interaction_ack_seconds` histogram buckets (`le`, seconds):
-  `0.05`, `0.1`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
+  `0.05`, `0.1`, `0.15`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
   Both `kind` values (`slash` and `component`) render from process start.
+
+### Member command quality
+
+`handled` requires a confirmed callback within 3 seconds and a flow that
+finishes without a recorded failure. A recorded failure after a timely defer
+still counts as `errored`. A terminal or rejected flow with no confirmed
+callback counts as both `errored` and `missed_3s_deadline`. Timely policy or
+input refusals without a recorded failure count as handled.
+
+The optloop reads the authenticated `/ops/metrics` scrape. Compute error rate
+as `errored / (handled + errored)` and leave it unavailable when the denominator
+is zero. Ack p95 is reported as the upper bound of the first histogram bucket
+containing the 95th percentile, or as above 3 seconds when only the infinite
+bucket qualifies. An empty histogram has no p95. Counters and buckets cover the
+serving process, keyed by its compiled deploy ID and process incarnation.
 
 ## Readiness breakdown (`/readyz`)
 
@@ -603,7 +619,7 @@ shape). The scrape gate runs first and its 429 is a hard fence; a
 non-throttled scrape refusal falls through to the dashboard gate.
 Doubly-unconfigured still 404s, otherwise a failed attempt is 401 with the
 Bearer challenge. The DO proxies the roll-ups with the same 6 s deadline and
-64 KiB body cap as the scrape, fetching the container's `/ops/summary`
+64 KiB body cap, fetching the container's `/ops/summary`
 (never `/readyz`) and rewriting a 200 whose body has `ready: false` into the
 503 the dashboard renders (the roll-up itself always answers 200). Closing
 the summary requires removing both `METRICS_SCRAPE_TOKEN` and the dashboard
@@ -650,7 +666,7 @@ watermark. Responses carry `no-store`; bodies are `application/json`.
 
 ## Cardinality and memory
 
-All retained metric values are fixed-size arrays. Only compile-time allowlisted
+Retained metric values use fixed-size arrays or the bounded interaction label set. Only allowlisted
 labels reach exposition. REST paths are matched to templates, never copied as
 labels: no guild/member/channel IDs, tokens, query strings, visitor data or message
 content. Unknown routes/events/jobs collapse to `other`. Each histogram has
@@ -658,7 +674,7 @@ fixed finite buckets and `+Inf`, sum and count. A scrape allocates a bounded-siz
 text response and observations retain no input string. The exporter emits
 `TYPE` headers and retains `HELP` for AutoMod decisions, EventSub
 reconciliation, and the REST guard pause gauge. This catalog carries the other
-descriptions to preserve the 64 KiB scrape budget.
+descriptions to preserve the scrape budget.
 
 `crates/core/examples/metrics_rss.rs` fills every series, submits 100,000 unique
 unknown labels, then renders 10,000 scrapes. It reports Linux `/proc/self/status`
@@ -711,9 +727,10 @@ No Prometheus server, no new infrastructure.
 
 Every DO ops read — the background alert scrape, the summary proxy, the
 read-only ops proxies (metrics, gateway, backfill and the signed
-backfill-progress read) and the keepalive `/readyz` probe — shares the
-streaming 64 KiB body cap and a single end-to-end six-second deadline across
-the container fetch and the body read. The deadline does not rely on the SDK
+backfill-progress read) and the keepalive `/readyz` probe — shares a single
+end-to-end six-second deadline across the container fetch and the body read.
+The streaming cap is 96 KiB for metrics and 64 KiB for the other reads.
+The deadline does not rely on the SDK
 or the response stream honoring abort: a fetch or body that ignores
 cancellation still settles the caller at six seconds, a response that only
 arrives after the deadline is released and discarded (never proxied, never
@@ -760,7 +777,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
   deadline (`504` at the deadline, generic body — the SDK resolves aborts
   as a 500 Response, which is mapped to 504 without proxying its text, and
   a fetch or stream that ignores abort still settles at the deadline) and
-  the upstream body is capped at 64 KiB (larger → `502`, generic body).
+  the upstream metrics body is capped at 96 KiB (larger → `502`, generic body).
 - Rules live in `wrangler/src/alert-rules.ts`; each links to a
   [runbook](runbook.md#metrics-alerts) section (a test enforces the anchors):
 

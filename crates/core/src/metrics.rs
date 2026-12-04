@@ -4,7 +4,7 @@
 use crate::automod_preview_report::PreviewMetricLabels;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -665,7 +665,9 @@ pub const TICKET_LIFECYCLE_OUTCOMES: &[&str] = &[
 const BUCKETS_MICROS: &[u64] = &[
     1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
 ];
-const INTERACTION_ACK_BUCKETS_MICROS: &[u64] = &[50_000, 100_000, 250_000, 1_000_000, 3_000_000];
+const INTERACTION_ACK_BUCKETS_MICROS: &[u64] =
+    &[50_000, 100_000, 150_000, 250_000, 1_000_000, 3_000_000];
+const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
 #[derive(Clone, Copy)]
@@ -810,6 +812,7 @@ struct Values {
     latency_micros: Option<u64>,
     handler: Histogram,
     interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
+    interaction_outcomes: [BTreeMap<&'static str, [u64; 3]>; InteractionCommandKind::ALL.len()],
     voice_join_to_move: Histogram,
     voice_join_occupancy: [u64; 8],
     voice_ops: [[u64; 6]; 3],
@@ -1215,6 +1218,27 @@ impl Metrics {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .interaction_ack[kind as usize]
             .observe(duration, INTERACTION_ACK_BUCKETS_MICROS);
+    }
+
+    /// Record one terminal result and, independently, any missed deadline.
+    /// The caller supplies only static names from the interaction flow catalog.
+    pub(crate) fn record_interaction_outcome(
+        &self,
+        kind: InteractionCommandKind,
+        command: &'static str,
+        handled: bool,
+        missed: bool,
+    ) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counts = values.interaction_outcomes[kind as usize]
+            .entry(command)
+            .or_default();
+        let terminal = &mut counts[usize::from(!handled)];
+        *terminal = terminal.saturating_add(1);
+        counts[2] = counts[2].saturating_add(u64::from(missed));
     }
 
     /// One adapter-visible REST attempt, including executor retries. No URL/body is retained.
@@ -2032,6 +2056,19 @@ impl Metrics {
             )
             .unwrap();
         }
+        let deploy_id = option_env!("BOT_DEPLOY_ID").unwrap_or("unknown");
+        let deploy_id = if !deploy_id.is_empty()
+            && deploy_id.len() <= 48
+            && deploy_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+        {
+            deploy_id
+        } else {
+            "unknown"
+        };
+        header(&mut out, "two_bot_build_info", "gauge", "");
+        writeln!(out, "two_bot_build_info{{deploy_id=\"{deploy_id}\"}} 1").unwrap();
         header(
             &mut out,
             "two_bot_gateway_events_total",
@@ -2181,6 +2218,25 @@ impl Metrics {
                 &format!("kind=\"{}\"", kind.label()),
                 INTERACTION_ACK_BUCKETS_MICROS,
             );
+        }
+        let interaction_outcomes = "two_bot_interaction_outcomes_total";
+        header(&mut out, interaction_outcomes, "counter", "");
+        for (kind, commands) in InteractionCommandKind::ALL
+            .into_iter()
+            .zip(&values.interaction_outcomes)
+        {
+            let other = commands.get("other").copied().unwrap_or_default();
+            let per_command = std::iter::once(("other", other)).chain(
+                commands
+                    .iter()
+                    .filter(|(name, _)| **name != "other")
+                    .map(|(&name, &counts)| (name, counts)),
+            );
+            for (command, counts) in per_command {
+                for (outcome, count) in INTERACTION_OUTCOMES.into_iter().zip(counts) {
+                    writeln!(out, "{interaction_outcomes}{{kind=\"{}\",command=\"{command}\",outcome=\"{outcome}\"}} {count}", kind.label()).unwrap();
+                }
+            }
         }
         values
             .voice_join_to_move
@@ -3090,14 +3146,6 @@ mod tests {
                 pending_global_responses: usize::MAX,
             },
         );
-        // Leave room for other counters to grow without relaxing any consumer's
-        // 64 KiB cap. This fixture saturates interaction ACK, EventSub
-        // classification, preview, pool and guard samples.
-        assert!(
-            full.len() < 65_536 - 1_024,
-            "{} bytes leaves less than 1 KiB of scrape headroom",
-            full.len()
-        );
         let series = |text: &str| -> Vec<String> {
             text.lines()
                 .filter(|line| !line.starts_with('#'))
@@ -3111,6 +3159,29 @@ mod tests {
                 u64::MAX
             )));
         }
+
+        let without_outcomes = metrics.render(None).len();
+        {
+            let mut values = metrics.0.lock().unwrap();
+            let slash = &mut values.interaction_outcomes[InteractionCommandKind::Slash as usize];
+            for &command in crate::interaction_scope::builtin_commands() {
+                slash.insert(command, [u64::MAX; 3]);
+            }
+            let components =
+                &mut values.interaction_outcomes[InteractionCommandKind::Component as usize];
+            // Cover the fixed component labels supplied by the Discord flow adapter.
+            for command in "two:lfg two:self-role two:voice two:beacon two:onboarding two:tickets \
+                two-ticket lockdown-preview automod-preview audit-event votekick help gw wh1 other"
+                .split_ascii_whitespace()
+            {
+                components.insert(command, [u64::MAX; 3]);
+            }
+        }
+        let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
+        assert!(
+            with_outcomes < 96 * 1024 - 1024,
+            "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
+        );
     }
 
     #[test]

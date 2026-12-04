@@ -496,7 +496,8 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 // Prometheus exposition is small; cap the proxied body so a compromised or
 // wedged container cannot exhaust the isolate reading it.
-const MAX_METRICS_BODY_BYTES = 64 * 1024;
+const MAX_OPS_BODY_BYTES = 64 * 1024;
+const MAX_METRICS_BODY_BYTES = 96 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -1703,13 +1704,14 @@ export class TwoBotContainer extends Container<Env> {
     }
     if (!upstream.ok) {
       // Cancel without reading: a huge non-2xx body must not bypass
-      // the 64 KiB cap by being drained here.
+      // the body cap by being drained here.
       releaseBody(upstream);
       return unavailable(504);
     }
     let body: string | null;
     try {
-      body = await readBoundedText(upstream, MAX_METRICS_BODY_BYTES, fetchSignal);
+      const maxBytes = containerUrl === "http://c/metrics" ? MAX_METRICS_BODY_BYTES : MAX_OPS_BODY_BYTES;
+      body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
       return unavailable(504);
     }
