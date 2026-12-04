@@ -5792,9 +5792,9 @@ class ProductionPromotionSkipTests(unittest.TestCase):
                 self.assertEqual(str(receipt["run_id"]), run_id)
                 self.assertEqual(str(receipt["run_attempt"]), attempt)
 
-    def test_both_completed_notifications_remain_main_only(self):
+    def test_only_completed_main_staging_runs_notify_production(self):
         self.assertEqual(self.workflow["on"]["workflow_run"], {
-            "workflows": ["deploy-staging", "check"], "types": ["completed"], "branches": ["main"],
+            "workflows": ["deploy-staging"], "types": ["completed"], "branches": ["main"],
         })
 
     def test_early_skips_run_even_when_recheck_was_skipped(self):

@@ -1099,9 +1099,9 @@ producer or the authenticated attempt inventory shows the archive is
 absent or expired. This fallback compiles the three stamps into the binary
 through `image_vars`. An advertised archive that fails verification stops
 the deployment. If a partial rerun omitted `container smoke`, rerun all jobs
-on the same main push before dispatching recovery. Recovery requires the
-successful smoke check from the latest CI attempt. Rollback uses its existing
-production snapshot and digest.
+on the same main push before dispatching recovery. Recovery requires
+successful `ci-ok` and `container smoke` jobs from the latest CI attempt.
+Rollback uses its existing production snapshot and digest.
 
 Production renders its own config instead of calling `staging_rollout.py
 prepare`. That path also snapshots the staging Cloudflare application and
