@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import { claimNonce, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
 
 export interface MusicEnv {
@@ -9,6 +10,8 @@ export interface MusicEnv {
   MUSIC_POOL_SIZE?: string;
   /** The one guild this deployment serves; the pool's credentials never span guilds. */
   MUSIC_GUILD_ID?: string;
+  /** two-bot's control key; its signed `/internal/settings` changes land here. */
+  MUSIC_CONTROL_HMAC?: string;
   NNTUNE_API_BASE?: string;
   NNTUNE_API_KEY?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
@@ -60,6 +63,18 @@ export const UNAVAILABLE = "The player couldn't take that right now. Try again."
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
+}
+
+/** Exactly a guild and one setting; anything else is refused. */
+function settingsChange(body: Uint8Array): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const keys = Object.keys(parsed).sort().join();
+    if (keys !== "autoplay,guild_id" && keys !== "accent,guild_id") return;
+    const { guild_id: guild } = parsed as { guild_id: unknown };
+    if (typeof guild === "string") return parsed as { guild_id: string } & Partial<MusicSettings>;
+  } catch { /* malformed */ }
 }
 
 /** The first snowflake at or after `time`. */
@@ -299,6 +314,27 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
     return current ? this.#bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
+  }
+
+  /**
+   * two-bot's signed staff change, `{"guild_id": "...", "autoplay": true}` or
+   * `{"guild_id": "...", "accent": "cover"}`, answered with the guild's settings.
+   * two-bot checks Manage Server before it signs.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method !== "POST" || url.pathname !== "/internal/settings" || url.search) return new Response(null, { status: 404 });
+    const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
+    if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
+    const change = settingsChange(signed.body);
+    if (!change) return new Response(null, { status: 400 });
+    try {
+      const settings = await this.updateSettings(change.guild_id, change);
+      return Response.json(settings, { headers: { "cache-control": "no-store" } });
+    } catch (error) {
+      if (error instanceof RangeError) return new Response(null, { status: 400 });
+      throw error;
+    }
   }
 
   async settings(): Promise<MusicSettings> {

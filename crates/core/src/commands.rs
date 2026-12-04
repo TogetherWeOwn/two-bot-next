@@ -332,6 +332,34 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
             sub("stop", "Stop playback and leave the channel"),
+            sub(
+                "autoplay",
+                "Staff: play members' favorites when the queue ends",
+            )
+            .sub_options(vec![CommandOption::new(
+                "enabled",
+                "Turn favorites autoplay on or off",
+                CommandOptionType::Boolean,
+            )
+            .required()]),
+            sub("accent", "Staff: color the now-playing card").sub_options(vec![
+                CommandOption::new(
+                    "style",
+                    "What the card's accent color follows",
+                    CommandOptionType::String,
+                )
+                .required()
+                .choices(vec![
+                    CommandChoice {
+                        name: "Playback state".into(),
+                        value: "state".into(),
+                    },
+                    CommandChoice {
+                        name: "Cover color".into(),
+                        value: "cover".into(),
+                    },
+                ]),
+            ]),
         ]),
     ]
 }
