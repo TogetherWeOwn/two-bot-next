@@ -161,7 +161,7 @@ fn assert_delta(site: &str, before: Option<u64>, after: Option<u64>, expected: u
 
 fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
     }
 }
 

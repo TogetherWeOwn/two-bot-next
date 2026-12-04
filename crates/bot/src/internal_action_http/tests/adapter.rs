@@ -122,7 +122,7 @@ fn token() -> String {
 }
 
 fn adapter(pool: sqlx::PgPool) -> AnnouncementExecutor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     AnnouncementExecutor::with_admission(
         Arc::new(twilight_http::Client::new(token())),
         config().channel_keys().clone(),
@@ -332,7 +332,7 @@ async fn real_adapter_invalid_receipt_keeps_intent_and_restart_send_lane_occupie
 #[tokio::test]
 async fn voice_evidence_checks_member_identity_and_preserves_read_errors() {
     let guild = staging_guild();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let allowed = Some(VoiceMoveDecision::Proceed { from_channel_id: 1 });
     let denied = Some(VoiceMoveDecision::Refuse(VoiceMoveOutcome::NotPermitted));
     let active = json!("2099-01-01T00:00:00.000000+00:00");
@@ -394,7 +394,7 @@ async fn governed_voice_read_cutoff_leaves_the_real_lane_reusable() {
         vec![(0, stalled.clone())],
     )
     .await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
     let api =
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), lane.clone()).unwrap();
@@ -550,7 +550,7 @@ async fn governed_voice_move_checks_the_ordered_roster_and_reuses_unsent_lane() 
         (Cutoff, 6),
     ];
     let Some(db) = database().await else { return };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(PausedAdmission(
         PgSendAdmission::new(db.pool().clone(), &token()).unwrap(),
         Mutex::new(None),
@@ -702,7 +702,7 @@ async fn voice_move_signed_uncertain_patch_holds_until_newer_gateway_evidence() 
 #[tokio::test]
 async fn receiver_bind_matches_the_voice_move_gate() {
     let _moderation = MODERATION_FLAG_LOCK.lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let enabled = InternalFlags::from_env().is_enabled("voice.move_member");
     let receiver = bind(
         config(),
@@ -745,7 +745,7 @@ async fn signed_self_move_refuses_without_a_patch_then_moves_only_the_signed_mem
             .collect(),
     )
     .await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
     let executor =
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), lane).unwrap();
@@ -934,7 +934,7 @@ async fn signed_voice_move(uncertain: bool, with_retry_after: bool) {
     let mut pauses = vec![(0, Arc::default())];
     pauses.extend(uncertain.then(|| (patch_at, patch.clone())));
     let mock = MockDiscord::start_with_pauses(replies, pauses).await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
     let sql = sqlx::query;
     let mut receiver = state(

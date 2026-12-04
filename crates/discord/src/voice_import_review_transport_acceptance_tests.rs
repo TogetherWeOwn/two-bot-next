@@ -71,7 +71,7 @@ impl Drop for Loopback {
 
 impl Loopback {
     async fn start(statuses: &[u16]) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let capture = Capture {
             requests: Arc::new(Mutex::new(Vec::new())),
             attempts: Arc::new(AtomicUsize::new(0)),

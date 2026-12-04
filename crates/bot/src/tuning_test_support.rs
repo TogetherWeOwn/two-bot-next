@@ -74,7 +74,7 @@ pub async fn closed_pool() -> PgPool {
 /// A listening but non-serving loopback socket: any attempted REST connection
 /// is observable, and no request can ever leave this process's host.
 pub fn no_discord() -> (two_bot_discord::ActionExecutor, std::net::TcpListener) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback trap");
     listener.set_nonblocking(true).expect("nonblocking trap");
     let origin = format!("http://{}", listener.local_addr().expect("trap address"));

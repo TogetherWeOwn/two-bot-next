@@ -221,7 +221,7 @@ impl MockDiscord {
     }
 
     fn executor(&self, keys: HashMap<String, String>) -> AnnouncementExecutor {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         // This is a generated, non-credential local fixture. Never read env tokens.
         let client = TwilightClient::builder()
             .token(format!("local-fixture-{}", std::process::id()))
@@ -758,7 +758,7 @@ impl SendAdmission for BlockedLane {
 
 #[tokio::test]
 async fn rehearsal_transport_requires_a_synthetic_admitted_executor() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let root = include_bytes!("../../../../tests/event_write_cutoff/fixtures/recorder-ca.der");
     let connector = || RehearsalAnnouncementConnector::new(root.to_vec()).unwrap();
     assert!(RehearsalAnnouncementConnector::new(Vec::new()).is_err());
@@ -824,7 +824,7 @@ async fn non_loopback_origin_never_sends_without_admission() {
 
 #[tokio::test]
 async fn announcement_admission_binds_only_its_own_token_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let client = |token: Option<&str>| {
         let builder = TwilightClient::builder();
         Arc::new(match token {
