@@ -107,3 +107,56 @@ pub mod templates {
         Ok(result.rows_affected() != 0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_host_permissions_and_event_option_limits() {
+        let definition = command();
+        assert_eq!(definition.name, "event-tools");
+        assert_eq!(
+            definition.default_member_permissions,
+            Some(PERM_MANAGE_EVENTS.to_string())
+        );
+        let subcommands = definition.options;
+        let names: Vec<_> = subcommands
+            .iter()
+            .map(|option| option.name.as_str())
+            .collect();
+        assert_eq!(names, ["save", "show", "delete", "schedule", "reminder"]);
+        for subcommand in &subcommands {
+            assert_eq!(subcommand.kind, CommandOptionType::SubCommand.as_u8());
+        }
+        for subcommand in &subcommands[..4] {
+            let slot = &subcommand.options[0];
+            assert_eq!(slot.name, "slot");
+            assert_eq!(slot.kind, CommandOptionType::Integer.as_u8());
+            assert_eq!(slot.required, Some(true));
+            assert_eq!((slot.min_value, slot.max_value), (Some(1), Some(20)));
+        }
+        let save = &subcommands[0].options;
+        assert_eq!(save[1].name, "title");
+        assert_eq!(save[1].required, Some(true));
+        assert_eq!(save[1].max_length, Some(100));
+        assert_eq!(save[2].name, "description");
+        assert_eq!(save[2].required, None);
+        assert_eq!(save[2].max_length, Some(1000));
+
+        let schedule = &subcommands[3].options;
+        assert_eq!(schedule[1].name, "channel");
+        assert_eq!(schedule[1].required, Some(true));
+        assert_eq!(schedule[1].channel_types, [2]);
+        assert_eq!(schedule[2].name, "at");
+        assert_eq!(schedule[2].required, Some(true));
+        assert_eq!(
+            schedule[2].max_length,
+            Some(crate::scheduled::MAX_AT_CHARS as u32)
+        );
+        let minutes = &subcommands[4].options[0];
+        assert_eq!(minutes.name, "minutes");
+        assert_eq!(minutes.required, None);
+        assert_eq!((minutes.min_value, minutes.max_value), (Some(5), Some(120)));
+    }
+}
