@@ -17,7 +17,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 
 | Metric | Meaning |
 | --- | --- |
-| `two_bot_process_incarnation{part}` | Nonzero random process-lifetime identity in four unsigned 32-bit numeric parts (`0`, `1`, `2`, `3`), emitted with the counters in the same scrape. Stable across renders and new on process replacement. Used to attribute gateway pairing windows and distinguish command counter resets under the same deploy ID |
+| `two_bot_process_incarnation{part}` | Nonzero random process-lifetime identity in four unsigned 32-bit numeric parts (`0`, `1`, `2`, `3`), emitted with the counters in the same scrape; no PID, timestamp, build or identity-valued label. Stable across renders and new on process replacement. Optional for older containers; partial, duplicate, mislabeled or invalid parts invalidate the scrape. Used to attribute gateway pairing windows and distinguish command counter resets under the same deploy ID, not as recovery or health evidence |
 | `two_bot_build_info{deploy_id}` | Constant 1 with the compiled deployment ID from the same process as the samples, or `unknown` on unstamped builds |
 | `two_bot_gateway_latency_seconds` | Last heartbeat round-trip from Twilight's completed ACK sample |
 | `two_bot_gateway_reconnects_total` | New HELLOs after the first HELLO in the running loop (successful transport reconnections, not failed dial attempts) |
@@ -580,8 +580,9 @@ as dynamic labels.
 `handled` requires a confirmed callback within 3 seconds and a flow that
 finishes without a recorded failure. A recorded failure after a timely defer
 still counts as `errored`. A terminal or rejected flow with no confirmed
-callback counts as both `errored` and `missed_3s_deadline`. Timely policy or
-input refusals without a recorded failure count as handled.
+callback within 3 seconds counts as both `errored` and `missed_3s_deadline`.
+Timely policy or input refusals without a recorded failure count as handled.
+Silent Help refusals for a different guild or application are outside the sample.
 
 The optloop reads the authenticated `/ops/metrics` scrape. Compute error rate
 as `errored / (handled + errored)` and leave it unavailable when the denominator

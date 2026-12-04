@@ -667,6 +667,8 @@ const BUCKETS_MICROS: &[u64] = &[
 ];
 const INTERACTION_ACK_BUCKETS_MICROS: &[u64] =
     &[50_000, 100_000, 150_000, 250_000, 1_000_000, 3_000_000];
+/// Space reserved for component outcome samples in the scrape budget test.
+pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
@@ -3167,19 +3169,10 @@ mod tests {
             for &command in crate::interaction_scope::builtin_commands() {
                 slash.insert(command, [u64::MAX; 3]);
             }
-            let components =
-                &mut values.interaction_outcomes[InteractionCommandKind::Component as usize];
-            // Cover the fixed component labels supplied by the Discord flow adapter.
-            for command in "two:lfg two:self-role two:voice two:beacon two:onboarding two:tickets \
-                two-ticket lockdown-preview automod-preview audit-event votekick help gw wh1 other"
-                .split_ascii_whitespace()
-            {
-                components.insert(command, [u64::MAX; 3]);
-            }
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes < 96 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 96 * 1024 - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
     }

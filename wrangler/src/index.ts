@@ -1439,7 +1439,7 @@ export class TwoBotContainer extends Container<Env> {
         }
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
-          return this.proxyOpsBody("http://c/metrics", OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n");
+          return this.proxyOpsBody("http://c/metrics", OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
         }
         // The summary roll-up serves the scrape bearer and the dashboard page
         // alike. Readiness is meaningful data for the dashboard, so the
@@ -1672,7 +1672,7 @@ export class TwoBotContainer extends Container<Env> {
    * a string URL builds a bare request and drops container-authenticated
    * headers (x-two-*), turning every signed call into a 504.
    */
-  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers): Promise<Response> {
+  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
     const unavailable = (status: number) =>
       new Response(unavailableBody, {
@@ -1710,7 +1710,6 @@ export class TwoBotContainer extends Container<Env> {
     }
     let body: string | null;
     try {
-      const maxBytes = containerUrl === "http://c/metrics" ? MAX_METRICS_BODY_BYTES : MAX_OPS_BODY_BYTES;
       body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
       return unavailable(504);
