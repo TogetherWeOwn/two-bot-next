@@ -18,6 +18,7 @@ pub mod event_voice_category;
 pub mod event_attendance;
 pub mod event_capture;
 pub mod game_price;
+pub mod home_stats;
 pub mod music_commands;
 
 // Worker-path runtimes: the staging-soak acceptance pins

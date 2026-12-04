@@ -128,6 +128,24 @@ listed thread once per delivery. Counts reflect member erasure and opt-out
 as soon as the raw deletes commit and age out with the 30-day raw window.
 The reader has a two-second deadline and does not run as a background job.
 
+## Home server overview rollup
+
+The overview reads captured activity for the past 24 hours, 7 days or 30
+days. It counts distinct message IDs, membership joins and leaves, and
+distinct accounts with a message or recorded time in voice. Captured
+activity can include bots and webhooks. Voice minutes come from consecutive
+state updates within the same gateway session, clipped at the reporting
+boundary. Voice gaps over 12 hours and spans with no recorded end are
+omitted. The top five text and voice channels are ranked separately.
+
+The query uses a read-only transaction and caps both its statement time and
+its input rows, failing the whole report if a bound is exceeded. The
+`two_bot_event_store_rollup_bucket` marker lets the sizing telemetry in
+[#3121](https://github.com/TogetherWeOwn/two-bot-next/pull/3121) identify
+the query. The read uses the shortest raw retention window for all cohorts
+and stores no derived rows. It excludes opted-out accounts and pending
+erasures, and filters older captures for completed erasures.
+
 ## Operations
 
 ### Lag threshold
