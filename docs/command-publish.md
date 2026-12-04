@@ -254,10 +254,7 @@ never bypass it with direct Cargo or an alternate target directory. See
 
 ## Isolated multi-guild staging
 
-On a workers.dev site, use a dedicated Discord app and the disposable Postgres
-database `ts-two-bot-next-multiguild-db`. Set `TWO_DEPLOY_ENV=staging`,
-`TWO_AUTOMATIONS=1`, `DISCORD_APPLICATION_ID`, `GUILD_ID`, `TWO_MULTI_GUILD=1`,
-and `TWO_MULTI_GUILD_IDS` (up to ten IDs as JSON, e.g. `["2222","7777"]`).
-Run the same custom command with different replies in two additional guilds.
-Remove it in one and verify the other still answers. Then uninstall the app
-and delete the test site.
+Use a workers.dev site with a dedicated Discord app and disposable Postgres database `ts-two-bot-next-multiguild-db`.
+Set `TWO_DEPLOY_ENV=staging`, `TWO_AUTOMATIONS=1`, `TWO_MULTI_GUILD=1`, `DISCORD_APPLICATION_ID`, and `GUILD_ID`.
+Set `TWO_MULTI_GUILD_IDS` to a JSON array of up to ten additional guild IDs, such as `["2222","7777"]`.
+Run the same command with different replies in two additional guilds. Remove it in one, verify the other still answers, and delete the test site and database.
