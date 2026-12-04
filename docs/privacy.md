@@ -300,10 +300,6 @@ step summary.
 
 ## Retention and explicit exceptions
 
-The Guild Plus pilot stores host-written event templates as guild settings.
-Hosts can delete individual templates, and guild purge removes the guild's
-settings. See [event tools](event-reminders.md#guild-plus-pilot).
-
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
 presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target

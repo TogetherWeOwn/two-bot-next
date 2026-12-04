@@ -40,7 +40,7 @@ pub async fn due_event_reminders(
     guild: &str,
     now: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_in_window(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
+    due_event_reminders_before(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
 }
 
 pub async fn due_event_reminders_with_access(

@@ -79,7 +79,6 @@ mod gateway_metrics;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
-mod guild_event_tools;
 #[cfg(test)]
 mod hotpath_settings_test_support;
 mod interaction_admission;
@@ -674,14 +673,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
         _ => None,
     };
-    let event_tools = config.guild_id.and_then(|guild| {
-        guild_event_tools::Pilot::new(
-            std::env::var("TWO_GUILD_PLUS_EVENT_TOOLS").ok().as_deref(),
-            guild,
-            |_| false,
-        )
-        .map(Arc::new)
-    });
     // V1 voice rooms: per-guild lifecycle actors fed by the gateway sink.
     // Inert unless TWO_VOICE=1 with token + database present; any failure
     // degrades to voice-off with a warn, never a boot failure.
@@ -760,7 +751,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         // supervisor handle is retained in the shared slot for the shutdown
         // join after the supervisor drains.
         let worker_shutdown = shutdown.clone();
-        let gateway_event_tools = event_tools.clone();
         let worker_supervisors_task = Arc::clone(&worker_supervisors);
         let gateway_span = logging::gateway_span(guild_id);
         let task = async move {
@@ -827,9 +817,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         &activation,
                         voice.is_some(),
                     );
-                    if let (Some(runtime), Some(pilot)) = (&runtime, gateway_event_tools) {
-                        runtime.enable_event_tools(pilot);
-                    }
                     if voice
                         .as_ref()
                         .is_some_and(|sink| sink.lobby_beacon_enabled())
@@ -1232,7 +1219,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         eventsub_receiver,
         member,
         voice_cache,
-        event_tools,
     );
     let result = match gateway_task {
         Some(task) => supervise_gateway(task, http, gateway, shutdown).await,

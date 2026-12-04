@@ -59,11 +59,7 @@ mod confirmed_cleanup_tests;
 /// identity does not permit automations (the live-identity fence, TOG-15758).
 /// A disabled, refused or misconfigured gate builds no job, so no row is
 /// claimed, posted or audited.
-pub(crate) fn register(
-    context: Arc<Context>,
-    activation: &BootActivation,
-    pilot: Option<Arc<crate::guild_event_tools::Pilot>>,
-) -> Option<Job> {
+pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Option<Job> {
     let gates = match FeatureGates::from_env() {
         Ok(gates) => gates,
         Err(_) => {
@@ -79,24 +75,8 @@ pub(crate) fn register(
         activation,
         Arc::new(move || {
             let context = context.clone();
-            let pilot = pilot.clone();
             Box::pin(async move {
-                let entitled = || {
-                    pilot.as_ref().is_some_and(|pilot| {
-                        context
-                            .guild
-                            .parse()
-                            .is_ok_and(|guild| pilot.entitled(guild))
-                    })
-                };
-                tick_with_reminder_access(
-                    context.pool().await?,
-                    &context.rest,
-                    &context.guild,
-                    now_ms,
-                    &entitled,
-                )
-                .await
+                tick(context.pool().await?, &context.rest, &context.guild, now_ms).await
             })
         }),
     )
@@ -174,25 +154,14 @@ enum Step {
 /// reminder phase when activation and ownership remain valid. Either phase
 /// failing reports the tick as unhealthy; committed work in either phase is
 /// retained. No detached work, no phase parallelism, no timeout reset.
-#[cfg(test)]
 pub(crate) async fn tick(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
 ) -> Result<(), ErrorClass> {
-    tick_with_reminder_access(pool, rest, guild, clock, &|| false).await
-}
-
-pub(crate) async fn tick_with_reminder_access(
-    pool: &PgPool,
-    rest: &ActionExecutor,
-    guild: &str,
-    clock: impl Fn() -> u64 + Send + Sync,
-    entitled: &(dyn Fn() -> bool + Sync),
-) -> Result<(), ErrorClass> {
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
-    let reminder_error = remind_event_attendees(pool, rest, guild, &clock, entitled)
+    let reminder_error = remind_event_attendees(pool, rest, guild, &clock)
         .await
         .err();
     match (schedule_error, reminder_error) {
@@ -259,23 +228,18 @@ async fn remind_event_attendees(
     rest: &ActionExecutor,
     guild: &str,
     clock: &impl Fn() -> u64,
-    entitled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), ErrorClass> {
-    use two_bot_core::event_reminder_store::{
-        begin_event_reminder_delivery, begin_event_reminder_delivery_with_access,
-        due_event_reminders_with_access,
-    };
+    use two_bot_core::event_reminder_store::{begin_event_reminder_delivery, due_event_reminders};
 
-    for event in due_event_reminders_with_access(pool, guild, clock(), entitled)
+    for event in due_event_reminders(pool, guild, clock())
         .await
         .map_err(reminder_database)?
     {
-        let admitted = if entitled() {
-            begin_event_reminder_delivery_with_access(pool, guild, &event, clock, entitled).await
-        } else {
-            begin_event_reminder_delivery(pool, guild, &event, clock()).await
-        };
-        if !admitted.map_err(reminder_database)? {
+        let now = clock();
+        if !begin_event_reminder_delivery(pool, guild, &event, now)
+            .await
+            .map_err(reminder_database)?
+        {
             continue;
         }
         let (outcome, reason) = if let Some(content) = event_reminder_content(guild, &event) {

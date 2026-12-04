@@ -506,8 +506,10 @@ async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
 
 #[tokio::test]
 async fn guild_plus_rule_moves_only_its_guilds_reminder() {
-    use crate::scheduled_jobs::tick_with_reminder_access;
-    use two_bot_core::event_reminder_store::set_lead_minutes;
+    use two_bot_core::event_reminder_store::{
+        begin_event_reminder_delivery_with_access, due_event_reminders_with_access,
+        set_lead_minutes,
+    };
 
     let db = required_fixture().await;
     let pool = db.pool();
@@ -519,27 +521,55 @@ async fn guild_plus_rule_moves_only_its_guilds_reminder() {
         rsvp(pool, guild, E1, U1, RsvpStatus::Going).await;
     }
     set_lead_minutes(pool, GUILD, 45).await.unwrap();
-    let mock = success_mock().await;
-    let rest = executor(&mock);
-    successful_tick(pool, &rest, GUILD, T0).await;
     for (guild, now, enabled) in [
         (GUILD, T0, false),
         (GUILD, T0 - 1, true),
         (OTHER_GUILD, T0, true),
     ] {
-        tick_with_reminder_access(pool, &rest, guild, || now, &|| enabled)
+        let due = due_event_reminders_with_access(pool, guild, now, &|| enabled)
             .await
             .unwrap();
+        assert!(due.is_empty());
     }
-    assert!(posts(&mock).is_empty());
-    tick_with_reminder_access(pool, &rest, GUILD, || T0, &|| true)
+    let due = due_event_reminders_with_access(pool, GUILD, T0, &|| true)
         .await
         .unwrap();
-    assert_eq!(posts(&mock).len(), 1);
+    assert_eq!(due.len(), 1);
+    for enabled in [false, true] {
+        let admitted =
+            begin_event_reminder_delivery_with_access(pool, GUILD, &due[0], &|| T0, &|| enabled)
+                .await
+                .unwrap();
+        assert_eq!(admitted, enabled);
+    }
     let default_window = start - EVENT_REMINDER_LEAD_MS;
-    successful_tick(pool, &rest, GUILD, default_window).await;
-    successful_tick(pool, &rest, OTHER_GUILD, default_window).await;
-    assert_eq!(posts(&mock).len(), 2);
-    mock.shutdown().await;
+    for (guild, expected) in [(GUILD, 0), (OTHER_GUILD, 1)] {
+        let due = due_event_reminders(pool, guild, default_window)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), expected);
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn guild_plus_template_slots_are_isolated() {
+    use two_bot_core::guild_event_tools::templates::{delete, load, save, Template};
+
+    let db = required_fixture().await;
+    let pool = db.pool();
+    for title in ["Original", "Updated"] {
+        let template = Template {
+            title: title.into(),
+            description: None,
+        };
+        save(pool, GUILD, 1, template).await.unwrap();
+    }
+    let updated = load(pool, GUILD, 1).await.unwrap().unwrap();
+    assert_eq!(updated.title, "Updated");
+    assert_eq!(load(pool, OTHER_GUILD, 1).await.unwrap(), None);
+    assert!(!delete(pool, OTHER_GUILD, 1).await.unwrap());
+    assert!(delete(pool, GUILD, 1).await.unwrap());
+    assert_eq!(load(pool, GUILD, 1).await.unwrap(), None);
     db.close().await.unwrap();
 }

@@ -281,7 +281,6 @@ pub async fn serve(
     eventsub_receiver: Option<crate::eventsub_http::BoundEventsubReceiver>,
     member: Option<Arc<MemberRuntime>>,
     voice_cache: Arc<two_bot_discord::SharedCache>,
-    event_tools: Option<Arc<crate::guild_event_tools::Pilot>>,
 ) -> std::io::Result<()> {
     let mut registered = Vec::new();
     let mut parked = Vec::new();
@@ -347,7 +346,7 @@ pub async fn serve(
                         }),
                     });
                 }
-                let scheduled = scheduled_jobs::register(context.clone(), &activation, event_tools);
+                let scheduled = scheduled_jobs::register(context.clone(), &activation);
                 let scheduled_parked = scheduled.is_none();
                 registered.extend(scheduled);
                 if let Some(job) = crate::giveaway_runtime::register(context.clone(), &activation) {
