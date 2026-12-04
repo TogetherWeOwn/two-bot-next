@@ -58,12 +58,13 @@ The command is off by default. Once the paid Game Data API is live, provision a
 dedicated metered `GAME_DATA_API_KEY` Worker secret with the internal `display`
 entitlement for title matching. Then deploy with `TWO_GAME_PRICE=1` through the
 protected rollout. The Worker forwards both settings together and the Container
-reads them at startup. The complete registry owner adds the command only when a
-slot is available and no saved custom command has that name. A disabled custom
-command also keeps its name reserved. To withdraw the built-in, restart with
-the flag unset or set to `0` and let the gateway republish the complete registry.
-The standalone CLI treats a removal under that name as unrecognized because it
-cannot identify a saved custom command by its name alone.
+reads them at startup. Only the gateway publishes the command, and only when a
+slot is available and no saved custom command has that name. A saved custom
+command keeps its name reserved even if it or automations are disabled. The
+built-in starts serving after Discord confirms publication. To withdraw it,
+restart with the flag unset or set to `0` and let the gateway republish the
+complete registry. The standalone CLI treats a removal under that name as
+unrecognized because it cannot identify a saved custom command by name alone.
 
 **This is a complete replacement, not a per-command patch.** The CLI refuses
 `publish --apply` with exit `1` before PUT if any removal is **unrecognized**:

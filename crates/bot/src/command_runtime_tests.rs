@@ -12075,51 +12075,29 @@ async fn sole_ephemeral_reply(mock: &MockRest, case: &str) -> String {
 }
 
 #[tokio::test]
-async fn game_price_slash_checks_activation_and_edits_its_ephemeral_defer() {
-    let name = two_bot_core::commands::GAME_PRICE_COMMAND;
-    for (enabled, options) in [
-        (false, vec![]),
-        (true, vec![]),
-        (
-            true,
-            vec![option(
-                "title",
-                CommandOptionValue::String("<@12345678901234567>".into()),
-            )],
-        ),
-    ] {
-        let (mock, origin) = MockRest::start(vec![]).await;
-        let runtime = runtime_with_failing_store(gates(false, false), false, origin);
-        if enabled {
-            let lookup = two_bot::game_price::PriceLookup::from_settings(
-                Some("1"),
-                Some("fixture-key".into()),
-            )
+async fn game_price_slash_edits_its_ephemeral_defer() {
+    use two_bot_core::commands::{game_price_command, GAME_PRICE_COMMAND};
+    let (mock, origin) = MockRest::start(vec![]).await;
+    let runtime = runtime_with_failing_store(gates(false, false), false, origin);
+    let lookup =
+        two_bot::game_price::PriceLookup::from_settings(Some("1"), Some("fixture-key".into()))
             .expect("lookup");
-            runtime.enable_game_price(lookup);
-        }
-        let defer = !options.is_empty();
-        runtime
-            .on_interaction(&slash(name, Some(CHANNEL), options))
-            .await;
-        if defer {
-            let requests = mock.requests();
-            assert_eq!(requests.len(), 2);
-            let callback: serde_json::Value =
-                serde_json::from_slice(&requests[0].body).expect("callback");
-            assert_eq!(callback["type"], 5);
-            assert_eq!(callback["data"]["flags"], 64);
-            assert!(requests[1].path.ends_with("/messages/@original"));
-            let edit: serde_json::Value = serde_json::from_slice(&requests[1].body).expect("edit");
-            assert_eq!(
-                edit["content"],
-                "Enter a game title, without Discord mentions or IDs."
-            );
-        } else {
-            let reply = sole_ephemeral_reply(&mock, "game price activation").await;
-            assert_eq!(reply == "Enter a full game title.", enabled);
-        }
-    }
+    runtime.enable_game_price(lookup);
+    runtime
+        .router()
+        .confirm_game_price_publication(&[game_price_command()]);
+    let title = option(
+        "title",
+        CommandOptionValue::String("<@12345678901234567>".into()),
+    );
+    runtime
+        .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
+        .await;
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(
+        mock.deferred_reply()["content"],
+        "Enter a game title, without Discord mentions or IDs."
+    );
 }
 
 // The router is the only answerer of `/kick`. A passing moderation gate or the

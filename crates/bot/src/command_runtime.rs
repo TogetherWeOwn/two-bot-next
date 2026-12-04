@@ -1582,6 +1582,9 @@ impl CommandRuntime {
             .publish_guild_commands(application_id, self.guild_id, &commands)
             .await
             .map_err(|_| RegistrySyncError::Publish)?;
+        self.interactions
+            .router
+            .confirm_game_price_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -3889,7 +3892,7 @@ pub(crate) fn publication_definitions(
     gates: RouterGates,
     custom: Option<&[two_bot_core::CustomCommand]>,
 ) -> Result<Option<Vec<two_bot_core::CommandDefinition>>, RegistrySyncError> {
-    if gates.automations && custom.is_none() {
+    if (gates.automations || router.game_price_enabled()) && custom.is_none() {
         warn!("registry publication deferred: custom-command store unavailable");
         return Ok(None);
     }

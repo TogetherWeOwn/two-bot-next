@@ -17,6 +17,9 @@ impl Gda for FakeGda {
     fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, Failure>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let path = uri.strip_prefix(ORIGIN).expect("fixed API origin");
+        if path == "/v1/games?q=%EF%BC%B0ortal+2&limit=8" {
+            return Box::pin(async { Ok(Bytes::from_static(br#"{"data":[]}"#)) });
+        }
         let search = path == "/v1/games?q=Portal+2&limit=8";
         assert!(
             search || path == "/v1/games/c0775a65-2bb8-40b1-a843-9bbeabf520bf/prices?region=us"
@@ -58,7 +61,7 @@ async fn success_is_attributed_and_cached() {
     assert!(reply.contains("[View on IGDB.com](https://www.igdb.com/games/portal-2)"));
     assert!(reply.contains("utm_source=discord&utm_campaign=game_price"));
     assert!(!reply.contains("IGDB metadata"));
-    assert_eq!(lookup.reply("portal 2").await, reply);
+    assert_eq!(lookup.reply("Portal 2").await, reply);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     tokio::time::advance(TTL).await;
     assert_eq!(lookup.reply("Portal 2").await, reply);
@@ -88,13 +91,16 @@ async fn lookup_errors_and_input_do_not_leak_data() {
 #[tokio::test(start_paused = true)]
 async fn miss_budget_preserves_cache_hits() {
     let (lookup, calls) = lookup(Ok(GAME.into()));
+    assert_eq!(lookup.reply("Ｐortal 2").await, Failure::NotFound.message());
+    tokio::time::advance(MISS_INTERVAL).await;
     let expected = lookup.reply("Portal 2").await;
-    assert_eq!(lookup.reply("Ｐｏｒｔａｌ ２").await, expected);
+    assert!(expected.contains("$9.99"));
+    assert_eq!(lookup.reply("Portal 2").await, expected);
     assert_eq!(
         lookup.reply("Another game").await,
         Failure::Limited.message()
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 #[test]

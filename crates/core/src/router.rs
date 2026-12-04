@@ -471,7 +471,7 @@ pub struct InteractionRouter {
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
     game_price: OnceLock<()>,
-    game_price_taken: AtomicBool,
+    game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -497,7 +497,7 @@ impl InteractionRouter {
             music: OnceLock::new(),
             music_taken: AtomicBool::new(false),
             game_price: OnceLock::new(),
-            game_price_taken: AtomicBool::new(false),
+            game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
     }
@@ -542,12 +542,21 @@ impl InteractionRouter {
         let _ = self.game_price.set(());
     }
 
-    /// The built-in yields to a saved custom command under the same name.
+    #[must_use]
+    pub fn game_price_enabled(&self) -> bool {
+        self.game_price.get().is_some()
+    }
+
+    /// Update routing only after Discord accepts the complete registry.
+    pub fn confirm_game_price_publication(&self, defs: &[CommandDefinition]) {
+        let published =
+            self.game_price_enabled() && defs.contains(&crate::commands::game_price_command());
+        self.game_price_published.store(published, Release);
+    }
+
     #[must_use]
     pub fn game_price_owns_command(&self, name: &str) -> bool {
-        name == crate::commands::GAME_PRICE_COMMAND
-            && self.game_price.get().is_some()
-            && !self.game_price_taken.load(Acquire)
+        name == crate::commands::GAME_PRICE_COMMAND && self.game_price_published.load(Acquire)
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -1339,13 +1348,11 @@ impl InteractionRouter {
         {
             merged.commands.extend(crate::commands::music_commands());
         }
-        let game_price_taken = self.gates.automations
-            && custom
-                .iter()
-                .any(|cmd| cmd.name == crate::commands::GAME_PRICE_COMMAND);
-        self.game_price_taken.store(game_price_taken, Release);
-        if self.game_price_owns_command(crate::commands::GAME_PRICE_COMMAND)
+        if self.game_price_enabled()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
+            && !custom
+                .iter()
+                .any(|cmd| cmd.name == crate::commands::GAME_PRICE_COMMAND)
         {
             merged.commands.push(crate::commands::game_price_command());
         }
@@ -2730,7 +2737,9 @@ mod tests {
             .iter()
             .all(|row| row.name != name));
         router.enable_game_price();
+        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
         let published = router.publish_set(&[]).expect("registry");
+        router.confirm_game_price_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
@@ -2751,13 +2760,26 @@ mod tests {
             description: "Saved command".into(),
             enabled: true,
         };
+        let no_automations = InteractionRouter::new(RouterGates {
+            automations: false,
+            ..all_on()
+        });
+        no_automations.enable_game_price();
+        assert!(no_automations
+            .publish_set(std::slice::from_ref(&saved))
+            .expect("registry")
+            .iter()
+            .all(|row| row.name != name));
         let published = router.publish_set(&[saved]).expect("registry");
+        assert!(router.game_price_owns_command(name));
+        router.confirm_game_price_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
             .expect("saved command");
         assert_eq!(row.description, "Saved command");
         assert!(!router.game_price_owns_command(name));
+        router.confirm_game_price_publication(&router.publish_set(&[]).expect("spare slot"));
         let rows: Vec<_> = (0..GUILD_COMMAND_LIMIT - published.len() + 1)
             .map(|i| CustomCommand {
                 name: format!("custom-{i}"),
@@ -2768,6 +2790,9 @@ mod tests {
         let full = router.publish_set(&rows).expect("full registry");
         assert_eq!(full.len(), GUILD_COMMAND_LIMIT);
         assert!(full.iter().all(|row| row.name != name));
+        assert!(router.game_price_owns_command(name));
+        router.confirm_game_price_publication(&full);
+        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
     }
 
     #[test]

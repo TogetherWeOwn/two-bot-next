@@ -221,7 +221,7 @@ impl CustomCommandRuntime {
         guild: u64,
         automations: bool,
     ) -> Result<(), CustomCommandError> {
-        let rows = if automations {
+        let rows = if automations || self.router.game_price_enabled() {
             store::list_commands(&self.pool, &guild.to_string())
                 .await
                 .map_err(|_| CustomCommandError::Storage)?
@@ -251,6 +251,7 @@ impl CustomCommandRuntime {
             .publish_guild_commands(self.application_id, guild, &publish_commands(&defs))
             .await
             .map_err(|_| CustomCommandError::Publication)?;
+        self.router.confirm_game_price_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands

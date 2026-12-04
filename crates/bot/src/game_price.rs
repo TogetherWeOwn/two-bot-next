@@ -142,14 +142,14 @@ impl PriceLookup {
         {
             return CORRECTION.into();
         }
-        let reply = self.cached(title, key).await;
+        let reply = self.cached(title, &key).await;
         reply.unwrap_or_else(|error| error.message().into())
     }
 
-    async fn cached(&self, title: &str, key: String) -> Answer {
+    async fn cached(&self, title: &str, normalized_title: &str) -> Answer {
         let mut cache = self.cache.lock().await;
         cache.replies.retain(|_, (at, _)| at.elapsed() < TTL);
-        if let Some((_, reply)) = cache.replies.get(&key) {
+        if let Some((_, reply)) = cache.replies.get(title) {
             return reply.clone();
         }
         let now = Instant::now();
@@ -159,13 +159,19 @@ impl PriceLookup {
         let _lookup = self.in_flight.try_lock().map_err(|_| Failure::Limited)?;
         cache.next_miss = Some(now + MISS_INTERVAL);
         drop(cache);
-        let result = timeout(TIMEOUT, self.fetch(title, &key))
+        let result = timeout(TIMEOUT, self.fetch(title, normalized_title))
             .await
             .unwrap_or(Err(Failure::Timeout));
+        if let Err(failure @ (Failure::Unavailable | Failure::Timeout | Failure::Limited)) = &result
+        {
+            tracing::warn!(?failure, "Game Data API lookup failed");
+        }
         if result.is_ok() || result == Err(Failure::NotFound) {
             let mut cache = self.cache.lock().await;
             if cache.replies.len() < 128 {
-                cache.replies.insert(key, (Instant::now(), result.clone()));
+                cache
+                    .replies
+                    .insert(title.to_owned(), (Instant::now(), result.clone()));
             }
         }
         result
