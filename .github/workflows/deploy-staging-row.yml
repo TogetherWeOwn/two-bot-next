@@ -1,0 +1,180 @@
+name: deploy-staging-row
+run-name: Row staging ${{ inputs.lane }} for PR ${{ inputs.pr }} at ${{ inputs.sha }}
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: Booked row lane
+        required: true
+        type: choice
+        options: [s1, s2, s3]
+      lane_reset:
+        description: Replace a database left by an interrupted run
+        type: boolean
+        default: true
+      pr:
+        description: Same-repository pull request number
+        required: true
+        type: string
+      sha:
+        description: Full PR head SHA
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-staging-${{ inputs.lane || 'sweep' }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    environment: row-staging-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Admit the exact pull request head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]{0,8}$ && "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e \
+            --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" \
+            '.base.ref == "main" and (.state == "open" or .merged == true)
+             and .head.repo.full_name == $repo and .head.sha == $sha' >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the disposable lane database
+        env:
+          ROW_DB_HOST: ${{ vars.ROW_DB_HOST }}
+          ROW_DB_BRANCH: ${{ vars.ROW_DB_BRANCH }}
+          ROW_DB_URL: ${{ secrets.ROW_DB_CONTROL_URL }}
+          LANE: ${{ inputs.lane }}
+          MODE: ${{ inputs.lane_reset && 'reset' || 'create' }}
+        run: python3 scripts/staging_row_db.py "$MODE" "$LANE"
+
+  deploy:
+    needs: prepare
+    if: github.run_attempt == 1
+    environment: row-staging-${{ inputs.lane }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: harness
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.sha }}
+          path: candidate
+      - name: Build the exact PR runtime image
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$SHA"
+          docker build --build-arg "BOT_BUILD_REVISION=$SHA" \
+            --build-arg "BOT_BUILD_ID=$GITHUB_RUN_ID" --tag two-bot-row candidate
+      - name: Check database scope and start the bot
+        env:
+          ROW_DB_HOST: ${{ vars.ROW_DB_HOST }}
+          ROW_DB_BRANCH: ${{ vars.ROW_DB_BRANCH }}
+          ROW_DB_URL: ${{ secrets.ROW_DB_LANE_URL }}
+          LANE: ${{ inputs.lane }}
+        run: |
+          set -euo pipefail
+          python3 harness/scripts/staging_row_db.py verify "$LANE"
+          DATABASE_URL="$ROW_DB_URL" docker run -d --name two-bot-row \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1::8080 -e DATABASE_URL two-bot-row --row-staging
+      - name: Smoke the exact image and database with the gateway parked
+        env:
+          SHA: ${{ inputs.sha }}
+          LANE: ${{ inputs.lane }}
+        run: |
+          set -euo pipefail
+          address=$(docker port two-bot-row 8080/tcp)
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          host="staging-$LANE.localhost"
+          port=${address##*:}
+          url="http://$host:$port"
+          probe=(curl --noproxy '*' --resolve "$host:$port:127.0.0.1" --silent --show-error)
+          "${probe[@]}" --fail --retry 40 --retry-connrefused \
+            --retry-delay 4 --max-time 4 "$url/health" | jq -e '.status == "ok"' >/dev/null
+          started=$(date -u +%FT%TZ)
+          for pass in first last; do
+            "${probe[@]}" --fail --max-time 5 "$url/version" |
+              jq -e --arg sha "$SHA" --arg run "$GITHUB_RUN_ID" '.sha == $sha and .build_id == $run' >/dev/null
+            status=$("${probe[@]}" --max-time 5 --output "$RUNNER_TEMP/row-ready.json" \
+              --write-out '%{http_code}' "$url/readyz")
+            test "$status" = 503
+            jq -e '.components | map({key: .[0], value: .[1]}) | from_entries |
+              .process == "ready" and .database == "ready" and .gateway == "down"' \
+              "$RUNNER_TEMP/row-ready.json" >/dev/null
+            if [ "$pass" = first ]; then sleep 60; fi
+          done
+          printf 'Lane %s at %s served %s with its database ready and gateway parked from %s to %s.\n' \
+            "$LANE" "$host" "$SHA" "$started" "$(date -u +%FT%TZ)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    needs: [prepare, deploy]
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    environment: row-staging-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Drop this run's lane database and verify deletion
+        env:
+          ROW_DB_HOST: ${{ vars.ROW_DB_HOST }}
+          ROW_DB_BRANCH: ${{ vars.ROW_DB_BRANCH }}
+          ROW_DB_URL: ${{ secrets.ROW_DB_CONTROL_URL }}
+          LANE: ${{ inputs.lane }}
+        run: python3 scripts/staging_row_db.py drop "$LANE"
+
+  sweep:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.ref_protected && vars.ROW_STAGING_SWEEP == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [s1, s2, s3]
+    concurrency:
+      group: deploy-staging-${{ matrix.lane }}
+      cancel-in-progress: false
+      queue: max
+    environment: row-staging-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Drop expired databases left by interrupted runs
+        env:
+          ROW_DB_HOST: ${{ vars.ROW_DB_HOST }}
+          ROW_DB_BRANCH: ${{ vars.ROW_DB_BRANCH }}
+          ROW_DB_URL: ${{ secrets.ROW_DB_CONTROL_URL }}
+          LANE: ${{ matrix.lane }}
+        run: python3 scripts/staging_row_db.py sweep "$LANE"

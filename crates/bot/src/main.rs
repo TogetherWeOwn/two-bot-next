@@ -424,12 +424,27 @@ async fn run(cli_args: &[String]) {
         config.guild_id,
     );
 
-    let store = match gateway_prerequisites(&config).ok().map(|(_, url, _)| url) {
+    let row_staging = cli_args.first().is_some_and(|arg| arg == "--row-staging");
+    let database_url = if row_staging {
+        Some(row_staging_url(&config).unwrap_or_else(|| {
+            tracing::error!("row staging requires a lane database and no Discord credentials");
+            std::process::exit(1);
+        }))
+    } else {
+        gateway_prerequisites(&config).ok().map(|(_, url, _)| url)
+    };
+    let store = match database_url {
         Some(url) => match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(if row_staging { 120 } else { 30 }),
             // Runtime is DML-only; the operator applies both store and gateway
-            // migrations and the web contract before startup.
-            two_bot_store::Store::connect(url, true),
+            // migrations and the web contract before normal startup.
+            async {
+                let store = two_bot_store::Store::connect(url, true).await?;
+                if row_staging {
+                    migrate_row_staging(&store).await?;
+                }
+                Ok::<_, two_bot_store::ConnectError>(store)
+            },
         )
         .await
         {
@@ -1391,6 +1406,65 @@ async fn print_backup_help_and_exit() -> ! {
 
 /// Validate before spawning: missing bindings park the gateway, whereas a
 /// configured task's failures remain fatal. Errors contain binding names only.
+fn row_staging_url(config: &Config) -> Option<&str> {
+    if config.discord_token.is_some() || config.guild_id.is_some() {
+        return None;
+    }
+    let url = config.database_url.as_ref()?.expose();
+    let options = two_bot_core::database_url::connect_options(url).ok()?;
+    matches!(
+        options.get_database(),
+        Some("two_bot_staging_s1" | "two_bot_staging_s2" | "two_bot_staging_s3")
+    )
+    .then_some(url.as_str())
+}
+
+async fn migrate_row_staging(store: &two_bot_store::Store) -> Result<(), sqlx::Error> {
+    two_bot_cutover::db::migrate_pool(store.pool()).await?;
+    store.migrate().await?;
+    store.apply_web_contract().await
+}
+
+#[tokio::test]
+async fn row_staging_migrates_a_disposable_database() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        return;
+    };
+    let fixture =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .expect("disposable database");
+    let store = two_bot_store::Store::from_pool(fixture.pool().clone());
+    migrate_row_staging(&store).await.expect("apply row schema");
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM members")
+        .fetch_one(store.pool())
+        .await
+        .expect("fresh member table");
+    assert_eq!(members, 0);
+    drop(store);
+    fixture.close().await.expect("drop the disposable database");
+}
+
+#[test]
+fn row_staging_refuses_shared_databases_and_discord_credentials() {
+    let url = "postgres://fixture@localhost/two_bot_staging_s1?sslmode=verify-full";
+    let mut config = Config {
+        discord_token: None,
+        database_url: Some(two_bot_core::Secret::new(url.to_owned())),
+        listen_addr: "127.0.0.1:8080".to_owned(),
+        guild_id: None,
+    };
+    assert_eq!(row_staging_url(&config), Some(url));
+    config.discord_token = Some(two_bot_core::Secret::new("synthetic".to_owned()));
+    assert_eq!(row_staging_url(&config), None);
+    config.discord_token = None;
+    config.guild_id = Some(1);
+    assert_eq!(row_staging_url(&config), None);
+    config.guild_id = None;
+    config.database_url = Some(two_bot_core::Secret::new(url.replace("_staging_s1", "")));
+    assert_eq!(row_staging_url(&config), None);
+}
+
 fn gateway_prerequisites(config: &Config) -> Result<(&str, &str, u64), &'static str> {
     let token = config
         .discord_token
