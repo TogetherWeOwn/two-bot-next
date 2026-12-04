@@ -4,13 +4,7 @@ import type { Track } from "./scrobbler.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-
-export type PlaybackReport = {
-  recording_mbid: string;
-  play: number;
-  started_at: number;
-  played_ms?: number;
-};
+export type PlaybackReport = { recording_mbid: string; play: number; started_at: number; played_ms?: number };
 
 export async function playbackReport(request: Request): Promise<PlaybackReport | undefined> {
   const body = await boundedBody(request, 256, AbortSignal.timeout(2_000));

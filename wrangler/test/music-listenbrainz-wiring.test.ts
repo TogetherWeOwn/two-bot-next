@@ -67,17 +67,14 @@ test("GuildMusic sends ListenBrainz track payloads without member identity or re
     method: "POST", body: JSON.stringify(payload),
   }));
   assert.equal(await parse({ ...start, requester: MEMBER }), undefined);
-
   await music.lease(GUILD, CHANNEL);
   await music.reportPlayback(1, 2, start);
   assert.equal(fetchCalls.mock.callCount(), 0, "stale lease does not look up track metadata");
-
   await music.reportPlayback(1, 1, start);
   await Promise.all(background);
   await music.reportPlayback(1, 1, { ...start, played_ms: 29_980 });
   await fire();
   assert.deepEqual(outbound, [{ listen_type: "playing_now", payload: [{ track_metadata: track }] }]);
-
   await music.reportPlayback(1, 1, { ...start, played_ms: 30_000 });
   await music.reportPlayback(1, 1, { ...start, played_ms: 30_000 });
   assert.equal(alarm(), STARTED * 1_000);

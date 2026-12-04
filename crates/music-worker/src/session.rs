@@ -275,7 +275,6 @@ fn playback_reports_only_advance_with_sent_audio_frames() {
             requester: "123".into(),
         })
         .unwrap();
-
     reporter.observe(0, &session, &Frame::Audio(vec![1]));
     assert!(reports.try_recv().is_err(), "frame is not sent yet");
     reporter.observe(1, &session, &Frame::Idle);

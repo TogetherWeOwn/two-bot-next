@@ -252,7 +252,6 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!hasListenBrainzToken(this.env) || !live()) return;
     const metadata = await listenMetadata(this.env, report.recording_mbid);
     if (!metadata || !live()) return;
-
     if (report.played_ms === undefined) {
       this.ctx.waitUntil(this.#scrobbler.playingNow(metadata.track));
       return;
