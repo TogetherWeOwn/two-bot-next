@@ -758,10 +758,13 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
         "MUSIC_LISTEN_FOR" => Some(voice_server::PLAYER.to_string()),
         _ => Some("token".into()),
     };
-    let heard = playback::listen_with(env, async move |token, guild, channel, stop, stats| {
-        let config = gateway::config(token).proxy_url(url).build();
-        gateway::listen_with(config, guild, channel, stop, stats).await
-    })
+    let heard = playback::listen_with(
+        env,
+        async move |token, guild, channel, stop, player, stats| {
+            let config = gateway::config(token).proxy_url(url).build();
+            gateway::listen_with(config, guild, channel, stop, player, stats).await
+        },
+    )
     .await;
     assert!(matches!(heard.0, Ok(0)), "{heard:?}");
     let stats = heard.1.unwrap();
