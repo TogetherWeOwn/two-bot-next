@@ -239,8 +239,10 @@ the existing GitHub code scanning rule must pass.
 To recover a failed PR scan, check the control workflow for the PR and full
 head SHA. Retrigger it for the current head after correcting the failure.
 Confirm the App's check and both GitHub code scanning results appear on that
-head. Resolve findings through security triage. The App check counts all
-error-level and high-or-higher security results in its reports.
+head. Resolve findings through security triage. The App check blocks on
+error-level and high-or-higher security results. It honors the reviewed Rust
+fixture dismissals only while the matching source blob is unchanged. GitHub
+code scanning receives every result.
 
 For rollback, record the UTC time and restore GitHub default setup. Verify
 GitHub reports `configured` and a current PR receives default CodeQL results.
