@@ -32,7 +32,6 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component rust-src
           rustup run 1.100.0 cargo fetch --locked
           rustup run 1.100.0 cargo fetch --locked --manifest-path fuzz/Cargo.toml
-          rustup run 1.100.0 cargo fetch --locked --manifest-path scripts/ci/fixtures/audio_receive/Cargo.toml
       - name: Download pinned CodeQL bundles
         working-directory: ${{ runner.temp }}
         run: |

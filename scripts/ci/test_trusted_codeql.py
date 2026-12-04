@@ -104,10 +104,18 @@ class TrustedCodeqlTests(unittest.TestCase):
             rust_helper_arguments(source, scratch, toolchain, toolchain / "bin/cargo", working_dir=self.root)
 
     def test_isolated_cargo_check_requires_root_and_no_workspace_failures(self):
+        source = self.root / "source"
+        fuzz = source / "fuzz"
+        fuzz.mkdir(parents=True)
+        (fuzz / "Cargo.lock").touch()
+        report = self.root / "cargo-check-workspaces"
         with self.assertRaisesRegex(ValueError, "all isolated Cargo checks"):
-            require_rust_check(self.root)
-        (self.root / "root-cargo-check-complete").touch()
-        require_rust_check(self.root)
+            require_rust_check(self.root, source)
+        report.write_text(f"{source}\0")
+        with self.assertRaisesRegex(ValueError, "all isolated Cargo checks"):
+            require_rust_check(self.root, source)
+        report.write_text(f"{source}\0{fuzz}\0")
+        require_rust_check(self.root, source)
         (self.root / "cargo-check-failed").touch()
         with self.assertRaisesRegex(ValueError, "all isolated Cargo checks"):
-            require_rust_check(self.root)
+            require_rust_check(self.root, source)

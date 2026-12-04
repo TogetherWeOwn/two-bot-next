@@ -22,6 +22,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 MAX_SARIF = 30_000_000
 CODEQL_VERSION = "2.27.6"
 RUST_VERSION = "1.100.0"
+STATIC_FIXTURE = Path("scripts/ci/fixtures/audio_receive")
 SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache")
 
 
@@ -120,20 +121,22 @@ def rust_environment(root, source, toolchain, cache):
         # Carry that working directory into the sandbox without shell interpolation.
         prefix, suffix = args[:args.index("--chdir")], args[args.index("--chdir") + 2:]
         launch = f"{shlex.join(map(str, prefix))} --chdir \"$PWD\" {shlex.join(map(str, suffix))} \"$@\""
+        failures = shlex.quote(str(wrappers / "cargo-check-failed"))
+        successes = shlex.quote(str(wrappers / "cargo-check-workspaces"))
         cargo = (
             'case "${1:-}" in metadata) set -- "$@" --locked ;; esac\n'
             'if [ "${1:-}" = check ]; then\n'
             f'  if {launch}; then\n'
-            f'    if [ "$PWD" = {shlex.quote(str(source))} ]; then\n'
-            f'      : > {shlex.quote(str(wrappers / "root-cargo-check-complete"))}\n'
-            '    fi\n    exit 0\n  else\n    status=$?\n'
-            f'    : > {shlex.quote(str(wrappers / "cargo-check-failed"))}\n'
+            f'    printf "%s\\0" "$PWD" >> {successes}\n'
+            '    exit $?\n  else\n    status=$?\n'
+            f'    : > {failures}\n'
             '    exit "$status"\n  fi\nfi\n'
         ) if name == "cargo" else ""
+        refused_check = f'if [ "${{1:-}}" = check ]; then : > {failures}; fi; ' if name == "cargo" else ""
         helper.write_text(
             "#!/bin/sh\n"
             f"case \"$PWD\" in {shlex.quote(str(source))}|{shlex.quote(str(source))}/*|"
-            f"{shlex.quote(str(scratch))}|{shlex.quote(str(scratch))}/*) ;; *) exit 126;; esac\n"
+            f"{shlex.quote(str(scratch))}|{shlex.quote(str(scratch))}/*) ;; *) {refused_check}exit 126;; esac\n"
             f"{cargo}exec {launch}\n"
         )
         helper.chmod(0o700)
@@ -194,8 +197,12 @@ def blocked_findings(path, language):
     return blocked
 
 
-def require_rust_check(wrappers):
-    if (wrappers / "cargo-check-failed").exists() or not (wrappers / "root-cargo-check-complete").is_file():
+def require_rust_check(wrappers, source):
+    expected = {source, *(lock.parent for lock in source.rglob("Cargo.lock")
+                          if not lock.relative_to(source).is_relative_to(STATIC_FIXTURE))}
+    report = wrappers / "cargo-check-workspaces"
+    completed = set(report.read_text().split("\0")) if report.is_file() else set()
+    if (wrappers / "cargo-check-failed").exists() or not {str(path) for path in expected} <= completed:
         raise ValueError("CodeQL did not complete all isolated Cargo checks, including the root workspace")
 
 
@@ -211,6 +218,9 @@ def scan(args, root):
     rustc = command([args.rust_toolchain / "bin/rustc", "--version"], env, capture=True, timeout=30)
     if rustc.decode().split()[1] != RUST_VERSION:
         raise ValueError("unexpected Rust toolchain version")
+    config = root / "code-scanning.yml"
+    # This fixture has a model lockfile for static guard tests.
+    config.write_text(f"paths-ignore:\n  - {STATIC_FIXTURE}\n")
     result = {}
     for language, cli_language in LANGUAGES.items():
         engine = (args.bundle / language / "codeql/codeql").resolve(strict=True)
@@ -219,7 +229,7 @@ def scan(args, root):
         database = work / "database"
         sarif = work / f"{language}.sarif"
         extractor = rust_environment(root, source, args.rust_toolchain, args.cargo_cache) if language == "rust" else {}
-        read_paths = [engine.parent]
+        read_paths = [engine.parent, config]
         write_paths = [work, home]
         if extractor:
             read_paths.append(args.rust_toolchain)
@@ -227,10 +237,11 @@ def scan(args, root):
         isolated = sandbox(source, write_paths, read_paths, work, {**env, **extractor}, nested=bool(extractor))
         command([
             *isolated, engine, "database", "create", database, f"--source-root={source}",
+            f"--codescanning-config={config}",
             f"--language={cli_language}", "--build-mode=none", "--threads=2",
         ], {**env, **extractor})
         if language == "rust":
-            require_rust_check(root / "wrappers")
+            require_rust_check(root / "wrappers", source)
         command([
             *isolated, engine, "database", "analyze", database, "--threads=2",
             "--format=sarifv2.1.0", f"--output={sarif}",
