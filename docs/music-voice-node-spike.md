@@ -248,7 +248,8 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Callbacks never start the container. The Phase 9a.2 Rust receiver serves
   `POST /internal/music/channel-members` for the configured guild. It returns
   only non-bot IDs from a complete, connected voice cache and marks the response
-  `no-store`. Autoplay must verify each member's current voice state before
+  `no-store`. The lease-bound `/autoplay/candidates` hop reads the enabled
+  guild switch revision and verifies each member's current voice state before
   calling `POST /internal/music/favorites-for` with the guild and `user_ids`.
   The response carries up to 350 `favorites` with user ID, recording MBID and
   `candidate_version`. Split oversized batches and skip any member whose list
@@ -277,6 +278,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   attempt and echo its ID as a JSON string after reserving the queue turn.
   Confirmation returns the attempt ID and current `show_name` after commit.
   GuildMusic admits the lease and switch revision before the final voice check.
+  The private response includes a display name only when confirmation opts in
+  and Discord provides one. A definite member refusal lets the same pick try
+  another candidate. An uncertain confirmation keeps its fence until expiry.
 - Member-typed search text travels only in the signed body of
   `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
   characters). No control

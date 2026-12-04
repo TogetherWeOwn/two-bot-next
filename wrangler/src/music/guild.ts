@@ -442,19 +442,28 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return { autoplay: row.autoplay === 1, accent: row.accent };
   }
 
-  autoplayRevision(): number | null {
+  autoplayRevision(identity: number, epoch: number): number | null {
+    return this.#autoplayRevision(identity, epoch, Date.now() + 1);
+  }
+
+  #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
+    if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
+      identity, epoch, expires, poolSize(this.env)).length) return null;
     return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = 1")[0]?.revision ?? null;
   }
 
   admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
     this.#bind(guild);
-    if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
-      || this.autoplayRevision() !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     const expires = Date.now() + AUTOPLAY_TURN_MS;
-    if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
-      identity, epoch, expires, poolSize(this.env)).length) return null;
+    if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
+      || this.#autoplayRevision(identity, epoch, expires) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
     return expires;
+  }
+
+  /** Clear a settled turn. An uncertain callback leaves the fence in place. */
+  settleAutoplay(identity: number, epoch: number, attempt: string): void {
+    this.sql.exec("DELETE FROM autoplay_turn WHERE identity = ? AND epoch = ? AND attempt = ?", identity, epoch, attempt);
   }
 
   #autoplayTurn(): AutoplayTurn | undefined {

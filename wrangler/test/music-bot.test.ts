@@ -77,6 +77,87 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
+test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
+  const { instance } = bot(SESSION);
+  const users = Array.from({ length: 7 }, (_, index) => `50000000000000000${index}`);
+  let revision: number | null = null;
+  let disableDuringVoice = false;
+  const reads: unknown[] = [];
+  instance.env.GUILD_MUSIC.getByName = () => ({ autoplayRevision: async () => revision }) as never;
+  instance.env.MUSIC_CONTROL_HMAC = "cd".repeat(32);
+  instance.env.TWO_BOT = { fetch: async (request: Request) => {
+    assert.match(request.headers.get("x-music-signature")!, /^[0-9a-f]{64}$/);
+    assert.match(request.headers.get("x-music-nonce")!, /^[0-9a-f]{32}$/);
+    reads.push(await request.json());
+    return Response.json(request.url.endsWith("/channel-members") ? { user_ids: users } : { favorites: [] });
+  } } as Fetcher;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("authorization"), "Bot token-1");
+    assert.equal(init.redirect, "manual");
+    const user = new URL(url).pathname.split("/").at(-1);
+    const index = users.indexOf(user!);
+    if (disableDuringVoice) revision = null;
+    if (index === 6) return new Response(null, { status: 404 });
+    return Response.json({ user_id: user, channel_id: index === 5 ? "moved" : A, deaf: index === 3,
+      self_deaf: index === 4, mute: index === 1, self_mute: index === 2 });
+  });
+  const lookup = (epoch = 3, key = KEY) => instance.confirmAutoplay(epoch, key, new Request("https://music.internal/autoplay/candidates"));
+  assert.equal((await lookup()).status, 409);
+  revision = 1;
+  assert.equal((await lookup(2)).status, 409);
+  assert.equal((await lookup(3, "0".repeat(32))).status, 409);
+  assert.deepEqual(reads, []);
+  const result = await lookup();
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await result.json(), { switch_revision: 1, favorites: [] });
+  const target = { guild_id: GUILD, channel_id: A };
+  assert.deepEqual(reads, [target, { guild_id: GUILD, user_ids: users.slice(0, 3) }]);
+  disableDuringVoice = true;
+  assert.equal((await lookup()).status, 409);
+  assert.deepEqual(reads.slice(2), [target]);
+});
+
+test("autoplay rechecks voice after guild admission and returns a name only on confirmed opt-in", async (t) => {
+  const { instance } = bot(SESSION);
+  const user = "500000000000000001";
+  const calls: string[] = [];
+  let channel = A;
+  let confirmationStatus = 409;
+  let show_name = false;
+  instance.env.GUILD_MUSIC.getByName = () => ({ admitAutoplay: async () => {
+    calls.push("admit");
+    return Date.now() + 5000;
+  }, settleAutoplay: async () => { calls.push("settle"); } }) as never;
+  instance.ctx.waitUntil = () => {};
+  instance.env.MUSIC_CONTROL_HMAC = "cd".repeat(32);
+  instance.env.TWO_BOT = { fetch: async (request: Request) => {
+    calls.push("confirm");
+    const attempt_id = request.headers.get("x-music-nonce");
+    assert.equal((await request.json<{ attempt_id: string }>()).attempt_id, attempt_id);
+    return Response.json({ attempt_id, show_name }, { status: confirmationStatus });
+  } } as Fetcher;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls.push("voice");
+    return Response.json({ user_id: user, channel_id: channel, deaf: false, self_deaf: false, member: { nick: "Name canary" } });
+  });
+  const pick = (attempt_id: string) => instance.confirmAutoplay(3, KEY, new Request("https://music.internal/autoplay", {
+    method: "POST", body: JSON.stringify({ switch_revision: 1, confirmation: { guild_id: GUILD, user_id: user, attempt_id } }),
+  }));
+  channel = "moved";
+  assert.equal((await pick("01".repeat(16))).status, 422);
+  assert.deepEqual(calls.splice(0), ["admit", "voice", "settle"]);
+  channel = A;
+  assert.equal((await pick("02".repeat(16))).status, 422);
+  assert.deepEqual(calls.splice(0), ["admit", "voice", "confirm", "settle"]);
+  confirmationStatus = 503;
+  assert.equal((await pick("03".repeat(16))).status, 409);
+  assert.deepEqual(calls.splice(0), ["admit", "voice", "confirm"]);
+  confirmationStatus = 200;
+  assert.deepEqual(await (await pick("04".repeat(16))).json(), { attempt_id: "04".repeat(16), show_name: false });
+  show_name = true;
+  assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true, display_name: "Name canary" });
+});
+
 test("stops are confirmed and fenced, and only the running process's exit ends its lease", async () => {
   const running = bot(SESSION);
   assert.equal(await running.instance.stopAndConfirm(3), true);
