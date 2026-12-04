@@ -4201,11 +4201,6 @@ def staging_callee_window_errors(name, workflow, consumer):
     steps = window.get("steps") or []
     output_name = None
     kind = "voice" if consumer == "synthetic" else "help"
-    if kind == "voice":
-        clock = {"id": "clock", "run": 'printf \'checked_at=%s\\n\' "$(date +%s)" >> "$GITHUB_OUTPUT"'}
-        if steps[-1:] != [clock]:
-            errors.append(f"{name}:staging-window: must record the clock after the receipt")
-        steps = steps[:-1]
     if len(steps) != 5:
         errors.append(f"{name}:staging-window: must be checkout, setup-node, standalone begin, "
                       "inherited ready, always receipt upload")
@@ -4252,8 +4247,6 @@ def staging_callee_window_errors(name, workflow, consumer):
                           "with a 45 minute window")
         outputs = window.get("outputs")
         expected_outputs = {"expires_at": f"${{{{ steps.{step_id}.outputs.expires_at }}}}"}
-        if kind == "voice":
-            expected_outputs["checked_at"] = "${{ steps.clock.outputs.checked_at }}"
         if not step_id or outputs != expected_outputs:
             errors.append(f"{name}:staging-window: must export exactly the begin step's expires_at")
         else:
@@ -4364,26 +4357,30 @@ def voice_synthetic_errors(workflow):
         if key in job:
             errors.append(f"{name}:synthetic: must not set {key}")
     steps = job.get("steps") or []
-    bindings = {"GRANT_EXPIRES_AT": "${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}",
-                "VOICE_JOB_ANCHOR": "${{ needs.staging-window.outputs.checked_at }}"}
+    grant_binding = {"GRANT_EXPIRES_AT": "${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}"}
     voice = None
     if len(steps) != 4:
         errors.append(f"{name}:synthetic: must be budget check, checkout, one Run step of the reviewed script, evidence upload")
     else:
         budget, checkout, voice, upload = steps
         if (set(budget) - {"name"} != {"id", "env", "run"} or budget.get("id") != "budget"
-                or budget.get("env") != {**bindings, "VOICE_SYNTHETIC_REQUIRED": "${{ vars.VOICE_SYNTHETIC_REQUIRED }}"}):
-            errors.append(f"{name}:synthetic: must check the original grant and predecessor clock before checkout")
-        if "GITHUB_" in budget.get("run", ""):
-            errors.append(f"{name}:synthetic: budget check must not access Actions command files")
+                or budget.get("env") != {**grant_binding, "VOICE_SYNTHETIC_REQUIRED": "${{ vars.VOICE_SYNTHETIC_REQUIRED }}"}):
+            errors.append(f"{name}:synthetic: must check the original grant before checkout")
+        anchor_output = 'now=$(date +%s)\nprintf \'started_at=%s\\n\' "$now" >> "$GITHUB_OUTPUT"\n'
+        budget_run = budget.get("run", "")
+        if not budget_run.startswith("set -euo pipefail\n" + anchor_output):
+            errors.append(f"{name}:synthetic: must record the runner clock at the start of the first step")
+        if "GITHUB_" in budget_run.replace(anchor_output, "", 1):
+            errors.append(f"{name}:synthetic: budget check must only write the start time to Actions command files")
         if checkout != {"uses": STAGING_CHECKOUT_USES,
                         "with": {"persist-credentials": "false", "fetch-depth": "1",
                                  "sparse-checkout": "/scripts/staging_voice_synthetic.py\n"
                                                     "/scripts/script_intake.py\n",
                                  "sparse-checkout-cone-mode": "false"}}:
             errors.append(f"{name}:synthetic: checkout must be pinned, sparse and wait for the budget check")
+        bindings = {**grant_binding, "VOICE_JOB_ANCHOR": "${{ steps.budget.outputs.started_at }}"}
         if any(voice.get("env", {}).get(k) != v for k, v in bindings.items()):
-            errors.append(f"{name}:synthetic: must use the original grant and predecessor clock")
+            errors.append(f"{name}:synthetic: must use the original grant and the first step's clock")
         run = voice.get("run", "")
         if "scripts/staging_voice_synthetic.py" not in run or {"if", "continue-on-error"} & voice.keys():
             errors.append(f"{name}:synthetic: must run the reviewed script after successful setup")
@@ -8651,17 +8648,25 @@ for (const optIn of ["false", "true"]) {
             if step is voice and token:
                 env["TWO_VOICE_SYNTHETIC_BOT_TOKEN"] = token
             fake = ('date() { printf "%s\n" "$NOW"; }; '
-                    'timeout() { printf "voice invoked\n"; return 90; };\n')
+                    'timeout() { printf "voice invoked\n"; };\n')
             return subprocess.run(["/bin/bash", "-c", fake + step["run"]], env=env,
                                   capture_output=True, text=True, timeout=5, check=False)
 
+        # A runner assigned five minutes after the predecessor still gets its
+        # own budget, provided the original grant has room for the attempt.
+        admitted = run(budget, 1300, 4000000, anchor=1000)
+        self.assertEqual(admitted.returncode, 0, admitted.stdout)
+        self.assertEqual(admitted.stdout, "started_at=1300\n")
+        started = admitted.stdout.strip().removeprefix("started_at=")
+        exercised = run(voice, 1304, 4000000, anchor=started)
+        self.assertEqual(exercised.returncode, 0, exercised.stdout)
+        self.assertEqual(exercised.stdout.splitlines(), ["voice invoked", "exercised=true"])
+        self.assertEqual(run(budget, 1300, 1752000, anchor=1000).returncode, 1)
+
         # Actions' default success guard skips checkout and Run on refusal.
-        for now, anchor, grant in ((1135, 1000, 4000000), (1088, 1000, 4000000),
-                                   (1000, 1000, 1000000), (1000, 1000, 1452000),
-                                   (1000, 1001, 4000000), (1000, "", 4000000),
-                                   (1000, 1000, "4e6")):
-            with self.subTest(now=now, anchor=anchor, grant=grant):
-                refused = run(budget, now, grant, anchor=anchor)
+        for grant in (1000000, 1452000, "4e6"):
+            with self.subTest(grant=grant):
+                refused = run(budget, 1000, grant)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
                 self.assertNotIn("voice invoked", refused.stdout)
@@ -8670,11 +8675,14 @@ for (const optIn of ["false", "true"]) {
         # Checkout can consume the remaining margin. Early admission conveys
         # no authority to the Run step, which checks the original grant again.
         self.assertEqual(run(budget, 1000, 1453000).returncode, 0)
-        refused = run(voice, 1001, 1453000)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
-        self.assertNotIn("voice invoked", refused.stdout)
-        self.assertNotIn("exercised=true", refused.stdout)
+        for now, anchor, grant in ((1001, 1000, 1453000), (1388, 1300, 4000000),
+                                   (1000, 1001, 4000000), (1000, "", 4000000)):
+            with self.subTest(now=now, anchor=anchor, grant=grant):
+                refused = run(voice, now, grant, anchor=anchor)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("::error::not enough runner or staging grant time", refused.stdout)
+                self.assertNotIn("voice invoked", refused.stdout)
+                self.assertNotIn("exercised=true", refused.stdout)
         self.assertEqual(run(budget, 1135, 4000000, required="false").returncode, 0)
         optional = run(voice, 1135, 4000000, required="false", token="")
         self.assertEqual(optional.returncode, 0, optional.stderr)
