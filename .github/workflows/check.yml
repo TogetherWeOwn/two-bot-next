@@ -3692,21 +3692,16 @@ jobs:
           RUST_TOOLCHAIN: "nightly-2026-10-01" # Pinned nightly for libFuzzer; stable pin stays in rust-toolchain.toml.
           RUST_COMPONENTS: rust-src
         run: bash .github/scripts/install-rust-toolchain.sh
-      # Cache compiled dependencies from the separate fuzz workspace. The
-      # cache prunes fuzzer executables, so each run still builds and links
-      # them. Same-repository PR saves are confined to their merge ref.
+      # Key and prune the per-job cache using the separate fuzz workspace.
+      # Keep the installed tool and registry data, and compile from source.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
-          key: fuzz-compiled
           workspaces: fuzz
-          cache-targets: 'true'
-          save-if: >-
-            ${{ github.event_name == 'push' || github.event_name == 'schedule'
-            || (github.event_name == 'pull_request'
-            && github.event.pull_request.head.repo.full_name == github.repository) }}
+          cache-targets: 'false'
+          save-if: ${{ github.event_name == 'push' }}
       - name: Install pinned cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
@@ -3724,9 +3719,11 @@ jobs:
       # toolchain from the repo-root rust-toolchain.toml (stable 1.100.0) even
       # with working-directory fuzz/, so a bare `cargo fuzz build` runs under
       # stable and fails on `-Zsanitizer`. The `+toolchain` form bypasses it.
+      # Split release code generation so LLVM can compile in parallel. The
+      # bounded seed runs use the same setting to reuse this build.
       - name: Compile-only fuzz build (no execution)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz build
+        run: cargo +nightly-2026-10-01 fuzz build --codegen-units 16
       # Bounded seed replay, eventsub_delivery, helix_token,
       # custom_command_template, fb_page_events, database_url, feeds_http,
       # self_role_custom_id, and helix_subscription_listing: `-runs=0`
@@ -3747,28 +3744,28 @@ jobs:
       # seventeen targets.
       - name: Seed replay for eventsub_delivery (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run eventsub_delivery -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run eventsub_delivery --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for helix_token (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run helix_token -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run helix_token --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for custom_command_template (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run custom_command_template -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run custom_command_template --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for fb_page_events (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run fb_page_events -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run fb_page_events --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for database_url (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run database_url -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run database_url --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for feeds_http (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run feeds_http -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run feeds_http --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for self_role_custom_id (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run self_role_custom_id -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run self_role_custom_id --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for helix_subscription_listing (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run helix_subscription_listing -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run helix_subscription_listing --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
 
   worker:
     name: worker check
