@@ -12,8 +12,7 @@
 //! HTTP is doubled. All DB fixtures use the guarded disposable test service.
 //! No product adapter, schema change, ignored test or implementation is supplied.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},

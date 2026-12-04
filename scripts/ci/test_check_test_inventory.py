@@ -179,10 +179,6 @@ class FixtureTests(unittest.TestCase):
         files[registry] = "mod plain;\n"
         for declarations, extra_file, expected in (
             ("mod plain;\n", None, []),
-            ('#[path = "plain.rs"]\nmod plain;\n', None, []),
-            ('#[path = "db_store.rs"]\nmod plain;\n', None, ["invalid or duplicate"]),
-            ('#[path = "plain.rs"]\n', None, ["integration path has no module"]),
-            ('#[path = "plainXrs"]\nmod plain;\n', None, ["invalid or duplicate"]),
             ("", None, ["unregistered=['plain']"]),
             ("mod plain;\nmod missing;\n", None, ["missing=['missing']"]),
             ("mod plain;\nmod db_store;\n", None, ["must be disjoint"]),
@@ -198,6 +194,33 @@ class FixtureTests(unittest.TestCase):
                     self.assertEqual(len(errors), len(expected), errors)
                     for message in expected:
                         self.assertIn(message, errors[0])
+                finally:
+                    tmp.cleanup()
+
+    def test_consolidated_inventory_allows_a_local_common_fixture(self):
+        files = base_files()
+        tests = "crates/my-crate/tests/"
+        files["crates/my-crate/Cargo.toml"] += (
+            'autotests = false\n'
+            '[[test]]\nname = "it"\npath = "tests/it/main.rs"\n'
+            '[[test]]\nname = "db_store"\npath = "tests/db_store.rs"\n'
+        )
+        files[tests + "it/main.rs"] = (
+            '#[cfg(feature = "db")]\n#[path = "../common/mod.rs"]\npub mod common;\n\n'
+            '#[path = "../integration_tests.rs"]\nmod suites;\n'
+        )
+        files[tests + "integration_tests.rs"] = "mod plain;\n"
+        for with_fixture in (False, True):
+            with self.subTest(with_fixture=with_fixture):
+                if with_fixture:
+                    files[tests + "common/mod.rs"] = ""
+                tmp, root = make_root(files)
+                try:
+                    errors = gate.check(root)
+                    if with_fixture:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertTrue(any("must load the suite registry" in error for error in errors))
                 finally:
                     tmp.cleanup()
 

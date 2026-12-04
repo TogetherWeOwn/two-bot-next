@@ -1,8 +1,7 @@
 //! Protected, failing-first current-channel discovery contract. Tests only.
 //! The paired implementation consumes this file unchanged. No live Discord.
 #![cfg(feature = "db")]
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use futures_util::{future::BoxFuture, FutureExt};

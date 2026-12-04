@@ -349,27 +349,22 @@ def consolidated_layout(tests, targets):
         raise ValueError("missing or conditional shared integration target")
     if any(path != tests / "it/main.rs" for path in tests.glob("*/main.rs")):
         raise ValueError("unregistered folder-style integration target")
-    entry = (tests / harness["path"].removeprefix("tests/")).read_text()
-    if entry.strip() != '#[path = "../integration_tests.rs"]\nmod suites;':
+    entry = (tests / harness["path"].removeprefix("tests/")).read_text().strip()
+    common_fixture = '#[cfg(feature = "db")]\n#[path = "../common/mod.rs"]\npub mod common;\n\n'
+    if (tests / "common/mod.rs").is_file():
+        entry = entry.removeprefix(common_fixture)
+    if entry != '#[path = "../integration_tests.rs"]\nmod suites;':
         raise ValueError("shared integration target must load the suite registry")
     registry = tests / "integration_tests.rs"
     modules = set()
-    module_path = None
     for line in registry.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("//"):
             continue
-        path = re.fullmatch(r'#\[path = "([a-z_][a-z0-9_]*)\.rs"\]', line)
-        if path and module_path is None:
-            module_path = path[1]
-            continue
         match = re.fullmatch(r"mod ([a-z_][a-z0-9_]*);", line)
-        if not match or match[1] in modules or module_path not in (None, match[1]):
+        if not match or match[1] in modules:
             raise ValueError(f"invalid or duplicate integration module: {line}")
         modules.add(match[1])
-        module_path = None
-    if module_path is not None:
-        raise ValueError(f"integration path has no module: {module_path}.rs")
     standalone = set()
     for target in targets:
         if target == harness:
