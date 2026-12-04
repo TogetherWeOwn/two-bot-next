@@ -215,7 +215,8 @@ mod tests {
 
     #[test]
     fn callback_authentication_binds_direction_body_and_nonce() {
-        let reader = Readback::new(100, [9; 32], Arc::default());
+        let key = rand::random();
+        let reader = Readback::new(100, key, Arc::default());
         let body = br#"{"guild_id":"100","channel_id":"200"}"#;
         let mut headers = HeaderMap::new();
         let nonce = [2; 16];
@@ -228,25 +229,22 @@ mod tests {
         };
         headers.insert("x-music-timestamp", "1000".parse().unwrap());
         headers.insert("x-music-nonce", hex::encode(nonce).parse().unwrap());
-        let signature = |direction| {
-            hex::encode(envelope.sign(&[9; 32], direction))
-                .parse()
-                .unwrap()
-        };
+        let signature = |direction| hex::encode(envelope.sign(&key, direction)).parse().unwrap();
         headers.insert("x-music-signature", signature(Direction::ToMusic));
         assert!(reader.authorized(&headers, body, 1_000_000).is_none());
         headers.insert("x-music-signature", signature(Direction::ToBot));
         assert!(reader.authorized(&headers, b"{}", 1_000_000).is_none());
         assert!(reader.authorized(&headers, body, 1_000_000).is_some());
         assert!(reader.authorized(&headers, body, 1_000_001).is_none());
-        let fresh_reader = Readback::new(100, [9; 32], Arc::default());
+        let fresh_reader = Readback::new(100, key, Arc::default());
         assert!(fresh_reader.authorized(&headers, body, 1_061_000).is_none());
     }
 
     #[tokio::test]
     async fn roster_requires_live_complete_cache_and_excludes_bots() {
         let cache = Arc::new(SharedCache::default());
-        let reader = Readback::new(100, [9; 32], Arc::clone(&cache));
+        let key = rand::random();
+        let reader = Readback::new(100, key, Arc::clone(&cache));
         let active = Arc::new(RwLock::new(GatewayState::Connected));
         assert!(reader.read(Id::new(200), &active).is_none());
 
@@ -284,7 +282,7 @@ mod tests {
                 timestamp,
                 nonce,
             }
-            .sign(&[9; 32], Direction::ToBot);
+            .sign(&key, Direction::ToBot);
             axum::http::Request::post(PATH)
                 .header("x-music-timestamp", timestamp)
                 .header("x-music-nonce", hex::encode(nonce))
