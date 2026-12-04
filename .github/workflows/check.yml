@@ -6,9 +6,9 @@ name: check
 on:
   pull_request:
     # Pinned PR surface (scripts/ci/test_check_triggers.py). Every new head
-    # SHA arrives via opened or synchronize. `ready_for_review` re-runs a
-    # head as the full suite a tree-identical main push reuses. check.yml
-    # never reads the PR title or body, so `edited` would only re-run an
+    # SHA arrives via opened or synchronize. `ready_for_review` lets an
+    # up-to-date code head run the full suite a tree-identical main push reuses.
+    # check.yml never reads the PR title or body, so `edited` would only re-run an
     # unchanged SHA. Title re-lint on `edited` lives in supply-chain.yml.
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
@@ -44,9 +44,9 @@ permissions: {}
 # scripts/test-supply-chain.py fails if any image here loses its digest.
 
 concurrency:
-  # The daily run gets its own group so a push run on the same SHA never
-  # replaces it while it waits.
-  group: check-${{ github.event.pull_request.number || github.sha }}${{ github.event_name == 'schedule' && '-daily' || '' }}
+  # Supersede runs of the same PR across head updates. Isolate other events
+  # so a pending main push, daily suite or manual run cannot displace another.
+  group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -3073,9 +3073,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_parity_baseline.py --legacy-repo "$RUNNER_TEMP/legacy.git" --main-ref refs/heads/main
 
   # immediately and never blocks on the test jobs. Fail-closed end to end:
-  # the shell step defaults to rust/worker/parity/supply=true (docs defaults
-  # to false: it is informational only and gates nothing), so an undecidable
-  # diff, missing SHAs, a classifier error or any non-PR event selects full
+  # the shell step defaults to rust/worker/parity/supply=true and docs=false.
+  # An undecidable diff, missing SHAs, a classifier error or non-PR event selects full
   # jobs, and every gated step uses `!= 'false'` so missing outputs run
   # rather than skip. Push to main, the daily schedule and dispatch always
   # select everything, so release-candidate and staging validation never
@@ -3106,7 +3105,7 @@ jobs:
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
       # Tree-identical reuse: CONTRIBUTING.md "Tree-identical reuse on main".
-      full-suite: ${{ steps.mode.outputs.full-suite }}
+      full-suite: ${{ steps.select.outputs.full-suite }}
       # The base the full-suite run tested (merge ref's first parent).
       tested-base: ${{ steps.mode.outputs.tested-base }}
       reuse: ${{ steps.mode.outputs.reuse }}
@@ -3211,28 +3210,37 @@ jobs:
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
             "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
-          # Only the immutable event base may grant a skip, and never on a
-          # full-suite PR run (a ready, up-to-date head: main's tree-reuse
-          # source). An older policy, missing history, or invalid output
-          # defaults the whole plan to full.
+          # Only the immutable event base may grant PR skips. A ready,
+          # up-to-date code head defaults to the full plan for main's tree
+          # reuse. Missing history or invalid selector output keeps that plan.
           if [[ "$EVENT_NAME" == push && "$REUSE" == true ]]; then
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
               db-compat=false migrations=false workflow-fixtures=false nextest=false)
-          elif [[ "$EVENT_NAME" == pull_request && "$FULL_SUITE" != true && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          elif [[ "$EVENT_NAME" == pull_request && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
                 --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA") \
               && valid_selection <<< "$plan"; then
-              result="$plan"
+              # The base selector leaves workflow fixtures off only for
+              # verified Markdown changes outside the CI rollout guide.
+              # Keep the affected checks for docs with code readers.
+              if [[ "$FULL_SUITE" != true ]] || {
+                grep -qxF 'docs=true' <<< "$plan" &&
+                grep -qxF 'workflow-fixtures=false' <<< "$plan"
+              }; then
+                result="$plan"
+                FULL_SUITE=false
+              fi
             else
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
             fi
           fi
           printf 'job-inputs (event=%s):\n%s\n' "$EVENT_NAME" "$result"
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
+          printf 'full-suite=%s\n' "$FULL_SUITE" >> "$GITHUB_OUTPUT"
 
       - name: Offline job-inputs regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_job_inputs.py' -v

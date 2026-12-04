@@ -133,6 +133,7 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
         group_line = next(line for line in concurrency_block if line.strip().startswith("group:"))
         group = group_line.split("group:", 1)[1]
         self.assertIn("github.event.pull_request.number", group)
+        self.assertIn("github.event_name", group)
         cancel_line = next(line for line in concurrency_block if line.strip().startswith("cancel-in-progress:"))
         # Cancel only PR runs: main pushes, the weekly schedule and manual
         # dispatches share this workflow and must never cancel each other.
