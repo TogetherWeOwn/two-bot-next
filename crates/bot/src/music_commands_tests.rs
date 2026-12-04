@@ -466,10 +466,10 @@ async fn reservation_requires_matching_attempt_echo() {
 #[tokio::test]
 async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueue_confirmation() {
     let at = Invocation {
-        guild_id: 100_000_000_000_000_001,
-        channel_id: 200_000_000_000_000_001,
-        member_id: 300_000_000_000_000_001,
-        roles: vec![400_000_000_000_000_001],
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 30,
+        roles: vec![40],
     };
     for (status, expected) in [
         ("204 No Content", Ok(Reply::Done)),
