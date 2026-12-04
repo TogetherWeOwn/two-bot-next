@@ -125,8 +125,8 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         Err(HistoryError::Concurrent)
     ));
     let first = HistoryChannel {
-        channel: Id::new(22),
-        ..scope
+        guild: Id::new(10_000_000_000_000_010),
+        channel: Id::new(10_000_000_000_000_022),
     };
     assert!(matches!(
         rehearse_and_apply(live.pool(), copy.pool(), first, None, &rows, |_| {
@@ -163,10 +163,10 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
             .env("TWO_DATABASE_TLS", "local-only")
             .env("TWO_ANALYTICS_BACKFILL_ENABLED", "1")
             .env("STATBOT_COPY_DATABASE_URL", restore_url)
+            .arg(format!("--guild={}", first.guild))
+            .arg(format!("--channel={}", first.channel))
             .args([
                 "--protected-history=restore",
-                "--guild=10",
-                "--channel=22",
                 "--max-rows=2",
                 "--restore-receipt",
                 &receipt,
@@ -180,7 +180,10 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         if success {
             assert_eq!(output.stdout, b"Scoped backfill restore verified.\n");
         } else {
-            assert!(stderr.contains("Restore copy must be isolated."));
+            assert!(
+                stderr.contains("Restore copy must be isolated."),
+                "{stderr}"
+            );
             assert_eq!(first.cursor(live.pool()).await.unwrap(), Some(rows[1].id));
         }
     }
