@@ -18,7 +18,9 @@ are outside this implementation's scope.
   advances `music_member_erasure_fences`. A
   privacy-suppressed member's leave records neither a departure time nor a
   fence. Writes need a current join, a fresh interaction after it and the
-  cutoff, and no deletion request.
+  cutoff, and no deletion request. Privacy-suppressed members can also remove
+  favorites saved before they opted out. `/music remove-favorite` and
+  `/music clear-favorites` work outside voice and acknowledge privately.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -400,7 +402,9 @@ in the member erasure plan, including any saved music favorites and naming
 preference. They disclose the retained `retention_deletion_requests`
 request/receipt ledger, `privacy_opt_out_audit (member_id, actor)`, and any
 guild-scoped music digest and cutoff separately. The guild-purge queue has its
-own lifecycle. When the database is behind the binary (an unapplied migration or grant),
+own lifecycle. A departed guild's purge drains pending member deletions
+before deleting its music erasure fences. When the database is behind the
+binary (an unapplied migration or grant),
 the gateway acks dispatches whose queue write hits the schema gap instead of
 crash-looping, with one exception: a missing grant (`42501`) on an available
 rejoin holds the cursor (the gateway fails the dispatch and replays it) until

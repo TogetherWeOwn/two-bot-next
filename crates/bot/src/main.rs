@@ -1055,8 +1055,12 @@ async fn run(cli_args: &[String]) {
                         let owns = Arc::new(move |interaction: &_| {
                             dispatcher.music_owns_interaction(interaction)
                         });
-                        let music =
-                            two_bot::music_commands::from_env(guild_id, token.clone(), owns);
+                        let music = two_bot::music_commands::from_env(
+                            guild_id,
+                            token.clone(),
+                            owns,
+                            db.pool().clone(),
+                        );
                         music.inspect(|_| runtime.enable_music())
                     });
                     let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id), music);

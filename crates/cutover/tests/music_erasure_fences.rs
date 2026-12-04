@@ -9,10 +9,13 @@ use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{GatewaySessionStore, MusicDeparture};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
-use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+use two_bot_cutover::retention::{
+    fulfill_user_deletion, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
+};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
+const OTHER_GUILD: &str = "1545644954272137298";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
@@ -86,6 +89,63 @@ async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRef
     }
     assert_eq!(verdicts[0], verdicts[1]);
     verdicts[0]
+}
+
+#[tokio::test]
+async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complete() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
+         VALUES ($1, sha256(convert_to($1 || ':' || $2, 'UTF8')), now())",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
+    .await
+    .unwrap();
+    // The target guild's request sorts after a full batch. Its completion will
+    // create a second cutoff in the target guild in the next retention tick.
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id)
+         SELECT 'req-a' || n, $1, $2 FROM generate_series(1, 25) AS n",
+    )
+    .bind(OTHER_GUILD)
+    .bind(A)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('req-z', $1, $2)")
+        .bind(GUILD).bind(B).execute(pool).await.unwrap();
+    assert!(handle_guild_delete(pool, GUILD, None).await.unwrap());
+    sqlx::query(
+        "INSERT INTO event_store (event_type, guild_id, user_id, event_time, received_at, dedup_key)
+         VALUES ('PRESENCE_UPDATE', $1, $2, now() - interval '900 days', now(), 'old-music-guild')",
+    )
+    .bind(GUILD).bind(A).execute(pool).await.unwrap();
+
+    for (completed, deferred, purged, expired) in [(25, 1, 0, 1), (1, 0, 2, 0)] {
+        for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+            let report = run_retention(pool, mode).await.unwrap();
+            assert_eq!(report.deletions_completed, completed);
+            assert_eq!(report.guild_purges_failed, 0);
+            assert_eq!(report.guild_purges_deferred, deferred);
+            assert_eq!(report.guild_rows_purged, purged);
+            assert_eq!(report.presence_raw_deleted, expired);
+        }
+    }
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT guild_id FROM music_member_erasure_fences")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, [OTHER_GUILD]);
+    let receipt: Option<String> = sqlx::query_scalar(
+        "SELECT receipt_id FROM retention_deletion_requests WHERE request_id = 'req-z' AND status = 'completed'",
+    )
+    .fetch_one(pool).await.unwrap();
+    assert_eq!(receipt.as_deref(), Some("rcpt-req-z"));
+    db.close().await.unwrap();
 }
 
 async fn remove(pool: &PgPool, removal: Removal, member: &str) {
