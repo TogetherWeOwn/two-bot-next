@@ -1917,7 +1917,7 @@ impl CommandRuntime {
                     &self.pool,
                     &self.executor,
                     interaction,
-                    now_millis_for_test() as u64,
+                    now_millis_for_test().max(0) as u64,
                 )
                 .await
                 .unwrap_or_else(str::to_owned);

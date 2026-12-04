@@ -110,7 +110,10 @@ pub(crate) async fn execute(
         return Err("The saved template is invalid.");
     }
     if name == "show" {
-        return Ok(format!("{title}\n{}", description.unwrap_or_default()));
+        return Ok(match description {
+            Some(description) => format!("{title}\n{description}"),
+            None => title,
+        });
     }
     let ("schedule", Some(Channel(id)), Some(Text(at))) =
         (name.as_str(), get("channel"), get("at"))

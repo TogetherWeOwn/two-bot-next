@@ -1,10 +1,10 @@
 # Event help: attendee reminders
 
 Going and Interested RSVPs receive one reminder in the scheduled event's channel
-on the first available scheduler tick in its reminder window. The default is
-**15 minutes** before the start. Declined RSVPs are not included. Cancelled,
-completed, already-active, past, channel-less and attendee-less events in the
-event mirror are skipped.
+on the first available scheduler tick within its reminder window before its
+start. Declined RSVPs are not included. Cancelled, completed, already-active,
+past, channel-less and attendee-less events in the event mirror are skipped.
+Fifteen minutes is the default when no guild reminder rule is saved.
 
 Reminders are **channel-only, never DMs**. Attendees are shown as `<@id>` mentions,
 but the closed outbound mention policy suppresses notifications. Event-controlled

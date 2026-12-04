@@ -4433,6 +4433,7 @@ async fn production_build_requires_authoritative_custom_rows_before_full_publica
                 "lfg",
                 "lfg-close",
                 "lfg-edit",
+                "event-tools",
                 "sticky",
                 "sticky-remove",
                 "feed-add",
@@ -14109,10 +14110,14 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
         "name": "Games", "scheduled_start_time": at,
         "scheduled_end_time": "2027-01-30T21:00:00Z", "status": 1,
     });
-    let (mock, origin) = MockRest::start_script(vec![RestResponse {
-        body: Some(response.to_string()),
-        ..RestResponse::status(201)
-    }])
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(204),
+        RestResponse::status(200),
+        RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(201)
+        },
+    ])
     .await;
     let rest = executor_at(origin);
     let command = |verb, options| {
@@ -14129,15 +14134,20 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     let slot = || option("slot", Integer(1));
     let run =
         async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
-    assert!(execute(
-        GUILD + 1,
-        &db.pool,
-        &rest,
-        &command("show", vec![slot()]),
-        0
-    )
-    .await
-    .is_err());
+    let router = router_with_commands(gates(false, false));
+    router.publish_set(&[]).unwrap();
+    let runtime = CommandRuntime::new(db.pool.clone(), rest.clone(), router, GUILD, false);
+    let save = command("save", vec![slot(), option("title", Text("Games".into()))]);
+    runtime.on_interaction_with_live(&save, None).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let defer: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        (defer["type"].as_u64(), defer["data"]["flags"].as_u64()),
+        (Some(5), Some(64))
+    );
+    assert_eq!(requests[1].method, "PATCH");
+    assert_eq!(run("show", vec![slot()]).await.unwrap(), "Games");
     for (minutes, expected) in [(None, 15), (Some(45), 45), (None, 45)] {
         let options = minutes.map(|value| option("minutes", Integer(value)));
         let reply = run("reminder", options.into_iter().collect())
@@ -14148,10 +14158,6 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     assert!(run("reminder", vec![option("minutes", Integer(121))])
         .await
         .is_err());
-    run("save", vec![slot(), option("title", Text("Games".into()))])
-        .await
-        .unwrap();
-    assert_eq!(run("show", vec![slot()]).await.unwrap().trim(), "Games");
 
     let schedule = |permissions: Permissions| {
         let mut interaction = command(
@@ -14180,19 +14186,19 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     assert!(execute(GUILD, &db.pool, &rest, &schedule(connect), now)
         .await
         .is_err());
-    assert!(mock.requests().is_empty());
+    assert_eq!(mock.requests().len(), 2);
     let allowed = schedule(connect | Permissions::CREATE_EVENTS);
     let receipt = execute(GUILD, &db.pool, &rest, &allowed, now)
         .await
         .unwrap();
     assert!(receipt.ends_with("/9001"));
     let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 3);
     assert_eq!(
-        requests[0].path,
+        requests[2].path,
         format!("/api/v10/guilds/{GUILD}/scheduled-events")
     );
-    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
     assert_eq!(body["name"], "Games");
     run("delete", vec![slot()]).await.unwrap();
     assert!(run("show", vec![slot()]).await.is_err());

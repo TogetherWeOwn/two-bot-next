@@ -300,9 +300,9 @@ step summary.
 
 ## Retention and explicit exceptions
 
-The Guild Plus pilot stores host-written event templates as guild settings.
-Hosts can delete individual templates, and guild purge removes the guild's
-settings. See [event tools](event-reminders.md#guild-plus-pilot).
+Event tools store host-written templates and reminder timing as server settings.
+Hosts can delete individual templates. Guild purge removes the settings. See
+[event host tools](event-reminders.md#event-host-tools).
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
