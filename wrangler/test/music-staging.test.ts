@@ -23,7 +23,7 @@ function env(grant: object, answered = true, stopped = true, launched = true) {
         if (!launched) throw Error("previous container still running");
       },
       receipt: async (epoch: number) => (calls.push(`receipt ${epoch}`), answered
-        ? { status: 200, body: JSON.stringify({ opus_frames_sent: 55, media_datagrams: 0 }) } : null),
+        ? { status: 200, body: '{"opus_frames_sent":55,"media_datagrams":0}' } : null),
       stopAndConfirm: async (epoch: number) => (calls.push(`stop ${epoch}`), stopped),
     }) },
   } as unknown as SmokeEnv;
@@ -39,21 +39,27 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
     const live = env({ identity: 2, epoch: 4 });
     const response = await smoke(post(), live.value);
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: true });
+    assert.deepEqual(await response.json(), { receipt: '{"opus_frames_sent":55,"media_datagrams":0}', stop_confirmed: true });
     assert.deepEqual(live.calls, [
       `lease ${GUILD} ${GUILD} ${CHANNEL}`,
       `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4}`,
       "receipt 4", "stop 4", "release 2 4",
     ]);
+    // The receipt is forwarded as raw text, so a duplicate key reaches the strict gate intact.
+    const duplicated = env({ identity: 2, epoch: 4 });
+    const raw = '{"close_4017":1,"close_4017":0}';
+    const twin = duplicated.value.MUSIC_BOT.getByName(`${GUILD}:2`);
+    Object.assign(duplicated.value.MUSIC_BOT, { getByName: () => ({ ...twin, receipt: async () => ({ status: 200, body: raw }) }) });
+    assert.equal((await (await smoke(post(), duplicated.value)).json()).receipt, raw);
     // No receipt for this epoch is refused; an unconfirmed stop keeps the lease.
     const stale = env({ identity: 1, epoch: 4 }, false, false);
     const refusedReceipt = await smoke(post(), stale.value);
-    assert.deepEqual([refusedReceipt.status, await refusedReceipt.json()], [409, { stop_confirmed: false }]);
+    assert.deepEqual([refusedReceipt.status, await refusedReceipt.json()], [409, { receipt: "", stop_confirmed: false }]);
     assert.deepEqual(stale.calls.slice(-1), ["stop 4"]);
     const lingering = env({ identity: 1, epoch: 4 }, true, false);
     const kept = await smoke(post(), lingering.value);
     assert.equal(kept.status, 502);
-    assert.deepEqual(await kept.json(), { opus_frames_sent: 55, media_datagrams: 0, stop_confirmed: false });
+    assert.deepEqual(await kept.json(), { receipt: '{"opus_frames_sent":55,"media_datagrams":0}', stop_confirmed: false });
     const refused = env({ identity: 1, epoch: 4 }, true, true, false);
     await assert.rejects(smoke(post(), refused.value));
     assert.deepEqual(refused.calls.map((call) => call.split(" ")[0]), ["lease", "launch"]);
