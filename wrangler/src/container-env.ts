@@ -131,6 +131,7 @@ export const FORWARDED_FLAGS = [
   "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
   "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_DISCORD_INTENT_PREFLIGHT",
+  "TWO_HOME_RANK_ROLE_IDS",
   // Game-activity aggregate expiry horizon in days
   // (game_activity_store.rs AGGREGATE_RETENTION_DAYS_SETTING): read on the
   // retention cadence, defaulting to 90 when unset. Non-secret runtime flag
@@ -290,6 +291,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 
 /** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
+  TWO_GAME_PRICE: "game price gate forwarded explicitly only with the Game Data API Worker secret",
   TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
   TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_DISCORD_SNAPSHOT_REACTION_USERS: "operator-only reaction-user switch requiring published policy wording",
