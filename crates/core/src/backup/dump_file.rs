@@ -3261,8 +3261,8 @@ mod tests {
         assert_eq!(released_without_voice, FROZEN_V12_TABLES);
         assert_eq!(
             DUMP_TABLES.len(),
-            119,
-            "released v18 inventory plus the Steam and music erasure fences"
+            120,
+            "released v20 inventory plus guild event settings"
         );
         assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
         assert_eq!(
@@ -3291,6 +3291,7 @@ mod tests {
             "event_voice_channels",
             "event_voice_presence",
             "admin_api_tokens",
+            "guild_event_tools",
         ] {
             let mut gap = current.clone();
             gap["tables"]
