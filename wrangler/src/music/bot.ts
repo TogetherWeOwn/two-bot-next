@@ -110,7 +110,10 @@ export class MusicBot extends Container<MusicEnv> {
     const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
     // A late exit event from the previous process ignores a "starting" session.
     await bot.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
-    if (bot.stopped >= session.epoch) throw Error("stopped during launch");
+    if (bot.stopped >= session.epoch) {
+      await MusicBot.#retire(bot, session);
+      throw Error("stopped during launch");
+    }
     const run = bot.startAndWaitForPorts({
       // Serial qualification joins repeatedly destroy and reallocate the same container.
       // Give the SDK time to recover transient allocation failures within this epoch.

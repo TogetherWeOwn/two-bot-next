@@ -281,6 +281,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 
 /** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
+  TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
   TWO_EVENT_STORE_POLLS: "poll capture stays dormant until its separate activation",
   TWO_EVENT_STORE_TYPING: "typing rollups stay dormant until separate activation",
   TWO_EVENT_STORE_VOICE_STATUS: "voice status capture stays dormant until separate activation",

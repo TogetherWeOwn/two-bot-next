@@ -41,7 +41,9 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> +
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
-const PLAY_TIMEOUT: Duration = Duration::from_secs(50);
+const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
+// Matches the Worker ceiling and leaves five seconds for clock skew.
+const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {

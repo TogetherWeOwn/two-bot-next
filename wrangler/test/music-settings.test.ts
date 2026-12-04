@@ -51,7 +51,7 @@ function setup(t: TestContext, overrides: Partial<MusicEnv> = {}) {
 
 test("signed play admits one channel lease and passes only track metadata and the live requester to it", async (t) => {
   const channel_id = "200000000000000001", member_id = "300000000000000001";
-  const recording_mbid = "10000000-0000-4000-8000-000000000001", expires_at_ms = NOW * 1000 + 40_000;
+  const recording_mbid = "10000000-0000-4000-8000-000000000001", expires_at_ms = NOW * 1000 + 50_000;
   const args = { guild_id: GUILD, channel_id, member_id, recording_mbid, expires_at_ms };
   const calls: unknown[] = [];
   const music = setup(t, {
@@ -68,6 +68,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   const request = play(args);
   assert.equal((await music.fetch(play(args, Buffer.alloc(32)))).status, 401);
   assert.equal((await music.fetch(play({ ...args, expires_at_ms: NOW * 1000 }))).status, 408);
+  assert.equal((await music.fetch(play({ ...args, expires_at_ms: expires_at_ms + 1 }))).status, 400);
   assert.equal((await music.fetch(play({ ...args, guild_id: channel_id }))).status, 400);
   const replay = request.clone();
   assert.equal((await music.fetch(request)).status, 204);
