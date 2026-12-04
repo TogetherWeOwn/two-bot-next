@@ -481,8 +481,7 @@ async fn control(
     if session.stopped {
         shared.settled.notify_waiters();
     }
-    if session.stopped || session.queue.current().is_some() || session.autoplay_revision().is_some()
-    {
+    if session.stopped || session.queue.current().is_some() {
         shared.ready.notify_one();
     }
     Ok(StatusCode::NO_CONTENT.into_response())

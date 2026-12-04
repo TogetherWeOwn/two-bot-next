@@ -107,6 +107,22 @@ pub(super) async fn stop_listener() -> (StatusCode, Result<(), Failure>) {
 }
 
 #[tokio::test]
+async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for action in ["skip", "pause", "resume"] {
+        let body = json!({"action": action}).to_string();
+        assert_eq!(post(&router, KEY, &body).await.unwrap().status(), 204);
+        assert!(shared.ready.notified().now_or_never().is_none());
+    }
+    assert_eq!(
+        post(&router, KEY, &enqueue_body()).await.unwrap().status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+}
+
+#[tokio::test]
 async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
     let (observed, mut requests) = mpsc::unbounded_channel();
     let callback = Router::new().route(
