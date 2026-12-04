@@ -204,7 +204,11 @@ fn cover_accent_falls_back_when_metadata_or_artwork_cannot_be_used() {
         assert_eq!(accent(&card), Some(u64::from(IDLE_ACCENT)), "{color:?}");
     }
     card.track.as_mut().unwrap().cover_dominant_color = Some("#ff0000");
-    for art in [Art::Absent, Art::Returned("http://invalid.example/cover")] {
+    for art in [
+        Art::Absent,
+        Art::Returned(PLACEHOLDER),
+        Art::Returned("http://invalid.example/cover"),
+    ] {
         card.track.as_mut().unwrap().art = art;
         assert_eq!(accent(&card), Some(u64::from(IDLE_ACCENT)));
     }
