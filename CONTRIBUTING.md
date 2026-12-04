@@ -250,6 +250,11 @@ sweep. One `sweep-extras` shard runs the once-per-run steps (serial re-runs, doc
 lifecycle check, metrics RSS), and the dedicated legs share two smaller shards. The uninstrumented
 `rust tests` and `rust nextest` lanes run in the daily scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
+`fuzz-compile` builds every fuzz target and runs the eight bounded seed replays
+on ready PRs and scheduled runs. A draft can skip it when the event-base selector
+verifies that the tested merge tree changes only unrelated inputs. Changes to
+the fuzz workspace, local dependencies, shared Cargo inputs or CI wiring run the
+complete lane. An ambiguous diff also runs the complete lane.
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
 SBOM dry-run and standalone database jobs. Both selectors and lint must always

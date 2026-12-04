@@ -3130,6 +3130,7 @@ jobs:
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
+      fuzz: ${{ steps.select.outputs.fuzz }}
       # Tree-identical reuse: CONTRIBUTING.md "Tree-identical reuse on main".
       full-suite: ${{ steps.select.outputs.full-suite }}
       # The base the full-suite run tested (merge ref's first parent).
@@ -3211,6 +3212,7 @@ jobs:
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -3225,6 +3227,11 @@ jobs:
               IFS= read -r row || return 1
               [[ "$row" == "$key=true" || "$row" == "$key=false" ]] || return 1
             done
+            # A pre-fuzz event base still decides the older lanes. Its
+            # missing output cannot grant a fuzz skip.
+            if IFS= read -r row; then
+              [[ "$row" == fuzz=true || "$row" == fuzz=false ]] || return 1
+            fi
             ! IFS= read -r row
           }
 
@@ -3236,6 +3243,7 @@ jobs:
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
             "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
+          fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree
           # reuse. Missing history or invalid selector output keeps that plan.
@@ -3243,6 +3251,7 @@ jobs:
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
               db-compat=false migrations=false workflow-fixtures=false nextest=false)
+            fuzz=false
           elif [[ "$EVENT_NAME" == pull_request && "$REUSE" == false &&
                   ( "$FULL_SUITE" == true || "$FULL_SUITE" == false ) &&
                   "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -3252,6 +3261,10 @@ jobs:
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
                 --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA") \
               && valid_selection <<< "$plan"; then
+              if [[ "$PR_DRAFT" == true && "$plan" == *$'\nfuzz=false' ]]; then
+                fuzz=false
+              fi
+              plan=${plan%$'\nfuzz='*}
               # The base selector leaves workflow fixtures off only for
               # verified Markdown changes outside the CI rollout guide.
               # Keep the affected checks for docs with code readers.
@@ -3266,6 +3279,7 @@ jobs:
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
             fi
           fi
+          result+=$'\n'fuzz="$fuzz"
           printf 'job-inputs (event=%s):\n%s\n' "$EVENT_NAME" "$result"
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
           printf 'full-suite=%s\n' "$FULL_SUITE" >> "$GITHUB_OUTPUT"
@@ -3707,9 +3721,9 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
-    # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: needs.job-inputs.outputs.rust != 'false'
+    # Drafts may skip an unrelated diff. Ready PRs and scheduled runs build
+    # every target; a tree-identical main push may reuse the full verdict.
+    if: needs.job-inputs.outputs.fuzz != 'false'
     # Runner routing: see the note on `check`.
     runs-on: >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next'
@@ -4170,6 +4184,7 @@ jobs:
           COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
           FEEDS_DB_RESULT: ${{ needs.feeds-db.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
+          FUZZ_SELECTED: ${{ needs.job-inputs.outputs.fuzz }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
           PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -4209,7 +4224,7 @@ jobs:
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
-                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "RUST_SELECTED"),
+                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "FUZZ_SELECTED"),
                   ("nextest", "NEXTEST_RESULT", "NEXTEST_SELECTED"),
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
