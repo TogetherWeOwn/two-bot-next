@@ -663,7 +663,7 @@ async fn run_retention_core(
                 .collect();
             lock_tables.push("presence_probe");
             lock_tables.extend(crate::music_member::LOCK_TABLES);
-            lock_tables.extend(EVENT_INSTANCE_GUILD_PURGE_TABLES);
+            lock_tables.extend(EVENT_GUILD_PURGE_TABLES);
             lock_tables.push("retention_guild_purge_queue");
             lock_tables.sort_unstable();
             lock_tables.dedup();
@@ -1477,7 +1477,8 @@ async fn erase_voice_reservations(
 // Non-member event authority is not part of member erasure. A guild purge
 // removes references before its durable fences, including omitted events.
 // Never purge these rows merely because the exact mirror drops an event.
-const EVENT_INSTANCE_GUILD_PURGE_TABLES: &[&str] = &[
+const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
+    "guild_event_tools",
     "event_voice_channels",
     "internal_event_keys",
     // The plan purges sessions first; remove captured windows before the
@@ -1743,7 +1744,7 @@ async fn purge_guild(
             .await?
             .rows_affected();
     }
-    for table in EVENT_INSTANCE_GUILD_PURGE_TABLES {
+    for table in EVENT_GUILD_PURGE_TABLES {
         purged += sqlx::query(sqlx::AssertSqlSafe(guild_purge_sql(table)))
             .bind(guild_id)
             .execute(&mut **tx)
@@ -1908,7 +1909,7 @@ async fn count_queued_guild_rows(
         .fetch_one(&mut **tx)
         .await?;
         total += count as u64;
-        for table in EVENT_INSTANCE_GUILD_PURGE_TABLES {
+        for table in EVENT_GUILD_PURGE_TABLES {
             let sql = format!(
                 "SELECT count(*) FROM {table} WHERE {}",
                 guild_purge_predicate(table)

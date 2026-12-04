@@ -4,7 +4,7 @@ Going and Interested RSVPs receive one reminder in the scheduled event's channel
 on the first available scheduler tick in the final **15 minutes** before its
 start. Declined RSVPs are not included. Cancelled, completed, already-active,
 past, channel-less and attendee-less events in the event mirror are skipped.
-The lead time is fixed; there is no configuration or new RSVP command option.
+This is the default reminder for every guild.
 
 Reminders are **channel-only, never DMs**. Attendees are shown as `<@id>` mentions,
 but the closed outbound mention policy suppresses notifications. Event-controlled
@@ -35,6 +35,21 @@ Discord lookup. A mirror update after dispatch admission cannot recall a message
 already in flight. As with other mirrored event views, a Discord cancellation
 not yet observed by the poller is not known locally.
 
+## Guild Plus pilot
+
+With `TWO_GUILD_PLUS_EVENT_TOOLS=1`, automations enabled and an active guild
+entitlement, hosts with Manage Events can `save`, `show` or `delete` any of 20
+slots with `/event-tools`. `schedule` creates a one-hour guild event in a voice
+channel where the host can create events. Use a start time with a UTC offset or
+`Z`. The usual Discord event mirror and RSVP workflow pick up the event.
+
+`/event-tools reminder` shows the guild's lead time. Supply 5–120 minutes to
+change it, or 15 minutes to restore the default. The scheduler rechecks the rule
+and entitlement before recording the same one-attempt fence. With the flag off
+or the entitlement absent, reminders use 15 minutes. The boot adapter currently
+denies access until the Discord subscription check is connected. Basic
+scheduling, moderation, RSVP and privacy controls are available to every guild.
+
 ## Failure and restart behavior
 
 This is a best-effort reminder, not a delivery guarantee. Each guild/event gets
@@ -59,5 +74,5 @@ per guild rather than recycling replay evidence.
 
 Do not reset fences based on a missing channel-history result or Discord's short
 nonce-deduplication window. Inspect the event channel and audit facts instead.
-Rolling back the code stops reminder scans; preserve the audit rows. No schema,
-permission, command publication or production-enable changes accompany this slice.
+Preserve the audit rows during a rollback. Leaving the pilot flag unset
+keeps the normal reminder scan active.

@@ -503,3 +503,43 @@ async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
     peer2.close().await;
     db.close().await.expect("verified teardown");
 }
+
+#[tokio::test]
+async fn guild_plus_rule_moves_only_its_guilds_reminder() {
+    use crate::scheduled_jobs::tick_with_reminder_access;
+    use two_bot_core::guild_event_tools::set_lead_minutes;
+
+    let db = required_fixture().await;
+    let pool = db.pool();
+    let mut later = event(E1, "Guild games");
+    let start = T0 + 45 * 60_000;
+    later.starts_at = format_iso_ms(start);
+    for guild in [GUILD, OTHER_GUILD] {
+        seed_events(pool, guild, std::slice::from_ref(&later)).await;
+        rsvp(pool, guild, E1, U1, RsvpStatus::Going).await;
+    }
+    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    let mock = success_mock().await;
+    let rest = executor(&mock);
+    successful_tick(pool, &rest, GUILD, T0).await;
+    for (guild, now, enabled) in [
+        (GUILD, T0, false),
+        (GUILD, T0 - 1, true),
+        (OTHER_GUILD, T0, true),
+    ] {
+        tick_with_reminder_access(pool, &rest, guild, || now, &|| enabled)
+            .await
+            .unwrap();
+    }
+    assert!(posts(&mock).is_empty());
+    tick_with_reminder_access(pool, &rest, GUILD, || T0, &|| true)
+        .await
+        .unwrap();
+    assert_eq!(posts(&mock).len(), 1);
+    let default_window = start - EVENT_REMINDER_LEAD_MS;
+    successful_tick(pool, &rest, GUILD, default_window).await;
+    successful_tick(pool, &rest, OTHER_GUILD, default_window).await;
+    assert_eq!(posts(&mock).len(), 2);
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}

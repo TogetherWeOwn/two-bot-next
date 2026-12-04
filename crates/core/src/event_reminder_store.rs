@@ -7,13 +7,13 @@
 //! erasure and backup/restore. Never prune these facts: they are replay guards,
 //! not expiring telemetry. At capacity new reminders fail closed.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 use crate::rsvp::MAX_RSVPS_PER_EVENT;
 use crate::scheduled::format_iso_ms;
 
-/// Fixed, non-configurable lead time; the first tick inside this window sends.
-pub const EVENT_REMINDER_LEAD_MS: u64 = 15 * 60 * 1000;
+/// Default lead time; the first tick inside this window sends.
+pub const EVENT_REMINDER_LEAD_MS: u64 = crate::guild_event_tools::DEFAULT_LEAD as u64 * 60_000;
 // Leave room in the existing ticker's timeout for scheduled-message cleanup.
 const EVENT_REMINDER_BATCH_LIMIT: i64 = 2;
 /// Replay evidence is retained, not recycled. A full guild stops admission.
@@ -40,12 +40,37 @@ pub async fn due_event_reminders(
     guild: &str,
     now: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_event_reminders_before(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
+    due_in_window(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
+}
+
+pub async fn due_event_reminders_with_access(
+    pool: &PgPool,
+    guild: &str,
+    now: u64,
+    entitled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<EventReminder>, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild, entitled).await?;
+    due_in_window(pool, guild, now, now.saturating_add(lead_ms)).await
 }
 
 /// Apply an earlier start cutoff before reading any candidate's attendee roster.
 /// The cutoff cannot widen the ordinary lead window or the two-event batch.
 pub async fn due_event_reminders_before(
+    pool: &PgPool,
+    guild: &str,
+    now: u64,
+    latest_start: u64,
+) -> Result<Vec<EventReminder>, sqlx::Error> {
+    due_in_window(
+        pool,
+        guild,
+        now,
+        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
+    )
+    .await
+}
+
+async fn due_in_window(
     pool: &PgPool,
     guild: &str,
     now: u64,
@@ -72,9 +97,7 @@ pub async fn due_event_reminders_before(
     )
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(
-        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
-    ))
+    .bind(format_iso_ms(latest_start))
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
     .fetch_all(pool)
@@ -129,11 +152,44 @@ pub async fn begin_event_reminder_delivery_with_clock(
     event: &EventReminder,
     clock: &impl Fn() -> u64,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    begin_event_reminder_delivery_with_access(pool, guild, event, clock, &|| false).await
+}
+
+pub(crate) async fn lock_guild(
+    connection: &mut PgConnection,
+    guild: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
         .bind(guild)
-        .execute(&mut *tx)
+        .execute(connection)
         .await?;
+    Ok(())
+}
+
+async fn reminder_lead_ms<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+    entitled: &(dyn Fn() -> bool + Sync),
+) -> Result<u64, sqlx::Error> {
+    if entitled() {
+        let minutes = crate::guild_event_tools::lead_minutes(executor, guild).await?;
+        if entitled() {
+            return Ok(minutes as u64 * 60_000);
+        }
+    }
+    Ok(EVENT_REMINDER_LEAD_MS)
+}
+
+pub async fn begin_event_reminder_delivery_with_access(
+    pool: &PgPool,
+    guild: &str,
+    event: &EventReminder,
+    clock: &impl Fn() -> u64,
+    entitled: &(dyn Fn() -> bool + Sync),
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_guild(&mut tx, guild).await?;
+    let lead_ms = reminder_lead_ms(&mut *tx, guild, entitled).await?;
     let now = clock();
     let inserted = sqlx::query(
         "INSERT INTO automation_audit_log
@@ -161,7 +217,7 @@ pub async fn begin_event_reminder_delivery_with_clock(
     .bind(&event.channel_id)
     .bind(&event.starts_at)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(now.saturating_add(EVENT_REMINDER_LEAD_MS)))
+    .bind(format_iso_ms(now.saturating_add(lead_ms)))
     .bind(&event.name)
     .bind(DELIVERY_CAP)
     .bind(&event.attendees)
