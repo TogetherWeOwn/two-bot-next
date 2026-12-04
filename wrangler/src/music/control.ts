@@ -52,18 +52,22 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
 }
 
-export async function confirmationRequest(secret: string, payload: { attempt_id: string }, signal: AbortSignal) {
-  const nonce = hex(payload.attempt_id, 16);
+export async function callbackRequest(
+  secret: string, route: "channel-members" | "favorites-for" | "confirm", payload: object,
+  signal: AbortSignal, attempt?: string,
+) {
+  const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);
   const keyBytes = hex(secret, 32);
   if (!nonce || !keyBytes) return;
-  const path = "/internal/music/confirm";
+  const path = `/internal/music/${route}`;
   const time = Math.floor(Date.now() / 1000);
   const body = utf8.encode(JSON.stringify(payload));
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const tag = await crypto.subtle.sign("HMAC", key, await envelope(2, "POST", path, body, time, nonce));
+  const encode = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return new Request(`https://two-bot.internal${path}`, { method: "POST", body, signal, redirect: "manual", headers: {
-    "content-type": "application/json", "x-music-timestamp": String(time), "x-music-nonce": payload.attempt_id,
-    "x-music-signature": Array.from(new Uint8Array(tag), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    "content-type": "application/json", "x-music-timestamp": String(time), "x-music-nonce": encode(nonce),
+    "x-music-signature": encode(new Uint8Array(tag)),
   } });
 }
 

@@ -1,8 +1,9 @@
 import { Container } from "@cloudflare/containers";
-import { MUSIC_HOST, relayControl } from "../music-bridge.ts";
+import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
-import { boundedBody, confirmationRequest } from "./control.ts";
+import { boundedBody } from "./control.ts";
+import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import { playbackReport } from "./listen.ts";
@@ -28,7 +29,7 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || !["/heartbeat", "/card", "/listen", "/autoplay", "/autoplay/revision"].includes(pathname)
+  if (request.method !== "POST" || search || !["/heartbeat", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates"].includes(pathname)
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
@@ -240,11 +241,20 @@ export class MusicBot extends Container<MusicEnv> {
     if (session?.epoch !== epoch || session.key !== key || session.phase !== "running" || session.qualification
       || this.stopped >= epoch || !this.ctx.container?.running) return refused();
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
-    if (new URL(request.url).pathname === "/autoplay/revision") return Response.json(await guild.autoplayRevision());
+    const revision = () => guild.autoplayRevision(session.identity, epoch);
+    const path = new URL(request.url).pathname;
+    if (path === "/autoplay/revision") return privateJson(await revision());
     const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     const callback = this.env.TWO_BOT;
     if (!token || !callback) return refused();
+    const input = { room: session, token, callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" };
     try {
+      if (path === "/autoplay/candidates") {
+        const enabled = await revision();
+        if (enabled === null) return refused();
+        return await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled);
+      }
+      if (path !== "/autoplay") return refused();
       const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
       const { confirmation, switch_revision } = JSON.parse(new TextDecoder().decode(body));
       if (confirmation.guild_id !== session.guild || typeof confirmation.user_id !== "string"
@@ -253,14 +263,24 @@ export class MusicBot extends Container<MusicEnv> {
       const left = (expires ?? 0) - Date.now();
       if (left <= 0) return refused();
       const signal = AbortSignal.timeout(left);
-      const voice = await fetch(`https://discord.com/api/v10/guilds/${session.guild}/voice-states/${confirmation.user_id}`, {
-        headers: { authorization: `Bot ${token}` }, redirect: "manual", signal,
-      });
-      const state = voice.ok ? await boundedBody(voice, 4096, signal) : (voice.body?.cancel().catch(() => {}), undefined);
-      const member = JSON.parse(new TextDecoder().decode(state));
-      if (member.channel_id !== session.channel || member.deaf !== false || member.self_deaf !== false) return refused();
-      const signed = await confirmationRequest(this.env.MUSIC_CONTROL_HMAC ?? "", confirmation, signal);
-      if (signed && !signal.aborted) return relayControl((forward) => callback.fetch(forward), signed, signal);
+      const settle = () => guild.settleAutoplay(session.identity, epoch, confirmation.attempt_id);
+      const decline = async () => {
+        await settle();
+        return new Response(null, { status: 422 });
+      };
+      const voice = await eligibleVoice(input, confirmation.user_id, signal);
+      if (signal.aborted || !voice || voice === "rate_limited") return refused();
+      if (voice === "ineligible") return await decline();
+      const result = await readback(input, "confirm", confirmation, signal, confirmation.attempt_id);
+      if (result.status === 409) return await decline(); // two-bot reports a stale favorite version
+      if (!result.ok || signal.aborted) return refused();
+      const { attempt_id, show_name } = await result.json<{ attempt_id: unknown; show_name: unknown }>();
+      if (attempt_id !== confirmation.attempt_id || typeof show_name !== "boolean") return refused();
+      const member = voice.member;
+      const display_name = show_name ? [member?.nick, member?.user?.global_name, member?.user?.username]
+        .find((name) => typeof name === "string" && name.trim() && name.length <= 128) : undefined;
+      this.ctx.waitUntil(settle());
+      return privateJson({ attempt_id, show_name, display_name });
     } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
     return refused();
   }
