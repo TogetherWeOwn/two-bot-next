@@ -35,7 +35,7 @@ use two_bot_core::gateway_session::{
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
     FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
-    MusicDeparture,
+    MusicDeparture, FUNNEL_PAIR_WAIT,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -2784,14 +2784,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let Some((first_cursor, work_generation)) = work.groupable_checkpoint() else {
                     return apply(work, None);
                 };
-                let Some(next) = worker.next_if(|next| {
+                let Some(next) = handle.block_on(worker.next_if(FUNNEL_PAIR_WAIT, |next| {
                     next.groupable_checkpoint()
                         .is_some_and(|(cursor, generation)| {
                             generation == work_generation
-                                && cursor.session_id == first_cursor.session_id
-                                && first_cursor.sequence.checked_add(1) == Some(cursor.sequence)
+                                && FunnelDispatch::follows(first_cursor, cursor)
                         })
-                }) else {
+                })) else {
                     return apply(work, None);
                 };
 

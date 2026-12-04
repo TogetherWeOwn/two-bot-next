@@ -24,7 +24,7 @@ use crate::retention::CAPTURE_AUDIT;
 
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
-pub use funnel_commit::FunnelDispatch;
+pub use funnel_commit::{FunnelDispatch, FUNNEL_PAIR_WAIT};
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -216,6 +216,7 @@ pub struct GatewaySessionStore {
     shard_id: i32,
     resume_policy: ResumePolicy,
     writer: Arc<tokio::sync::Mutex<()>>,
+    funnel_admission: Arc<tokio::sync::Mutex<Option<funnel_commit::FunnelOffer>>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -228,6 +229,7 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
+            funnel_admission: Arc::default(),
             refresh_pool: None,
         }
     }
@@ -266,7 +268,7 @@ impl GatewaySessionStore {
     pub async fn advance(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let _turn = self.writer.lock().await;
+        let _turn = self.exclusive_writer().await;
         // In a transaction, like every checkpoint write: if the caller's
         // deadline drops this future while the UPDATE waits on a row lock,
         // no COMMIT is ever sent, so it cannot land after the runner failed.
@@ -428,7 +430,7 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let _turn = self.exclusive_writer().await;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
@@ -498,6 +500,19 @@ impl GatewaySessionStore {
         capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        if job.is_none()
+            && capture.is_none()
+            && lifecycle.is_empty()
+            && FunnelDispatch::compatible(&batch)
+        {
+            return self
+                .commit_funnel_dispatch(FunnelDispatch {
+                    session: session.clone(),
+                    batch,
+                })
+                .await
+                .map(|action| (action, None));
+        }
         self.commit_dispatch_with_music_departure(session, batch, job, capture, lifecycle, None)
             .await
     }
@@ -531,7 +546,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
-        let _turn = self.writer.lock().await;
+        let _turn = self.exclusive_writer().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;

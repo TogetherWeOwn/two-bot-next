@@ -55,8 +55,12 @@ impl<T> DispatchWorker<T> {
         true
     }
 
-    pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
-        let queued = self.rx.try_recv().ok()?;
+    pub async fn next_if(
+        &mut self,
+        wait: Duration,
+        compatible: impl FnOnce(&T) -> bool,
+    ) -> Option<T> {
+        let queued = tokio::time::timeout(wait, self.rx.recv()).await.ok()??;
         if compatible(&queued) {
             return Some(queued);
         }
@@ -185,8 +189,8 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn empty_queue_lookahead_needs_no_runtime() {
+    #[tokio::test(start_paused = true)]
+    async fn empty_queue_lookahead_stops_at_deadline() {
         let (_sender, rx) = mpsc::channel::<u8>(1);
         let mut worker = DispatchWorker {
             rx,
@@ -195,7 +199,10 @@ mod tests {
             cancelled: Arc::default(),
             io_max: DISPATCH_IO_MAX,
         };
-        assert_eq!(worker.next_if(|_| true), None);
+        let started = tokio::time::Instant::now();
+        let wait = Duration::from_millis(40);
+        assert_eq!(worker.next_if(wait, |_| true).await, None);
+        assert!(started.elapsed() >= wait);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -232,7 +239,9 @@ mod tests {
                     wait.recv_timeout(Duration::from_secs(2))
                         .expect("receiver stopped polling");
                 }
-                let next = worker.next_if(|next| n == 1 && *next == 2);
+                let next = tokio::runtime::Handle::current().block_on(
+                    worker.next_if(Duration::from_millis(40), |next| n == 1 && *next == 2),
+                );
                 assert_eq!(next, (n == 1).then_some(2));
                 assert!(worker.renew_deadline());
                 rows.lock().unwrap().extend(std::iter::once(n).chain(next));

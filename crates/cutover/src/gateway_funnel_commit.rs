@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::{oneshot, MutexGuard};
 use two_bot_core::analytics_family::{category_of_event, toggle_column};
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
@@ -7,6 +10,9 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
 use super::GatewaySessionStore;
+
+/// Bound the time an ordered writer waits for one compatible successor.
+pub const FUNNEL_PAIR_WAIT: Duration = Duration::from_millis(40);
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -16,6 +22,11 @@ pub struct FunnelDispatch {
 impl FunnelDispatch {
     pub fn compatible(batch: &FunnelBatch) -> bool {
         batch.bots.is_empty() && batch.snapshots.is_empty() && batch.invite_snapshots.is_empty()
+    }
+
+    pub fn follows(previous: &GatewaySession, next: &GatewaySession) -> bool {
+        previous.session_id == next.session_id
+            && previous.sequence.checked_add(1) == Some(next.sequence)
     }
 
     fn append(self, events: &mut Vec<Value>, touches: &mut Vec<Value>) {
@@ -54,14 +65,103 @@ struct CheckpointReply {
     failures: Vec<(i64, String)>,
 }
 
+pub(super) struct FunnelOffer {
+    session_id: String,
+    sequence: u64,
+    peer: oneshot::Sender<FunnelPeer>,
+}
+
+struct FunnelPeer {
+    write: FunnelDispatch,
+    reply: oneshot::Sender<DispatchAction>,
+}
+
+fn missing_receipt() -> sqlx::Error {
+    sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
+}
+
 impl GatewaySessionStore {
+    pub(super) async fn exclusive_writer(&self) -> MutexGuard<'_, ()> {
+        let mut admission = self.funnel_admission.lock().await;
+        // A cursor move, clear or independent transaction ends the pair window.
+        // Hold admission until we own the writer so later arrivals cannot skip it.
+        admission.take();
+        self.writer.lock().await
+    }
+
+    pub(super) async fn commit_funnel_dispatch(
+        &self,
+        mut write: FunnelDispatch,
+    ) -> Result<DispatchAction, sqlx::Error> {
+        i64::try_from(write.session.sequence)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        let mut admission = self.funnel_admission.lock().await;
+        if let Some(offer) = admission.take().filter(|offer| {
+            offer.session_id == write.session.session_id
+                && offer.sequence.checked_add(1) == Some(write.session.sequence)
+        }) {
+            let (reply, receipt) = oneshot::channel();
+            match offer.peer.send(FunnelPeer { write, reply }) {
+                Ok(()) => {
+                    drop(admission);
+                    return receipt.await.map_err(|_| missing_receipt());
+                }
+                Err(peer) => write = peer.write,
+            }
+        }
+
+        let _turn = self.writer.lock().await;
+        let (peer, mut next) = oneshot::channel();
+        *admission = Some(FunnelOffer {
+            session_id: write.session.session_id.clone(),
+            sequence: write.session.sequence,
+            peer,
+        });
+        drop(admission);
+
+        let peer = match tokio::time::timeout(FUNNEL_PAIR_WAIT, &mut next).await {
+            Ok(peer) => peer.ok(),
+            Err(_) => {
+                next.close();
+                next.try_recv().ok()
+            }
+        };
+        let Some(FunnelPeer {
+            write: next,
+            mut reply,
+        }) = peer
+        else {
+            return self
+                .commit_funnel_writes(vec![write])
+                .await?
+                .pop()
+                .ok_or_else(missing_receipt);
+        };
+        let mut outcomes = tokio::select! {
+            biased;
+            _ = reply.closed() => return Err(missing_receipt()),
+            outcomes = self.commit_funnel_writes(vec![write, next]) => outcomes?,
+        };
+        let next = outcomes.pop().ok_or_else(missing_receipt)?;
+        let first = outcomes.pop().ok_or_else(missing_receipt)?;
+        let _ = reply.send(next);
+        Ok(first)
+    }
+
     /// Atomically apply one or two consecutive funnel dispatches with a
     /// shared checkpoint. Receipts are available only after commit.
     pub async fn commit_funnel_group(
         &self,
         writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let _turn = self.exclusive_writer().await;
+        self.commit_funnel_writes(writes).await
+    }
+
+    async fn commit_funnel_writes(
+        &self,
+        writes: Vec<FunnelDispatch>,
+    ) -> Result<Vec<DispatchAction>, sqlx::Error> {
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
@@ -69,10 +169,9 @@ impl GatewaySessionStore {
             || writes
                 .iter()
                 .any(|write| !FunnelDispatch::compatible(&write.batch))
-            || writes.windows(2).any(|pair| {
-                pair[0].session.session_id != pair[1].session.session_id
-                    || pair[0].session.sequence.checked_add(1) != Some(pair[1].session.sequence)
-            })
+            || writes
+                .windows(2)
+                .any(|pair| !FunnelDispatch::follows(&pair[0].session, &pair[1].session))
         {
             return Err(sqlx::Error::InvalidArgument(
                 "invalid gateway funnel group".into(),

@@ -558,6 +558,58 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
 }
 
 #[tokio::test]
+async fn adjacent_gateway_writes_share_a_durable_transaction() {
+    let Some((test_db, db)) = database().await else {
+        return;
+    };
+    two_bot_store::migrate(db.pool()).await.unwrap();
+    let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
+    let first = GatewaySession {
+        session_id: "adjacent-checkpoints".into(),
+        sequence: 10,
+        resume_url: "wss://gateway.discord.gg".into(),
+        updated_at_ms: 1_760_000_000_000,
+    };
+    let second = GatewaySession {
+        sequence: 11,
+        ..first.clone()
+    };
+    let batch = |member| FunnelBatch {
+        events: vec![FunnelEvent {
+            guild_id: guild_u64(),
+            member_id: Some(member_u64(member)),
+            event_type: EventType::FirstMessage,
+            occurred_at: "2026-10-12T00:00:00Z".into(),
+            source: "gateway".into(),
+            metadata: None,
+            dedupe_token: None,
+        }],
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(
+        biased;
+        store.commit_dispatch(&first, batch(MEMBER_A)),
+        store.commit_dispatch(&second, batch(MEMBER_B)),
+    );
+    assert_eq!(a.unwrap(), DispatchAction::Apply);
+    assert_eq!(b.unwrap(), DispatchAction::Apply);
+    assert_eq!(
+        store.load().await.unwrap().unwrap().sequence,
+        second.sequence
+    );
+    let (events, transactions): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT xmin::text) FROM events WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!((events, transactions), (2, 1));
+    db.close().await;
+    test_db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn inline_gateway_checkpoint_rolls_back_missing_locks_and_deferred_errors() {
     let Some((test_db, db)) = database().await else {
         return;
