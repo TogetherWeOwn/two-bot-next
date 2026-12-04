@@ -96,7 +96,7 @@ def run_worker_tests(args):
     # TestSuite.run() (from load_tests) keeps its behavior.
     mine = tests if args.jobs == 1 else deal(tests, args.jobs)[args.worker]
     suite = kept if args.jobs == 1 else unittest.TestSuite(mine)
-    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2 if args.verbose else 0).run(suite)
     if result.testsRun != len(mine):
         print(f"worker ran {result.testsRun} tests, expected {len(mine)}", flush=True)
         return 1
@@ -135,6 +135,7 @@ def main(argv=None):
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--exclude-module", action="append", default=[],
                         help="top-level test module to leave out (repeatable)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show individual tests and worker logs")
     parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--expect", help=argparse.SUPPRESS)
     parser.add_argument("--receipt", help=argparse.SUPPRESS)
@@ -151,7 +152,7 @@ def main(argv=None):
     except (ImportError, ValueError) as error:
         print(f"::error::{error}", flush=True)
         return 1
-    if custom:
+    if custom and args.verbose:
         print("a load_tests hook returned a custom TestSuite; running in one worker", flush=True)
     groups = deal(tests, 1 if custom else args.jobs)
     jobs = len(groups)
@@ -159,26 +160,26 @@ def main(argv=None):
                "-j", str(jobs), "--expect", digest]
     for module in args.exclude_module:
         command += ["--exclude-module", module]
-    print(f"{len(tests)} tests in {jobs} workers", flush=True)
-    failed = []
+    if args.verbose:
+        command.append("--verbose")
+        print(f"{len(tests)} tests in {jobs} workers", flush=True)
     with tempfile.TemporaryDirectory(prefix="unittest-workers-") as scratch:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             results = list(pool.map(lambda item: run_worker(item[0], len(item[1]), command, scratch),
                                     enumerate(groups)))
-    for index, code, count, text in results:
-        print(f"::group::worker {index}: {count} tests, exit {code}", flush=True)
-        sys.stdout.write(text)
-        print("::endgroup::", flush=True)
-        if code:
-            failed.append(index)
+    failed = [index for index, code, _, _ in results if code]
     if failed:
-        for index in failed:
-            # Repeat the failing worker's tail outside its collapsed group.
-            print(f"::error::unittest worker {index} failed", flush=True)
-            print(results[index][3][-6000:], flush=True)
-        return 1
-    print(f"all {len(tests)} tests passed", flush=True)
-    return 0
+        workers = ", ".join(str(index) for index in failed)
+        print(f"::error::unittest worker failure ({len(failed)}/{jobs} workers: {workers})", flush=True)
+    else:
+        print(f"all {len(tests)} tests passed", flush=True)
+    for index, code, count, log in results:
+        if code or args.verbose:
+            output = log if args.verbose else log[-6000:]
+            print(f"::group::worker {index}: {count} tests, exit {code}", flush=True)
+            print(output.rstrip("\n"), flush=True)
+            print("::endgroup::", flush=True)
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
