@@ -1215,6 +1215,11 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.pipeline.set_message_content_delivered(delivered);
     }
 
+    /// Attach the optional read-only entitlement cache before the shard starts.
+    pub fn set_guild_plus(&self, guild_plus: Arc<crate::guild_plus::GuildPlus>) {
+        self.pipeline.set_guild_plus(guild_plus);
+    }
+
     /// Arm Postgres community-facts capture for all live streams. Called once at boot when `TWO_COMMUNITY_SCORECARD=1`; without
     /// it the sink drops every fact, exactly like the previous no-op seam.
     /// A poisoned facts buffer refuses typed and the classifier keeps its

@@ -951,6 +951,27 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             )
                         })?,
                     };
+                    if let Some(guild_plus) = two_bot_discord::guild_plus::GuildPlus::from_config(
+                        std::env::var("TWO_GUILD_PLUS").ok().as_deref(),
+                        std::env::var("TWO_GUILD_PLUS_SKU_ID").ok().as_deref(),
+                        activation.application_id(),
+                        guild_id,
+                    ) {
+                        let guild_plus = Arc::new(guild_plus);
+                        pipeline.set_guild_plus(Arc::clone(&guild_plus));
+                        let executor = raid_executor.clone();
+                        let stopping = worker_shutdown.subscribe();
+                        let supervisor = tokio::spawn(async move {
+                            tokio::select! {
+                                () = server::shutdown_requested(stopping) => {}
+                                () = guild_plus.reconcile(&executor) => {}
+                            }
+                        });
+                        worker_supervisors_task
+                            .lock()
+                            .expect("worker supervisors")
+                            .push(supervisor);
+                    }
                     let (raid, raid_supervisor) = raid_runtime::start_from_env(
                         pool.clone(),
                         raid_executor.clone(),

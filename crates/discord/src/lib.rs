@@ -32,6 +32,7 @@ pub mod flow;
 pub mod funnel_invites;
 #[cfg(feature = "db")]
 pub mod giveaway;
+pub mod guild_plus;
 
 #[cfg(feature = "db")]
 pub use channel_moderation::{

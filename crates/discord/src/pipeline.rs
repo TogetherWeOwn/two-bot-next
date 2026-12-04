@@ -718,6 +718,7 @@ pub struct Pipeline<
     /// Set once at startup by the runtime that wants voice session
     /// boundaries (the `voice.snapshot` occupancy clock).
     voice_transition_observer: OnceLock<Arc<dyn VoiceTransitionObserver>>,
+    guild_plus: OnceLock<Arc<crate::guild_plus::GuildPlus>>,
     /// Whether the shard subscribed privileged `MESSAGE_CONTENT`, so
     /// `msg.content` is actually delivered for ordinary guild messages.
     /// Without it Discord sends content only for messages that mention the
@@ -812,6 +813,7 @@ impl<
             join_observer: OnceLock::new(),
             audit_entry_observer: OnceLock::new(),
             voice_transition_observer: OnceLock::new(),
+            guild_plus: OnceLock::new(),
             message_content_delivered: AtomicBool::new(true),
         }
     }
@@ -845,6 +847,10 @@ impl<
     /// observation, only witnessed channel changes do.
     pub fn set_voice_transition_observer(&self, observer: Arc<dyn VoiceTransitionObserver>) {
         let _ = self.voice_transition_observer.set(observer);
+    }
+
+    pub(crate) fn set_guild_plus(&self, guild_plus: Arc<crate::guild_plus::GuildPlus>) {
+        let _ = self.guild_plus.set(guild_plus);
     }
 
     /// Access the core handlers (tracker reads, replay assertions).
@@ -1056,6 +1062,9 @@ impl<
         eligibility: MessageEligibility,
         deliver: bool,
     ) {
+        if let Some(guild_plus) = self.guild_plus.get() {
+            guild_plus.observe(event);
+        }
         match event {
             // Fresh session after (re-)identify: first connect starts empty
             // (no-op); a reconnect's open state is unproven and dropped.
