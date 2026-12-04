@@ -110,6 +110,22 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   assert.deepEqual(fresh.values.get("session"), { guild: GUILD, channel: A, identity: 1, epoch: 4, key: vars.MUSIC_HEARTBEAT_KEY, phase: "running" });
 });
 
+test("a launch hands its container the complete NNTune configuration", async () => {
+  const nntune = {
+    NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture",
+  };
+  const configured = bot(undefined, false, 3);
+  Object.assign((configured.instance as unknown as { env: object }).env, nntune);
+  configured.instance.startAndWaitForPorts = async (options: unknown) => {
+    configured.calls.push(JSON.stringify(options));
+    configured.runtime.running = true;
+  };
+  await configured.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
+  const vars = JSON.parse(configured.calls.at(-1)!).startOptions.envVars;
+  assert.deepEqual(Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))), nntune);
+});
+
 test("a failed or stopped launch never leaves a credentialed process holding a released lease", async () => {
   // Readiness fails while the process still runs and cannot be confirmed down: the lease is kept to expire.
   const hung = bot(undefined, false, 4);

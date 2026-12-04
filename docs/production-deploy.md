@@ -1446,10 +1446,13 @@ replaces any dashboard-set plain var.
 `--name two-music-production`), piping each value from its operator secure
 store, never from a log, thread or PR. Always pass `--name`: run from
 `wrangler/` without it, Wrangler reads the two-bot config and writes the secret
-to two-bot. Each `secret put` immediately deploys a new version of the code
-already served, outside the SHA-tagged workflow. So set staging slots only
-while staging serves pool 0, and set production slots in rollout step 2 before
-activation.
+to two-bot. Each `secret put` immediately deploys a new, unstamped version of
+the code already served, outside the SHA-tagged workflow, and the promotion and
+drain checks refuse it. So write every slot while that Worker serves pool 0
+and before its qualifying upload. After the last write, dispatch
+`deploy-music-production.yml` (`staging` for staging, `production` for
+production) for the SHA that should be served, and confirm it verifies that
+SHA at 100% before any promotion or drain.
 
 | Secret | Value |
 |---|---|

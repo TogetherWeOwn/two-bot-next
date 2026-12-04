@@ -120,6 +120,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         await gate.release.promise;
         return new Response(null);
       }
+      calls.push(request.url); // recorded before any assertion, so a refused call still counts
       assert.equal(request.method, "GET");
       // Bearer key plus, when set, NNTune's Cloudflare Access service token pair.
       const sent = [...request.headers].filter(([name]) => name === "authorization" || name.startsWith("cf-access-"));
@@ -127,7 +128,6 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         ...Object.entries(access).map(([name, value]) => [name === "NNTUNE_ACCESS_CLIENT_ID" ? "cf-access-client-id" : "cf-access-client-secret", value])];
       assert.deepEqual(sent.sort(), expected.sort());
       assert.equal(await request.text(), "");
-      calls.push(request.url);
       if (redirect) return Response.redirect("https://musicbrainz.org/", 302);
       await holdPage?.();
       const page = pages.shift();
