@@ -862,7 +862,8 @@ async fn slow_dispatch_sends_defer_then_original_edit_on_the_wire() {
         dispatch_interaction, ActionExecutor, DispatchOptions, InteractionReplyTransport,
     };
     for ephemeral in [true, false] {
-        let mock = MockRest::start(Vec::new(), ScriptedResponse::status(204)).await;
+        let response = ScriptedResponse::status(204);
+        let (mock, defer) = MockRest::start_gated(vec![response.clone()], response).await;
         let executor =
             ActionExecutor::with_proxy("reply-test-token".into(), Some(mock.origin())).unwrap();
         let interaction = slash("rank", Some(0));
@@ -878,7 +879,10 @@ async fn slow_dispatch_sends_defer_then_original_edit_on_the_wire() {
             &transport,
             options,
             |_, _| async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::timeout(Duration::from_secs(10), defer.wait_for_request())
+                    .await
+                    .expect("the reply timer sends a defer while the handler is pending");
+                defer.release();
                 Ok::<_, &str>(InteractionReply::new("@everyone completed", ephemeral))
             },
         )

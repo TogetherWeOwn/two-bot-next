@@ -878,8 +878,8 @@ struct CheckpointLiveness {
     /// Discord accepted the current connection's IDENTIFY or RESUME.
     confirmed: std::sync::atomic::AtomicBool,
     in_flight: std::sync::atomic::AtomicBool,
-    /// Last completed refresh (the saved stamp at boot); failures leave it.
-    last_touch_ms: std::sync::atomic::AtomicI64,
+    /// Last completed refresh or durable cursor advance (the saved stamp at boot).
+    last_refresh_ms: std::sync::atomic::AtomicI64,
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
@@ -912,7 +912,7 @@ impl CheckpointLiveness {
         Arc::new(Self {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
-            last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamped),
             trailing: std::sync::atomic::AtomicBool::new(false),
             gapped: std::sync::atomic::AtomicBool::new(false),
             clock: std::time::Instant::now(),
@@ -1045,8 +1045,9 @@ impl CheckpointLiveness {
                 Err(_) => Some("deadline"),
             };
             if reason.is_none() {
-                let stamp = touched.updated_at_ms;
-                liveness.last_touch_ms.store(stamp, Ordering::Release);
+                liveness
+                    .last_refresh_ms
+                    .fetch_max(touched.updated_at_ms, Ordering::AcqRel);
             }
             if let Some(reason) = reason {
                 warn!(
@@ -1090,6 +1091,7 @@ enum ReceivedWork {
         acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
         /// Cold voice RESUME: reception waits for this commit before IDENTIFY.
         committed: Option<tokio::sync::oneshot::Sender<()>>,
+        restart_replay: Option<crate::gateway_restart::RestartReplay>,
     },
     Failed(sqlx::Error),
 }
@@ -1995,12 +1997,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // Counts current-generation checkpoint failures so an overlapping success
     // cannot restore readiness after a failure (see `checkpoint_io`).
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
-    let saved = checkpoint_io(
-        &state,
-        &generation,
-        &checkpoint_failures,
-        CHECKPOINT_IO_MAX,
-        store.load(),
+    let saved = crate::logging::time_startup(
+        "checkpoint_runner_state",
+        checkpoint_io(
+            &state,
+            &generation,
+            &checkpoint_failures,
+            CHECKPOINT_IO_MAX,
+            store.load(),
+        ),
     )
     .await?;
     if let Some(voice) = &voice {
@@ -2026,25 +2031,27 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // stays publication-free unless a pending resync marker says the picker
     // is stale, so this boot sync is otherwise the single writer.
     // Without the command runtime, keep the ordered builtins-only sync.
-    match (interactions.as_ref(), runtime.as_ref()) {
-        (Some(ordered), Some(commands)) => {
-            let application_id = commands.bootstrap_application_id().await.map_err(|_| {
-                sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-            })?;
-            ordered.set_application_id(application_id);
-            commands
-                .publish_registry_checked(Some(application_id))
-                .await
-                .map_err(|_| {
+    if let Some(ordered) = &interactions {
+        crate::logging::time_startup("command_registry", async {
+            let registry_error =
+                |_| sqlx::Error::InvalidArgument("interaction registry boot sync failed".into());
+            if let Some(commands) = &runtime {
+                let application_id = commands
+                    .bootstrap_application_id()
+                    .await
+                    .map_err(registry_error)?;
+                ordered.set_application_id(application_id);
+                commands
+                    .publish_registry_checked(Some(application_id))
+                    .await
+                    .map_err(registry_error)
+            } else {
+                ordered.publish_current().await.map_err(|_| {
                     sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-                })?;
-        }
-        (Some(ordered), None) => {
-            ordered.publish_current().await.map_err(|_| {
-                sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-            })?;
-        }
-        _ => {}
+                })
+            }
+        })
+        .await?;
     }
     let (rsvp_sender, rsvp_drain, rsvp_acks) = match interactions.as_ref() {
         Some(runtime) => {
@@ -2076,6 +2083,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // accepted the opening frame, so a fast member-read error cannot drop the
     // socket before that write lands.
     let (opening_tx, opening_rx) = tokio::sync::watch::channel(false);
+    let opening_started = std::time::Instant::now();
     let receive_generation = Arc::clone(&generation);
     let receive_generation_wake = Arc::clone(&generation_wake);
     let automod_enabled = automod.is_some();
@@ -2101,12 +2109,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let reconnect_seed = two_bot_core::jitter_seed();
     let resume_policy = store.resume_policy();
     let channel_activity = channel_activity.as_ref();
+    let restart = crate::gateway_restart::RestartObserver::for_startup(saved.as_ref(), &shard);
     let events = futures_util::stream::unfold(
         (
             shard,
             saved,
             CHECKPOINT_IO_MAX,
             crate::gateway_metrics::Observer::default(),
+            restart,
             None::<tokio::sync::oneshot::Receiver<()>>,
             live,
             seeding_tick,
@@ -2118,6 +2128,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut received,
             mut deadline,
             mut observer,
+            mut restart,
             mut bootstrap,
             live,
             mut seeding_tick,
@@ -2155,6 +2166,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         voice_disconnected(voice.as_ref());
                         // Twilight consumes the boot session from config on
                         // construction; the config clone starts a fresh IDENTIFY.
+                        restart.interrupted();
                         shard = Shard::with_config(shard.id(), shard.config().clone());
                         info!("cold resume committed; requesting voice snapshot via identify");
                     }
@@ -2182,12 +2194,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let item = match next {
                             Some(item) => item,
-                            None => break,
+                            None => {
+                                restart.interrupted();
+                                break;
+                            }
                         };
                         let received_at = tokio::time::Instant::now();
                         let message = match item {
                             Ok(message) => message,
                             Err(error) if matches!(error.kind(), twilight_gateway::error::ReceiveMessageErrorType::Reconnect) => {
+                                restart.interrupted();
                                 liveness.confirmed.store(false, Ordering::Release);
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
@@ -2211,6 +2227,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
                             // The next socket proves nothing until its own dispatch.
+                            restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                             crate::logging::shard_closed(&message);
@@ -2225,10 +2242,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
                         if matches!(header.op, 7 | 9) {
+                            restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                         }
                         if header.op == 10 {
+                            restart.interrupted();
                             // New connection: unconfirmed until its first dispatch.
                             liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
@@ -2289,7 +2308,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
-                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), now_ms)
                             }) {
                                 liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() });
                             }
@@ -2302,7 +2321,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let checkpoint = GatewaySession { session_id: session.id().to_owned(), sequence, resume_url: resume_url.to_owned(), updated_at_ms: two_bot_core::funnel::now_millis_for_test() };
                         // A dispatch with a valid session proves Discord accepted
                         // the opening frame, even when it is a duplicate replay.
-                        let _ = opening_tx.send(true);
+                        if opening_tx.send_if_modified(|opened| !std::mem::replace(opened, true)) {
+                            crate::logging::startup_phase("gateway_opening", opening_started);
+                        }
                         liveness.confirmed.store(true, Ordering::Release);
                         if dispatch_action(received.as_ref(), &checkpoint.session_id, sequence) == DispatchAction::Duplicate { continue; }
                         // Sequence jumps inside one session are dispatches
@@ -2319,7 +2340,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
                         }
-                        if missed > 0 || received.as_ref().is_none_or(|prev| prev.session_id != checkpoint.session_id) {
+                        let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
+                        let restart_replay = restart.dispatch(
+                            &checkpoint, header.t.as_deref(), same_session,
+                            shard.state() == twilight_gateway::ShardState::Active, missed,
+                        );
+                        if missed > 0 || !same_session {
                             disconnect_live(live.as_deref()).await;
                         }
                         let was_empty = activity.is_empty();
@@ -2554,11 +2580,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         } else {
                             liveness.covered();
                         }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
                     }
                     Ok(None)
                 }.await;
                 if work.is_err() {
+                    restart.interrupted();
                     disconnect_live(live.as_deref()).await;
                 }
                 let next = (
@@ -2566,6 +2593,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     received,
                     deadline,
                     observer,
+                    restart,
                     bootstrap,
                     live,
                     seeding_tick,
@@ -2610,10 +2638,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             },
         )
     });
-    // The blocking dispatch worker inherits no span context: capture the
-    // serving task's gateway span (child of the run span) and re-enter it per
-    // dispatch so lifecycle events keep guild_id/run_id correlation
-    // (docs/logging.md). Without this, ready/gateway_resumed ship bare.
+    // Keep run_id on lifecycle logs from the blocking writer (docs/logging.md).
+    let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
     let dispatch = crate::dispatch::dispatch_bounded(
         // Ending reception is cooperative: dispatch_bounded keeps supervising
@@ -2662,8 +2688,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         deadline,
                         store.advance(&cursor),
                     ));
-                    if advanced.is_err() {
-                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    match advanced {
+                        Ok(true) => {
+                            // An acknowledged advance already refreshed the
+                            // stamp. Avoid a separate touch on the next ACK.
+                            writer_liveness
+                                .last_refresh_ms
+                                .fetch_max(cursor.updated_at_ms, Ordering::AcqRel);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
+                        Ok(false) => {}
                     }
                     advanced.map(|_| ())
                 }
@@ -2709,31 +2745,44 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     generation: observed_generation,
                     acknowledgement,
                     committed,
-                } => apply_dispatch(
-                    &handle,
-                    &worker_state,
-                    &generation,
-                    &checkpoint_failures,
-                    &pipeline,
-                    &store,
-                    automod.clone(),
-                    command_runtime.clone(),
-                    worker_voice.clone(),
-                    writer_onboarding.clone(),
-                    Arc::clone(&writer_live),
-                    Arc::clone(&writer_signal),
-                    dispatch,
-                    edit,
-                    lifecycle_message,
-                    extra_capture,
-                    checkpoint,
-                    deadline,
-                    observed_generation,
-                    acknowledgement,
-                    committed,
-                    group,
-                    Some(&*writer_liveness),
-                ),
+                    restart_replay,
+                } => {
+                    let rebuild_snapshot = committed.is_some();
+                    let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
+                    let result = apply_dispatch(
+                        &handle,
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        &pipeline,
+                        &store,
+                        automod.clone(),
+                        command_runtime.clone(),
+                        worker_voice.clone(),
+                        writer_onboarding.clone(),
+                        Arc::clone(&writer_live),
+                        Arc::clone(&writer_signal),
+                        dispatch,
+                        edit,
+                        lifecycle_message,
+                        extra_capture,
+                        checkpoint,
+                        deadline,
+                        observed_generation,
+                        acknowledgement,
+                        committed,
+                        group,
+                        Some(&*writer_liveness),
+                    );
+                    if let (Ok(()), Some(replay), Some(cursor)) =
+                        (&result, restart_replay, replay_cursor)
+                    {
+                        tracing::dispatcher::with_default(&dispatch_subscriber, || {
+                            replay.committed(&cursor, rebuild_snapshot);
+                        });
+                    }
+                    result
+                }
             };
 
             let operation = (|| {

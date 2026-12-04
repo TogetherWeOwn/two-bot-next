@@ -489,7 +489,7 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.assertFalse(plan.pop(inputs.NEXTEST))
         self.assertTrue(all(plan.values()))
 
-    def test_workflow_bootstraps_selector_from_event_base(self):
+    def test_ready_markdown_pr_uses_the_event_base_selector(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
         path.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
@@ -499,31 +499,44 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.git("switch", "-qc", "topic")
         guide.write_text("edited")
         head = self.commit("guide change")
+        worker = self.root / "wrangler/src/fixture.ts"
+        worker.parent.mkdir(parents=True)
+        worker.write_text("export const active = true;\n")
+        mixed_head = self.commit("worker change")
         self.git("switch", "-q", "main")
-        self.git("merge", "-q", "--no-ff", "topic", "-m", "candidate")
+        self.git("merge", "-q", "--no-ff", head, "-m", "docs candidate")
         merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", mixed_head, "-m", "mixed candidate")
+        mixed_merge = self.git("rev-parse", "HEAD")
 
         selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
         step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
         output = self.root / "outputs"
-        env = {**os.environ, "EVENT_NAME": "pull_request", "FULL_SUITE": "false", "REUSE": "false",
-               "BASE_SHA": base,
-               "HEAD_SHA": head, "MERGE_SHA": merge, "RUNNER_TEMP": str(self.root),
+        env = {**os.environ, "EVENT_NAME": "pull_request", "FULL_SUITE": "true", "REUSE": "false",
+               "BASE_SHA": base, "RUNNER_TEMP": str(self.root),
                "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
         # A checkout-local copy cannot decide which suites run.
-        path.write_text("raise SystemExit('checkout selector must not run')\n")
-        for candidate, selected in ((merge, "false"), (head, "true")):
-            with self.subTest(candidate=candidate):
+        for checkout, candidate, candidate_head, expected in (
+            (merge, merge, head, "false"),
+            (merge, head, head, "true"),
+            (mixed_merge, mixed_merge, mixed_head, "true"),
+        ):
+            with self.subTest(candidate=candidate, head=candidate_head):
+                self.git("switch", "-q", "--detach", checkout)
+                path.write_text("raise SystemExit('checkout selector must not run')\n")
                 output.write_text("")
                 run = subprocess.run(["bash", "-e", "-c", script], cwd=self.root,
-                                     env={**env, "MERGE_SHA": candidate},
+                                     env={**env, "MERGE_SHA": candidate, "HEAD_SHA": candidate_head},
                                      capture_output=True, text=True, timeout=5)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 plan = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(plan.pop("full-suite"), expected, run.stdout)
                 self.assertEqual(tuple(plan), inputs.OUTPUTS)
-                for lane in (RUST, WORKER, inputs.MIGRATIONS, inputs.DB_COMPAT, inputs.WORKFLOW_FIXTURES):
-                    self.assertEqual(plan[lane], selected, run.stdout)
+                for lane in (RUST, WORKER, SUPPLY, inputs.MIGRATIONS, inputs.DB_COMPAT,
+                             inputs.WORKFLOW_FIXTURES):
+                    self.assertEqual(plan[lane], expected, run.stdout)
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"

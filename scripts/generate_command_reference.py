@@ -72,16 +72,21 @@ def controller_selected(explicit_flag):
 
 def error(code, next_action, retryable=False):
     print(json.dumps({"schema": "command_reference.v1", "status": "error",
-                      "code": code, "retryable": retryable, "next_action": next_action}))
+                      "code": code, "retryable": retryable, "next_action": next_action}), flush=True)
 
 
 def build_executable(cargo, arguments, name, kind):
+    # Buffer Cargo diagnostics so the verdict comes first when the build ends.
     try:
         build = subprocess.run(cargo + arguments + ["--locked", "--message-format=json"],
-                               cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False)
+                               cwd=ROOT, capture_output=True, text=True, check=False)
     except OSError:
         error("cargo_unavailable", "Install the pinned Rust toolchain and retry.")
         return None, 1
+    if build.returncode:
+        error("cargo_build_failed", "Read the build diagnostics; retry after fixing the failure.",
+              retryable=build.returncode == 75)
+    sys.stderr.write(build.stderr)
     executables = set()
     for line in build.stdout.splitlines():
         try:
@@ -103,8 +108,6 @@ def build_executable(cargo, arguments, name, kind):
               and record.get("executable")):
             executables.add(record["executable"])
     if build.returncode:
-        error("cargo_build_failed", "Read the build diagnostics; retry after fixing the failure.",
-              retryable=build.returncode == 75)
         return None, build.returncode if build.returncode > 0 else 1
     if len(executables) != 1:
         error("generator_artifact_missing", "Rebuild the pinned generator and test harness; then retry.")
