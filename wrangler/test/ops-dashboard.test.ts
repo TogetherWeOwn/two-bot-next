@@ -23,6 +23,7 @@ import {
 } from "../src/ops-dashboard.ts";
 import { isReservedInternal } from "../src/redirect.ts";
 import { DEPLOYMENT_HEADER, OWNER_KEY } from "../src/ownership.ts";
+import { isRequestId, REQUEST_ID_HEADER } from "../src/request-id.ts";
 
 const DEPLOYMENT = "synthetic-dashboard-deployment";
 const CLIENT_ID = "synthetic-dashboard-client-id-0123456789";
@@ -200,6 +201,8 @@ test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the unchanged page's inline blo
     "2651b00c52e19eba4acbd611a97f083a17f9ed836fe1b37b8d64d585179b33b7",
   );
   const headers = new Headers(res.headers);
+  assert.ok(isRequestId(headers.get(REQUEST_ID_HEADER) ?? ""));
+  headers.delete(REQUEST_ID_HEADER);
   headers.delete("content-security-policy");
   assert.deepEqual(Object.fromEntries(headers), {
     "cache-control": "no-store",

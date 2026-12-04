@@ -3687,6 +3687,8 @@ jobs:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
       CARGO_TERM_COLOR: always
+      # Use a lighter release optimization level for the build and bounded replays.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
       CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
       CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
       CARGO_PROFILE_DEV_INCREMENTAL: 'false'

@@ -356,6 +356,17 @@ mod tests {
 
     #[test]
     fn component_labels_come_only_from_the_fixed_table() {
+        let overhead = format!(
+            "two_bot_interaction_outcomes_total{{kind=\"component\",command=\"\",outcome=\"missed_3s_deadline\"}} {}\n",
+            u64::MAX
+        ).len();
+        let bytes = COMPONENT_LABELS
+            .iter()
+            .map(|&(_, label)| label)
+            .chain(std::iter::once("other"))
+            .map(|label| 3 * (overhead + label.len()))
+            .sum::<usize>();
+        assert!(bytes <= two_bot_core::metrics::COMPONENT_OUTCOME_SCRAPE_RESERVE);
         assert_eq!(component_label("two:lfg:join:1234"), "two:lfg");
         assert_eq!(
             component_label("lockdown-preview:confirm:99"),

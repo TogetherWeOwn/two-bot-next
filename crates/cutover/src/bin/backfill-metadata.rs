@@ -1,6 +1,6 @@
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
-    backfill_metadata::HistoryChannel,
+    backfill_metadata::{HistoryChannel, PAGE_SIZE},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
     RestClient,
@@ -22,6 +22,9 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
+    if let Some(mode) = args.get("protected-history") {
+        return protected_history(&args, mode).await;
+    }
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
@@ -80,4 +83,53 @@ async fn run() -> Result<(), String> {
     };
     eprintln!("{} Discord requests. {status}", rest.requests());
     Ok(())
+}
+
+async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
+    if mode != "dry-run" || args.has("snapshot") {
+        return Err("Protected history currently requires dry-run mode.".into());
+    }
+    let rows = args
+        .get("max-rows")
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| (1..=PAGE_SIZE).contains(n))
+        .ok_or("Invalid row cap.")?;
+    let guild = require_guild(args, "guild")
+        .parse()
+        .map_err(|_| "Invalid guild ID.")?;
+    let channel = args
+        .get("channel")
+        .and_then(|id| id.parse().ok())
+        .ok_or("Invalid channel ID.")?;
+    let scope = HistoryChannel { guild, channel };
+    let live = open_db(args, true).await;
+    let cursor = scope.cursor(live.pool()).await.map_err(|e| e.to_string())?;
+    let expected = args.get("expected-cursor").unwrap_or("resume");
+    if expected != "resume"
+        && cursor.map_or_else(|| "start".into(), |id| id.to_string()) != expected
+    {
+        return Err("Stored cursor differs from the requested checkpoint.".into());
+    }
+    let token = std::env::var("DISCORD_TOKEN").map_err(|_| "Discord token required.")?;
+    let rest = RestClient::from_env(token, None)
+        .await
+        .map_err(|_| "Discord admission unavailable.")?;
+    let cutoff = args
+        .get("before")
+        .and_then(|id| id.parse().ok())
+        .ok_or("Invalid history ceiling.")?;
+    let before = Some(cursor.map_or(cutoff, |stored| stored.min(cutoff)));
+    let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, before, rows)
+        .await
+        .map_err(|e| e.to_string())?;
+    write_history_summary(format_args!(
+        "{mode}: {} source rows, no history writes.",
+        page.len()
+    ))
+}
+
+fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "{summary}")
+        .map_err(|_| "Cannot write history summary.".into())
 }

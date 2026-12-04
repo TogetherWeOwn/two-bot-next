@@ -49,6 +49,7 @@ impl DispatchTasks {
         actor: u64,
         id: u64,
         work: impl FnOnce(bool) -> F,
+        on_capacity_drop: impl FnOnce(),
     ) -> Option<usize> {
         self.help.prune();
         let lanes = &mut self.help.0;
@@ -68,6 +69,7 @@ impl DispatchTasks {
         } else {
             self.record_drop(&[LANE_INTERACTIONS], "help capacity reached",
                 "command dispatch saturated; Help event not admitted (sampled; see two_bot_dispatch_drops_total)");
+            on_capacity_drop();
             return None;
         };
         lanes[lane].push(HelpTask {
@@ -83,7 +85,7 @@ impl CommandRuntime {
     #[cfg(test)]
     pub(crate) fn hold_help_for_test(&self, actor: u64, id: u64) -> Option<usize> {
         let mut tasks = self.tasks.lock().expect("command task scope");
-        tasks.spawn_help(actor, id, |_| std::future::pending())
+        tasks.spawn_help(actor, id, |_| std::future::pending(), || {})
     }
 
     #[cfg(test)]
@@ -154,17 +156,26 @@ impl CommandRuntime {
         let Some(actor) = interaction.author_id() else {
             return true;
         };
-        let deadline = received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        if application != interaction.application_id.get() || Instant::now() >= deadline {
+        if application != interaction.application_id.get() {
             return true;
         }
+        let deadline = received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
         let id = interaction.id.get();
         let ack = self.interaction_ack(interaction, received);
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let record_unanswered = || {
+            if let (Some(ack), Some(flow)) = (ack, &flow) {
+                ack.record_unanswered(flow);
+            }
+        };
+        if Instant::now() >= deadline {
+            record_unanswered();
+            return true;
+        }
         let mut tasks = self.tasks.lock().expect("command task scope");
-        let _ = tasks.spawn_help(actor.get(), id, |refuse| {
+        let work = |refuse| {
             let runtime = Arc::clone(self);
             let interaction = interaction.clone();
-            let flow = two_bot_discord::flow::interaction_meta(&interaction);
             let work = InteractionAck::track(ack, async move {
                 if Instant::now() >= deadline {
                     return;
@@ -195,8 +206,9 @@ impl CommandRuntime {
                     );
                 }
             });
-            two_bot_discord::flow::in_flow(flow, work)
-        });
+            two_bot_discord::flow::in_flow(flow.clone(), work)
+        };
+        let _ = tasks.spawn_help(actor.get(), id, work, record_unanswered);
         true
     }
 

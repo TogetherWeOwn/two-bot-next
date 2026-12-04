@@ -924,7 +924,7 @@ impl CommandRuntime {
         };
         let admitted = self.spawn_first(
             lanes,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
+            two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work)),
         );
         if !admitted {
             self.reply_busy(busy, deadline, ack);
@@ -971,7 +971,7 @@ impl CommandRuntime {
             return;
         };
         let runtime = Arc::clone(self);
-        let flow = target.flow.clone();
+        let flow = target.flow;
         let work = async move {
             // Shedding load is a member-visible failure: the busy reply
             // carries the flow's reference like any other error.
@@ -999,10 +999,14 @@ impl CommandRuntime {
                 );
             }
         };
-        self.spawn(
+        if !self.spawn(
             LANE_BUSY,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
-        );
+            two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
+        ) {
+            if let (Some(ack), Some(flow)) = (ack, flow) {
+                ack.record_unanswered(&flow);
+            }
+        }
     }
 
     /// Shares this runtime's pool, executor/pacing and onboarding gates with
@@ -1228,8 +1232,10 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let interaction = interaction.into_owned();
-                let ack =
-                    ingress.and_then(|(received, _)| self.interaction_ack(&interaction, received));
+                let application = self.application_id.load(Ordering::Relaxed);
+                let ack = ingress
+                    .filter(|_| application == 0 || application == interaction.application_id.get())
+                    .and_then(|(received, _)| self.interaction_ack(&interaction, received));
                 let is_ticket = matches!(
                     interaction.data.as_ref(),
                     Some(twilight_model::application::interaction::InteractionData::MessageComponent(component))
@@ -1247,13 +1253,11 @@ impl CommandRuntime {
                     let user = interaction.author_id().map(|id| id.get());
                     let flow = two_bot_discord::flow::interaction_meta(&interaction);
                     let admitted = tickets.try_spawn_component(user, |permit| {
-                        InteractionAck::track(
-                            ack,
-                            two_bot_discord::flow::in_flow(flow, async move {
-                                let _permit = permit;
-                                runtime.on_interaction(&interaction).await;
-                            }),
-                        )
+                        let work = async move {
+                            let _permit = permit;
+                            runtime.on_interaction(&interaction).await;
+                        };
+                        two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work))
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);
@@ -1376,8 +1380,11 @@ impl CommandRuntime {
             // removed option): one expired-control reply, zero mutation.
             // Malformed input stays silent.
             if service.stale_component(interaction) {
-                self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-                    .await;
+                self.answer(
+                    interaction,
+                    with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+                )
+                .await;
             }
             return;
         };
@@ -1419,8 +1426,11 @@ impl CommandRuntime {
         if author_is_bot(interaction) {
             return;
         }
-        self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-            .await;
+        self.answer(
+            interaction,
+            with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+        )
+        .await;
     }
 
     async fn ready_tickets_after_resume(&self) {
@@ -1760,6 +1770,7 @@ impl CommandRuntime {
             response_for_slash(&outcome)
         };
         if let Some(response) = response {
+            let response = with_refusal_reference(response);
             if name == "automod-preview" {
                 self.answer_preview(
                     interaction.id.get(),
@@ -3697,6 +3708,19 @@ fn preview_attempt_response(
 
 fn preview_response(text: impl Into<String>) -> InteractionResponse {
     text_response(InteractionReply::new(text, true))
+}
+
+/// A routed refusal can carry its reference without counting as a failed command.
+fn with_refusal_reference(mut response: InteractionResponse) -> InteractionResponse {
+    use two_bot_core::interaction_scope::{current_reference, with_reference};
+
+    if let (Some(reference), Some(data)) = (current_reference(), response.data.as_mut()) {
+        data.content = Some(with_reference(
+            data.content.as_deref().unwrap_or_default(),
+            reference,
+        ));
+    }
+    response
 }
 
 /// Ephemeral channel-message reply (same shape the router's refusal builder
