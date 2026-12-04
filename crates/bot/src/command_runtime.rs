@@ -436,8 +436,8 @@ impl CommandRuntime {
         self.interactions.router.enable_lobby_beacon();
     }
 
-    pub(crate) fn enable_music(&self) {
-        self.interactions.router.enable_music();
+    pub(crate) fn enable_music(&self, lyrics: bool) {
+        self.interactions.router.enable_music(lyrics);
     }
 
     pub(crate) fn enable_game_price(&self, lookup: two_bot::game_price::PriceLookup) {

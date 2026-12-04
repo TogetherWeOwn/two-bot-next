@@ -11,8 +11,8 @@ import { Catalogue } from "../src/music/index.ts";
 // to be; every helper is an ECMAScript #private method or an instance field.
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch", "sameArtist"]],
-  [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "fetch", "lease", "press", "publishCard", "release", "renew", "reportPlayback", "settings", "settleAutoplay", "updateSettings"]],
-  [MusicBot, ["command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "launch", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "stopAndConfirm"]],
+  [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "fetch", "lease", "lyricView", "press", "publishCard", "release", "renew", "reportPlayback", "settings", "settleAutoplay", "updateSettings"]],
+  [MusicBot, ["command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "launch", "lyricPosition", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "stopAndConfirm"]],
 ]);
 
 test("music Durable Objects define only their intended RPC methods", () => {

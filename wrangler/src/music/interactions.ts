@@ -1,11 +1,13 @@
 import { boundedBody } from "./control.ts";
 import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
-import type { DiscordFollowups } from "./discord-followups.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 
-// Matches music-core card_message::Control::parse; crates/music-core/tests/fixtures/controls.json pins both.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+export type InteractionEnv = MusicEnv;
+
+// Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite|lyrics)$/;
 const U64_MAX = 2n ** 64n - 1n;
 // Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
@@ -14,10 +16,6 @@ const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
 const READ_MS = 2_000;
-
-export interface InteractionEnv extends MusicEnv {
-  DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
-}
 
 /** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
@@ -59,7 +57,7 @@ export function press(payload: Record<string, any>, identity: number, guild: str
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(
-  request: Request, env: InteractionEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">,
   requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
@@ -88,6 +86,13 @@ export async function interaction(
     return `${content}\n-# Ref: ${requestId}`;
   };
   if (!pressed) return Response.json({ type: 4, data: { content: refusalContent(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  if (control(pressed.customId)?.action === "lyrics") {
+    if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
+      embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
+    ctx.waitUntil(env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token)
+      .catch(() => env.DISCORD_FOLLOWUPS.editLyrics(application, token, LYRICS_UNAVAILABLE, true).catch(() => false)));
+    return Response.json({ type: 5, data: { flags: EPHEMERAL } });
+  }
   ctx.waitUntil((async () => {
     let result: PressResult;
     try {

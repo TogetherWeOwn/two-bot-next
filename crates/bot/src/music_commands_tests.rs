@@ -53,6 +53,22 @@ impl InteractionReplies for Replies {
     }
 }
 
+impl MusicReplies for Replies {
+    async fn complete_lyrics(&self, interaction: &Interaction, embed: Embed) -> Done {
+        self.complete(
+            interaction,
+            Sent {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    embeds: Some(vec![embed]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    }
+}
+
 impl Replies {
     async fn send(&self, call: &'static str, sent: Sent) -> Done {
         self.1.lock().unwrap().push(call);
@@ -165,6 +181,7 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
         busy: Arc::default(),
         owns: music_only(),
+        lyrics: true,
     }
 }
 
@@ -456,7 +473,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 }
 
 #[tokio::test]
-async fn queue_controls_sign_the_discord_options() {
+async fn music_controls_sign_the_discord_options() {
     let position = |name, value| json!({"name":name,"type":4,"value":value});
     let text_option = |name, value| json!({"name":name,"type":3,"value":value});
     for (name, options, expected) in [
@@ -475,6 +492,11 @@ async fn queue_controls_sign_the_discord_options() {
             vec![text_option("mode", "queue")],
             json!({"action":"loop","mode":"queue"}),
         ),
+        (
+            "lyrics",
+            vec![position("page", 2)],
+            json!({"action":"lyrics","page":2}),
+        ),
         ("shuffle", vec![], json!({"action":"shuffle"})),
         (
             "seek",
@@ -488,9 +510,23 @@ async fn queue_controls_sign_the_discord_options() {
             json!({"recording_mbid":MBID,"play_next":true}),
         ),
     ] {
-        let (music, served) = serve("204 No Content", String::new()).await;
+        let (status, body) = if name == "lyrics" {
+            (
+                "200 OK",
+                r#"{"kind":"lyrics","description":"Fixture lyric"}"#.to_owned(),
+            )
+        } else {
+            ("204 No Content", String::new())
+        };
+        let (music, served) = serve(status, body).await;
         let sub = json!({"name": name, "type": 1, "options": options});
-        answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let replies = answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        if name == "lyrics" {
+            let sent = replies.0.into_inner().unwrap().remove(0);
+            let embeds = sent.data.unwrap().embeds.unwrap();
+            assert_eq!(embeds[0].description.as_deref(), Some("Fixture lyric"));
+            assert_eq!(*replies.1.lock().unwrap(), ["defer", "complete"]);
+        }
         let wire = served.await.unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
         let route = if name == "play-next" {

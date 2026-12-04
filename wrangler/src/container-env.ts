@@ -293,6 +293,7 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_GAME_PRICE: "game price gate forwarded explicitly only with the Game Data API Worker secret",
   TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
+  TWO_MUSIC_LYRICS_ENABLED: "lyrics gate forwarded explicitly only inside the live music gate",
   TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_DISCORD_SNAPSHOT_REACTION_USERS: "operator-only reaction-user switch requiring published policy wording",
   TWO_DISCORD_SNAPSHOT_POLL_VOTERS: "operator-only poll-voter switch requiring published policy wording",

@@ -1096,7 +1096,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             owns,
                             db.pool().clone(),
                         );
-                        music.inspect(|_| runtime.enable_music())
+                        music.inspect(|_| {
+                            let lyrics =
+                                std::env::var("TWO_MUSIC_LYRICS_ENABLED").as_deref() == Ok("1");
+                            runtime.enable_music(lyrics);
+                        })
                     });
                     let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id), music);
 
