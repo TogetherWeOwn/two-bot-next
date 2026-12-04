@@ -24,7 +24,7 @@ class RuntimeImageTests(unittest.TestCase):
         context = tempfile.TemporaryDirectory()
         self.addCleanup(context.cleanup)
         self.args = SimpleNamespace(sha=SHA, build_id="700-1", deploy_id="2026.12.04.1+aaaaaaa",
-                                    context=Path(context.name) / "image")
+                                    context=Path(context.name) / "image", recovery=False)
         self.blob = self.archive()
         self.meta = {
             "id": 500, "name": NAME, "expired": False, "size_in_bytes": len(self.blob),
@@ -49,11 +49,13 @@ class RuntimeImageTests(unittest.TestCase):
         self.evidence = self.enterContext(patch.object(runtime, "workflow_evidence",
                                                        return_value={"run_id": 400, "attempt": 2}))
 
-    def archive(self):
+    def archive(self, *, extra=False):
         blob = io.BytesIO()
         with zipfile.ZipFile(blob, "w") as archive:
             archive.writestr("image-id", IMAGE + "\n")
             archive.writestr("image.tar.gz", b"fixture")
+            if extra:
+                archive.writestr("../outside", b"unexpected")
         return blob.getvalue()
 
     def admit(self):
@@ -75,4 +77,52 @@ class RuntimeImageTests(unittest.TestCase):
         self.download.return_value = b"x" * len(self.blob)
         with self.assertRaisesRegex(runtime.PromotionError, "archive digest mismatch"):
             self.admit()
+        self.docker.assert_not_called()
+
+    def test_archive_from_another_head_refuses_before_download(self):
+        self.meta["workflow_run"]["head_sha"] = "c" * 40
+        with self.assertRaisesRegex(runtime.PromotionError, "run binding mismatch"):
+            self.admit()
+        self.download.assert_not_called()
+
+    def test_attempt_change_while_downloading_refuses_before_docker(self):
+        self.current["run_attempt"] += 1
+        with self.assertRaisesRegex(runtime.PromotionError, "attempt changed"):
+            self.admit()
+        self.docker.assert_not_called()
+
+    def test_unexpected_archive_member_refuses_before_docker(self):
+        blob = self.archive(extra=True)
+        for record in (self.meta, self.inventory[0]):
+            record.update(size_in_bytes=len(blob), digest="sha256:" + hashlib.sha256(blob).hexdigest())
+        self.download.return_value = blob
+        with self.assertRaisesRegex(runtime.PromotionError, "archive members invalid"):
+            self.admit()
+        self.docker.assert_not_called()
+
+    def test_loaded_image_digest_must_match_archive_receipt(self):
+        self.docker.side_effect = [b"", f"sha256:{'c' * 64} linux/amd64 {SHA}\n".encode()]
+        with self.assertRaisesRegex(runtime.PromotionError, "loaded image identity mismatch"):
+            self.admit()
+        self.assertFalse((self.args.context / "Dockerfile").exists())
+
+    def test_expired_archive_is_only_optional_for_live_recovery(self):
+        self.inventory[0]["expired"] = True
+        self.meta["expired"] = True
+        with self.assertRaisesRegex(runtime.PromotionError, "archive expired"):
+            self.admit()
+        self.args.recovery = True
+        self.admit()
+        self.download.assert_not_called()
+        self.docker.assert_not_called()
+
+    def test_missing_archive_is_only_optional_for_authorized_recovery(self):
+        self.routes[f"{RUN}/artifacts?name={NAME}&per_page=100&page=1"] = {
+            "total_count": 0, "artifacts": [],
+        }
+        with self.assertRaisesRegex(runtime.PromotionError, "archive missing or ambiguous"):
+            self.admit()
+        self.args.recovery = True
+        self.admit()
+        self.download.assert_not_called()
         self.docker.assert_not_called()

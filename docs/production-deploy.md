@@ -268,12 +268,11 @@ inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
 The protected rollback restores the pinned Worker version and container image
 together, including their capture bindings.
 
-While Statbot capture is off, a green staging commit can reach production
-automatically. The workflow starts on every completed `deploy-staging` and
-`check` run on `main`, and once daily as a backstop (a missed trigger, an
-expired hold, an incident pause). Staging and CI finish in either order on the
-same commit (on 10-20 staging went green ~23 minutes before CI, and 12 promotions
-in a row refused), so whichever finishes last promotes and the earlier one skips.
+While Statbot capture is off, a green staging commit reaches production with
+nobody dispatching it. The workflow starts on every completed `deploy-staging`
+run on `main`, and once daily as a backstop for a missed trigger, expired hold
+or incident pause. Staging admits the completed exact-source CI image before
+deploying current source, so CI completions need no separate notification.
 An automatic run is exactly the empty-`sha` manual dispatch — the commit of
 the latest successful staging deploy — with takeover on, so the owned probes
 can certify it. Every guard still applies to it, including the exact-SHA staging
@@ -283,12 +282,9 @@ promotes (see [the synthetic runbook](synthetic-user-flow.md#promotion-prerequis
 These skips keep it green while deploying nothing:
 
 - the triggering staging run did not succeed (`staging-not-green`);
-- the triggering `check` run did not succeed (`ci-not-green`) or was not a
-  push to `main` (`ci-not-push`);
-- CI finished on a commit that is not the latest successful staging deploy
-  (`staging-pending`): the staging completion promotes it;
-- `check.yml` is still running on the target (`ci-pending`): its completion
-  promotes it (a completed red CI still refuses);
+- the current `check.yml` attempt is still running on the target
+  (`ci-pending`); the daily backstop retries and a completed red CI still
+  refuses;
 - the dedicated automatic-promotion disable is set (see below);
 - the hold variable is still in the future (see below);
 - the target is already live: production `/readyz` already reports the SHA;
@@ -305,18 +301,12 @@ job, emits a warning, and uploads the JSON artifact
 the job exposes `outcome` and `reason` outputs too. Watchers must inspect this
 named job/check (or its receipt), not count successful workflow runs as
 successful deploys. For example, the jobs API for a run shows a completed
-`production promotion skipped (staging-pending)` check when CI finished first;
-that is a deferral, not a rollout. Alert on repeated deferrals without a newer
+`production promotion skipped (ci-pending)` check when a new CI attempt
+started during staging. Alert on repeated deferrals without a newer
 verified production revision; `live` and `older-than-live` are intentional
 no-ops. These markers do not waive gates or turn a failed gate green. An actual
 rollout still needs the successful `production` job, immutable promotion
 evidence and a matching live `/readyz` revision.
-
-Both completion triggers are necessary: removing `check` loses the wake when
-staging finishes first; removing `deploy-staging` loses it when CI finishes
-first. A `ci-pending` or `staging-pending` run alone does not establish a
-promotion deadlock. Inspect the later completion's run and its gates before
-changing trigger routing. No staging-poll retry loop is needed.
 
 Otherwise the `soak` job takes the canonical `staging-lifecycle` lock,
 acquires a 40-minute run/attempt grant for the guarded SHA and proves readiness
@@ -1097,17 +1087,18 @@ accepted observation, the refusal names the last wait class in fixed vocabulary 
 rollout from an application-config lag. A different same-SHA build still refuses.
 The production event ID is not restamped into the image.
 
-Rollback and explicitly authorized live-SHA recovery remain independent of
-artifact retention. Only live-SHA recovery builds a fresh image. Its rendered
-config sets `image_vars` on the production container: `BOT_BUILD_REVISION` is
-the guarded 40-character lowercase hexadecimal SHA, `BOT_BUILD_ID` is
-`<run id>-<run attempt>`: exactly two non-empty decimal components, each at most
-20 digits and 64 characters total, and `BOT_DEPLOY_ID` is the deploy ID
-`YYYY.MM.DD.N+sha7` (see below). Wrangler passes all three to `docker build` as
-build arguments, the Rust binary compiles them in, and `/readyz` reports them as
-`build_revision`, `build_id` and `deploy_id`. No value is secret. The SHA comes from the
-guard, not `GITHUB_SHA`: a dispatch runs on the head of `main`, which can be
-newer than the commit being deployed.
+Explicitly authorized live-SHA recovery uses the same verified main CI
+runtime archive as staging when available. It adds this production run's
+`build_id` (`<run id>-<run attempt>`) and `deploy_id` (`YYYY.MM.DD.N+sha7`)
+in a root-owned identity file and matching image labels. The binary reports
+these stamps alongside the compiled revision on `/readyz`. The guard's
+validated live SHA selects the archive and Worker source.
+
+Recovery can still build from the guarded source if it predates the archive
+producer or the authenticated attempt inventory shows the archive is
+absent or expired. This fallback compiles the three stamps into the binary
+through `image_vars`. An advertised archive that fails verification stops
+the deployment. Rollback uses its existing production snapshot and digest.
 
 Production renders its own config instead of calling `staging_rollout.py
 prepare`. That path also snapshots the staging Cloudflare application and

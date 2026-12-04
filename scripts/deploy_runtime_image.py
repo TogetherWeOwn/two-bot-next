@@ -37,6 +37,8 @@ def select(args, api):
     run_path = f"actions/runs/{run_id}"
     name = f"two-bot-runtime-{run_id}-{attempt}"
     records = collect(api, f"{run_path}/artifacts", "artifacts", name=name)
+    if args.recovery and not records:
+        return None
     require(len(records) == 1, "main CI image archive missing or ambiguous")
     entry = records[0]
     artifact_id = entry.get("id")
@@ -44,17 +46,25 @@ def select(args, api):
     route = f"actions/artifacts/{artifact_id}"
     meta = api(route)
     require(isinstance(meta, dict) and meta.get("id") == artifact_id
-            and all(meta.get(key) == entry.get(key) for key in ("name", "size_in_bytes", "digest"))
-            and meta["name"] == name and meta.get("expired") is False
+            and all(meta.get(key) == entry.get(key)
+                    for key in ("name", "size_in_bytes", "digest", "expired"))
+            and meta["name"] == name
             and type(meta["size_in_bytes"]) is int and 0 < meta["size_in_bytes"] <= MAX_ARCHIVE
             and isinstance(meta.get("digest"), str) and DIGEST.fullmatch(meta["digest"]),
             "main CI image archive metadata mismatch")
     validate_artifact_run(meta, run_id=run_id, repo_id=REPOSITORY_ID, head_sha=args.sha)
+    if args.recovery and meta.get("expired") is True:
+        return None
+    require(meta.get("expired") is False, "main CI image archive expired")
     return run_path, name, attempt, route, meta
 
 
 def load_archive(args, api, download, docker):
-    run_path, name, attempt, route, meta = select(args, api)
+    selected = select(args, api)
+    if selected is None:
+        print("Exact-main image archive unavailable for the authorized source pin")
+        return
+    run_path, name, attempt, route, meta = selected
     blob = download(route + "/zip")
     require(len(blob) == meta["size_in_bytes"]
             and "sha256:" + hashlib.sha256(blob).hexdigest() == meta["digest"],
@@ -103,6 +113,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--context", type=Path, required=True)
+    parser.add_argument("--recovery", action="store_true")
     args = parser.parse_args()
     args.build_id = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     args.deploy_id = os.environ["DEPLOY_ID"]
