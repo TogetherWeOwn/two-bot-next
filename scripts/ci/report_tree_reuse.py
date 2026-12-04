@@ -6,6 +6,7 @@ and --limit 30. GitHub retains logs for a limited time. Missing logs stay
 unknown. Each push contributes its latest attempt. Timing includes queueing
 for ci-ok wall time and excludes it for runner time. List value uses the
 plan's $0.006/min and 4.349 weeks/month; public standard runners cost $0.
+Wall time is reported for first attempts, where the creation time is known.
 """
 
 import argparse
@@ -115,12 +116,13 @@ def inspect_run(run):
     mode = log_line(lookup, rf"mode: reuse=(true|false) full-suite=(true|false) .* \(event={event} draft=[^\r\n]*\)")
     refused = log_line(lookup, r"tree-reuse reuse=false")
     reason = log_line(lookup, r"tree-reuse reason=([^\r\n]*)")
+    verdict_passed = verdict and verdict["conclusion"] == "success" and verdict["completed_at"]
     wall_ms = None
-    if verdict and verdict["conclusion"] == "success" and verdict["completed_at"]:
+    if verdict_passed and attempt == 1:
         wall_ms = int((stamp(verdict["completed_at"]) - stamp(run["created_at"])).total_seconds() * 1000)
 
     outcome, source = "unknown", None
-    if mode and mode.groups() == ("true", "false") and wall_ms is not None:
+    if mode and mode.groups() == ("true", "false") and verdict_passed:
         attestation = job_log(verdict)
         if log_line(attestation, rf"ci-ok attested by tree identity for {run['head_sha']}:"):
             source_id = log_line(attestation, r"- source-run-id: (\d+)")
@@ -164,7 +166,8 @@ def summarize(pushes, pushes_per_week):
     estimates = [row["estimated_avoided_runner_seconds"] for row in hits
                  if row["estimated_avoided_runner_seconds"] is not None]
     avoided = sum(estimates) if estimates else (0 if not hits else None)
-    hit_walls = [row["ci_ok_wall_ms"] for row in hits if row["attempt"] == 1]
+    hit_walls = [row["ci_ok_wall_ms"] for row in hits if row["ci_ok_wall_ms"] is not None]
+    push_walls = [row["ci_ok_wall_ms"] for row in pushes if row["ci_ok_wall_ms"] is not None]
     list_value = None if avoided is None else avoided / 60 * RATE
     all_estimated = len(estimates) == len(hits) and all(row["outcome"] != "unknown" for row in pushes)
     return {
@@ -172,7 +175,9 @@ def summarize(pushes, pushes_per_week):
         "refusals": dict(Counter(row["refusal"] or "no-refusal-record" for row in pushes
                                  if row["outcome"] == "full-fallback" or row["refusal"])),
         "hit_ci_ok_p50_ms": median(hit_walls) if hit_walls else None,
-        "hit_timing_samples": len(hit_walls), "full_control_runs": len(full),
+        "hit_timing_samples": len(hit_walls),
+        "push_ci_ok_p50_ms": median(push_walls) if push_walls else None,
+        "push_timing_samples": len(push_walls), "full_control_runs": len(full),
         "full_control_p50_runner_seconds": baseline, "hits_with_runner_estimate": len(estimates),
         "estimated_avoided_runner_seconds": avoided, "estimated_sample_list_usd": list_value,
         "main_pushes_last_7_days": pushes_per_week,
@@ -192,10 +197,13 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.limit <= 100:
         parser.error("--limit must be between 1 and 100")
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", args.until):
+        parser.error("--until must be a UTC timestamp such as 2026-12-04T18:50:00Z")
     try:
         cutoff = stamp(args.until).astimezone(timezone.utc)
-        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", args.until):
-            parser.error("--until must be a UTC timestamp such as 2026-12-04T18:50:00Z")
+    except ValueError:
+        parser.error("--until must be a valid UTC date and time")
+    try:
         listing = workflow_runs("push", args.until, args.limit, status="completed")["workflow_runs"]
         if len(listing) != args.limit:
             raise ValueError(f"Only {len(listing)} completed pushes available; requested {args.limit}")

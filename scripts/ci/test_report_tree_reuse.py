@@ -1,3 +1,5 @@
+import io
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +37,9 @@ class TreeReuseReportTests(unittest.TestCase):
         self.assertEqual(row["runner_seconds"], 252)
         self.assertEqual(self.inspect(decision, verdict.replace(SHA, "b" * 40))["outcome"], "unknown")
         self.assertEqual(self.inspect(decision, "")["outcome"], "unknown")
+        rerun = self.inspect(decision, verdict, attempt=2)
+        self.assertEqual(rerun["outcome"], "attested-hit")
+        self.assertIsNone(rerun["ci_ok_wall_ms"])
 
     def test_mismatch_and_daily_full_suite(self):
         full = [job(name, index) for index, name in enumerate(
@@ -53,9 +58,10 @@ class TreeReuseReportTests(unittest.TestCase):
         self.assertIsNone(daily["refusal"])
 
     def test_estimates_use_only_first_attempt_controls(self):
-        def row(outcome, seconds, attempt=1, **fields):
+        def row(outcome, seconds, attempt=1, ci_ok_wall_ms=None):
             return {"outcome": outcome, "runner_seconds": seconds, "attempt": attempt,
-                    "full_suite_passed": outcome == "full-fallback", "refusal": None, **fields}
+                    "full_suite_passed": outcome == "full-fallback", "refusal": None,
+                    "ci_ok_wall_ms": ci_ok_wall_ms}
 
         pushes = [row("full-fallback", 600), row("full-fallback", 720), row("full-fallback", 10, attempt=2),
                   row("attested-hit", 60, ci_ok_wall_ms=128000)]
@@ -66,6 +72,38 @@ class TreeReuseReportTests(unittest.TestCase):
         self.assertAlmostEqual(totals["estimated_monthly_list_usd"]["observed_push_rate"], 13.047)
         totals = report.summarize([*pushes, row("unknown", 0)], 200)
         self.assertIsNone(totals["estimated_monthly_list_usd"]["observed_push_rate"])
+
+    def test_refusal_categories(self):
+        examples = {
+            "PR head lacks main's previous tip, so its run tested another merge tree": "base-not-ancestor",
+            "source run has no full-suite marker for PR #123 at base before": "source-marker-missing",
+            "`check` is carried over from an earlier attempt (partial re-run)": "source-partial-rerun",
+            "`check` concluded 'failure' in the source run": "source-job-not-green",
+            "lookup error fails closed: HTTPError: HTTP Error 500": "lookup-error",
+            "source run has no id or attempt": "other-refusal",
+        }
+        for reason, expected in examples.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(report.refusal(reason), expected)
+
+    def test_api_retries_transient_error_and_keeps_expired_log_empty(self):
+        outcomes = [subprocess.CompletedProcess([], 1, "", f"gh: response (HTTP {code})")
+                    for code in (502, 410)]
+        with patch.object(report.subprocess, "run", side_effect=outcomes) as run:
+            with patch.object(report, "sleep") as sleep:
+                self.assertEqual(report.api("actions/jobs/1/logs", "24h", log=True), "")
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_cli_rejects_bad_cutoff_and_out_of_bound_limit(self):
+        for flag, value in [("--until", "yesterday"), ("--until", "2026-02-31T00:00:00Z"), ("--limit", "101")]:
+            with self.subTest(flag=flag, value=value):
+                with patch.object(report.sys, "argv", ["report_tree_reuse.py", flag, value]):
+                    with patch.object(report.sys, "stderr", io.StringIO()) as stderr:
+                        with self.assertRaises(SystemExit) as exc:
+                            report.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(f"{flag} must be", stderr.getvalue())
 
 
 if __name__ == "__main__":
