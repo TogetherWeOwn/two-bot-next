@@ -143,6 +143,51 @@ async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
 }
 
 #[tokio::test]
+async fn private_seek_and_previous_use_the_player_control_protocol() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    let seek = r#"{"action":"seek","seconds":10}"#;
+    assert_eq!(post(&router, KEY, seek).await.unwrap().status(), 409);
+
+    let mut enqueue: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    enqueue["duration_ms"] = json!(30_000);
+    assert_eq!(
+        post(&router, KEY, &enqueue.to_string())
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(post(&router, KEY, seek).await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position(),
+        Some(Duration::from_secs(10))
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+
+    assert_eq!(
+        post(&router, KEY, r#"{"action":"skip"}"#)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_none());
+    assert_eq!(
+        post(&router, KEY, r#"{"action":"previous"}"#)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+    assert_eq!(
+        shared.lock().unwrap().queue.position(),
+        Some(Duration::ZERO)
+    );
+}
+
+#[tokio::test]
 async fn private_enqueues_cannot_apply_after_the_signed_command_deadline() {
     let shared = Arc::new(shared(Session::new(), String::new()));
     let router = app(shared.clone());

@@ -176,6 +176,10 @@ pub fn encode(
     if !start.is_zero() {
         let frame = start.as_nanos() * u128::from(playback.source_rate()) / 1_000_000_000;
         let frame = u64::try_from(frame).map_err(|_| Failure::Audio)?;
+        // Catalogue duration can exceed the length declared by the FLAC stream.
+        if playback.source_frames().is_some_and(|end| frame >= end) {
+            return Ok(());
+        }
         playback.seek(frame).map_err(|_| Failure::Audio)?;
     }
     let mut encoder = OpusEncoder::new(96_000).map_err(|_| Failure::Audio)?;
@@ -220,4 +224,12 @@ fn seek_encodes_only_the_remaining_frames() {
     })
     .unwrap();
     assert_eq!(packets, 5);
+}
+
+#[test]
+fn seek_past_the_flac_end_finishes_without_packets() {
+    encode(Fixture, Duration::from_secs(2), |_| {
+        panic!("a seek past the FLAC end must emit no packets")
+    })
+    .unwrap();
 }

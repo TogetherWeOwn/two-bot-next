@@ -101,6 +101,24 @@ fn previous_preserves_the_member_cap_and_retains_history_on_refusal() {
 }
 
 #[test]
+fn previous_can_replay_an_entry_already_in_the_queue_at_the_member_cap() {
+    let mut queue = queue(false);
+    for id in ["previous", "playing", "upcoming"] {
+        queue.add(1, track(id), false).unwrap();
+    }
+    queue.set_loop(LoopMode::Queue);
+    queue.start_next();
+    queue.finish();
+    assert_eq!(order(&queue), ["upcoming", "previous"]);
+    assert_eq!(queue.previous(), Some(&track("previous")));
+    assert_eq!(order(&queue), ["playing", "upcoming"]);
+    assert_eq!(
+        queue.add(1, track("extra"), false),
+        Err(AddError::MemberCap)
+    );
+}
+
+#[test]
 fn autoplay_yields_to_requests_and_keeps_fifty_tracks() {
     let mut queue = queue(false);
     let old = queue.autoplay_revision().unwrap();
