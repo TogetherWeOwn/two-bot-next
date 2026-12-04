@@ -22,6 +22,14 @@ function origin(raw: string | undefined): URL {
 
 // Credentials are visible ASCII with no spaces: whitespace or an empty value is a broken secret, not a header.
 const TOKEN = /^[\x21-\x7e]{1,512}$/;
+const utf8 = new TextEncoder();
+
+/** Separate NNTune service-account seats without sharing Discord identifiers. */
+export async function nntunePlaybackSession(key: string, app: string, guild: string): Promise<string> {
+  const signingKey = await crypto.subtle.importKey("raw", utf8.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signed = await crypto.subtle.sign("HMAC", signingKey, utf8.encode(`two-music-nntune-session-v1:${app}:${guild}`));
+  return [...new Uint8Array(signed, 0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 function access(env: NntuneEnv): Record<string, string> {
   const { NNTUNE_ACCESS_CLIENT_ID: id, NNTUNE_ACCESS_CLIENT_SECRET: secret } = env;

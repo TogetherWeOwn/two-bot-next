@@ -11,7 +11,9 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::http::interaction::InteractionResponse;
 use two_bot_core::help::cursor::{Cursor, LIFETIME_SECONDS};
 use two_bot_discord::executor::{InteractionAck, RECEIPT_ADMISSION_BUDGET_MS};
-use two_bot_discord::help_navigation::{source_cursor, DiscoveryPlan, HelpRecovery};
+use two_bot_discord::help_navigation::{
+    source_cursor, DiscoveryCallbackKind, DiscoveryPlan, HelpRecovery,
+};
 
 use super::{CommandRuntime, DispatchTasks, RegistrySyncError, LANE_INTERACTIONS};
 use crate::db_log::discord_class;
@@ -184,19 +186,39 @@ impl CommandRuntime {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let response = runtime
-                    .discovery_response(&interaction, refuse, application, actor.get(), now)
-                    .unwrap_or_else(|recovery| {
+                let (response, discovery) = match runtime.discovery_response(
+                    &interaction,
+                    refuse,
+                    application,
+                    actor.get(),
+                    now,
+                ) {
+                    Ok(response) => {
+                        let kind = if interaction.kind == InteractionType::MessageComponent {
+                            DiscoveryCallbackKind::Component
+                        } else {
+                            DiscoveryCallbackKind::Slash
+                        };
+                        (response, Some(kind))
+                    }
+                    Err(recovery) => {
                         // Overload and an unbuildable menu are failures the
                         // member sees; stale or invalid cursors are not.
                         if let HelpRecovery::Busy { .. } | HelpRecovery::CannotBuild = recovery {
                             two_bot_core::interaction_scope::record_failure("help_unavailable");
                         }
-                        recovery.response()
-                    });
+                        (recovery.response(), None)
+                    }
+                };
                 if let Err(error) = runtime
                     .executor
-                    .answer_interaction_since_receipt(id, &interaction.token, &response, received)
+                    .answer_help_since_receipt(
+                        id,
+                        &interaction.token,
+                        &response,
+                        received,
+                        discovery,
+                    )
                     .await
                 {
                     warn!(

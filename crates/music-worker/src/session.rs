@@ -627,6 +627,10 @@ pub async fn serve(
     let client = Client::new(&required("NNTUNE_API_BASE")?, &required("NNTUNE_API_KEY")?)
         .and_then(|client| client.with_stream(&origin, access))
         .map_err(|_| Failure::Config)?;
+    let client = match env("NNTUNE_PLAYBACK_SESSION_ID") {
+        Some(id) => client.with_session_id(&id).map_err(|_| Failure::Config)?,
+        None => client,
+    };
     // The Containers proxy mounts this CA at runtime. Trust it only for the private hop.
     let pem =
         std::fs::read("/etc/cloudflare/certs/cloudflare-containers-ca.crt").unwrap_or_default();

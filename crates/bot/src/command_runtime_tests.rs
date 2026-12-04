@@ -2627,19 +2627,24 @@ async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
     mock.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     use crate::command_runtime::help_ingress::{HELP_LIMIT, LANE_HELP, LANE_HELP_REFUSAL};
     use crate::command_runtime::{DISPATCH_LIMITS, LANE_BUSY, LANE_INTERACTIONS};
     use serde_json::{json, Value};
     use tokio::time::Instant;
-    use two_bot_discord::brand::{EmbedKind, BRAND_ICON_URL};
+    use two_bot_discord::brand::{EmbedKind, BRAND_ICON_URL, BRAND_KIT_TAG};
 
     let app = RestResponse {
         body: Some(json!({"id": "1111"}).to_string()),
         ..RestResponse::status(200)
     };
-    let (mock, origin) = MockRest::start_script(vec![app]).await;
+    let (mock, origin) = MockRest::start_script(vec![
+        app,
+        RestResponse::status(200),
+        RestResponse::status(204),
+    ])
+    .await;
     let mut gates = gates(true, true);
     gates.scorecard = true;
     gates.moderation = true;
@@ -2654,6 +2659,9 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
         .publish_registry_checked(Some(application))
         .await
         .unwrap();
+    let capture = crate::logging::Capture::default();
+    let _logs =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let dispatch = |e: &Event, at| runtime.dispatch_received(e, true, at, "2026-01-01T00:00:00Z");
     let first = interaction_event(slash("help", Some(CHANNEL), vec![]));
     dispatch(&Event::Resumed, Instant::now());
@@ -2667,6 +2675,10 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     assert_eq!(data["flags"], 64);
     assert_eq!(data["embeds"][0]["color"], EmbedKind::Default.color());
     assert_eq!(data["embeds"][0]["footer"]["icon_url"], BRAND_ICON_URL);
+    assert!(data["embeds"][0]["footer"]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Together We Own · Help · Page 1 of "));
     let button = &data["components"][0]["components"][0];
     assert_eq!(button["label"], "Go to page 2");
     let cursor = button["custom_id"].as_str().unwrap();
@@ -2762,6 +2774,24 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     assert_eq!(runtime.dispatch_drops_total(LANE_INTERACTIONS), 2);
     assert_eq!(runtime.dispatch_drops_total(LANE_BUSY), 0);
     assert_eq!(mock.requests().len(), 6);
+    let receipts: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["msg"] == "help_discovery_callback_accepted")
+        .collect();
+    assert_eq!(receipts.len(), 2, "only the discovery page and navigation");
+    for (receipt, kind) in receipts.iter().zip(["slash", "component"]) {
+        assert_eq!(receipt["callback_kind"], kind);
+        assert_eq!(receipt["brand_kit"], BRAND_KIT_TAG);
+        assert_eq!(receipt["footer_approved"], true);
+        assert_eq!(receipt["icon_approved"], true);
+        assert!(receipt["ack_us"].is_u64());
+        assert_eq!(
+            receipt["build_sha"],
+            option_env!("BOT_BUILD_REVISION").unwrap_or("unknown")
+        );
+        assert_eq!(receipt.as_object().unwrap().len(), 11, "{receipt}");
+    }
     let metrics = ACKS.render(None);
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
@@ -2770,6 +2800,45 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
             "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
         )));
     }
+    mock.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gateway_help_omits_receipts_for_rejected_or_unconfirmed_callbacks() {
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(200), // registry publication
+        RestResponse::status(403),
+        RestResponse {
+            body: Some("{}".to_owned()), // HTTP 200 without a validated receipt ID
+            ..RestResponse::status(200)
+        },
+    ])
+    .await;
+    let runtime = runtime_without_db(gates(true, true), true, origin);
+    let _guard = runtime.dispatch_guard();
+    runtime.set_identity(1111, 1111);
+    runtime.publish_registry_checked(Some(1111)).await.unwrap();
+    let capture = crate::logging::Capture::default();
+    let _logs =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    for id in [801, 802] {
+        let mut help = slash("help", Some(CHANNEL), vec![]);
+        help.id = Id::new(id);
+        assert!(runtime.dispatch_received(
+            &interaction_event(help),
+            true,
+            tokio::time::Instant::now(),
+            "2026-01-01T00:00:00Z"
+        ));
+        wait_for(
+            || runtime.help_in_flight(crate::command_runtime::help_ingress::LANE_HELP) == 0,
+            "failed help callback",
+        )
+        .await;
+    }
+    assert_eq!(mock.posts_to("/callback").await.len(), 2);
+    assert_eq!(mock.requests().len(), 3);
+    assert!(!capture.text().contains("help_discovery_callback_accepted"));
     mock.shutdown().await;
 }
 
@@ -12103,6 +12172,29 @@ async fn sole_ephemeral_reply(mock: &MockRest, case: &str) -> String {
     assert_eq!(reply["data"]["flags"], 64, "{case}: ephemeral reply");
     assert_eq!(mock.requests().len(), 1, "{case}: no other REST effects");
     reply["data"]["content"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn game_price_slash_edits_its_ephemeral_defer() {
+    use two_bot_core::commands::{game_price_command, GAME_PRICE_COMMAND};
+    let (mock, origin) = MockRest::start(vec![]).await;
+    let runtime = runtime_with_failing_store(gates(false, false), false, origin);
+    let lookup =
+        two_bot::game_price::PriceLookup::from_settings(Some("1"), Some("fixture-key".into()))
+            .expect("lookup");
+    runtime.enable_game_price(lookup);
+    runtime
+        .router()
+        .confirm_game_price_publication(&[game_price_command()]);
+    let title = option("title", CommandOptionValue::String("<@fixture>".into()));
+    runtime
+        .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
+        .await;
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(
+        mock.deferred_reply()["content"],
+        "Enter a game title, without Discord mentions or IDs."
+    );
 }
 
 // The router is the only answerer of `/kick`. A passing moderation gate or the
