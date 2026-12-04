@@ -72,6 +72,66 @@ pub(super) fn post(
     app.clone().oneshot(request)
 }
 
+#[tokio::test]
+async fn card_controls_apply_only_to_the_displayed_playback() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let press = |button: &str, revision: &str| {
+        let body = json!({"action": "card", "button": button, "revision": revision}).to_string();
+        post(&router, KEY, &body)
+    };
+    let send = |button| press(button, "41");
+    let read = async |response: Response| {
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    assert_eq!(send("pause").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((41, session.play));
+    }
+    assert_eq!(press("pause", "40").await.unwrap().status(), 412);
+    assert_eq!(send("pause").await.unwrap().status(), 204);
+    assert!(shared.lock().unwrap().paused);
+    assert_eq!(send("pause").await.unwrap().status(), 412);
+    assert_eq!(send("play").await.unwrap().status(), 204);
+    assert!(!shared.lock().unwrap().paused);
+    assert_eq!(
+        read(send("favorite").await.unwrap()).await,
+        json!({"recording_mbid": RECORDING})
+    );
+    assert_eq!(send("previous").await.unwrap().status(), 409);
+
+    assert_eq!(
+        post(&router, KEY, &enqueue_body()).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        read(send("queue").await.unwrap()).await,
+        json!({"count": 1, "upcoming": [RECORDING]})
+    );
+    assert_eq!(send("shuffle").await.unwrap().status(), 204);
+    for mode in [LoopMode::Track, LoopMode::Queue, LoopMode::Off] {
+        assert_eq!(send("loop").await.unwrap().status(), 204);
+        assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
+    }
+    assert_eq!(send("skip").await.unwrap().status(), 204);
+    assert_eq!(send("favorite").await.unwrap().status(), 412);
+    assert_eq!(send("skip").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((42, session.play));
+    }
+    assert_eq!(press("previous", "42").await.unwrap().status(), 204);
+    assert_eq!(press("stop", "42").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((43, session.play));
+    }
+    assert_eq!(press("stop", "43").await.unwrap().status(), 204);
+    assert_eq!(press("favorite", "43").await.unwrap().status(), 410);
+}
+
 fn env(name: &str) -> Option<String> {
     Some(
         match name {

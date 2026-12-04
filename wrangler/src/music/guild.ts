@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
-import type { Press } from "./interactions.ts";
+import { control, type Press, type PressResult } from "./interactions.ts";
 import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
@@ -380,33 +380,40 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   /**
    * A verified card press: the identity's live session must own the card's channel and the
-   * clicker must be in that voice channel now. The container checks the card's marker,
-   * revision and the DJ and vote rules. Returns the refusal to show, or null.
+   * clicker must be in that voice channel now. The container checks the card revision.
    */
-  async press(press: Press): Promise<string | null> {
+  async press(press: Press): Promise<PressResult> {
     this.#bind(press.guild);
     const now = Date.now();
     this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
     // A replayed or expired signed press does nothing; each claim lasts until its signature expires.
     if (now >= press.until || !this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
+    const marker = control(press.customId)?.marker;
+    if (!marker) return ENDED;
     const live = (epoch?: number) => this.#rows<Slot>(
-      "SELECT * FROM slots WHERE identity = ? AND channel = ? AND expires > ? AND stopping = 0 AND identity <= ? AND epoch = coalesce(?, epoch)",
-      press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null)[0];
+      `SELECT slots.* FROM slots JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch
+       WHERE slots.identity = ? AND slots.channel = ? AND slots.expires > ? AND slots.stopping = 0
+         AND slots.identity <= ? AND slots.epoch = coalesce(?, slots.epoch)
+         AND cards.marker = ? AND cards.message = ? AND cards.ended IS NULL`,
+      press.identity, press.channel, Date.now(), poolSize(this.env), epoch ?? null, marker, press.message)[0];
     const slot = live();
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
     if (!token) return UNAVAILABLE;
     // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
+    const signal = AbortSignal.timeout(Math.min(10_000, press.until - now));
     const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
-      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: AbortSignal.timeout(10_000),
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal,
     });
     if (response.status === 404) return (await response.body?.cancel(), NOT_LISTENING);
     if (response.status !== 200) return (await response.body?.cancel(), UNAVAILABLE);
-    const state = await response.json<{ channel_id?: unknown }>().catch(() => null);
-    if (state?.channel_id !== slot.channel) return NOT_LISTENING;
+    const bytes = await boundedBody(response, 4096, signal);
+    if (!bytes) return UNAVAILABLE;
+    const state = bytes && JSON.parse(new TextDecoder().decode(bytes));
+    if (state?.user_id !== press.user || state.channel_id !== slot.channel) return NOT_LISTENING;
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
-    return current ? this.#bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
+    return current ? this.#bot(press.identity).press(slot.epoch, press, Math.min(press.until, current.expires!)) : ENDED;
   }
 
   async #play(body: Uint8Array): Promise<Response> {

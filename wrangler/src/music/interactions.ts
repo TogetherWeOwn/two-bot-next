@@ -22,6 +22,7 @@ export interface InteractionEnv extends MusicEnv {
 /** A verified card button press, everything the session needs to apply or refuse it. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
+export type PressResult = string | { message: string } | null;
 
 export function control(customId: unknown): { marker: string; revision: string; action: string } | undefined {
   const match = typeof customId === "string" ? CONTROL.exec(customId) : null;
@@ -88,14 +89,14 @@ export async function interaction(
   };
   if (!pressed) return Response.json({ type: 4, data: { content: refusalContent(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
-    let refusal: string | null;
+    let result: PressResult;
     try {
-      refusal = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
+      result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
     } catch {
-      refusal = UNAVAILABLE;
+      result = UNAVAILABLE;
     }
-    if (!refusal) return;
-    const content = refusalContent(refusal);
+    if (!result) return;
+    const content = typeof result === "string" ? refusalContent(result) : result.message;
     try {
       if (await env.DISCORD_FOLLOWUPS.deliver(application, token, content)) return;
     } catch { /* the binding may be unavailable */ }
