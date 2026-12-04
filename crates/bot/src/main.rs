@@ -237,19 +237,23 @@ async fn main() {
     if cli_args.first().is_some_and(|arg| arg == "commands") {
         std::process::exit(commands_cli::dispatch(&cli_args[1..]).await);
     }
-    if !cli_args.is_empty() && cli_args[0] != "--help" && cli_args[0] != "-h" {
+    let row_staging = matches!(cli_args.as_slice(), [flag] if flag == "--row-staging");
+    if !row_staging && !cli_args.is_empty() {
+        if matches!(cli_args[0].as_str(), "--help" | "-h") {
+            print_backup_help_and_exit().await;
+        }
         let code = backup_cli::dispatch(&cli_args).await;
         // 100 = not a backup subcommand: fall through to serve.
         if code != 100 {
             std::process::exit(code);
         }
-    } else if !cli_args.is_empty() {
-        print_backup_help_and_exit().await;
     }
 
     two_bot_core::metrics::global().mark_process_started();
     logging::init();
-    run(&cli_args).instrument(logging::run_span()).await;
+    run(&cli_args, row_staging)
+        .instrument(logging::run_span())
+        .await;
 }
 
 async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
@@ -285,7 +289,7 @@ async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
         .map_err(|_| "Cannot write analytics rollup")
 }
 
-async fn run(cli_args: &[String]) {
+async fn run(cli_args: &[String], row_staging: bool) {
     command_analytics::install();
     let receiver_config = two_bot_core::internal_action_config::InternalActionConfig::from_env()
         .unwrap_or_else(|_| {
@@ -424,7 +428,6 @@ async fn run(cli_args: &[String]) {
         config.guild_id,
     );
 
-    let row_staging = cli_args.first().is_some_and(|arg| arg == "--row-staging");
     let database_url = if row_staging {
         Some(row_staging_url(&config).unwrap_or_else(|| {
             tracing::error!("row staging requires a lane database and no Discord credentials");
@@ -1404,8 +1407,6 @@ async fn print_backup_help_and_exit() -> ! {
     std::process::exit(code);
 }
 
-/// Validate before spawning: missing bindings park the gateway, whereas a
-/// configured task's failures remain fatal. Errors contain binding names only.
 fn row_staging_url(config: &Config) -> Option<&str> {
     if config.discord_token.is_some() || config.guild_id.is_some() {
         return None;
@@ -1414,7 +1415,7 @@ fn row_staging_url(config: &Config) -> Option<&str> {
     let options = two_bot_core::database_url::connect_options(url).ok()?;
     matches!(
         options.get_database(),
-        Some("two_bot_staging_s1" | "two_bot_staging_s2" | "two_bot_staging_s3")
+        Some("ts-two-bot-next-s1-db" | "ts-two-bot-next-s2-db" | "ts-two-bot-next-s3-db")
     )
     .then_some(url.as_str())
 }
@@ -1428,6 +1429,11 @@ async fn migrate_row_staging(store: &two_bot_store::Store) -> Result<(), sqlx::E
 #[tokio::test]
 async fn row_staging_migrates_a_disposable_database() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI must supply TWO_TEST_DATABASE_URL for the row schema fixture"
+        );
+        eprintln!("SKIP: TWO_TEST_DATABASE_URL is unset");
         return;
     };
     let fixture =
@@ -1447,7 +1453,7 @@ async fn row_staging_migrates_a_disposable_database() {
 
 #[test]
 fn row_staging_refuses_shared_databases_and_discord_credentials() {
-    let url = "postgres://fixture@localhost/two_bot_staging_s1?sslmode=verify-full";
+    let url = "postgres://fixture@localhost/ts-two-bot-next-s1-db?sslmode=verify-full";
     let mut config = Config {
         discord_token: None,
         database_url: Some(two_bot_core::Secret::new(url.to_owned())),
@@ -1461,10 +1467,14 @@ fn row_staging_refuses_shared_databases_and_discord_credentials() {
     config.guild_id = Some(1);
     assert_eq!(row_staging_url(&config), None);
     config.guild_id = None;
-    config.database_url = Some(two_bot_core::Secret::new(url.replace("_staging_s1", "")));
+    config.database_url = Some(two_bot_core::Secret::new(
+        url.replace("ts-two-bot-next-s1-db", "two_bot"),
+    ));
     assert_eq!(row_staging_url(&config), None);
 }
 
+/// Validate before spawning: missing bindings park the gateway, whereas a
+/// configured task's failures remain fatal. Errors contain binding names only.
 fn gateway_prerequisites(config: &Config) -> Result<(&str, &str, u64), &'static str> {
     let token = config
         .discord_token
