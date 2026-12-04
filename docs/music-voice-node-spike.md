@@ -218,7 +218,10 @@ a player alone never sends audio. The run first seats S2 in the channel as a
 silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
 Actions runner; S2 never reaches Cloudflare). It then sends one keyed
 `POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
-release), stops the listener and applies `scripts/ci/music_gate.py`: every join
+release). Each launch gives Cloudflare's allocator up to 45 seconds for SDK
+startup polling within the same lease. Receipt polling gets up to 125 seconds
+to leave room for stop and release in the 180-second request. The workflow
+stops the listener and applies `scripts/ci/music_gate.py`: every join
 recorded, every stop confirmed, zero player inbound media, and zero 4017 closes
 on both sides. At least 98 % of joins must both send media and match one of the
 listener's observations by the player's Discord-assigned SSRC. Repeated or

@@ -14,8 +14,9 @@ const REFUSALS = new Map<unknown, string>([
 ]);
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
-// A receipt covers one cold start, join, synthetic playback and leave.
-const RECEIPT_MS = 150_000;
+// Leave time for stop and release within the staging request's 180 s limit.
+const QUALIFICATION_START_MS = 45_000;
+const RECEIPT_MS = 125_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
@@ -95,12 +96,22 @@ export class MusicBot extends Container<MusicEnv> {
     const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
     // A late exit event from the previous process ignores a "starting" session.
     await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
-    const run = this.startAndWaitForPorts({ startOptions: { envVars: {
-      ...card,
-      MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
-      MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
-      ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
-    } } });
+    const run = this.startAndWaitForPorts({
+      // Serial qualification joins repeatedly destroy and reallocate the same container.
+      // Give the SDK time to recover transient allocation failures within this epoch.
+      ...(session.qualification ? { cancellationOptions: {
+        instanceGetTimeoutMS: 40_000,
+        // SDK 0.3.7 subtracts allocation polls from the port-readiness poll budget.
+        portReadyTimeoutMS: 50_000,
+        abort: AbortSignal.timeout(QUALIFICATION_START_MS),
+      } } : {}),
+      startOptions: { envVars: {
+        ...card,
+        MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
+        MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
+        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
+      } },
+    });
     this.launching = run.catch(() => {});
     try {
       await run;
