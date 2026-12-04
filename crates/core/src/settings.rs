@@ -197,6 +197,7 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     // Test-only reach boundary: which bot accounts the voice runtime treats as
     // human occupants. A dashboard must never widen it.
     ("TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS", SettingClass::EnvOnly),
+    ("TWO_LFG_PILOT_CHANNEL_ID", SettingClass::EnvOnly),
     // --- cold: read once at boot ---
     ("TWO_AUTOMOD", SettingClass::Cold),
     ("TWO_ANNOUNCEMENTS", SettingClass::Hot),
@@ -1328,6 +1329,7 @@ mod tests {
         "TWO_INTERNAL_CONTAINER",
         "TWO_INTERNAL_PORT",
         "TWO_INTERNAL_ROLE_KEYS",
+        "TWO_LFG_PILOT_CHANNEL_ID",
         "TWO_MODERATION",
         "TWO_MODERATION_AUDIT_SECRET",
         "TWO_MODERATION_PROTECTED_ROLE_IDS",

@@ -16,6 +16,9 @@ pub const UNAVAILABLE: &str = "Unable to list game posts. Try /lfg-list again.";
 const END: &str = "End of list.";
 const QUERY: &[u8] = b"lfg-list:v1:open-confirmed:created_at,id:5";
 
+pub const PILOT_COMMAND: &str = "lfg-find";
+pub const PILOT_REFUSAL: &str = "Game discovery is unavailable in this channel.";
+
 /// Shared within one process, including across runtime instances. Restarts make
 /// old pages stale; no credential provisioning or unbounded cursor cache needed.
 static CURSOR_KEY: OnceLock<Secret<[u8; 32]>> = OnceLock::new();
@@ -142,19 +145,30 @@ fn quoted_id(id: &str) -> String {
     }
 }
 
-fn footer(post: &ListPost, guild: &str, channel: &str) -> String {
+fn footer(post: &ListPost, guild: &str, channel: &str, command: &str) -> String {
     let token = ListCursor {
         created_at: post.created_at,
         id: post.id.clone(),
     }
     .encode(guild, channel);
-    format!("Continue: `/lfg-list cursor:{token}`")
+    format!("Continue: `/{command} cursor:{token}`")
 }
 
 /// At most five whole rows plus a continuation. The caller supplies at most
 /// six rows (one lookahead). Never silently truncate a row, ID, title or footer.
 /// Malformed persisted identities/oversized individual rows fail explicitly.
 pub fn render_page(
+    guild: &str,
+    channel: &str,
+    posts: &[ListPost],
+    continued: bool,
+    now: i64,
+) -> Result<String, &'static str> {
+    render_page_for("lfg-list", guild, channel, posts, continued, now)
+}
+
+pub fn render_page_for(
+    command: &str,
     guild: &str,
     channel: &str,
     posts: &[ListPost],
@@ -189,7 +203,7 @@ pub fn render_page(
         let row = message_safety::neutralize_mentions(&row);
         // Reserve this row's actual continuation, not a rough byte estimate.
         let end = if rendered + 1 < posts.len() {
-            footer(post, guild, channel)
+            footer(post, guild, channel, command)
         } else {
             END.into()
         };
@@ -207,7 +221,7 @@ pub fn render_page(
         return Err(UNAVAILABLE);
     };
     if rendered < posts.len() {
-        content.push_str(&footer(last, guild, channel));
+        content.push_str(&footer(last, guild, channel, command));
     } else {
         content.push_str(END);
     }
