@@ -1,7 +1,8 @@
 WITH two_bot_event_store_rollup_bucket AS (
     SELECT $2::timestamptz AS ending,
            $2 - $3::int * interval '24 hours' AS starting,
-           $2 - $4::int * interval '24 hours' AS oldest
+           $2 - $4::int * interval '24 hours' AS oldest,
+           interval '12 hours' AS max_voice_gap
 ), settings AS (
     SELECT COALESCE(s.activity_enabled, true) AS activity,
            COALESCE(s.voice_enabled, true) AS voice
@@ -17,6 +18,7 @@ WITH two_bot_event_store_rollup_bucket AS (
       AND e.event_type IN ('MESSAGE_CREATE', 'GUILD_MEMBER_ADD', 'GUILD_MEMBER_REMOVE', 'VOICE_STATE_UPDATE')
       AND CASE WHEN e.event_type = 'VOICE_STATE_UPDATE'
           THEN s.voice AND e.dedup_key LIKE 'voice-presence:%'
+               AND e.event_time >= b.starting - b.max_voice_gap
           ELSE s.activity AND e.event_time >= b.starting END
       AND e.user_id IS NOT NULL
     LIMIT $5
@@ -48,6 +50,7 @@ WITH two_bot_event_store_rollup_bucket AS (
            extract(epoch FROM following - greatest(event_time, b.starting)) AS seconds
     FROM voice_states CROSS JOIN two_bot_event_store_rollup_bucket b
     WHERE channel_id IS NOT NULL AND following > greatest(event_time, b.starting)
+      AND following <= event_time + b.max_voice_gap
 ), top_text AS (
     SELECT channel_id, count(*) AS total FROM messages GROUP BY channel_id
     ORDER BY total DESC, channel_id LIMIT 5

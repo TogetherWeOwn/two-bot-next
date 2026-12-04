@@ -17,7 +17,8 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
     let now = OffsetDateTime::now_utc();
 
     // Both message key shapes can exist during catch-up. Voice includes a
-    // day-boundary crossing, a mute update, a channel move and a fresh IDENTIFY.
+    // day-boundary crossing, a mute update, a channel move, a fresh IDENTIFY
+    // and a long gap after a potentially missed leave.
     sqlx::query(
         "INSERT INTO event_store
              (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key)
@@ -42,7 +43,9 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
              ('VOICE_STATE_UPDATE', 20, '200000000000000005', '300000000000000012', NULL, 'voice-presence:100000000000000001:old:5'),
              ('VOICE_STATE_UPDATE', 19, '200000000000000005', NULL, NULL, 'voice-presence:100000000000000001:new:1'),
              ('VOICE_STATE_UPDATE', 5, '200000000000000006', '300000000000000010', NULL, 'voice-presence:100000000000000001:new:2'),
-             ('VOICE_STATE_UPDATE', 4, '200000000000000006', NULL, NULL, 'voice-presence:100000000000000001:new:3')
+             ('VOICE_STATE_UPDATE', 4, '200000000000000006', NULL, NULL, 'voice-presence:100000000000000001:new:3'),
+             ('VOICE_STATE_UPDATE', 34, '200000000000000007', '300000000000000012', NULL, 'voice-presence:100000000000000001:gap:1'),
+             ('VOICE_STATE_UPDATE', 20, '200000000000000007', NULL, NULL, 'voice-presence:100000000000000001:gap:2')
          ) AS e(kind, hours, member, channel, message, key)",
     )
     .bind(guild.to_string())
@@ -72,6 +75,47 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
         (4, 18_000, 4)
     );
     assert_eq!(report.text_channels[0].total, 3);
+
+    // Keep these captures physically present so the reader must apply privacy.
+    sqlx::query(
+        "INSERT INTO event_store
+             (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key,
+              actor_id, target_id, inviter_id)
+         SELECT $1, 'MESSAGE_CREATE', $2::timestamptz - interval '3 hours',
+                CASE WHEN e.key = '414' THEN '200000000000000002'
+                     ELSE '200000000000000009' END,
+                '300000000000000002', e.key, e.key,
+                e.actor, e.target, e.inviter
+         FROM (VALUES
+             ('411', '200000000000000008', NULL, NULL),
+             ('412', NULL, '200000000000000008', NULL),
+             ('413', NULL, NULL, '200000000000000008'),
+             ('414', NULL, NULL, NULL)
+         ) AS e(key, actor, target, inviter)",
+    )
+    .bind(guild.to_string())
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("rows surviving privacy changes");
+    sqlx::query(
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, '200000000000000008')",
+    )
+    .bind(guild.to_string())
+    .execute(pool)
+    .await
+    .expect("opt-out suppression without a sweep");
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests
+             (request_id, guild_id, user_id, status, completed_at, receipt_id)
+         VALUES ('completed', $1, '200000000000000002', 'completed',
+                 $2::timestamptz - interval '2 hours', 'fixture')",
+    )
+    .bind(guild.to_string())
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("completed erasure between two messages");
 
     let db = CutoverDb::from_pool(pool.clone());
     privacy::opt_out_member(&db, &guild.to_string(), "200000000000000001", "fixture")
