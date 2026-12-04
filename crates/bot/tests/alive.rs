@@ -312,7 +312,11 @@ impl Bot {
             .await
             .expect("SIGTERM exit deadline")
             .unwrap();
-        assert_eq!(status.code(), Some(exit_code), "unexpected exit: {status}");
+        if exit_code == 0 {
+            assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
+        } else {
+            assert_eq!(status.code(), Some(exit_code), "unexpected exit: {status}");
+        }
         self.drain().await;
     }
 
@@ -801,8 +805,12 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
                 .execute("ALTER TABLE gateway_sessions_probe RENAME TO gateway_sessions")
                 .await
                 .unwrap();
+            assert_eq!(raw_url(db).await.as_deref(), Some(url));
+        } else {
+            assert!(db.store().load().await.unwrap().is_none());
+            assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
         }
-        assert_eq!(raw_url(db).await.as_deref(), both_fail.then_some(url));
+        assert!(bot.cleanup().await, "probe teardown");
     }
 }
 
