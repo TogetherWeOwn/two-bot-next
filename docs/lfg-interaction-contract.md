@@ -6,6 +6,10 @@
 channel only. It retains the announcements and configured-guild gates, but an
 automation pause does not block this read. No new role grants are required.
 
+`/lfg-find` gives members the same private list and jump links in `TWO_LFG_PILOT_CHANNEL_ID` after checking View Channel and Read Message History. Continue with `/lfg-find cursor:<token>`.
+The binding is limited to the TWO and staging bot/guild pairs. Clear it and verify the guild registry after the protected restart to disable the pilot.
+Pilot organizer commands still require Manage Events. Close and signup check the stored channel, and signup checks the message ID.
+
 Only open posts with a confirmed, canonical Discord message identity are listed.
 Unconfirmed/delivery-uncertain and closed posts are excluded. Today's LFG policy
 has no automatic start-time expiry, so past starts remain visible and labeled
@@ -37,14 +41,6 @@ The Select parser and direct interaction service validate post IDs with the
 same `lfg::valid_post_id` predicate as Close: nonempty and at most 128 UTF-16
 units. Whitespace is not trimmed; multibyte UTF-8 byte length is not the
 bound. Invalid Select IDs produce no store, audit or channel operation.
-
-## Find a game as a TWO member
-
-`/lfg-find` lists open games privately in `TWO_LFG_PILOT_CHANNEL_ID` for the TWO or staging bot and guild pair.
-Each page uses one bounded lookup after checking View Channel and Read Message History.
-Open a jump link to sign up on the original post or continue with `/lfg-find cursor:<token>`.
-Pilot organizer commands still require Manage Events. Close and signup check the saved channel, and signup checks the message ID.
-Remove the binding and verify the guild registry after the protected restart to disable the pilot.
 
 ## Edit an existing game post
 

@@ -89,10 +89,9 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, gates: RouterGates) -> Interacti
 const PILOT_VIEW: Permissions = Permissions::VIEW_CHANNEL.union(Permissions::READ_MESSAGE_HISTORY);
 
 fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest, channel: Option<&str>) -> InteractionRuntime {
-    let guild = LIVE_GUILD_ID.parse().expect("live guild ID");
     let app = LIVE_BOT_APPLICATION_ID.parse().expect("live app ID");
     let mut router = InteractionRouter::new(RouterGates {
-        configured_guild: Some(guild),
+        configured_guild: Some(LIVE_GUILD_ID.parse().expect("live guild ID")),
         announcements: false,
         ..gates()
     });

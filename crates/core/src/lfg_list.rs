@@ -13,11 +13,10 @@ pub const MAX_CURSOR_LEN: usize = 512;
 pub const EMPTY: &str = "No open game posts in this channel.";
 pub const INVALID_PAGE: &str = "This list page is invalid or stale. Run /lfg-list again.";
 pub const UNAVAILABLE: &str = "Unable to list game posts. Try /lfg-list again.";
-const END: &str = "End of list.";
-const QUERY: &[u8] = b"lfg-list:v1:open-confirmed:created_at,id:5";
-
 pub const PILOT_COMMAND: &str = "lfg-find";
 pub const PILOT_REFUSAL: &str = "Game discovery is unavailable in this channel.";
+const END: &str = "End of list.";
+const QUERY: &[u8] = b"lfg-list:v1:open-confirmed:created_at,id:5";
 
 /// Shared within one process, including across runtime instances. Restarts make
 /// old pages stale; no credential provisioning or unbounded cursor cache needed.
