@@ -8,7 +8,8 @@
 //! stamped build identity, so a deploy records what it serves without
 //! judging readiness.
 
-use std::sync::{atomic::AtomicBool, Arc};
+use std::io::Read;
+use std::sync::{atomic::AtomicBool, Arc, OnceLock};
 
 use axum::{http::StatusCode, routing::get, Json, Router};
 use tokio::{net::TcpListener, sync::RwLock};
@@ -18,6 +19,53 @@ use two_bot_core::{ComponentStatus, HealthReport};
 
 use crate::gateway::GatewayState;
 use crate::gateway_failure::{FailureSlot, GatewayFailure};
+
+const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
+    Some(revision) => revision,
+    None => "unknown",
+};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeployStamp {
+    build_id: String,
+    deploy_id: String,
+}
+
+fn deploy_stamp() -> (&'static str, &'static str) {
+    let compiled_build = option_env!("BOT_BUILD_ID").unwrap_or("unknown");
+    let compiled_deploy = option_env!("BOT_DEPLOY_ID").unwrap_or("unknown");
+    if BUILD_REVISION == "unknown" || compiled_build != "unknown" || compiled_deploy != "unknown" {
+        return (compiled_build, compiled_deploy);
+    }
+    // The deploy job adds this root-owned file to the final image. Keep the
+    // source revision compiled into the binary and ignore process env overrides.
+    static STAMP: OnceLock<Option<DeployStamp>> = OnceLock::new();
+    let stamp = STAMP.get_or_init(|| {
+        let mut bytes = Vec::new();
+        std::fs::File::open("/etc/two-bot-build-identity.json")
+            .ok()?
+            .take(257)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 256 {
+            return None;
+        }
+        let stamp: DeployStamp = serde_json::from_slice(&bytes).ok()?;
+        let (run, attempt) = stamp.build_id.split_once('-')?;
+        let (_, sha7) = stamp.deploy_id.rsplit_once('+')?;
+        ([run, attempt].into_iter().all(|id| {
+            !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+        }) && Some(sha7) == BUILD_REVISION.get(..7)
+            && stamp.deploy_id.len() <= 32)
+            .then_some(stamp)
+    });
+    stamp
+        .as_ref()
+        .map_or((compiled_build, compiled_deploy), |stamp| {
+            (stamp.build_id.as_str(), stamp.deploy_id.as_str())
+        })
+}
 
 /// Staging rollback-drill injection (docs/staging-rollout-gate.md): when
 /// active, readiness reports the gateway `down` through the real `/readyz`
@@ -307,15 +355,16 @@ pub(crate) async fn readiness(
     .await;
     let (code, health) = with_injected_gateway_failure(code, health, state.gateway_fail_injected);
     let (code, health) = with_token_state(code, health, token_invalid);
+    let (build_id, deploy_id) = deploy_stamp();
     (
         code,
         ReadinessReport {
             health,
             jobs,
             gateway_failure: state.failure.get(),
-            build_revision: option_env!("BOT_BUILD_REVISION").unwrap_or("unknown"),
-            build_id: option_env!("BOT_BUILD_ID").unwrap_or("unknown"),
-            deploy_id: option_env!("BOT_DEPLOY_ID").unwrap_or("unknown"),
+            build_revision: BUILD_REVISION,
+            build_id,
+            deploy_id,
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
         },
     )
@@ -343,10 +392,11 @@ pub(crate) struct VersionReport {
 }
 
 async fn version() -> Json<VersionReport> {
+    let (build_id, deploy_id) = deploy_stamp();
     Json(VersionReport {
-        deploy_id: option_env!("BOT_DEPLOY_ID").unwrap_or("unknown"),
-        sha: option_env!("BOT_BUILD_REVISION").unwrap_or("unknown"),
-        build_id: option_env!("BOT_BUILD_ID").unwrap_or("unknown"),
+        deploy_id,
+        sha: BUILD_REVISION,
+        build_id,
     })
 }
 
