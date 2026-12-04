@@ -1706,6 +1706,12 @@ struct MemberState {
     joined_at_ms: u64,
 }
 
+#[derive(Debug)]
+struct MemberAccessSnapshot {
+    roles: Vec<Id<RoleMarker>>,
+    lobby_allowed: bool,
+}
+
 /// Wall-clock millis for V2 tenure stamps. Coarse ordering only: equal
 /// stamps fall back to ascending member id in `decide_ownership`.
 fn wall_ms() -> u64 {
@@ -1732,7 +1738,7 @@ pub(crate) struct LiveState {
     members: HashMap<Snowflake, MemberState>,
     /// Guild-scoped role IDs per member, mirrored from the gateway cache.
     /// Missing entries fail closed for target-authority checks.
-    member_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    member_roles: HashMap<Snowflake, MemberAccessSnapshot>,
     bot: Option<BotAccess>,
     protected_channels: HashSet<Snowflake>,
     /// Join-to-create creator channels plus the generator channel: joins into
@@ -1939,13 +1945,12 @@ impl LiveState {
     /// list is incomplete, and the caller must fail closed.
     fn guild_member_permissions(&self, guild: Snowflake, member: Snowflake) -> Option<Permissions> {
         let bot = self.bot.as_ref()?;
-        let roles = self.member_roles.get(&member)?;
-        let member_roles: Vec<Id<RoleMarker>> = roles.iter().map(|id| Id::new(*id)).collect();
+        let access = self.member_roles.get(&member)?;
         effective_permissions(
             guild,
             bot.guild_owner_id,
             member,
-            &member_roles,
+            &access.roles,
             &bot.roles,
             &[],
         )
@@ -2121,7 +2126,20 @@ impl LiveGuild {
                 )
             })
             .collect();
-        live.member_roles = snapshot.member_roles;
+        live.member_roles = snapshot
+            .member_roles
+            .into_iter()
+            .map(|(id, roles)| {
+                let roles = roles.into_iter().map(Id::new).collect();
+                (
+                    id,
+                    MemberAccessSnapshot {
+                        roles,
+                        lobby_allowed: false,
+                    },
+                )
+            })
+            .collect();
         live.bot = Some(snapshot.bot);
         live.empty_since.clear();
         let channels: Vec<_> = live.channels.keys().copied().collect();
@@ -2285,12 +2303,36 @@ impl LiveGuild {
         let mut live = self.write_state();
         match roles {
             Some(roles) => {
-                live.member_roles.insert(member, roles);
+                live.member_roles
+                    .entry(member)
+                    .or_insert_with(|| MemberAccessSnapshot {
+                        roles: Vec::new(),
+                        lobby_allowed: false,
+                    })
+                    .roles = roles.into_iter().map(Id::new).collect();
             }
             None => {
                 live.member_roles.remove(&member);
             }
         }
+    }
+
+    fn set_member_access(
+        &self,
+        member: Snowflake,
+        roles: &[Id<RoleMarker>],
+        pending: bool,
+        timeout_until_ms: Option<i64>,
+    ) {
+        self.write_state().member_roles.insert(
+            member,
+            MemberAccessSnapshot {
+                roles: roles.to_vec(),
+                lobby_allowed: !pending
+                    && timeout_until_ms
+                        .is_none_or(|until| i128::from(until) <= i128::from(wall_ms())),
+            },
+        );
     }
 
     /// Validate logging targets against the live cache, not resolved picker data.
@@ -3949,17 +3991,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         rooms
     }
 
-    /// The member's currently owned live rooms for `/myroom`, as channel
-    /// references in channel order. `None` unless live evidence is
-    /// authoritative (gateway connected, snapshot ready, worker not halted),
-    /// matching `kick_room_of`: a disconnected or just-loaded worker may
-    /// track rooms Discord no longer has, so it must not call them live.
-    /// Ownership is the current `owner_id`, never the original creator; a
-    /// channel absent from this one live snapshot (already deleted on
-    /// Discord) is excluded. Channel references only — no privacy label or
-    /// ACL classification is part of this read.
-    /// Pure in-memory read: no store, queue or Discord touch.
-    pub fn live_owned_rooms(&self, member: Snowflake) -> Option<Vec<Snowflake>> {
+    /// Read the caller's owned rooms and the empty-state lobby from one
+    /// authoritative gateway snapshot. Uses only in-memory state.
+    fn live_myrooms(&self, member: Snowflake) -> Option<MyRoomsReply> {
         let live = self.live.read_state();
         if !live.ready || self.halted {
             return None;
@@ -3973,22 +4007,53 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .map(|(channel, _)| *channel)
             .collect();
         rooms.sort_unstable();
-        Some(rooms)
+        let creator_lobby = if rooms.is_empty() && may_create_room(&self.access) {
+            self.joinable_creator_lobby(&live, member)
+        } else {
+            None
+        };
+        Some(MyRoomsReply {
+            rooms,
+            creator_lobby,
+        })
     }
 
-    /// Whether joining a creator channel could currently start a room: the
-    /// guild-wide creation switch is on and at least one configured creator
-    /// channel is present in the live snapshot (a deleted lobby keeps its id
-    /// in `creator_channels`). `/myroom` shows the join guidance only when
-    /// this is true, so an empty reply never points at an unavailable path.
-    pub fn creation_available(&self) -> bool {
-        if !may_create_room(&self.access) {
-            return false;
+    fn joinable_creator_lobby(&self, live: &LiveState, member: Snowflake) -> Option<Snowflake> {
+        let access = live.member_roles.get(&member)?;
+        let bot = live.bot.as_ref()?;
+        let guild = self.live.guild_id;
+        let guild_permissions = live.guild_member_permissions(guild, member)?;
+        if !access.lobby_allowed
+            || may_use_command(
+                &self.access,
+                &AccessMember {
+                    is_admin: is_voice_admin(Some(guild_permissions)),
+                    roles: access.roles.iter().map(|id| id.get()).collect(),
+                },
+                "myroom",
+            ) != AccessDecision::Allow
+        {
+            return None;
         }
-        let live = self.live.read_state();
-        live.creator_channels
-            .iter()
-            .any(|channel| live.channels.contains_key(channel))
+        // The worker's configured creators are the ones that accept join
+        // tickets. The occupancy filter also includes protected infrastructure.
+        self.creators
+            .keys()
+            .filter_map(|id| {
+                let channel = live.channels.get(id)?;
+                let permissions = effective_permissions(
+                    guild,
+                    bot.guild_owner_id,
+                    member,
+                    &access.roles,
+                    &bot.roles,
+                    channel.permission_overwrites.as_deref()?,
+                )?;
+                (channel.kind == ChannelType::GuildVoice
+                    && permissions.contains(Permissions::VIEW_CHANNEL | Permissions::CONNECT))
+                .then_some(*id)
+            })
+            .min()
     }
 
     /// Replace the caps and cooldown used by the durable create admission
@@ -8044,7 +8109,7 @@ enum ActorCommand {
         reply: oneshot::Sender<JoinReply>,
     },
     /// Read-only `/myroom`: the member's currently owned live room channel
-    /// references plus whether room creation is open for guidance text.
+    /// references and an eligible creator lobby for an empty list.
     /// Answered from live worker state only; never touches the store.
     MyRooms {
         member: Snowflake,
@@ -8053,12 +8118,11 @@ enum ActorCommand {
 }
 
 /// One `/myroom` worker answer: owned live channel references in channel
-/// order plus whether room creation is open, so the empty reply's join
-/// guidance is shown only when a creator lobby could actually be joined.
+/// order, or one eligible creator lobby when the caller owns no live room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyRoomsReply {
     pub rooms: Vec<Snowflake>,
-    pub creation_available: bool,
+    pub creator_lobby: Option<Snowflake>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -9742,19 +9806,7 @@ where
                         self.update_live(guild_id, |live| live.refresh_bot(access));
                     }
                 }
-                // Keep VK-01 target authority current: a role granted after a
-                // vote started must be observed before enforcement.
                 let member_id = updated.user.id.get();
-                let roles: Option<Vec<Snowflake>> = {
-                    let guild_key = Id::new(guild_id);
-                    let user_key = Id::new(member_id);
-                    cache
-                        .member(guild_key, user_key)
-                        .map(|member| member.roles().iter().map(|id| id.get()).collect())
-                };
-                // Prefer the event's role list when the cache has not caught up.
-                let roles =
-                    roles.or_else(|| Some(updated.roles.iter().map(|id| id.get()).collect()));
                 // A nickname change renders into `@@owner@@` rooms: forward it
                 // as a display update so the worker's directory (which the
                 // background re-render reads) never stays behind the fresh
@@ -9774,9 +9826,21 @@ where
                     })
                     .unwrap_or_else(|| updated.user.name.clone());
                 if let Some(actor) = self.live_actor(guild_id) {
-                    actor.live.set_member_roles(member_id, roles);
+                    actor.live.set_member_access(
+                        member_id,
+                        &updated.roles,
+                        updated.pending,
+                        updated
+                            .communication_disabled_until
+                            .map(|time| time.as_micros() / 1000),
+                    );
                     let _ = actor.try_send_command(ActorCommand::Display { member_id, display });
                 }
+            }
+            Event::MemberRemove(removed) => {
+                self.update_live(removed.guild_id.get(), |live| {
+                    live.set_member_roles(removed.user.id.get(), None);
+                });
             }
             // A warm RESUME replays missed dispatches before RESUMED; only then
             // may cached occupancy become authoritative again. READY alone is
@@ -10826,10 +10890,7 @@ fn apply_command<S: RoomPersistence, H: RoomWrites>(
             let _ = reply.send(worker.apply_join_decision(decision));
         }
         ActorCommand::MyRooms { member, reply } => {
-            let _ = reply.send(worker.live_owned_rooms(member).map(|rooms| MyRoomsReply {
-                rooms,
-                creation_available: worker.creation_available(),
-            }));
+            let _ = reply.send(worker.live_myrooms(member));
         }
     }
     accepted_join
@@ -14744,7 +14805,7 @@ where
             };
             let (text, kind) = match runtime.run_myrooms(guild_id, actor_id).await {
                 Some(answer) => (
-                    myroom_render(&answer.rooms, answer.creation_available),
+                    myroom_render(&answer.rooms, answer.creator_lobby),
                     two_bot_discord::brand::EmbedKind::Ok,
                 ),
                 None => {
@@ -16356,6 +16417,30 @@ where
                 return;
             };
             let interaction = created.0.clone();
+            if matches!(command, Some(VoiceCommand::MyRoom)) {
+                // A member outside voice may be absent from the last voice
+                // snapshot. Record this Discord member before handing off to
+                // the responder, so later member updates can supersede it.
+                if let (Some(guild), Some(member)) =
+                    (interaction_guild(&interaction), interaction.member.as_ref())
+                {
+                    if let Some(user) = &member.user {
+                        let pending = cache
+                            .member(Id::new(guild), user.id)
+                            .is_none_or(|cached| cached.pending());
+                        self.runtime.update_live(guild, |live| {
+                            live.set_member_access(
+                                user.id.get(),
+                                &member.roles,
+                                pending,
+                                member
+                                    .communication_disabled_until
+                                    .map(|time| time.as_micros() / 1000),
+                            );
+                        });
+                    }
+                }
+            }
             let vanity_code = vanity_code_from_cache(cache, &interaction);
             // The stored override resolves only for `/invite` (the sole
             // renderer of `invite_code`): other interactions keep the plain

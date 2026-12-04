@@ -16,6 +16,12 @@ const GUEST: u64 = 301;
 
 type Worker = GuildRoomWorker<Store, Http>;
 
+impl Worker {
+    fn live_owned_rooms(&self, member: Snowflake) -> Option<Vec<Snowflake>> {
+        self.live_myrooms(member).map(|answer| answer.rooms)
+    }
+}
+
 /// The room 500 fixture (owner `OWNER`, occupant `GUEST`), with fake channel
 /// ids starting above the room so a created Join channel never collides.
 fn parts() -> (LiveGuild, Store, Http, Trace) {
@@ -1284,7 +1290,7 @@ async fn myroom_without_a_worker_says_warming_up_never_that_no_room_is_owned() {
         replies,
         ["The voice worker isn't warmed up yet — try again in a moment."]
     );
-    assert_ne!(replies[0], myroom_render(&[], false));
+    assert_ne!(replies[0], myroom_render(&[], None));
 }
 
 #[tokio::test]
@@ -1313,7 +1319,7 @@ async fn myroom_with_a_worker_that_drops_the_reply_says_the_worker_stopped() {
     };
     let replies = myroom_replies(&runtime, Some(actor)).await;
     assert_eq!(replies, [WORKER_LOST_REPLY]);
-    assert_ne!(replies[0], myroom_render(&[], false));
+    assert_ne!(replies[0], myroom_render(&[], None));
 }
 
 #[tokio::test]
@@ -1333,7 +1339,7 @@ async fn myroom_read_fails_closed_without_authoritative_live_evidence() {
 
 #[tokio::test]
 async fn myroom_through_a_running_actor_never_lists_rooms_while_disconnected() {
-    // Pins the actor dispatch to `live_owned_rooms`: reading the tracked rows
+    // Pins the actor dispatch to `live_myrooms`: reading the tracked rows
     // without the live snapshot would list stale rooms as live here.
     let (live, store, http, _) = parts();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
@@ -1350,8 +1356,8 @@ async fn myroom_through_a_running_actor_never_lists_rooms_while_disconnected() {
     });
     let replies = myroom_replies(&runtime, Some(actor)).await;
     assert_eq!(replies, [WORKER_LOST_REPLY]);
-    assert_ne!(replies[0], myroom_render(&[ROOM], false));
-    assert_ne!(replies[0], myroom_render(&[], false));
+    assert_ne!(replies[0], myroom_render(&[ROOM], None));
+    assert_ne!(replies[0], myroom_render(&[], None));
     runtime.actors.lock().unwrap().clear();
     handle.abort();
 }
@@ -1371,28 +1377,15 @@ async fn myroom_read_excludes_deleted_channels_before_reconciliation() {
 #[tokio::test]
 async fn myroom_empty_reply_shows_join_guidance_only_when_creation_is_open() {
     let (live, store, http, _) = parts();
-    // The fixture wires a creator lobby and leaves creation on: guidance shows.
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    assert!(worker.creation_available());
-    // The guild-wide creation switch off hides it even with a lobby wired.
+    worker.live.set_member_access(GUEST, &[], false, None);
+    let lobby = |worker: &Worker| worker.live_myrooms(GUEST).unwrap().creator_lobby;
+    assert_eq!(lobby(&worker), Some(CREATOR));
     worker.access.room_creation_enabled = false;
-    assert!(!worker.creation_available());
-    // A deleted lobby keeps its configured id but is no longer joinable.
+    assert_eq!(lobby(&worker), None);
     worker.access.room_creation_enabled = true;
     worker.live.remove_channel(CREATOR);
-    assert!(!worker.creation_available());
-    assert_eq!(
-        myroom_render(&[], true),
-        format!(
-            "{}{}",
-            two_bot_core::voice_utilities::MYROOM_EMPTY,
-            two_bot_core::voice_utilities::MYROOM_CREATION_GUIDANCE
-        )
-    );
-    assert_eq!(
-        myroom_render(&[], false),
-        two_bot_core::voice_utilities::MYROOM_EMPTY
-    );
+    assert_eq!(lobby(&worker), None);
 }
 
 #[test]
