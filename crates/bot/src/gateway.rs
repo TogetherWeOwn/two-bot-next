@@ -54,7 +54,10 @@ mod tls_pqc_tests;
 /// Install the process-wide rustls crypto provider (aws-lc-rs) unless one is set.
 ///
 /// aws-lc-rs with `prefer-post-quantum` offers the hybrid X25519MLKEM768 group
-/// first and keeps classic X25519 as fallback (`tls_pqc_tests`). Building a
+/// first and keeps classic X25519 as fallback (`tls_pqc_tests`). A long-lived
+/// config remembers the group each host last negotiated and sends that key
+/// share first, so a host that enables hybrid later is fully picked up on the
+/// next process start (every deploy). Building a
 /// [`Shard`] panics without exactly one provider. The binary calls
 /// this at startup; tests call it on demand (`install_default` succeeds only
 /// once per process, hence the `get_default` guard).
