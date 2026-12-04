@@ -1,6 +1,8 @@
+from contextlib import chdir
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -60,6 +62,33 @@ class RuntimeImageTests(unittest.TestCase):
 
     def admit(self):
         runtime.load_archive(self.args, self.api, self.download, self.docker)
+
+    def test_main_admits_archive_from_wrangler_directory(self):
+        root = self.args.context.parent
+        marker = root / runtime.PRODUCER
+        marker.parent.mkdir()
+        marker.touch()
+        wrangler = root / "wrangler"
+        wrangler.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "add", "--", runtime.PRODUCER], cwd=root, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fixture"],
+            cwd=root, check=True,
+        )
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wrangler, text=True).strip()
+        with (
+            chdir(wrangler),
+            patch.dict("os.environ", {"GITHUB_RUN_ID": "700", "GITHUB_RUN_ATTEMPT": "1",
+                                      "DEPLOY_ID": f"2026.12.04.1+{sha[:7]}"}),
+            patch.object(sys, "argv", ["deploy_runtime_image.py", "--sha", sha,
+                                       "--context", str(self.args.context)]),
+            patch.object(runtime, "load_archive") as load,
+        ):
+            self.assertEqual(runtime.main(), 0)
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[0].sha, sha)
 
     def test_build_context_for_the_loaded_digest(self):
         self.admit()
