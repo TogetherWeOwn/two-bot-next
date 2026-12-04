@@ -136,6 +136,7 @@ async fn profile_without_xp_row_is_unranked_on_empty_and_populated_boards(
 ) -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
     let pool = fixture.pool().clone();
+    let now = two_bot_core::parse_iso_millis(&at(0)).expect("fixture time");
     for member_count in [0, 1] {
         if member_count == 1 {
             store::award_message(&pool, GUILD, B, &at(0), None, None, false).await?;
@@ -145,6 +146,10 @@ async fn profile_without_xp_row_is_unranked_on_empty_and_populated_boards(
         let profile = store::profile(&pool, GUILD, A).await?;
         assert_eq!(profile.rank, None);
         assert_eq!(profile.member_count, member_count);
+        assert_eq!(
+            store::visible_rank(&pool, GUILD, A, now).await?,
+            Some((0, None, member_count, VoiceSeedingRank::default()))
+        );
         assert_eq!(
             (
                 profile.xp,
@@ -177,9 +182,9 @@ async fn profile_without_xp_row_is_unranked_on_empty_and_populated_boards(
 async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
 ) -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
-    let pool = fixture.pool().clone();
+    let pool = fixture.pool();
     let higher = "100000000000000003";
-    store::award_message(&pool, GUILD, higher, &at(0), None, None, false).await?;
+    let awarded = store::award_message(pool, GUILD, higher, &at(0), None, None, false).await?;
     for member in [B, A] {
         sqlx::query(
             "INSERT INTO member_levels (guild_id, member_id, xp, updated_at)
@@ -188,11 +193,11 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
         .bind(GUILD)
         .bind(member)
         .bind(at(0))
-        .execute(&pool)
+        .execute(pool)
         .await?;
     }
     for (member, rank) in [(A, 2), (B, 3)] {
-        let profile = store::profile(&pool, GUILD, member).await?;
+        let profile = store::profile(pool, GUILD, member).await?;
         assert_eq!(
             (profile.xp, profile.level, profile.rank),
             (0, 0, Some(rank))
@@ -202,7 +207,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
             .content
             .contains(&format!("Rank **#{rank}** of **3**")));
     }
-    let board = store::leaderboard(&pool, GUILD, 10).await?;
+    let board = store::leaderboard(pool, GUILD, 10).await?;
     assert_eq!(
         board
             .iter()
@@ -210,35 +215,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
             .collect::<Vec<_>>(),
         vec![(higher, 1), (A, 2), (B, 3)]
     );
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
-async fn visible_rank_counts_only_visible_guild_levels_and_respects_seeding_privacy(
-) -> Result<(), two_bot_core::LevelingStoreError> {
-    let fixture = database().await;
-    let pool = fixture.pool();
-    let hidden = "100000000000000003";
-    let unranked = "100000000000000004";
     let now = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").expect("fixture time");
-    assert_eq!(
-        store::visible_rank(pool, GUILD, unranked, now).await?,
-        Some((0, None, 0, VoiceSeedingRank::default()))
-    );
-
-    sqlx::query(
-        "INSERT INTO member_levels (guild_id, member_id, xp, imported_xp, updated_at)
-         VALUES ($1, $2, 0, 0, now()), ($1, $3, 0, 0, now()),
-                ($1, $4, 100, 100, now()), ('other-guild', $5, 200, 200, now())",
-    )
-    .bind(GUILD)
-    .bind(A)
-    .bind(B)
-    .bind(hidden)
-    .bind(unranked)
-    .execute(pool)
-    .await?;
     sqlx::query(
         "INSERT INTO member_voice_seeding_stats
            (guild_id, member_id, rooms_sparked_lifetime, current_streak_days,
@@ -277,18 +254,18 @@ async fn visible_rank_counts_only_visible_guild_levels_and_respects_seeding_priv
          VALUES ($1, $2), ('other-guild', $3)",
     )
     .bind(GUILD)
-    .bind(hidden)
+    .bind(higher)
     .bind(A)
     .execute(pool)
     .await?;
 
-    for (member, rank) in [(A, Some(1)), (B, Some(2)), (unranked, None)] {
+    for (member, rank) in [(A, 1), (B, 2)] {
         assert_eq!(
             store::visible_rank(pool, GUILD, member, now).await?,
-            Some((0, rank, 2, VoiceSeedingRank::default()))
+            Some((0, Some(rank), 2, VoiceSeedingRank::default()))
         );
     }
-    assert_eq!(store::visible_rank(pool, GUILD, hidden, now).await?, None);
+    assert_eq!(store::visible_rank(pool, GUILD, higher, now).await?, None);
 
     sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
@@ -306,12 +283,12 @@ async fn visible_rank_counts_only_visible_guild_levels_and_respects_seeding_priv
     );
     sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
-        .bind(hidden)
+        .bind(higher)
         .execute(pool)
         .await?;
     assert_eq!(
-        store::visible_rank(pool, GUILD, hidden, now).await?,
-        Some((100, Some(1), 3, VoiceSeedingRank::default()))
+        store::visible_rank(pool, GUILD, higher, now).await?,
+        Some((awarded.total_xp, Some(1), 3, VoiceSeedingRank::default()))
     );
     assert_eq!(
         store::visible_rank(pool, GUILD, B, now).await?,
