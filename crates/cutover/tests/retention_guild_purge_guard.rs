@@ -124,7 +124,10 @@ async fn guild_purge_removes_omitted_instance_fences_and_references_together() {
     let live = run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
-    assert_eq!(dry.guild_rows_purged, 6);
+    assert_eq!(
+        dry.guild_rows_purged, 7,
+        "six event rows and the departed guild's music deletion code"
+    );
     assert_eq!(live.guild_rows_purged, dry.guild_rows_purged);
     assert_eq!(
         session_members(db.pool()).await,
@@ -237,8 +240,8 @@ async fn attendance_ttl_counts_and_prunes_before_guild_purge() {
         "only sessions strictly older than 90 elapsed days by join time"
     );
     assert_eq!(
-        dry.guild_rows_purged, 2,
-        "only the exact-cutoff session and its window"
+        dry.guild_rows_purged, 3,
+        "the exact-cutoff session, its window, and the completed member's music deletion code"
     );
     assert_eq!(dry.deletions_completed, 1);
     assert_eq!(
@@ -254,7 +257,7 @@ async fn attendance_ttl_counts_and_prunes_before_guild_purge() {
     assert_eq!(live.attendance_raw_deleted, dry.attendance_raw_deleted);
     assert_eq!(live.guild_rows_purged, dry.guild_rows_purged);
     assert_eq!(live.deletions_completed, dry.deletions_completed);
-    assert_eq!(live.total_deleted(), 4);
+    assert_eq!(live.total_deleted(), 5);
     let survivors: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT s.guild_id, s.member_id, s.channel_id FROM event_voice_sessions s
          JOIN event_attendance_windows w ON w.guild_id = s.guild_id AND w.event_key = ANY(s.event_keys)
