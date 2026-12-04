@@ -72,9 +72,12 @@ also selected by dependency manifests (`Cargo.toml`, `Cargo.lock`, `deny.toml`,
 and the selectors or their regression suites themselves; any other
 unrecognised path fails closed to full jobs. The only `.github/` files that
 select nothing are `CODEOWNERS`, `dependabot.yml` and the PR template.
-Docs-only and worker-UI-only PRs skip it. The full list lives in
-`scripts/job-inputs.py` (`classify()`/`selection()`), which is authoritative
-when this guide and the selector disagree.
+Docs-only and worker-UI-only PRs skip it. Drafts limited to the allowlisted
+offline soak tooling and fixtures defer the scan when both the PR head and
+merge candidate meet the selector's Docker exclusion and diff checks. The
+ready-for-review run scans the lockfile and images. The full policy lives in
+`scripts/job-inputs.py`, which is authoritative when this guide and the
+selector disagree.
 
 Not every Markdown change deselects the scan: docs whose content is read by
 PR-run code (for example `docs/parity.md`, `docs/cutover.md`,
