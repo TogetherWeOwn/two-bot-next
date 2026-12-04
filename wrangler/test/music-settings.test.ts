@@ -68,7 +68,7 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
     [signed(`{"guild_id":"${GUILD}","auto\\u0070lay":true}`), 400],
     [signed(`{"autoplay":true,"guild_id":"${GUILD}"}`), 400],
     [signed(body, { target: `${TARGET}?` }), 404],
-    [signed(body, { target: `${TARGET}?x=1` }), 404],
+    [signed(`\ufeff${body}`), 400],
     [signed(body, { target: "/internal/search" }), 404],
   ] as const;
   for (const [request, status] of refused) {

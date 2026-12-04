@@ -68,7 +68,7 @@ export function poolSize(env: MusicEnv): number {
 /** A guild then one setting, byte for byte as two-bot writes it: no repeated or escaped key. */
 function settingsChange(body: Uint8Array): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
   try {
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body); // a BOM stays and fails
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const { guild_id: guild, autoplay, accent } = parsed as Record<string, unknown>;

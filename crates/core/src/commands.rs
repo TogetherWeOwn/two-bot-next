@@ -346,10 +346,10 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 CommandOptionType::Boolean,
             )
             .required()]),
-            sub("accent", "Staff: color the now-playing card").sub_options(vec![
+            sub("accent", "Staff: save the card accent preference").sub_options(vec![
                 CommandOption::new(
                     "style",
-                    "What the card's accent color follows",
+                    "Accent preference to save",
                     CommandOptionType::String,
                 )
                 .required()
