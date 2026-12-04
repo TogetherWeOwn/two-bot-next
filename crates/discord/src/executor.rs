@@ -6330,29 +6330,23 @@ mod tests {
         assert_eq!(gate.attempts.load(Ordering::Relaxed), 1);
         // Check before confirmation and advance past the retry timer without
         // polling the next attempt. Resume real time for loopback I/O.
-        let scrape = METRICS.render(None);
-        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
-            assert!(scrape.contains(&format!(
-                "two_bot_interaction_ack_phase_seconds_count{{kind=\"component\",phase=\"{phase}\"}} 0\n"
-            )));
+        for sample in METRICS.interaction_ack_phases().samples {
+            assert_eq!(sample.count, 0);
         }
         advance(Duration::from_millis(120)).await;
         resume();
         callback.await.unwrap();
         assert!(server.await.unwrap().starts_with(b"POST "));
         assert_eq!(gate.attempts.load(Ordering::Relaxed), 2);
-        let scrape = METRICS.render(None);
-        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
-            assert!(scrape.contains(&format!(
-                "two_bot_interaction_ack_phase_seconds_count{{kind=\"component\",phase=\"{phase}\"}} 1\n"
-            )));
+        let [_, _, before, after] = METRICS.interaction_ack_phases().samples;
+        for sample in [&before, &after] {
+            assert_eq!(sample.kind, "component");
+            assert_eq!(sample.count, 1);
         }
-        assert!(scrape.contains(
-            "two_bot_interaction_ack_phase_seconds_sum{kind=\"component\",phase=\"receipt_to_callback\"} 0.08\n"
-        ));
-        assert!(scrape.contains(
-            "two_bot_interaction_ack_phase_seconds_bucket{kind=\"component\",phase=\"callback_to_confirmation\",le=\"0.1\"} 0\n"
-        ));
+        assert_eq!(before.phase, "receipt_to_callback");
+        assert_eq!(before.sum_micros, 80_000);
+        assert_eq!(after.phase, "callback_to_confirmation");
+        assert_eq!(after.cumulative_counts[1], 0);
     }
 
     #[tokio::test(start_paused = true)]
