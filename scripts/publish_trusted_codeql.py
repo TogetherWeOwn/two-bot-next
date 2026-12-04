@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Publish the trusted scanner's canary verdict from an App-only process."""
+"""Publish a canary verdict from a trusted, operator-owned report directory.
+
+For hosted scans, download only from the successful canary workflow push run
+for the reviewed head, and verify GitHub's artifact digest before extracting.
+Receipt hashes bind the reports to the receipt after that provenance check.
+"""
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import time
 from urllib.request import Request
 
 from script_intake import decode_json, no_redirect_opener, read_with_overflow
-from trusted_codeql import LANGUAGES, MAX_SARIF, REPOSITORY, SHA, blocked_findings
+from trusted_codeql import CODEQL_VERSION, LANGUAGES, MAX_SARIF, REPOSITORY, RUST_VERSION, SHA, blocked_findings
 
 
 CHECK = "Trusted CodeQL canary"
@@ -34,6 +40,10 @@ def verdict(directory, pr, head):
     if not 0 < report_file.stat().st_size <= 4096:
         raise ValueError("missing or oversized scan receipt")
     receipt = decode_json(report_file.read_bytes())
+    if receipt["codeql"] != CODEQL_VERSION or receipt["rust"] != RUST_VERSION:
+        raise ValueError("canary report used unexpected tools")
+    if type(receipt["completed_at"]) is not int or not 0 <= time.time() - receipt["completed_at"] <= 7200:
+        raise ValueError("canary receipt is stale or has an invalid completion time")
     if (receipt["repository"], receipt["pr"], receipt["head"]) != (REPOSITORY, pr, head):
         raise ValueError("the receipt belongs to a different PR head")
     if set(receipt["analyses"]) != LANGUAGES.keys():

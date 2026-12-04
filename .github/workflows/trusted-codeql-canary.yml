@@ -20,10 +20,19 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile trusted-codeql-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
           bwrap --unshare-user --disable-userns --ro-bind /usr /usr \
             --ro-bind /lib /lib --ro-bind /lib64 /lib64 -- /usr/bin/true
           rustup toolchain install 1.100.0 --profile minimal --component rust-src
           rustup run 1.100.0 cargo fetch --locked
+          rustup run 1.100.0 cargo fetch --locked --manifest-path fuzz/Cargo.toml
+          rustup run 1.100.0 cargo fetch --locked --manifest-path scripts/ci/fixtures/audio_receive/Cargo.toml
       - name: Download pinned CodeQL bundles
         working-directory: ${{ runner.temp }}
         run: |

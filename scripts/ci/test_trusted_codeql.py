@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from publish_trusted_codeql import CHECK, publish, verdict
-from trusted_codeql import LANGUAGES, REPOSITORY, rust_helper_arguments
+from trusted_codeql import CODEQL_VERSION, LANGUAGES, REPOSITORY, RUST_VERSION, require_rust_check, rust_helper_arguments
 
 
 HEAD = "a" * 40
@@ -22,10 +23,10 @@ class TrustedCodeqlTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def results(self, score=None, execution_success=True, extracted=True):
+    def results(self, score=None, execution_success=True, extracted=True, age=0):
         results = [] if score is None else [{"ruleId": "test/severity", "ruleIndex": 0}]
         data = {"version": "2.1.0", "runs": [{
-            "tool": {"driver": {"name": "CodeQL", "rules": [{
+            "tool": {"driver": {"name": "CodeQL", "semanticVersion": CODEQL_VERSION, "rules": [{
                 "id": "test/severity", "properties": {"security-severity": score},
             }]}},
             "invocations": [{"executionSuccessful": execution_success}], "results": results,
@@ -44,7 +45,8 @@ class TrustedCodeqlTests(unittest.TestCase):
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "blocked_findings": int(score is not None and float(score) >= 7),
             }
-        receipt = {"repository": REPOSITORY, "pr": 123, "head": HEAD, "analyses": reports}
+        receipt = {"repository": REPOSITORY, "pr": 123, "head": HEAD, "analyses": reports,
+                   "completed_at": int(time.time()) - age, "codeql": CODEQL_VERSION, "rust": RUST_VERSION}
         (self.root / "receipt.json").write_text(json.dumps(receipt))
 
     def test_publisher_requires_complete_unmodified_results(self):
@@ -60,6 +62,9 @@ class TrustedCodeqlTests(unittest.TestCase):
             verdict(self.root, 123, HEAD)
         self.results(extracted=False)
         with self.assertRaisesRegex(ValueError, "no successfully extracted files"):
+            verdict(self.root, 123, HEAD)
+        self.results(age=7201)
+        with self.assertRaisesRegex(ValueError, "receipt is stale"):
             verdict(self.root, 123, HEAD)
         (self.root / "receipt.json").write_text('{"pr":1,"pr":123}')
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -94,5 +99,15 @@ class TrustedCodeqlTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--bind") + 1:argv.index("--bind") + 3], [scratch, scratch])
         self.assertIn(source, argv)
         self.assertNotIn(self.root / "rust/database", argv)
+        self.assertNotIn(self.root / "wrappers", argv)
         with self.assertRaisesRegex(ValueError, "working directory"):
             rust_helper_arguments(source, scratch, toolchain, toolchain / "bin/cargo", working_dir=self.root)
+
+    def test_isolated_cargo_check_requires_root_and_no_workspace_failures(self):
+        with self.assertRaisesRegex(ValueError, "all isolated Cargo checks"):
+            require_rust_check(self.root)
+        (self.root / "root-cargo-check-complete").touch()
+        require_rust_check(self.root)
+        (self.root / "cargo-check-failed").touch()
+        with self.assertRaisesRegex(ValueError, "all isolated Cargo checks"):
+            require_rust_check(self.root)

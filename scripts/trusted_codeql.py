@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 
 from script_intake import decode_json
 
@@ -19,6 +20,8 @@ LANGUAGES = {"rust": "rust", "javascript-typescript": "javascript"}
 SYSTEM_PATH = "/usr/bin:/bin"
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_SARIF = 30_000_000
+CODEQL_VERSION = "2.27.6"
+RUST_VERSION = "1.100.0"
 SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache")
 
 
@@ -120,8 +123,12 @@ def rust_environment(root, source, toolchain, cache):
         cargo = (
             'case "${1:-}" in metadata) set -- "$@" --locked ;; esac\n'
             'if [ "${1:-}" = check ]; then\n'
-            f'  {launch} && : > {shlex.quote(str(wrappers / "cargo-check-complete"))}\n'
-            '  exit $?\nfi\n'
+            f'  if {launch}; then\n'
+            f'    if [ "$PWD" = {shlex.quote(str(source))} ]; then\n'
+            f'      : > {shlex.quote(str(wrappers / "root-cargo-check-complete"))}\n'
+            '    fi\n    exit 0\n  else\n    status=$?\n'
+            f'    : > {shlex.quote(str(wrappers / "cargo-check-failed"))}\n'
+            '    exit "$status"\n  fi\nfi\n'
         ) if name == "cargo" else ""
         helper.write_text(
             "#!/bin/sh\n"
@@ -150,8 +157,9 @@ def blocked_findings(path, language):
         raise ValueError("unexpected CodeQL SARIF envelope")
     run = sarif["runs"][0]
     driver = run["tool"]["driver"]
-    if driver["name"] != "CodeQL" or run["automationDetails"]["id"] != f"/language:{language}/":
-        raise ValueError("unexpected analysis tool or language")
+    if (driver["name"] != "CodeQL" or driver["semanticVersion"] != CODEQL_VERSION
+            or run["automationDetails"]["id"] != f"/language:{language}/"):
+        raise ValueError("unexpected analysis tool, version or language")
     invocations = run["invocations"]
     notes = [note for item in invocations for key in
              ("toolExecutionNotifications", "toolConfigurationNotifications") for note in item.get(key, [])]
@@ -186,6 +194,11 @@ def blocked_findings(path, language):
     return blocked
 
 
+def require_rust_check(wrappers):
+    if (wrappers / "cargo-check-failed").exists() or not (wrappers / "root-cargo-check-complete").is_file():
+        raise ValueError("CodeQL did not complete all isolated Cargo checks, including the root workspace")
+
+
 def scan(args, root):
     args.output.mkdir(mode=0o700)
     home = root / "home"
@@ -195,6 +208,9 @@ def scan(args, root):
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
     }
     source = checkout(args.pr, args.head, root, env)
+    rustc = command([args.rust_toolchain / "bin/rustc", "--version"], env, capture=True, timeout=30)
+    if rustc.decode().split()[1] != RUST_VERSION:
+        raise ValueError("unexpected Rust toolchain version")
     result = {}
     for language, cli_language in LANGUAGES.items():
         engine = (args.bundle / language / "codeql/codeql").resolve(strict=True)
@@ -213,8 +229,8 @@ def scan(args, root):
             *isolated, engine, "database", "create", database, f"--source-root={source}",
             f"--language={cli_language}", "--build-mode=none", "--threads=2",
         ], {**env, **extractor})
-        if language == "rust" and not (root / "wrappers/cargo-check-complete").is_file():
-            raise ValueError("CodeQL did not complete the isolated Cargo check")
+        if language == "rust":
+            require_rust_check(root / "wrappers")
         command([
             *isolated, engine, "database", "analyze", database, "--threads=2",
             "--format=sarifv2.1.0", f"--output={sarif}",
@@ -226,7 +242,8 @@ def scan(args, root):
         }
     for language in LANGUAGES:
         shutil.copyfile(root / language / f"{language}.sarif", args.output / f"{language}.sarif")
-    receipt = {"repository": REPOSITORY, "pr": args.pr, "head": args.head, "analyses": result}
+    receipt = {"repository": REPOSITORY, "pr": args.pr, "head": args.head, "analyses": result,
+               "completed_at": int(time.time()), "codeql": CODEQL_VERSION, "rust": RUST_VERSION}
     (args.output / "receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
 
 
