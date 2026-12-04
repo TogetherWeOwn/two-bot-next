@@ -12,10 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// The rustls crypto provider tests install before building twilight or
-/// hyper-rustls clients. One definition, so the move to aws-lc-rs (hybrid
-/// X25519MLKEM768 key exchange) changes test helpers in one place.
+/// hyper-rustls clients: aws-lc-rs, the same provider as production, which
+/// offers hybrid X25519MLKEM768 key exchange first.
 pub fn rustls_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Validate before any connection is opened. Errors never echo the URL.

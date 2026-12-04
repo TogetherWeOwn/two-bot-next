@@ -18,8 +18,11 @@ sqlx-upstream = { package = "sqlx", version = "=0.9.0", default-features = false
     "derive",
     "postgres",
     "runtime-tokio",
-    "tls-rustls-ring-webpki",
+    "tls-rustls-aws-lc-rs",
 ] }
+# Feature carrier only: sqlx's aws-lc-rs config offers X25519MLKEM768 first
+# with the workspace `prefer-post-quantum`, even in standalone builds.
+rustls = { workspace = true }
 sqlx-core = { version = "=0.9.0", default-features = false, features = ["json", "migrate", "offline", "time"] }
 sqlx-macros = { version = "=0.9.0", default-features = false, features = ["migrate"] }
 sqlx-postgres = { version = "=0.9.0", default-features = false, features = ["json", "migrate", "offline", "time"] }

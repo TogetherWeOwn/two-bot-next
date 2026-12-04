@@ -18,6 +18,10 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
+# Feature carrier only: pins this crate's HTTPS clients to the workspace
+# aws-lc-rs + `prefer-post-quantum` set (X25519MLKEM768 first) even when the
+# crate is built on its own, without the bot's feature unification.
+rustls = { workspace = true }
 hyper-util = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

@@ -45,9 +45,9 @@ RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutove
     && echo '' > crates/sqlx/src/lib.rs \
     && cargo fetch --locked
 
-# Real sources; the release profile (opt-level=z, lto, strip) targets the
-# `lite` 256 MiB ceiling from ADR 0001.
+# Real sources; release profile (opt-level=z, lto, strip) fits `lite` 256 MiB (ADR 0001).
 COPY . .
+ENV AWS_LC_SYS_USE_SYSTEM=0
 # Non-secret build provenance, compiled into readiness (not a runtime override).
 ARG BOT_BUILD_REVISION=unknown
 ARG BOT_BUILD_ID=unknown

@@ -38,6 +38,11 @@ impl Client {
         if !key.starts_with("ntk_") {
             return Err(Error::Contract);
         }
+        // reqwest's no-provider rustls build uses the process default; keep it
+        // aws-lc-rs (hybrid X25519MLKEM768 first) when the host has not set one.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
         let http = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
