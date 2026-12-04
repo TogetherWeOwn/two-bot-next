@@ -522,8 +522,7 @@ async fn voice_session_failures_end_with_their_cause() {
 async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
     use voice_server::{departs, keyed, speaking, Step::*};
     // Keyed, it neither speaks nor stalls out (the player's 1 s stall) before its stop.
-    // Only media from the player's latest announced SSRC counts, and each join (ended
-    // only by the player's departure) is heard at most once.
+    // Only RTP-shaped media from the player's announced SSRC counts; each join is heard once.
     let script = |ready| {
         let gap = || Quiet(100);
         let then = [
@@ -533,7 +532,6 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
             speaking(5),
             gap(),
             MediaFrom(6),
-            // Too short to be sealed media: not attributed.
             ShortFrom(5),
             MediaFrom(5),
         ];
