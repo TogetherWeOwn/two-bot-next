@@ -319,7 +319,7 @@ pub(crate) async fn privacy_command(
                     let sparks = if suppressed {
                         "Your analytics opt-out hides your Sparks leaderboard entries."
                     } else {
-                        "Your analytics setting allows Sparks leaderboard entries."
+                        "Your Sparks entries follow your leaderboard setting and board eligibility."
                     };
                     finish(
                         executor,
@@ -602,7 +602,7 @@ mod tests {
         for (suppressed, sparks) in [
             (
                 false,
-                "Your analytics setting allows Sparks leaderboard entries.",
+                "Your Sparks entries follow your leaderboard setting and board eligibility.",
             ),
             (
                 true,
