@@ -25,6 +25,7 @@ use twilight_model::application::command::{
 };
 use twilight_model::application::interaction::application_command::CommandOptionValue as Value;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::guild::Permissions;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
@@ -78,6 +79,27 @@ pub enum Reply {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    State,
+    Cover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Autoplay(bool),
+    Accent(Accent),
+}
+
+/// The guild's music settings as the music Worker holds them after a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub autoplay: bool,
+    pub accent: Accent,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
     /// No control route is configured, reachable or answering validly.
@@ -91,6 +113,10 @@ pub trait MusicControl: Send + Sync {
     /// the search once that deadline has passed.
     fn search<'a>(&'a self, query: &'a str, deadline: Instant) -> Pending<'a, Vec<Song>>;
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply>;
+    /// Applies a staff change the caller already checked for Manage Server.
+    fn configure(&self, _guild_id: u64, _setting: Setting) -> Pending<'_, Settings> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
 }
 
 /// Signed HTTP to the music Worker through the two-bot Worker's outbound route.
@@ -226,6 +252,36 @@ impl MusicControl for SignedMusic {
         })
     }
 
+    fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
+        Box::pin(async move {
+            let guild_id = guild_id.to_string();
+            let request = match setting {
+                Setting::Autoplay(on) => {
+                    serde_json::json!({ "guild_id": guild_id, "autoplay": on })
+                }
+                Setting::Accent(accent) => {
+                    serde_json::json!({ "guild_id": guild_id, "accent": accent })
+                }
+            };
+            let request = serde_json::to_vec(&request).map_err(|_| ControlError::Unavailable)?;
+            let body =
+                tokio::time::timeout(TIMEOUT, self.post("/internal/settings", request)).await;
+            let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
+            // Only an object: a positional array would fill the fields unnamed.
+            let object = body.first() == Some(&b'{');
+            let settings: Settings = serde_json::from_slice(&body)
+                .ok()
+                .filter(|_| object)
+                .ok_or(ControlError::Unavailable)?;
+            // An answer that doesn't show the change was not a save.
+            let saved = match setting {
+                Setting::Autoplay(on) => settings.autoplay == on,
+                Setting::Accent(accent) => settings.accent == accent,
+            };
+            saved.then_some(settings).ok_or(ControlError::Unavailable)
+        })
+    }
+
     /// Unavailable until the music Worker's control routes are merged.
     fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
         Box::pin(async { Err(ControlError::Unavailable) })
@@ -235,6 +291,8 @@ impl MusicControl for SignedMusic {
 enum Job {
     Suggest(Option<String>),
     Run(Option<Invocation>, Control),
+    /// A staff change, or `None` when the member lacks Manage Server.
+    Configure(Option<Setting>),
 }
 
 /// Owns `/music` and its autocomplete for the configured guild.
@@ -280,13 +338,13 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let jobs = Arc::clone(&self.jobs);
         // Autocomplete takes two slots at once and keeps one, so a command can still answer.
         let permit = match job {
-            Job::Run(..) => jobs.try_acquire_owned().ok(),
+            Job::Run(..) | Job::Configure(_) => jobs.try_acquire_owned().ok(),
             Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
                 drop(two.split(1));
                 two
             }),
         };
-        let key = (member.get(), matches!(job, Job::Run(..)));
+        let key = (member.get(), !matches!(job, Job::Suggest(_)));
         let busy = || self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(permit) = permit.filter(|_| busy().insert(key)) else {
             return;
@@ -312,8 +370,18 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
-        let known = |name: &str| ["song", "page"].contains(&name);
-        if options.len() > 1 || options.iter().any(|option| !known(&option.name)) {
+        let known: &[&str] = match sub.name.as_str() {
+            "play" => &["song"],
+            "queue" => &["page"],
+            "autoplay" => &["enabled"],
+            "accent" => &["style"],
+            _ => &[],
+        };
+        if options.len() > 1
+            || options
+                .iter()
+                .any(|option| !known.contains(&option.name.as_str()))
+        {
             return None;
         }
         let option = |name| options.iter().find(|option| option.name == name);
@@ -328,6 +396,27 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                 }
                 _ => None,
             };
+        }
+        let setting = match (sub.name.as_str(), value("enabled"), value("style")) {
+            ("autoplay", Some(&Value::Boolean(on)), _) => Some(Setting::Autoplay(on)),
+            ("accent", _, Some(Value::String(style))) => match style.as_str() {
+                "state" => Some(Setting::Accent(Accent::State)),
+                "cover" => Some(Setting::Accent(Accent::Cover)),
+                _ => return None,
+            },
+            ("autoplay" | "accent", ..) => return None,
+            _ => None,
+        };
+        if let Some(setting) = setting {
+            // Discord resolves the member's permissions in this channel; settings need no voice.
+            let staff = interaction
+                .member
+                .as_ref()
+                .and_then(|member| member.permissions)
+                .is_some_and(|held| {
+                    held.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR)
+                });
+            return Some(Job::Configure(staff.then_some(setting)));
         }
         let control = match (sub.name.as_str(), value("song"), value("page")) {
             ("play", Some(Value::String(song)), None) => Control::Play(song.clone()),
@@ -360,7 +449,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         interaction: Interaction,
         job: Job,
     ) {
-        let (at, control) = match job {
+        let job = match job {
             Job::Suggest(text) => {
                 let now = tokio::time::Instant::now();
                 let deadline = now + window_left(interaction.id.get(), SystemTime::now());
@@ -391,14 +480,22 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                 }
                 return;
             }
-            Job::Run(at, control) => (at, control),
+            job => job,
         };
         if replies.defer(&interaction).await.is_err() {
             return;
         }
-        let text = match at {
-            None => "Join a voice channel first.".to_owned(),
-            Some(at) => execute(music.as_ref(), at, control).await,
+        let text = match job {
+            Job::Suggest(_) => return,
+            Job::Configure(None) => {
+                "Only members with Manage Server can change music settings.".to_owned()
+            }
+            Job::Configure(Some(setting)) => {
+                let guild = interaction.guild_id.map_or(0, |id| id.get());
+                configure(music.as_ref(), guild, setting).await
+            }
+            Job::Run(None, _) => "Join a voice channel first.".to_owned(),
+            Job::Run(Some(at), control) => execute(music.as_ref(), at, control).await,
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -429,6 +526,20 @@ fn is_mbid(value: &str) -> bool {
             8 | 13 | 18 | 23 => ch == '-',
             _ => ch.is_ascii_hexdigit(),
         })
+}
+
+async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
+    let Ok(Settings { autoplay, accent }) = music.configure(guild_id, setting).await else {
+        // A late answer may still save it; repeating the change is harmless.
+        return "Couldn't confirm the change. Try again.".to_owned();
+    };
+    let autoplay = if autoplay { "on" } else { "off" };
+    let accent = if accent == Accent::Cover {
+        "cover color"
+    } else {
+        "playback state"
+    };
+    format!("Saved: favorites autoplay {autoplay}, card accent {accent}.")
 }
 
 async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {

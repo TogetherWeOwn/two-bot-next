@@ -310,6 +310,10 @@ pub fn music_commands() -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
         CommandOption::new(name, description, CommandOptionType::SubCommand)
     };
+    let choice = |name: &str, value: &str| CommandChoice {
+        name: name.into(),
+        value: value.into(),
+    };
     vec![
         CommandDefinition::new("music", "Play music in your voice channel").options(vec![
             sub("play", "Add a song to the queue").sub_options(vec![CommandOption::new(
@@ -332,6 +336,28 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
             sub("stop", "Stop playback and leave the channel"),
+            sub(
+                "autoplay",
+                "Staff: play members' favorites when the queue ends",
+            )
+            .sub_options(vec![CommandOption::new(
+                "enabled",
+                "Turn favorites autoplay on or off",
+                CommandOptionType::Boolean,
+            )
+            .required()]),
+            sub("accent", "Staff: save the card accent preference").sub_options(vec![
+                CommandOption::new(
+                    "style",
+                    "Accent preference to save",
+                    CommandOptionType::String,
+                )
+                .required()
+                .choices(vec![
+                    choice("Playback state", "state"),
+                    choice("Cover color", "cover"),
+                ]),
+            ]),
         ]),
     ]
 }
