@@ -2591,6 +2591,8 @@ async fn help_answers_immediately_from_the_live_publish_set() {
 
 #[tokio::test]
 async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
+    use std::collections::HashMap;
+
     let (mock, origin) = MockRest::start_script(vec![
         RestResponse {
             body: Some(r#"{"id":"1111"}"#.to_owned()),
@@ -2622,6 +2624,7 @@ async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
         Err(RegistrySyncError::ApplicationLookup)
     );
     assert_eq!(mock.requests().len(), 2);
+    mock.shutdown().await;
 }
 
 #[tokio::test]
