@@ -398,6 +398,7 @@ VOICE_EXACT = frozenset({
     ".github/workflows/deploy-staging.yml",
     ".github/workflows/voice-synthetic.yml",
     "scripts/job-inputs.py",
+    "scripts/staging_voice_smoke.py",
     "scripts/staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",

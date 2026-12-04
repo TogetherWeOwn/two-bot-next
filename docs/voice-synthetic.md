@@ -213,17 +213,33 @@ instead of being renamed over. Restore runs whenever a rename was attempted
 and the live name differs from the original, so a rename Discord applied but
 whose response was lost is still restored.
 
-## Offline occupied and empty room naming receipt
+## Occupied, empty and occupied-again names
 
-The ordinary synthetic reads a template name on the created room and verifies
-empty-room deletion. Its optional `rename` check acts on the creator. For name
-changes on the same temporary room, use the local readback mode of
-`staging_voice_smoke.py`. It takes observations from a disposable fixture and
-uses no credentials or network. The receipt describes only the supplied
-fixture, which cannot establish live release acceptance.
+The protected workflow runs `--room-naming` against the same temporary room.
+The staging creator template selects a fixture branch only when the synthetic
+bot owns the room. Configure it as
+`{{OWNER:<test-bot-id> ?? {{OWNER ?? Synthetic lobby occupied // Synthetic lobby empty}} // <existing-template>}}`
+on the staging creator. The existing template is the other branch.
+The synthetic confirms its own departures and arrivals through the staging
+gateway and reads the names back through Discord REST. The return happens
+before the empty-room grace expires, then the bot stays in the room while
+the 300,000 ms rename cooldown runs. The usual second-room and deletion
+checks run afterwards.
 
-Save the fixture as `observations.json`. Record the distinct expected names
-from a fixture template that renders the same occupied name on return. Supply
+Both renames require a readback within 5,000 ms of eligibility. The leave
+request starts that first window and gives a conservative earliest possible
+start for the return cooldown. The workflow retains the three readbacks
+and the two elapsed times in the voice evidence artifact.
+
+### Offline replay
+
+The `room_naming` object from the live artifact can be replayed with
+`staging_voice_smoke.py`. The offline mode uses the same name and occupancy
+checks and requires no credentials or network. Timing is enforced in the
+live workflow.
+
+Save the object or a local fixture as `observations.json`. Record the distinct
+expected names from a template that renders the same occupied name on return. Supply
 three readback slots in order: occupied, empty before cleanup, and occupied
 again. Each slot binds the room's read-back
 name and observed human count to the same room ID and a strictly increasing
@@ -313,5 +329,5 @@ Actions, then **voice-synthetic**, then **Run workflow** on `main`. Locally (sta
 only):
 
 ```sh
-TWO_VOICE_SYNTHETIC_BOT_TOKEN=... python3 scripts/staging_voice_synthetic.py --evidence out.json
+TWO_VOICE_SYNTHETIC_BOT_TOKEN=... python3 scripts/staging_voice_synthetic.py --room-naming --evidence out.json
 ```

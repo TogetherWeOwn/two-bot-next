@@ -1322,5 +1322,80 @@ class OwnedRoomRegressionTest(unittest.TestCase):
         self.assertEqual(fake.gets_to(owned.OWN), 0)
 
 
+class RoomNamingTest(unittest.TestCase):
+    def run_scenario(self, *, return_after=305, update_guild=owned.GUILD,
+                     update_room=owned.OWN, empty_echo=True, empty_name=synth.EMPTY_NAME,
+                     extra_occupant=False):
+        names = (synth.OCCUPIED_NAME, synth.EMPTY_NAME)
+
+        def update(name, room=owned.OWN, guild=owned.GUILD):
+            return {"t": "CHANNEL_UPDATE", "d": {"guild_id": guild, "id": room, "name": name}}
+
+        rooms = {owned.OWN: owned.room_state(owned.OWN, name=names[0]),
+                 owned.REJOIN: owned.room_state(owned.REJOIN, position=18)}
+        creator = owned.creator_state(owned.TEMP_NAME)
+        fake = owned.make_fake(rooms=rooms, before=[creator], after=[creator, *rooms.values()],
+                               creator_name=owned.ORIGINAL_NAME)
+        session = owned.FakeSession([
+            [owned.GUILD_CREATE],
+            [owned.channel_create(owned.OWN, name=names[0]), owned.voice_update(owned.OWN)],
+            [owned.status_update(owned.OWN)],
+            [*([owned.voice_update(owned.OWN, user_id="901")] if extra_occupant else []),
+             *([owned.voice_update(None)] if empty_echo else []), update(names[1])],
+            [owned.voice_update(owned.OWN), update(names[0], update_room, update_guild)],
+            [owned.channel_create(owned.REJOIN), owned.voice_update(owned.REJOIN)],
+            [owned.channel_delete(owned.OWN), owned.channel_delete(owned.REJOIN)],
+        ])
+        now = 100
+        pump = session.pump
+
+        def timed_pump(until, deadline):
+            def receive(event):
+                nonlocal now
+                if event["t"] == "CHANNEL_UPDATE":
+                    empty = event["d"]["name"] == names[1]
+                    now = 100 + (0.5 if empty else return_after)
+                    fake.rooms[owned.OWN]["name"] = empty_name if empty else names[0]
+                return until(event)
+            return pump(receive, deadline)
+
+        session.pump = timed_pump
+        with mock.patch.object(synth.time, "monotonic", side_effect=lambda: now), \
+                mock.patch.object(synth.time, "time_ns", side_effect=lambda: int(now * 10**9)):
+            code, _, _, evidence = owned.run_with_fakes(["--room-naming"], session, fake)
+        self.assertTrue(session.closed)
+        self.assertEqual(fake.patches, [owned.rename_cycle()[0], *owned.room_round_trip(),
+                                        owned.rename_cycle()[1]])
+        return code, evidence, session.voices
+
+    def test_same_room_names_pass_at_the_five_second_boundary(self):
+        code, evidence, voices = self.run_scenario()
+        self.assertEqual(code, 0)
+        self.assertEqual(evidence["rename_latency_ms"], [500, 5000])
+        report = evidence["room_naming"]
+        rows = report["readbacks"]
+        self.assertEqual([row["name"] for row in rows],
+                         [synth.OCCUPIED_NAME, synth.EMPTY_NAME, synth.OCCUPIED_NAME])
+        self.assertEqual([row["humans"] for row in rows], [1, 0, 1])
+        self.assertEqual({row["room_id"] for row in rows}, {owned.OWN})
+        self.assertEqual([channel for _, channel in voices],
+                         [owned.CREATOR, None, owned.OWN, owned.CREATOR, None])
+
+    def test_invalid_transitions_fail(self):
+        for overrides, failing_check in (
+            ({"return_after": 299.5}, "occupied-room-return"),
+            ({"return_after": 305.01}, "occupied-room-return"),
+            ({"update_room": owned.REJOIN}, "occupied-room-return"),
+            ({"update_guild": synth.LIVE_GUILD_ID}, "occupied-room-return"),
+            ({"empty_echo": False}, "empty-room-rename"),
+            ({"empty_name": "Wrong empty name"}, "empty-room-rename"),
+            ({"extra_occupant": True}, "empty-room-rename"),
+        ):
+            with self.subTest(**overrides):
+                code, evidence, _ = self.run_scenario(**overrides)
+                self.assertEqual(code, 1)
+                self.assertEqual(owned.verdicts(evidence)[failing_check], "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()
