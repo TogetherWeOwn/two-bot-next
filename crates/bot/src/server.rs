@@ -20,7 +20,7 @@ use tracing::{instrument::WithSubscriber, Instrument};
 use twilight_model::gateway::Intents;
 use two_bot_core::{ComponentStatus, HealthReport};
 
-use crate::gateway::GatewayState;
+use crate::gateway::{GatewayState, ShardState};
 use crate::gateway_failure::{FailureSlot, GatewayFailure};
 
 /// Staging rollback-drill injection (docs/staging-rollout-gate.md): when
@@ -293,13 +293,13 @@ pub(crate) struct ReadinessReport {
 
 pub(crate) fn update_statbot_capture_active(
     active: &AtomicBool,
-    capture_writer: bool,
-    capture_guild: bool,
-    activity_writer: bool,
+    shard: &ShardState,
     intents: Intents,
 ) {
     let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
-    let configured = capture_writer && capture_guild && activity_writer;
+    let configured = shard.capture.is_some()
+        && shard.capture_guild.is_some()
+        && shard.channel_activity.is_some();
     active.store(configured && intents.contains(required), Ordering::Relaxed);
 }
 
@@ -816,17 +816,27 @@ mod tests {
         let state = state(GatewayState::Connected);
         let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
         let active = &state.statbot_capture_active;
-        for (writer, guild, activity, intents) in [
-            (false, true, true, required),
-            (true, false, true, required),
-            (true, true, false, required),
-            (true, true, true, Intents::GUILD_PRESENCES),
-            (true, true, true, Intents::GUILD_SCHEDULED_EVENTS),
-        ] {
-            update_statbot_capture_active(active, writer, guild, activity, intents);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .unwrap();
+        let mut shard = ShardState::from(Arc::clone(&state.gateway));
+        let (_drain, drained) = tokio::sync::watch::channel(false);
+        let (writer, writer_task) =
+            two_bot::event_capture::Capture::start(1, pool.clone(), drained);
+        let (activity, activity_task) =
+            two_bot::channel_activity::Capture::start(pool, 1, Some("1")).unwrap();
+        writer_task.abort();
+        activity_task.abort();
+        shard.capture = Some(writer);
+        shard.channel_activity = Some(activity);
+        update_statbot_capture_active(active, &shard, required);
+        assert!(!active.load(Ordering::Relaxed));
+        shard.capture_guild = Some(twilight_model::id::Id::new(1));
+        for intents in [Intents::GUILD_PRESENCES, Intents::GUILD_SCHEDULED_EVENTS] {
+            update_statbot_capture_active(active, &shard, intents);
             assert!(!active.load(Ordering::Relaxed));
         }
-        update_statbot_capture_active(active, true, true, true, required);
+        update_statbot_capture_active(active, &shard, required);
         let app = router_with_guard(state, crate::jobs::statuses(&[], true), guard);
         let response = app
             .clone()

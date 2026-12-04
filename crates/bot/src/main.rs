@@ -1090,9 +1090,7 @@ async fn run(cli_args: &[String]) {
                     let intents = shard_state.intents(intents_from_env(&activation));
                     server::update_statbot_capture_active(
                         &statbot_capture_active,
-                        shard_state.capture.is_some(),
-                        shard_state.capture_guild.is_some(),
-                        shard_state.channel_activity.is_some(),
+                        &shard_state,
                         intents,
                     );
                     // Voice-room game names need GUILD_PRESENCES; record
