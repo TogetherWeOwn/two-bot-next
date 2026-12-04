@@ -9,7 +9,7 @@
 # making both stages immutable. The builder and distroless runtime are both
 # Debian 13 (trixie), so the binary links against the same glibc it runs on.
 FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
-
+ENV AWS_LC_SYS_USE_SYSTEM=0
 WORKDIR /app
 
 # Dependency layer first: manifests alone maximise cache hits.
