@@ -814,13 +814,32 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     ))
                     // Heartbeat refreshes never touch the writer's connection.
                     .with_refresh_pool(pool.clone());
-                    let gates = two_bot_core::OnboardingGates::from_env().map_err(|_| {
-                        step_failure(
-                            FailureClass::OnboardingGatesInvalid,
-                            "onboarding_gates",
-                            sqlx::Error::InvalidArgument("invalid onboarding gates".into()),
+                    let load_checkpoint = async {
+                        logging::time_startup(
+                            "checkpoint_boot_state",
+                            gateway::load_boot_session(&store),
                         )
-                    })?;
+                        .await
+                        .map_err(|error| {
+                            step_failure(
+                                FailureClass::CheckpointLoadFailed,
+                                "checkpoint_load",
+                                error,
+                            )
+                        })
+                    };
+                    let gates = match two_bot_core::OnboardingGates::from_env() {
+                        Ok(gates) => gates,
+                        Err(_) => {
+                            // Inspect and discard an invalid checkpoint before refusing boot.
+                            let _ = load_checkpoint.await?;
+                            return Err(step_failure(
+                                FailureClass::OnboardingGatesInvalid,
+                                "onboarding_gates",
+                                sqlx::Error::InvalidArgument("invalid onboarding gates".into()),
+                            ));
+                        }
+                    };
                     // ONE router + REST executor + sqlx stores over the feature pool.
                     // Bad command env gates still park only the command surface.
                     // The ordered leveling path shares this runtime's
@@ -856,18 +875,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         )
                     });
                     let load_state = async {
-                        let saved = logging::time_startup(
-                            "checkpoint_boot_state",
-                            gateway::load_boot_session(&store),
-                        )
-                        .await
-                        .map_err(|error| {
-                            step_failure(
-                                FailureClass::CheckpointLoadFailed,
-                                "checkpoint_load",
-                                error,
-                            )
-                        })?;
+                        let saved = load_checkpoint.await?;
                         let leveling = runtime.as_ref().map(|runtime| runtime.leveling());
                         let pipeline = Arc::new(
                             logging::time_startup(
