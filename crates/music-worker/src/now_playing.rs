@@ -67,6 +67,7 @@ impl CardConfig {
 }
 
 pub struct View {
+    pub favorites: Option<Option<String>>,
     pub status: Status,
     pub track: Option<Queued>,
     pub position: Duration,
@@ -95,7 +96,11 @@ fn payload(
         duration: track.duration,
         art,
         cover_dominant_color: text("cover_dominant_color"),
-        source: Source::Queue,
+        source: match &view.favorites {
+            None => Source::Queue,
+            Some(None) => Source::Favorites,
+            Some(Some(name)) => Source::NamedFavorites(name),
+        },
     });
     let ends_at = view.track.as_ref().and_then(|track| {
         let now = UNIX_EPOCH.elapsed().ok()?;
@@ -267,6 +272,7 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
             let status = cases[sent.borrow().len()].0;
             let terminal = status == Status::Stopped;
             Some(View {
+                favorites: None,
                 status,
                 terminal,
                 position: Duration::ZERO,

@@ -47,8 +47,29 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   const body = await boundedBody(request, MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
   if (!body) return;
   const url = new URL(request.url);
-  const fields = [utf8.encode(request.method), utf8.encode(url.pathname + url.search)];
-  const prefix = utf8.encode("two-music-control-v1\x01");
+  const data = await envelope(1, request.method, url.pathname + url.search, body, time, nonceBytes);
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
+}
+
+export async function confirmationRequest(secret: string, payload: { attempt_id: string }, signal: AbortSignal) {
+  const nonce = hex(payload.attempt_id, 16);
+  const keyBytes = hex(secret, 32);
+  if (!nonce || !keyBytes) return;
+  const path = "/internal/music/confirm";
+  const time = Math.floor(Date.now() / 1000);
+  const body = utf8.encode(JSON.stringify(payload));
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const tag = await crypto.subtle.sign("HMAC", key, await envelope(2, "POST", path, body, time, nonce));
+  return new Request(`https://two-bot.internal${path}`, { method: "POST", body, signal, redirect: "manual", headers: {
+    "content-type": "application/json", "x-music-timestamp": String(time), "x-music-nonce": payload.attempt_id,
+    "x-music-signature": Array.from(new Uint8Array(tag), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+  } });
+}
+
+async function envelope(direction: number, method: string, path: string, body: Uint8Array, time: number, nonce: Uint8Array) {
+  const fields = [utf8.encode(method), utf8.encode(path)];
+  const prefix = utf8.encode("two-music-control-v1" + String.fromCharCode(direction));
   const data = new Uint8Array(prefix.length + 72 + fields[0]!.length + fields[1]!.length);
   data.set(prefix);
   const lengths = new DataView(data.buffer);
@@ -60,9 +81,8 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   }
   data.set(new Uint8Array(await crypto.subtle.digest("SHA-256", body)), offset);
   lengths.setBigUint64(offset + 32, BigInt(time));
-  data.set(nonceBytes, offset + 40);
-  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
+  data.set(nonce, offset + 40);
+  return data;
 }
 
 /**

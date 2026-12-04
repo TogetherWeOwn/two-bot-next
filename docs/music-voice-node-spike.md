@@ -276,7 +276,7 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   `POST /internal/autoplay/reserve`. The session actor must validate the live
   attempt and echo its ID as a JSON string after reserving the queue turn.
   Confirmation returns the attempt ID and current `show_name` after commit.
-  Picks are refused until Phase 9b.2 wires the actor route and guild admission.
+  GuildMusic admits the lease and switch revision before the final voice check.
 - Member-typed search text travels only in the signed body of
   `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
   characters). No control

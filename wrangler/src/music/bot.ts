@@ -1,8 +1,8 @@
 import { Container } from "@cloudflare/containers";
-import { MUSIC_HOST } from "../music-bridge.ts";
-import { ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { MUSIC_HOST, relayControl } from "../music-bridge.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
-import { boundedBody } from "./control.ts";
+import { boundedBody, confirmationRequest } from "./control.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import { playbackReport } from "./listen.ts";
@@ -28,11 +28,12 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || (pathname !== "/heartbeat" && pathname !== "/card" && pathname !== "/listen")
+  if (request.method !== "POST" || search || !["/heartbeat", "/card", "/listen", "/autoplay", "/autoplay/revision"].includes(pathname)
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
   if (pathname === "/listen") return bot.reportPlayback(Number(raw), key, request);
+  if (pathname.startsWith("/autoplay")) return bot.confirmAutoplay(Number(raw), key, request);
   const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
   return new Response(null, { status: beat ? 204 : 409,
     headers: typeof beat === "string" ? { "x-music-card-accent": beat } : {} });
@@ -230,6 +231,51 @@ export class MusicBot extends Container<MusicEnv> {
     } catch {
       return UNAVAILABLE;
     }
+  }
+
+  /** The container supplies a selected candidate, bound to its launch and an absolute deadline. */
+  async confirmAutoplay(epoch: number, key: string, request: Request): Promise<Response> {
+    const refused = () => new Response(null, { status: 409 });
+    const session = await MusicBot.#session(this);
+    if (session?.epoch !== epoch || session.key !== key || session.phase !== "running" || session.qualification
+      || this.stopped >= epoch || !this.ctx.container?.running) return refused();
+    const guild = this.env.GUILD_MUSIC.getByName(session.guild);
+    if (new URL(request.url).pathname === "/autoplay/revision") return Response.json(await guild.autoplayRevision());
+    const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
+    const callback = this.env.TWO_BOT;
+    if (!token || !callback) return refused();
+    try {
+      const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
+      const { confirmation, switch_revision, expires_at_ms } = JSON.parse(new TextDecoder().decode(body));
+      if (confirmation.guild_id !== session.guild || typeof confirmation.user_id !== "string"
+        || !SNOWFLAKE.test(confirmation.user_id) || !await guild.admitAutoplay(session.guild, session.identity, epoch,
+          switch_revision, confirmation.attempt_id, expires_at_ms)) return refused();
+      const left = expires_at_ms - Date.now();
+      if (left <= 0) return refused();
+      const signal = AbortSignal.timeout(left);
+      const voice = await fetch(`https://discord.com/api/v10/guilds/${session.guild}/voice-states/${confirmation.user_id}`, {
+        headers: { authorization: `Bot ${token}` }, redirect: "manual", signal,
+      });
+      const state = voice.ok ? await boundedBody(voice, 4096, signal) : (voice.body?.cancel().catch(() => {}), undefined);
+      const member = JSON.parse(new TextDecoder().decode(state));
+      if (member.channel_id !== session.channel || member.deaf !== false || member.self_deaf !== false) return refused();
+      const signed = await confirmationRequest(this.env.MUSIC_CONTROL_HMAC ?? "", confirmation, signal);
+      if (signed && Date.now() < expires_at_ms) return relayControl((forward) => callback.fetch(forward), signed, signal);
+    } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
+    return refused();
+  }
+
+  async reserveAutoplay(epoch: number, body: string, expires: number): Promise<boolean> {
+    const session = await MusicBot.#session(this);
+    const container = this.ctx.container;
+    const left = expires - Date.now();
+    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running || left <= 0) return false;
+    const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
+      method: "POST", signal: AbortSignal.timeout(left), headers: { "x-music-session": session.key },
+      body: `{"action":"reserve_autoplay","confirmation":${body}}`,
+    });
+    response.body?.cancel().catch(() => {});
+    return response.status === 204 && Date.now() < expires;
   }
 
   /**
