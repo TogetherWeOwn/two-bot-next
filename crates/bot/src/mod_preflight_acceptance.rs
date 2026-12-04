@@ -15,11 +15,8 @@ fn invocation() -> Interaction {
         Permissions::MODERATE_MEMBERS | Permissions::VIEW_CHANNEL | Permissions::USE_SLASH_COMMANDS,
     );
     event.application_id = Id::new(APP);
-    event.guild_id = Some(Id::new(HOME));
+    set_guild(&mut event, Some(Id::new(HOME)));
     event.channel.as_mut().expect("channel").guild_id = event.guild_id;
-    if let Some(InteractionData::ApplicationCommand(command)) = &mut event.data {
-        command.guild_id = event.guild_id;
-    }
     event
 }
 
@@ -220,10 +217,7 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
     let mut nonstaff = event.clone();
     nonstaff.member.as_mut().expect("member").permissions = Some(Permissions::empty());
     let mut foreign_guild = event.clone();
-    foreign_guild.guild_id = Some(Id::new(GUILD));
-    if let Some(InteractionData::ApplicationCommand(command)) = &mut foreign_guild.data {
-        command.guild_id = foreign_guild.guild_id;
-    }
+    set_guild(&mut foreign_guild, Some(Id::new(GUILD)));
     for untrusted in [nonstaff, foreign_guild] {
         let (text, calls) = invoke(&untrusted, []).await;
         assert!(!text.contains(" — "), "{text}");

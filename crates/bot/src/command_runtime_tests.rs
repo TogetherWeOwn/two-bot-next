@@ -1096,12 +1096,9 @@ async fn activation_boot_from_env_fixture() {
     }
     let runtime = runtime.expect("denied moderation must not disable unrelated commands");
     let defs = runtime.router().publish_set(&[]).unwrap();
-    let names: Vec<_> = defs
-        .iter()
-        .map(|def| def.name.as_str())
-        .filter(|name| *name != two_bot_core::router::MOD_PREFLIGHT_COMMAND)
-        .collect();
+    let mut names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
     if expected == "narrowed" {
+        names.retain(|name| *name != two_bot_core::router::MOD_PREFLIGHT_COMMAND);
         assert_eq!(
             names,
             [
