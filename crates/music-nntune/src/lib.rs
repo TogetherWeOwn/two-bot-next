@@ -14,6 +14,10 @@ const RANGE: u64 = 4 * 1024 * 1024;
 const TIMEOUT: u64 = 10;
 const LEASE_TTL: u64 = 45;
 
+#[cfg(feature = "fixture")]
+#[path = "fixtures/transport.rs"]
+mod fixture;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Busy,
@@ -33,9 +37,12 @@ pub struct Client {
     access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
     http: reqwest::Client,
-    #[cfg(test)]
-    capture: Option<tests::Capture>,
+    #[cfg(any(test, feature = "fixture"))]
+    capture: Option<Capture>,
 }
+
+#[cfg(any(test, feature = "fixture"))]
+type Capture = Box<dyn Fn(reqwest::Request) -> Result<Response, Error> + Send + Sync>;
 
 impl Client {
     pub fn new(base: &str, key: &str) -> Result<Self, Error> {
@@ -62,7 +69,7 @@ impl Client {
             access: None,
             key: key.to_owned(),
             http,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fixture"))]
             capture: None,
         })
     }
@@ -118,7 +125,7 @@ impl Client {
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, Error> {
         let request = request.build().map_err(|_| Error::Contract)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fixture"))]
         if let Some(capture) = &self.capture {
             return capture(request);
         }

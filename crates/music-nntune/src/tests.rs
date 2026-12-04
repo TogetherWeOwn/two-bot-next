@@ -5,8 +5,6 @@ use std::sync::Mutex;
 #[path = "fixtures/replay.rs"]
 mod replay;
 
-pub(super) type Capture = Box<dyn Fn(reqwest::Request) -> Result<Response, Error> + Send + Sync>;
-
 #[tokio::test]
 async fn saturated_pool_and_canary_requests() {
     let tape = replay::load();

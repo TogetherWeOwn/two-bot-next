@@ -9,6 +9,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+fixture = []
+
 [dependencies]
 music-core = { version = "0.4.0", path = "../music-core" }
 rand.workspace = true

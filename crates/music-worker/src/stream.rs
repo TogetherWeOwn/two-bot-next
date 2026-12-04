@@ -11,17 +11,15 @@ use two_bot_music_audio::RangeReader;
 
 use crate::{playback::encode, Failure};
 
-struct Ranges<F> {
-    load: F,
+struct Ranges {
+    playback: Arc<Mutex<Playback>>,
+    output: Sender<Vec<u8>>,
     offset: u64,
     bytes: Vec<u8>,
     total: u64,
 }
 
-impl<F> RangeReader for Ranges<F>
-where
-    F: FnMut(u64) -> io::Result<(Vec<u8>, u64)> + Send + Sync,
-{
+impl RangeReader for Ranges {
     fn byte_len(&self) -> u64 {
         self.total
     }
@@ -31,7 +29,14 @@ where
             return Ok(0);
         }
         if !(self.offset..self.offset + self.bytes.len() as u64).contains(&offset) {
-            let (bytes, total) = (self.load)(offset)?;
+            let (bytes, total) = Handle::current().block_on(async {
+                let mut play = self.playback.lock().await;
+                tokio::select! {
+                    biased;
+                    () = self.output.closed() => Err(io::ErrorKind::BrokenPipe),
+                    range = play.read(offset) => range.map_err(|_| io::ErrorKind::Other),
+                }
+            })?;
             if total != self.total {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -49,32 +54,16 @@ where
 pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Result<(), Failure> {
     let runtime = Handle::current();
     let playback = Arc::new(Mutex::new(Playback::new(client)));
-    let maintain = async || {
-        playback
-            .lock()
-            .await
-            .maintain()
-            .await
-            .map_err(|_| Failure::Audio)
-    };
+    let maintain = async || playback.lock().await.maintain().await;
     let run = || {
         let (bytes, total) = runtime.block_on(async {
             let mut play = playback.lock().await;
             play.advance(track).await.map_err(|_| Failure::Audio)?;
             play.read(0).await.map_err(|_| Failure::Audio)
         })?;
-        let reader = playback.clone();
-        let running = output.clone();
-        let handle = runtime.clone();
         let ranges = Ranges {
-            load: move |offset| {
-                if running.is_closed() {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                handle
-                    .block_on(reader.blocking_lock().read(offset))
-                    .map_err(|_| io::ErrorKind::Other.into())
-            },
+            playback: playback.clone(),
+            output: output.clone(),
             offset: 0,
             bytes,
             total,
@@ -82,7 +71,7 @@ pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Res
         encode(ranges, |packet| {
             runtime.block_on(async {
                 let permit = loop {
-                    maintain().await?;
+                    maintain().await.map_err(|_| Failure::Audio)?;
                     tokio::select! {
                         ready = output.reserve() => break ready,
                         () = sleep(Duration::from_secs(1)) => {}
@@ -93,7 +82,7 @@ pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Res
         })?;
         runtime.block_on(async {
             while !output.is_closed() && output.capacity() != output.max_capacity() {
-                maintain().await?;
+                maintain().await.map_err(|_| Failure::Audio)?;
                 sleep(Duration::from_millis(100)).await;
             }
             Ok(())
@@ -107,30 +96,28 @@ pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Res
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "../tests/fixtures/nntune.rs"]
+mod fixture;
 
-    #[test]
-    fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
-        let flac = include_bytes!("../../music-audio/tests/fixtures/tone-44100.flac");
-        let total = flac.len() as u64;
-        let reader = Ranges {
-            load: |offset: u64| {
-                let offset = offset as usize;
-                let end = (offset + 137).min(flac.len());
-                Ok((flac[offset..end].to_vec(), total))
-            },
-            offset: 0,
-            bytes: Vec::new(),
-            total,
-        };
-        let mut frames = Vec::new();
-        encode(reader, |packet| {
-            frames.push(packet);
-            Ok(true)
-        })
-        .unwrap();
-        assert_eq!(frames, crate::playback::synthetic_opus().unwrap());
-        assert!(!frames.is_empty());
+#[cfg(test)]
+#[tokio::test]
+async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
+    for cancel in [false, true] {
+        let (client, beat, ended) = fixture::playback();
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let done = tokio::task::spawn_blocking(move || track(client, &fixture::track(), send));
+        tokio::time::timeout(Duration::from_secs(5), beat.notified())
+            .await
+            .unwrap();
+        assert_eq!(ended.load(std::sync::atomic::Ordering::Relaxed), 0);
+        if !cancel {
+            for packet in crate::playback::synthetic_opus().unwrap() {
+                assert_eq!(receive.recv().await, Some(packet));
+            }
+            assert_eq!(receive.recv().await, None);
+        }
+        drop(receive);
+        done.await.unwrap().unwrap();
+        assert_eq!(ended.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

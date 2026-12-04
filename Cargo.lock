@@ -1229,6 +1229,7 @@ dependencies = [
  "music-core",
  "music-nntune",
  "music-worker-dave",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
