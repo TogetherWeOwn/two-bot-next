@@ -21,6 +21,7 @@ export const FORWARDED_FLAGS = [
   // Feature gates read at gateway boot (FeatureGates, ModerationGates).
   "TWO_ANNOUNCEMENTS",
   "TWO_AUTOMATIONS",
+  "TWO_GUILD_PLUS_EVENT_TOOLS",
   "TWO_TEXT_COMMANDS",
   "TWO_FEED_POLL_SECONDS",
   "TWO_MODERATION",

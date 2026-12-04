@@ -14093,3 +14093,100 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
     }
     mock.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
+    use crate::guild_event_tools::Pilot;
+    use two_bot_core::guild_event_tools::COMMAND;
+    use CommandOptionValue::{Channel, Integer, String as Text, SubCommand};
+
+    let db = TestDb::new().await;
+    let at = "2027-01-30T20:00:00Z";
+    let response = serde_json::json!({
+        "id": "9001", "guild_id": GUILD_S, "channel_id": CHANNEL_S,
+        "name": "Games", "scheduled_start_time": at,
+        "scheduled_end_time": "2027-01-30T21:00:00Z", "status": 1,
+    });
+    let (mock, origin) = MockRest::start_script(vec![RestResponse {
+        body: Some(response.to_string()),
+        ..RestResponse::status(201)
+    }])
+    .await;
+    let rest = executor_at(origin);
+    let command = |verb, options| {
+        from_member(
+            slash(
+                COMMAND,
+                Some(CHANNEL),
+                vec![option(verb, SubCommand(options))],
+            ),
+            4444,
+            Permissions::MANAGE_EVENTS,
+        )
+    };
+    let slot = || option("slot", Integer(1));
+    let pilot = Pilot::new(Some("1"), GUILD, |_| true).unwrap();
+    let run = async |verb, options| {
+        pilot
+            .execute(&db.pool, &rest, &command(verb, options), 0)
+            .await
+    };
+    assert!(Pilot::new(None, GUILD, |_| true).is_none());
+    let show = command("show", vec![slot()]);
+    assert!(!Pilot::new(Some("1"), GUILD, |_| false)
+        .unwrap()
+        .allows(&show));
+    assert!(!Pilot::new(Some("1"), GUILD + 1, |_| true)
+        .unwrap()
+        .allows(&show));
+    run("save", vec![slot(), option("title", Text("Games".into()))])
+        .await
+        .unwrap();
+    assert_eq!(run("show", vec![slot()]).await.unwrap().trim(), "Games");
+
+    let schedule = |permissions: Permissions| {
+        let mut interaction = command(
+            "schedule",
+            vec![
+                slot(),
+                option("channel", Channel(Id::new(CHANNEL))),
+                option("at", Text(at.into())),
+            ],
+        );
+        if let Some(InteractionData::ApplicationCommand(data)) = &mut interaction.data {
+            data.resolved = Some(
+                serde_json::from_value(serde_json::json!({
+                    "channels": { (CHANNEL_S): {
+                        "id": CHANNEL_S, "name": "Games", "type": 2,
+                        "permissions": permissions.bits().to_string(),
+                    }}
+                }))
+                .unwrap(),
+            );
+        }
+        interaction
+    };
+    let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    let now = 1_798_761_600_000; // 2027-01-01 UTC
+    assert!(pilot
+        .execute(&db.pool, &rest, &schedule(connect), now)
+        .await
+        .is_err());
+    assert!(mock.requests().is_empty());
+    let allowed = schedule(connect | Permissions::CREATE_EVENTS);
+    let receipt = pilot.execute(&db.pool, &rest, &allowed, now).await.unwrap();
+    assert!(receipt.ends_with("/9001"));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        format!("/api/v10/guilds/{GUILD}/scheduled-events")
+    );
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["name"], "Games");
+    run("delete", vec![slot()]).await.unwrap();
+    assert!(run("show", vec![slot()]).await.is_err());
+    mock.shutdown().await;
+    db.close().await;
+}

@@ -329,6 +329,7 @@ pub struct CommandRuntime {
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
+    event_tools: OnceLock<Arc<crate::guild_event_tools::Pilot>>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -426,6 +427,7 @@ impl CommandRuntime {
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
+            event_tools: OnceLock::new(),
             live_override: Mutex::new(None),
         })
     }
@@ -436,6 +438,12 @@ impl CommandRuntime {
 
     pub(crate) fn enable_music(&self) {
         self.interactions.router.enable_music();
+    }
+
+    pub(crate) fn enable_event_tools(&self, pilot: Arc<crate::guild_event_tools::Pilot>) {
+        if self.automations && self.event_tools.set(pilot).is_ok() {
+            self.interactions.router.enable_event_tools();
+        }
     }
 
     pub(crate) fn set_automod(&self, activation: Arc<crate::automod_gateway::ProductionAutomod>) {
@@ -1776,6 +1784,27 @@ impl CommandRuntime {
         let SlashOutcome::Handled { handler } = outcome else {
             return;
         };
+        if let Some(pilot) = self
+            .event_tools
+            .get()
+            .filter(|_| handler == HandlerId::GuildEventTools)
+        {
+            if !pilot.allows(interaction) {
+                self.answer(
+                    interaction,
+                    ephemeral(crate::guild_event_tools::UNAVAILABLE),
+                )
+                .await;
+            } else if self.defer(interaction, &name).await {
+                let now = PreviewReceipt::now().utc_ms;
+                let reply = pilot
+                    .execute(&self.pool, &self.executor, interaction, now)
+                    .await;
+                self.finish(interaction, reply.unwrap_or_else(str::to_owned))
+                    .await;
+            }
+            return;
+        }
         if handler == HandlerId::AutomodPreview {
             let result = handle_automod_preview(
                 self.automod.get().map(Arc::as_ref),
