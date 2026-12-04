@@ -34,9 +34,9 @@ REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", 
             "parity docs", "community db", "feeds db check", "moderation db", "fuzz compile",
             "prior revision database compatibility", "PR SBOM dry-run / image scan and SBOM",
             "PR SBOM dry-run / verify SBOM inventories and evidence"}
-# A full plan runs 8 sweep-partition shards, the sweep-extras shard and 2
-# dedicated-leg shards (coverage-plan: --shards 2 --sweep-partitions 8).
-SHARD_PREFIX, SHARDS = "coverage shard (", 11
+# A full PR plan runs two sweep partitions, one extras shard and one
+# dedicated-leg shard. Main's full matrix runs when reuse is unavailable.
+SHARD_PREFIX, PR_SHARDS = "coverage shard (", 4
 KEYS = ("reuse", "reason", "source-sha", "source-pr", "source-run-id",
         "source-run-attempt", "main-tree", "source-tree")
 
@@ -95,8 +95,8 @@ def check_source(api, repo, number, head, before):
     missing = REQUIRED - set(names)
     require(not missing, f"source run lacks {sorted(missing)} (incomplete or partial attempt)")
     shards = sorted(int(m[1]) for name in names if (m := re.match(r"coverage shard \((\d+),", name)))
-    require(shards == list(range(SHARDS)) == list(range(sum(n.startswith(SHARD_PREFIX) for n in names))),
-            f"source run does not list coverage shards 0..{SHARDS - 1} once each")
+    require(shards == list(range(PR_SHARDS)) == list(range(sum(n.startswith(SHARD_PREFIX) for n in names))),
+            f"source run does not list coverage shards 0..{PR_SHARDS - 1} once each")
     marker = False
     for job in jobs:
         name = str(job.get("name"))
