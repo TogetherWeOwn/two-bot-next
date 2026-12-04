@@ -106,9 +106,8 @@ jobs:
         run: python3 scripts/compare_pipeline_bench.py pipeline-benchmark.json
       - name: Measure gateway heartbeat replay
         if: github.event_name != 'schedule'
-        env:
-          TWO_GATEWAY_HEARTBEAT_REPORT: gateway-heartbeat-replay.json
         run: |
+          export TWO_GATEWAY_HEARTBEAT_REPORT="$GITHUB_WORKSPACE/gateway-heartbeat-replay.json"
           python3 scripts/generate_command_reference.py
           cargo test --locked -p two-bot --bin two-bot \
             gateway_tests::checkpoint_touch::a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates \
