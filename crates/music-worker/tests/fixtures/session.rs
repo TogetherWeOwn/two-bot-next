@@ -123,6 +123,26 @@ async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
 }
 
 #[tokio::test]
+async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for body in [
+        r#"{"action":"shuffle"}"#,
+        r#"{"action":"loop","mode":"queue"}"#,
+    ] {
+        let before = shared.lock().unwrap().autoplay_revision().unwrap();
+        assert_eq!(post(&router, KEY, body).await.unwrap().status(), 204);
+        assert!(shared
+            .lock()
+            .unwrap()
+            .autoplay_revision()
+            .is_some_and(|after| after != before));
+        assert!(shared.autoplay_ready.notified().now_or_never().is_some());
+        assert!(shared.ready.notified().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
 async fn private_enqueues_cannot_apply_after_the_signed_command_deadline() {
     let shared = Arc::new(shared(Session::new(), String::new()));
     let router = app(shared.clone());
@@ -632,6 +652,7 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
             recording_mbid: track.recording_mbid.clone(),
             duration_ms: u64::try_from(track.duration.as_millis()).unwrap(),
             requester: REQUESTER.into(),
+            play_next: false,
         })
         .unwrap();
     assert!(session.queue.seek(Duration::from_millis(300)));

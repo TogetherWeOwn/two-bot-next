@@ -580,7 +580,8 @@ async fn control(
     }
     let before = session.autoplay_revision();
     session.apply(command)?;
-    if before.is_none() && session.autoplay_revision().is_some() {
+    let after = session.autoplay_revision();
+    if after.is_some() && after != before {
         shared.autoplay_ready.notify_one();
     }
     if session.stopped {
