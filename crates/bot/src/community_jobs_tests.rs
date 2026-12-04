@@ -114,6 +114,7 @@ fn fresh_state(gates: ScorecardGates, inactivity_days: u64) -> State {
         classifier_version: "community-v1".to_owned(),
         gates,
         inactivity_days,
+        inactivity_sweep: Mutex::new(None),
         scorecard_lane: Mutex::new(()),
         probe_lease: Mutex::new(None),
     }
@@ -757,16 +758,17 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         12,
         "one counts read + eleven roster requests"
     );
-    // A fresh executor has no in-memory cadence state: the persisted bit gates it.
+    // Recreate the executor and job state. The persisted marker gates the scan.
     let restarted = executor(&mock);
-    presence_tick(pool, &restarted, guild, &state, now + 3_600_000)
+    let restarted_state = fresh_state(enabled_gates(), 14);
+    presence_tick(pool, &restarted, guild, &restarted_state, now + 3_600_000)
         .await
         .unwrap();
     presence_tick(
         pool,
         &restarted,
         guild,
-        &state,
+        &restarted_state,
         now + BOT_FLOOR_MAX_AGE_MS as i64 - 1,
     )
     .await
@@ -776,7 +778,7 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         pool,
         &restarted,
         guild,
-        &state,
+        &restarted_state,
         now + BOT_FLOOR_MAX_AGE_MS as i64,
     )
     .await
@@ -1089,23 +1091,25 @@ async fn community_ticks_write_rows_and_stay_gated() {
             .unwrap();
     assert_eq!(runs, 1, "out-of-window ticks write nothing");
 
-    // The hourly sweep flags the stale member once: `inactive_flagged_at`
-    // stamps, one `member_inactive` event lands, and a repeat sweep is a
-    // no-op (read-only — the outcome can never feed a send path).
+    // One configured guild overflows a page. An equally stale member with
+    // the same ID in a second guild must remain untouched.
     sqlx::query(
         "INSERT INTO members (guild_id, member_id, joined_at, last_active_at, is_bot, left_at)
-         VALUES ($1, $2, $3::timestamptz, $4::timestamptz, FALSE, NULL)",
+         SELECT $1, n::text, '2026-08-01'::timestamptz, '2026-08-02'::timestamptz, FALSE, NULL::timestamptz
+         FROM generate_series(7000, 11096) n
+         UNION ALL SELECT '2222', '7000', '2026-08-01', '2026-08-02', FALSE, NULL",
     )
     .bind(guild)
-    .bind("7000")
-    .bind("2026-08-01T00:00:00.000Z")
-    .bind("2026-08-02T00:00:00.000Z")
     .execute(&pool)
     .await
     .unwrap();
     run_once(Kind::Inactivity, &pool, &rest, guild, &state, t0)
         .await
         .unwrap();
+    assert!(
+        state.inactivity_sweep.lock().await.is_some(),
+        "partial pass"
+    );
     run_once(
         Kind::Inactivity,
         &pool,
@@ -1116,14 +1120,35 @@ async fn community_ticks_write_rows_and_stay_gated() {
     )
     .await
     .unwrap();
-    let events: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM events WHERE event_type='member_inactive' AND guild_id=$1",
+    assert!(
+        state.inactivity_sweep.lock().await.is_none(),
+        "completed sweep"
+    );
+    run_once(
+        Kind::Inactivity,
+        &pool,
+        &rest,
+        guild,
+        &state,
+        t0 + 7_200_000,
+    )
+    .await
+    .unwrap();
+    let events: (i64, i64, bool) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT member_id),
+                bool_and(guild_id=$1 AND occurred_at=$2::timestamptz)
+           FROM events WHERE event_type='member_inactive'",
     )
     .bind(guild)
+    .bind("2026-09-28T01:00:00.000Z")
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(events, 1, "one flag event across both sweeps");
+    assert_eq!(
+        events,
+        (4097, 4097, true),
+        "one flag per home-guild member at the original cutoff"
+    );
     let flagged: Option<String> = sqlx::query_scalar(
         "SELECT to_char(inactive_flagged_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
            FROM members WHERE guild_id=$1 AND member_id='7000'",

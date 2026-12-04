@@ -42,6 +42,7 @@ pub use crate::executor_metrics::InteractionAck;
 pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
+use crate::help_navigation::DiscoveryCallbackKind;
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -4333,6 +4334,7 @@ impl ActionExecutor {
             response,
             Instant::now() + self.inner.moderation_timeout,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4346,6 +4348,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         let interaction_id =
             Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
@@ -4370,7 +4373,11 @@ impl ActionExecutor {
             204 => {}
             _ => return Err(throw_for_status(&res)),
         }
+        let discovery_ack = discovery.map(|(kind, received)| (kind, received.elapsed()));
         InteractionAck::confirmed(interaction_id.get());
+        if let Some((kind, elapsed)) = discovery_ack {
+            kind.record_accepted(&response, elapsed);
+        }
         res.complete().await;
         Ok(())
     }
@@ -4503,6 +4510,28 @@ impl ActionExecutor {
             response,
             received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
             CallbackAdmission::StopAtCutoff,
+            None,
+        )
+        .await
+    }
+
+    /// Send a Help callback on the gateway receipt budget. A discovery kind
+    /// marks a rendered page eligible for a receipt after Discord accepts it.
+    pub async fn answer_help_since_receipt(
+        &self,
+        interaction_id: u64,
+        interaction_token: &str,
+        response: &twilight_model::http::interaction::InteractionResponse,
+        received: Instant,
+        discovery: Option<DiscoveryCallbackKind>,
+    ) -> Result<(), DiscordError> {
+        self.answer_interaction_retry_until(
+            interaction_id,
+            interaction_token,
+            response,
+            received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
+            CallbackAdmission::StopAtCutoff,
+            discovery.map(|kind| (kind, received)),
         )
         .await
     }
@@ -4522,6 +4551,7 @@ impl ActionExecutor {
             response,
             deadline,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4533,6 +4563,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         self.retry_admission_blocked_before(
             deadline,
@@ -4544,6 +4575,7 @@ impl ActionExecutor {
                     response,
                     deadline.min(Instant::now() + timeout),
                     callback_admission,
+                    discovery,
                 )
             },
         )
@@ -4781,29 +4813,50 @@ impl ActionExecutor {
         interaction_token: &str,
         embed: &twilight_model::channel::message::embed::Embed,
     ) -> Result<(), DiscordError> {
+        self.edit_interaction_response_embed_and_components_with_blocked_retry(
+            application_id,
+            interaction_token,
+            embed,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn edit_interaction_response_embed_and_components_with_blocked_retry(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        embed: &twilight_model::channel::message::embed::Embed,
+        components: Option<&[twilight_model::channel::message::Component]>,
+    ) -> Result<(), DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
         let response = twilight_model::http::interaction::InteractionResponse {
             kind: twilight_model::http::interaction::InteractionResponseType::UpdateMessage,
             data: Some(twilight_model::http::interaction::InteractionResponseData {
+                components: components.map(<[_]>::to_vec),
                 embeds: Some(vec![embed.clone()]),
                 ..Default::default()
             }),
         };
         let safe = crate::message_safety::interaction_response(&response)?;
-        let embeds = safe.data.and_then(|data| data.embeds).unwrap_or_default();
+        let (embeds, components) = safe
+            .data
+            .map(|data| (data.embeds.unwrap_or_default(), data.components))
+            .unwrap_or_default();
         let content = crate::flow::reply_content("");
         let mentions = AllowedMentions::default();
         self.retry_admission_blocked(|_| async {
-            let req = Self::request_of(
-                self.inner
-                    .factory
-                    .interaction(application)
-                    .update_response(interaction_token)
-                    .content(Some(&content))
-                    .embeds(Some(&embeds))
-                    .allowed_mentions(Some(&mentions)),
-            )?;
+            let interaction = self.inner.factory.interaction(application);
+            let mut update = interaction
+                .update_response(interaction_token)
+                .content(Some(&content))
+                .embeds(Some(&embeds))
+                .allowed_mentions(Some(&mentions));
+            if let Some(components) = components.as_deref() {
+                update = update.components(Some(components));
+            }
+            let req = Self::request_of(update)?;
             let req = Self::explicit_mentions(req, &mentions)?;
             let mut res = self.call_once_raw(req, &[200]).await?;
             mutation_receipt_id(&res.body)?;

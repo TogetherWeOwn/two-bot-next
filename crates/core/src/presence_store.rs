@@ -2,8 +2,8 @@
 //!
 //! Ports the `presence_probe` row moves from legacy `src/jobs/presenceProbe.ts`
 //! (`recordReading`, `readSeries`, `lastBotFloorAt`) onto the `0310` table.
-//! The pure cycle decision stays in [`crate::presence`]: this module only
-//! moves rows, so the SQL is a thin transliteration of the legacy queries.
+//! The roster scan decision stays in [`crate::presence`]; the hourly write
+//! checks the durable scan marker and inserts the sample in one statement.
 //!
 //! Behind the `db` feature so domain unit tests never need a Postgres driver.
 //! The S4 REST executor (TOG-10076) supplies the guild-counts reading and the
@@ -16,7 +16,10 @@
 
 use sqlx::{Pool, Postgres};
 
-use super::presence::{PresenceReading, ProbeDecision};
+use super::{
+    funnel::format_iso_millis,
+    presence::{PresenceReading, ProbeDecision, BOT_FLOOR_MAX_AGE_MS},
+};
 
 /// Presence store failure: transport only. A malformed count can never come
 /// back — the column CHECK plus the domain's
@@ -25,6 +28,53 @@ use super::presence::{PresenceReading, ProbeDecision};
 pub enum PresenceStoreError {
     #[error("presence store database error: {0}")]
     Db(#[from] sqlx::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HourlyWrite {
+    CurrentFloor { inserted: bool },
+    CheckFloor { last_scan_at: Option<String> },
+}
+
+/// Write a presence-only row if the latest canonical scan marker is newer
+/// than the 24-hour cutoff. Return the marker for the caller's cadence check
+/// otherwise, including when a legacy timestamp needs Rust's parser.
+pub async fn record_hourly_if_floor_current(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    presence: i64,
+    now_ms: i64,
+) -> Result<HourlyWrite, PresenceStoreError> {
+    let cutoff = format_iso_millis(now_ms.saturating_sub(BOT_FLOOR_MAX_AGE_MS as i64));
+    let (last_scan_at, inserted): (Option<String>, Option<bool>) = sqlx::query_as(
+        r#"WITH last_scan AS (
+            SELECT MAX(observed_at) AS observed_at FROM presence_probe
+             WHERE guild_id = $1 AND (bot_floor IS NOT NULL OR bot_floor_scan_truncated)
+        ), cadence AS (
+            SELECT observed_at,
+                   observed_at COLLATE "C" > $4
+                   AND observed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{3}Z$'
+                   AND pg_input_is_valid(observed_at, 'timestamp with time zone') AS current_floor
+              FROM last_scan
+        ), inserted AS (
+            INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count)
+            SELECT $1, $2, $3 FROM cadence WHERE current_floor
+            ON CONFLICT (guild_id, observed_at) DO NOTHING
+            RETURNING 1
+        )
+        SELECT observed_at, CASE WHEN current_floor THEN EXISTS (SELECT 1 FROM inserted) END
+          FROM cadence"#,
+    )
+    .bind(guild_id)
+    .bind(format_iso_millis(now_ms))
+    .bind(presence)
+    .bind(cutoff)
+    .fetch_one(pool)
+    .await?;
+    Ok(match inserted {
+        Some(inserted) => HourlyWrite::CurrentFloor { inserted },
+        None => HourlyWrite::CheckFloor { last_scan_at },
+    })
 }
 
 /// Insert one reading (legacy `recordReading`): `ON CONFLICT DO NOTHING` on
@@ -123,6 +173,7 @@ pub async fn last_bot_floor_at(
 mod tests {
     use two_bot_testsupport::TestDatabase;
 
+    use super::super::funnel::parse_iso_millis;
     use super::super::presence::{
         bot_floor_due, decide_probe_cycle, evaluate_trigger, BotFloorScan, TriggerOptions,
         BOT_FLOOR_MAX_AGE_MS, REOPEN_PEAK_THRESHOLD,
@@ -168,6 +219,13 @@ mod tests {
                 .expect("floor lookup"),
             None
         );
+        let first_at = parse_iso_millis("2026-09-07T06:15:00.000Z").unwrap();
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-a", 42, first_at)
+                .await
+                .unwrap(),
+            HourlyWrite::CheckFloor { last_scan_at: None }
+        );
         // First cycle: no floor observed yet, so the rescan lands on the row.
         let first = decide_probe_cycle(Some(42), None, Some(BotFloorScan::Complete(23)), 1_000);
         assert!(
@@ -182,16 +240,18 @@ mod tests {
                 .expect("retry dedupes")
         );
         // Hourly tick without a rescan: floor stays NULL, not zero.
-        let second = decide_probe_cycle(
-            Some(30),
-            Some(1_000),
-            Some(BotFloorScan::Complete(99)),
-            2_000,
-        );
-        assert!(
-            record_reading(&pool, "guild-a", second, "2026-09-07T07:15:00.000Z")
+        let second_at = first_at + 3_600_000;
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-a", 30, second_at)
                 .await
-                .expect("record second")
+                .unwrap(),
+            HourlyWrite::CurrentFloor { inserted: true }
+        );
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-a", 31, second_at)
+                .await
+                .unwrap(),
+            HourlyWrite::CurrentFloor { inserted: false }
         );
         let series = read_series(&pool, "guild-a").await.expect("read back");
         assert_eq!(series.len(), 2);
@@ -204,6 +264,12 @@ mod tests {
             Some("2026-09-07T06:15:00.000Z".to_owned())
         );
         // Guild isolation: another guild reads an empty series.
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-b", 30, second_at)
+                .await
+                .unwrap(),
+            HourlyWrite::CheckFloor { last_scan_at: None }
+        );
         assert!(read_series(&pool, "guild-b")
             .await
             .expect("isolated")
@@ -219,7 +285,7 @@ mod tests {
         };
         let pool = db.pool().clone();
         let at = "2026-10-01T00:00:00.000Z";
-        let now = super::super::funnel::parse_iso_millis(at).unwrap();
+        let now = parse_iso_millis(at).unwrap();
         let decision = decide_probe_cycle(Some(42), None, Some(BotFloorScan::Truncated), now);
         assert!(record_reading(&pool, "guild-a", decision, at)
             .await
@@ -237,21 +303,27 @@ mod tests {
         assert_eq!(row, (None, true));
         let last = last_bot_floor_at(&pool, "guild-a").await.unwrap();
         assert_eq!(last.as_deref(), Some(at));
-        let last_ms = last.and_then(|at| super::super::funnel::parse_iso_millis(&at));
+        let last_ms = last.and_then(|at| parse_iso_millis(&at));
         let age = BOT_FLOOR_MAX_AGE_MS as i64;
         assert!(!bot_floor_due(last_ms, now + age - 1, BOT_FLOOR_MAX_AGE_MS));
         assert!(bot_floor_due(last_ms, now + age, BOT_FLOOR_MAX_AGE_MS));
         assert_eq!(last_bot_floor_at(&pool, "guild-b").await.unwrap(), None);
 
         // Later hourly readings/failures must not reset the scan timestamp.
-        record_reading(
-            &pool,
-            "guild-a",
-            decide_probe_cycle(Some(43), last_ms, None, now + 3_600_000),
-            "2026-10-01T01:00:00.000Z",
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-a", 43, now + age - 1)
+                .await
+                .unwrap(),
+            HourlyWrite::CurrentFloor { inserted: true }
+        );
+        assert_eq!(
+            record_hourly_if_floor_current(&pool, "guild-a", 44, now + age)
+                .await
+                .unwrap(),
+            HourlyWrite::CheckFloor {
+                last_scan_at: Some(at.to_owned())
+            }
+        );
         assert_eq!(
             last_bot_floor_at(&pool, "guild-a")
                 .await
@@ -263,6 +335,39 @@ mod tests {
             read_series(&pool, "guild-a").await.unwrap()[0].bot_floor,
             None
         );
+        db.close().await.expect("clean up owned test database");
+    }
+
+    #[tokio::test]
+    async fn legacy_or_malformed_floor_marker_is_returned_without_writing() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping presence_store test: TWO_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = db.pool();
+        let now = parse_iso_millis("2026-10-02T00:00:00.000Z").unwrap();
+        for (guild, marker) in [
+            ("legacy", "2026-10-01T04:30:00+05:00"),
+            ("malformed", "2026-10-32T00:00:00.000Z"),
+        ] {
+            let decision = decide_probe_cycle(Some(42), None, Some(BotFloorScan::Complete(1)), now);
+            assert!(record_reading(pool, guild, decision, marker).await.unwrap());
+            assert_eq!(
+                record_hourly_if_floor_current(pool, guild, 43, now)
+                    .await
+                    .unwrap(),
+                HourlyWrite::CheckFloor {
+                    last_scan_at: Some(marker.to_owned())
+                }
+            );
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM presence_probe WHERE guild_id = $1")
+                    .bind(guild)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, 1);
+        }
         db.close().await.expect("clean up owned test database");
     }
 
