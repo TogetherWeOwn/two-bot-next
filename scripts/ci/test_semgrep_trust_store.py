@@ -18,7 +18,8 @@ FIXTURES = ROOT / "scripts/ci/fixtures"
 CHECK = ROOT / "scripts/ci/check-semgrep-trust-store.py"
 BAD_SHA256 = "86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b"
 GATE = ROOT / "scripts/ci/semgrep-gate.sh"
-SEMGREP_IMAGE = re.compile(r"docker://semgrep/semgrep@sha256:[0-9a-f]{64}")
+SEMGREP_IMAGE = re.compile(r"semgrep/semgrep@sha256:[0-9a-f]{64}")
+CHECK_WORKFLOW = ROOT / ".github/workflows/check.yml"
 
 
 class SemgrepTrustStoreTests(unittest.TestCase):
@@ -104,13 +105,18 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["code"], "trust_store_unavailable")
 
     def test_ci_checks_installed_bundle_before_scanning_without_waivers(self):
-        workflow = yaml.load((ROOT / ".github/workflows/check.yml").read_text(), Loader=yaml.BaseLoader)
+        workflow = yaml.load(CHECK_WORKFLOW.read_text(), Loader=yaml.BaseLoader)
         lane = workflow["jobs"]["check"]
         step = next(step for step in lane["steps"] if step.get("name") == "Semgrep Rust rules (HARD)")
-        self.assertEqual(step["uses"], "./.github/actions/semgrep")
         for job_step in lane["steps"]:
             self.assertFalse(job_step.get("uses", "").startswith("docker://semgrep/semgrep"), job_step)
-        self.assertNotIn("run", step)
+        self.assertNotIn("uses", step)
+        self.assertEqual(step["shell"], "bash")
+        self.assertIn("/usr/bin/docker:/usr/local/bin/docker:ro", lane["container"]["volumes"])
+        self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(step["env"]["SEMGREP_IMAGE"]))
+        self.assertEqual(step["env"]["CHECK_CONTAINER_ID"], "${{ job.container.id }}")
+        self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")
+        self.assertEqual(step["env"]["SEMGREP_ENABLE_VERSION_CHECK"], "0")
         self.assertLessEqual({"QUALITY_BASE", "QUALITY_HEAD"}, set(step["env"]))
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("continue-on-error", lane)
@@ -118,23 +124,6 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertIn("check", workflow["jobs"]["ci-ok"]["needs"])
         self.assertTrue(any("scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py'" in s.get("run", "")
                             for s in lane["steps"]))
-
-        manifest = ROOT / step["uses"] / "action.yml"
-        action = yaml.load(manifest.read_text(), Loader=yaml.BaseLoader)["runs"]
-        self.assertEqual(action["using"], "composite")
-        self.assertEqual(len(action["steps"]), 1)
-        [scanner] = action["steps"]
-        self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(scanner["uses"]), scanner["uses"])
-        self.assertEqual(scanner["with"], {"entrypoint": "/bin/sh", "args": "scripts/ci/semgrep-gate.sh"})
-        self.assertEqual(scanner["env"], {
-            "SEMGREP_SEND_METRICS": "off",
-            "SEMGREP_ENABLE_VERSION_CHECK": "0",
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "safe.directory",
-            "GIT_CONFIG_VALUE_0": "*",
-        })
-        self.assertNotIn("if", scanner)
-        self.assertNotIn("continue-on-error", scanner)
 
         # The gate checks the image's installed certifi bundle before scanning.
         lines = GATE.read_text().splitlines()
@@ -146,6 +135,63 @@ class SemgrepTrustStoreTests(unittest.TestCase):
                          '--base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD" --semgrep semgrep')
         self.assertFalse((ROOT / "scripts/ci/semgrep-requirements.txt").exists(),
                          "the scanner must not return to a repo-tracked pip manifest")
+
+    def test_ci_pulls_before_starting_the_isolated_scanner(self):
+        workflow = yaml.load(CHECK_WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        step = next(step for step in workflow["jobs"]["check"]["steps"]
+                    if step.get("name") == "Semgrep Rust rules (HARD)")
+        calls = self.root / "docker-calls.jsonl"
+        docker = self.root / "docker"
+        docker.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "with open(os.environ['DOCKER_CALLS'], 'a') as calls:\n"
+            "    print(json.dumps(sys.argv[1:]), file=calls)\n"
+            "if sys.argv[1] == 'inspect':\n"
+            "    print(os.environ['RUNNER_WORK'])\n"
+            "if sys.argv[1] == 'pull':\n"
+            "    sys.exit(int(os.environ['PULL_EXIT']))\n"
+            "if sys.argv[1] == 'run':\n"
+            "    sys.exit(int(os.environ['SCAN_EXIT']))\n"
+        )
+        docker.chmod(0o755)
+        env = {
+            "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+            "DOCKER_CALLS": str(calls),
+            **step["env"],
+            "CHECK_CONTAINER_ID": "fixture",
+            "QUALITY_BASE": "base",
+            "QUALITY_HEAD": "head",
+        }
+        for runner_work, workspace, pull_exit, scan_exit, outcome, expected in (
+            ("/host work", "/__w/repo/repo", "0", "0", 0, ["inspect", "pull", "run"]),
+            ("/host work", "/__w/repo/repo", "0", "1", 1, ["inspect", "pull", "run"]),
+            ("/host work", "/__w/repo/repo", "1", "0", 1, ["inspect", "pull"]),
+            ("", "/__w/repo/repo", "0", "0", 1, ["inspect"]),
+            ("/host work", "/unexpected/repo", "0", "0", 1, ["inspect"]),
+        ):
+            with self.subTest(runner_work=runner_work, workspace=workspace, pull=pull_exit, scan=scan_exit):
+                calls.write_text("")
+                result = subprocess.run(
+                    ["bash", "-c", step["run"]], capture_output=True, text=True, timeout=10,
+                    env={**env, "RUNNER_WORK": runner_work, "GITHUB_WORKSPACE": workspace,
+                         "PULL_EXIT": pull_exit, "SCAN_EXIT": scan_exit},
+                )
+                self.assertEqual(result.returncode, outcome, result.stderr)
+                commands = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual([cmd[0] for cmd in commands], expected)
+                if "pull" in expected:
+                    self.assertEqual(commands[1], ["pull", env["SEMGREP_IMAGE"]])
+                if "run" in expected:
+                    self.assertEqual(commands[2], [
+                        "run", "--rm", "--pull=never", "--network=none",
+                        "--mount", "type=bind,source=/host work/repo/repo,target=/github/workspace,readonly",
+                        "--workdir", "/github/workspace",
+                        "--env", "QUALITY_BASE", "--env", "QUALITY_HEAD",
+                        "--env", "SEMGREP_SEND_METRICS", "--env", "SEMGREP_ENABLE_VERSION_CHECK",
+                        "--env", "GIT_CONFIG_COUNT", "--env", "GIT_CONFIG_KEY_0", "--env", "GIT_CONFIG_VALUE_0",
+                        "--entrypoint", "/bin/sh", env["SEMGREP_IMAGE"], "scripts/ci/semgrep-gate.sh",
+                    ])
 
     def test_gate_fails_closed_without_diff_refs(self):
         env = {k: v for k, v in os.environ.items() if k not in ("QUALITY_BASE", "QUALITY_HEAD")}

@@ -136,6 +136,9 @@ jobs:
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      # Use the runner's Docker client with the job container's existing socket.
+      volumes:
+        - /usr/bin/docker:/usr/local/bin/docker:ro
     env:
       CARGO_TERM_COLOR: always
       # Disk hygiene (same pins as the test lanes): smaller binaries, no incremental artifacts.
@@ -635,14 +638,41 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # The runner prepares the local composite's image here, after the Rust
-      # selector, instead of pulling a top-level docker action at job setup.
+      # A container action would pull at job setup even if this step was skipped.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
-        uses: ./.github/actions/semgrep
+        shell: bash
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
+          CHECK_CONTAINER_ID: ${{ job.container.id }}
+          # Official Semgrep 1.187.0 image. See docs/quality-gates.md.
+          SEMGREP_IMAGE: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: /github/workspace
+        run: |
+          set -euo pipefail
+          # Sibling containers need the runner-host path of the checkout.
+          runner_work=$(docker inspect --type container \
+            --format '{{range .Mounts}}{{if eq .Destination "/__w"}}{{.Source}}{{end}}{{end}}' \
+            "$CHECK_CONTAINER_ID")
+          : "${runner_work:?Actions workspace mount is missing}"
+          workspace="${GITHUB_WORKSPACE#/__w/}"
+          if [[ -z "$workspace" || "$workspace" == "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Checkout is outside the Actions workspace mount"
+            exit 1
+          fi
+          docker pull "$SEMGREP_IMAGE"
+          docker run --rm --pull=never --network=none \
+            --mount "type=bind,source=$runner_work/$workspace,target=/github/workspace,readonly" \
+            --workdir /github/workspace \
+            --env QUALITY_BASE --env QUALITY_HEAD \
+            --env SEMGREP_SEND_METRICS --env SEMGREP_ENABLE_VERSION_CHECK \
+            --env GIT_CONFIG_COUNT --env GIT_CONFIG_KEY_0 --env GIT_CONFIG_VALUE_0 \
+            --entrypoint /bin/sh "$SEMGREP_IMAGE" scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests

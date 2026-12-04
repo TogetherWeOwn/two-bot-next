@@ -291,10 +291,8 @@ class SupplyChainTests(unittest.TestCase):
         # A mapping under `uses` is not a reference, but references beneath it still count.
         self.assertEqual(sorted(workflow_uses(yaml.load(inputs, Loader=yaml.BaseLoader))), ["k/l@v5", "m/n@v6"])
 
-    def test_all_remote_actions_are_sha_pinned(self):
-        workflows = (ROOT / ".github/workflows").glob("*.yml")
-        actions = ROOT / ".github/actions"
-        for path in (*workflows, *actions.rglob("action.yml"), *actions.rglob("action.yaml")):
+    def test_all_remote_workflow_actions_are_sha_pinned(self):
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
             for action in workflow_uses(yaml.load(path.read_text(), Loader=yaml.BaseLoader)):
                 if action.startswith("docker://"):
                     # Container actions pin an OCI image digest, not a commit.
