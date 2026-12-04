@@ -139,6 +139,7 @@ impl Session {
             match (&mut job.done).now_or_never() {
                 Some(Ok(Ok(()))) => {}
                 Some(_) => {
+                    self.job = None;
                     self.stop();
                     return Frame::End;
                 }
@@ -261,21 +262,21 @@ pub async fn serve(
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| Failure::Config)?;
-    let beats = async {
-        loop {
-            sleep(Duration::from_secs(30)).await;
-            let result = http
-                .post("http://music.internal/heartbeat")
-                .header("x-music-epoch", epoch.clone())
-                .header(SESSION, shared.key.expose().clone())
-                .send()
-                .await;
-            if !result.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT) {
-                return;
+    let run = async move {
+        let beats = async {
+            loop {
+                sleep(Duration::from_secs(30)).await;
+                let result = http
+                    .post("http://music.internal/heartbeat")
+                    .header("x-music-epoch", epoch.clone())
+                    .header(SESSION, shared.key.expose().clone())
+                    .send()
+                    .await;
+                if !result.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT) {
+                    return;
+                }
             }
-        }
-    };
-    let run = async {
+        };
         tokio::pin!(beats);
         let ready = tokio::select! {
             ready = timeout(IDLE, shared.ready.notified()) => ready.is_ok(),
@@ -379,4 +380,5 @@ async fn stop_ends_playback_and_idle_listener() {
     let (status, result) = fixture::stop_listener().await;
     assert_eq!(status, 204);
     assert!(result.is_ok());
+    assert!(fixture::failed_stream_leaves_no_job().await);
 }

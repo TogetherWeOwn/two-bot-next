@@ -92,5 +92,16 @@ pub(super) async fn join_stream(
     ended.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(super) async fn failed_stream_leaves_no_job() -> bool {
+    let (mut session, client, _) = player();
+    session.job = Some(Job {
+        frames: None,
+        done: tokio::spawn(async { Err(Failure::Audio) }),
+    });
+    matches!(next_frame(&mut session, &client).await, Frame::End)
+        && session.job.is_none()
+        && session.stopped
+}
+
 #[path = "nntune.rs"]
 pub(super) mod nntune;
