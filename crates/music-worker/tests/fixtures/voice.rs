@@ -238,21 +238,6 @@ pub fn keyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
     script.into_iter().chain(then).collect()
 }
 
-/// The server's script up to the transport key, then `then`, with no DAVE welcome.
-pub fn unkeyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
-    use Step::*;
-    let script = [
-        Accept,
-        Expect(0),
-        Send(2, ready),
-        Discover,
-        Expect(1),
-        Send(4, key()),
-        Expect(26),
-    ];
-    script.into_iter().chain(then).chain([Until]).collect()
-}
-
 /// The server's script with one field of its op 2 payload replaced.
 pub fn bad_ready(mut ready: Value, field: &str, value: Value) -> Vec<Step> {
     ready[field] = value;

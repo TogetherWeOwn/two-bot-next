@@ -158,9 +158,7 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.binary(25, &[2]), Ok(None)));
     assert!(matches!(dave.binary(27, &[0]), Ok(None)));
     assert!(matches!(dave.binary(29, &[0, 1]), Err(Failure::Dave)));
-    assert!(dave.alone());
     assert!(dave.control(11, &json!({"user_ids": ["5", "6"]})).is_ok());
-    assert!(!dave.alone());
     assert!(dave.control(13, &json!({"user_id": "6"})).is_ok());
     assert!(dave.control(0, &Value::Null).is_ok());
     assert!(matches!(
@@ -464,10 +462,10 @@ async fn voice_session_keys_plays_resumes_and_drains() {
 
 #[tokio::test]
 async fn voice_session_failures_end_with_their_cause() {
-    use voice_server::{bad_ready, hello, keyed, unkeyed, Step::*};
+    use voice_server::{bad_ready, hello, keyed, Step::*};
 
     type Script = fn(Value) -> Vec<voice_server::Step>;
-    let cases: [(Script, &str); 13] = [
+    let cases: [(Script, &str); 11] = [
         (|_| vec![Accept, Expect(0), Close(4014), Hold], "Gateway"),
         // 4017 (DAVE required) is counted and never resumed, even once keyed.
         (|ready| keyed(ready, [Close(4017), Hold]), "Socket"),
@@ -502,13 +500,6 @@ async fn voice_session_failures_end_with_their_cause() {
                     Until,
                 ]
             },
-            "Timeout",
-        ),
-        // Keyed for transport with nobody else in the call: DAVE can never key, so fail fast.
-        (|ready| unkeyed(ready, []), "Alone"),
-        // With another member listed, the player waits for the group instead.
-        (
-            |ready| unkeyed(ready, [Send(11, json!({"user_ids": ["6"]}))]),
             "Timeout",
         ),
     ];

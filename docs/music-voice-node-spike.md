@@ -222,8 +222,7 @@ release), stops the listener and applies `scripts/ci/music_gate.py`: every join
 recorded, at least 98 % delivered, zero player close 4017, zero player inbound
 media, every stop confirmed, and a listener that stayed without a 4017 and
 received media. A join that fails after connecting has no counters, so the gate
-fails: diagnose the driver before retry. A player still alone 5 s after its
-transport key fails fast with `failure: "Alone"` in its receipt.
+fails: diagnose the driver before retry.
 It always re-uploads disarmed from the committed config (pool 0, key replaced,
 tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;

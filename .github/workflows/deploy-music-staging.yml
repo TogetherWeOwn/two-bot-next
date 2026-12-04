@@ -126,16 +126,16 @@ jobs:
           sleep 15
           # Real playback always has a listener, and DAVE keys a group only once a second
           # member is in the call. S2 joins as a silent member and stays for every join.
-          trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; rm -r -- "$scratch"' EXIT
+          trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; docker rm music-listener > /dev/null 2>&1 || true; rm -r -- "$scratch"' EXIT
           MUSIC_DISCORD_TOKEN=$listener_token MUSIC_ROLE=listen MUSIC_CHANNEL_ID=$MUSIC_SMOKE_CHANNEL_ID \
             MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name music-listener --network host \
             --env MUSIC_DISCORD_TOKEN --env MUSIC_ROLE --env MUSIC_GUILD_ID --env MUSIC_CHANNEL_ID --env MUSIC_LISTEN_SECONDS \
             two-music-listener > /dev/null
+          # Seated in the requested channel with its transport key: the worker logs this only then.
           for (( try = 1; ; try++ )); do
-            seated=$(printf 'header = "Authorization: Bot %s"\n' "$listener_token" | curl --config - --silent --output /dev/null \
-              --max-time 10 --write-out '%{http_code}' "https://discord.com/api/v10/guilds/$MUSIC_GUILD_ID/voice-states/@me") || seated=000
-            [[ "$seated" == 200 ]] && break
-            if (( try >= 12 )); then echo "::error::the listener never joined the channel (last $seated)"; exit 1; fi
+            # grep -c reads all input: grep -q could SIGPIPE docker logs under pipefail.
+            [[ $(docker logs music-listener 2> /dev/null | grep -c '"music listener ready"') -gt 0 ]] && break
+            if (( try >= 12 )); then echo "::error::the listener never joined the channel"; exit 1; fi
             sleep 5
           done
           for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
@@ -150,7 +150,9 @@ jobs:
           done
           # SIGTERM makes the listener leave the channel and print its result.
           docker stop --time 15 music-listener > /dev/null
-          docker logs music-listener 2> /dev/null | grep '^{"listener"' > "$scratch/listener" || true
+          # Only the listener's own bounded result line; the container (and its token) goes now.
+          docker logs music-listener 2> /dev/null | grep '^{"listener"' | tail -n 1 | cut -c 1-512 > "$scratch/listener" || true
+          docker rm music-listener > /dev/null
           { echo '```'; cat "$scratch/receipts" "$scratch/listener"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # Phase 4c transport gate; the listener's ingress shows the audio reached a member.
           python3 ../scripts/ci/music_gate.py "$JOINS" "$scratch/listener" < "$scratch/receipts" | tee -a "$GITHUB_STEP_SUMMARY"

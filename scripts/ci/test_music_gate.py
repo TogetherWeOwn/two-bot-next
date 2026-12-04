@@ -55,7 +55,7 @@ class MusicGateTests(unittest.TestCase):
         # Its tracing lines come first; only its last line is the result.
         self.assertTrue(gate([DELIVERED], joins=1, listener='{"level":"INFO"}\n'))
         for result in [None, {**HEARD, "ok": False, "failure": "Gateway"}, {**HEARD, "media_datagrams": 0},
-                       {**HEARD, "media_datagrams": None}, {**HEARD, "close_4017": 1}, {}]:
+                       {**HEARD, "media_datagrams": None}, {**HEARD, "close_4017": 1}, {**HEARD, "close_4017": False}, {}]:
             with self.subTest(result=result):
                 self.assertFalse(gate([DELIVERED] * 50, result=result))
 

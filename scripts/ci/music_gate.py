@@ -21,8 +21,8 @@ def verdict(receipts: list, joins: int, listener: dict) -> dict:
            "delivered": sum(r.get("status") == "200" and r.get("self_deaf") is True
                             and count(r.get("opus_frames_sent")) and r["opus_frames_sent"] > 0 for r in receipts),
            "close_4017": sum(r["close_4017"] for r in measured), "media_datagrams": sum(r["media_datagrams"] for r in measured)}
-    out["listener"] = listener
-    heard = (listener.get("ok") is True and listener.get("close_4017") == 0
+    out["listener"] = {key: listener.get(key) for key in ("ok", "failure", "media_datagrams", "close_4017")}
+    heard = (listener.get("ok") is True and type(listener.get("close_4017")) is int and listener["close_4017"] == 0
              and count(listener.get("media_datagrams")) and listener["media_datagrams"] > 0)
     out["pass"] = (out["attempts"] == joins and out["delivered"] * 50 >= joins * 49 and out["unmeasured"] == 0
                    and out["close_4017"] == 0 and out["media_datagrams"] == 0 and heard)

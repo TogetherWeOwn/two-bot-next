@@ -41,8 +41,6 @@ pub enum Failure {
     Socket,
     Protocol,
     Dave,
-    /// No other member joined the call, so DAVE could never key the player.
-    Alone,
 }
 
 impl From<io::Error> for Failure {

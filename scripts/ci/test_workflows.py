@@ -257,7 +257,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "148baf777a6585f5f338c6018fab67a489670877a1f902e2b55e2bca27debe91",
+    "deploy-music-staging.yml": "1f412803e094d120b9f8742221e70364e54d0fab493c62b850331580f1a9e361",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9985,7 +9985,7 @@ for (const optIn of ["false", "true"]) {
         # Pool 1 arms only S1; S2 stays off Cloudflare as the DAVE listener, seated before the first join.
         self.assertIn("--var MUSIC_POOL_SIZE:1 --var", deploys[0]["run"])
         self.assertIn('MUSIC_BOT_TOKEN_2: "disarmed"', deploys[0]["run"])
-        self.assertLess(deploys[0]["run"].index('[[ "$seated" == 200 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
+        self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         changed = deepcopy(self.workflows)
         changed[name]["jobs"]["qualify"]["environment"] = "production"

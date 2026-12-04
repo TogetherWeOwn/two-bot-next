@@ -2,9 +2,6 @@ use std::{net::IpAddr, time::Duration};
 
 /// Setup, DAVE readiness and a resume must each let a frame out within this time.
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
-/// A player still alone in the call by then fails: DAVE never keys a sole member.
-/// Counted from the transport key (op 4), after which Discord has listed the call's members.
-const ALONE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -151,9 +148,6 @@ async fn session(
     let listening = stop.is_some();
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
-    let alone = time::sleep(ALONE);
-    tokio::pin!(alone);
-    let mut alone_check = false;
     // After the last frame, leave and keep counting ingress until Discord confirms it.
     let drain = time::sleep(Duration::from_secs(86_400));
     tokio::pin!(drain);
@@ -217,8 +211,8 @@ async fn session(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
-                            alone.as_mut().reset(time::Instant::now() + ALONE);
-                            alone_check = !listening;
+                            // deploy-music-staging starts the joins only after this line.
+                            if listening { tracing::info!("music listener ready"); }
                             send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
@@ -281,10 +275,6 @@ async fn session(
                 return Ok(opus.len());
             }
             () = &mut stall, if !*draining && !listening => return Err(Failure::Timeout),
-            () = &mut alone, if alone_check => {
-                alone_check = false;
-                if dave.alone() { return Err(Failure::Alone); }
-            }
             _ = async {
                 match stop.as_mut() { Some(stop) => { let _ = stop.wait_for(|stop| *stop).await; } None => std::future::pending().await }
             }, if listening && !*draining => {
