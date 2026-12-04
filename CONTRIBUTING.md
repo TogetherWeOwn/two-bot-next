@@ -438,11 +438,13 @@ Push the PR branch to run the existing
 [`check.yml`](.github/workflows/check.yml) workflow. Open the PR as a **draft**
 while work is incomplete; mark it ready only when the change is complete.
 The workflow runs on PR opened/synchronize/reopened/ready_for_review events,
-including drafts. Draft heads and heads behind their base run the affected-only
-selection. A ready head that already contains its base runs the full suite
-(every lane and coverage leg), and `ci-ok` records that with its
-`Attest full required suite for tree reuse` step. Mark a PR ready when it is
-complete, and bring the head up to date before its last run.
+including drafts. Draft heads, heads behind their base and Markdown changes
+that the trusted base selector verifies can skip the workflow fixtures run the
+affected checks. Other ready heads that already contain their base run the full
+suite (every lane and coverage leg), and `ci-ok` records that with its
+`Attest full required suite for tree reuse` step. Main pushes without a
+full-suite attestation run the full suite. Mark a PR ready when it is complete,
+and bring the head up to date before its last run.
 
 ```sh
 git push origin HEAD:docs/describe-the-change

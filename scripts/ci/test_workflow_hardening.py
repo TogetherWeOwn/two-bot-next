@@ -54,13 +54,14 @@ class WorkflowHardeningTests(unittest.TestCase):
             step = next(s for s in jobs[job_id]["steps"] if s.get("id") == "select")
             self.assertEqual(step["env"]["EVENT_NAME"], "${{ github.event_name }}")
             self.assertNotIn("${{", step["run"])
-            # The affected-only selector never runs for a full-suite PR run
-            # (a ready, up-to-date head: the tree-reuse source).
+            # A ready candidate can narrow its plan only after the trusted
+            # selector returns a valid Markdown result.
             for event, succeeds, selected, full in (("pull_request", True, False, "false"),
                                                     ("pull_request", False, True, "false"),
                                                     ("pull_request", None, True, "false"),
-                                                    ("pull_request", True, True, "true"),
-                                                    ("pull_request", True, False, ""),
+                                                    ("pull_request", True, False, "true"),
+                                                    ("pull_request", None, True, "true"),
+                                                    ("pull_request", True, True, ""),
                                                     ("workflow_dispatch", True, True, "true"),
                                                     ("$(printf not-a-command)", True, True, "false")):
                 if job_id == "container-inputs" and full != "false":
@@ -97,6 +98,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                             self.assertEqual(values["docs"], str(not selected).lower())
                             self.assertEqual(values["db-compat"],
                                              str(selected and event == "pull_request").lower())
+                            self.assertEqual(values["full-suite"], full if selected else "false")
                         self.assertIn("(event=" + event + ")", proc.stdout)
 
     def test_job_inputs_reuse_selects_no_lane_only_on_a_main_push(self):
@@ -111,13 +113,14 @@ class WorkflowHardeningTests(unittest.TestCase):
                 output = Path(tmp) / "output"
                 proc = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
-                    env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": "true",
+                    env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": str(not attested).lower(),
                          "REUSE": reuse, "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40,
                          "MERGE_SHA": "c" * 40, "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp,
                          "GITHUB_OUTPUT": str(output)},
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(values.pop("full-suite"), str(not attested).lower())
                 self.assertEqual(tuple(values), lanes)
                 if attested:
                     self.assertEqual(set(values.values()), {"false"})

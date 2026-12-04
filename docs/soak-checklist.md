@@ -52,7 +52,7 @@ Supported automated verification is `python3 scripts/cargo_cache.py run -- test 
 
 Run compiling commands on the controller through `python3 scripts/cargo_cache.py run -- test ...` from an isolated workspace; never Cargo directly or another target/cache. Hosted CI retains its own Cargo commands. Attach actual executed commands and results, not this list as proof. An ignored/skipped DB test is not evidence. Configure only the named test-container URL required by each test guard; never inherit a live TWO_DATABASE_URL.
 
-- Command dispatch: `-p two-bot-discord --test interaction_routing`; REST: `-p two-bot-discord --test executor_acceptance` and `--test executor_regressions`; funnel replay: `-p two-bot-discord --test funnel_replay`.
+- Command dispatch: `-p two-bot-discord --test interaction_routing`; REST: `-p two-bot-discord --lib executor::tests::paced_gets_hold_110ms_floor -- --exact`, `--test executor_acceptance` and `--test executor_regressions`; funnel replay: `-p two-bot-discord --test funnel_replay`.
 - Leveling: `-p two-bot-core --test leveling_golden`; onboarding: `--test onboarding_effects`; raids/containment: `--test raid_acceptance` and `--test containment_acceptance` (all core targets).
 - Test DB receipts: `-p two-bot-core --features db --test leveling_store -- --ignored`; `--test onboarding_store -- --ignored`; `--test audit_store -- --ignored`; LFG `-p two-bot-core --features db lfg_store:: -- --ignored --test-threads=1`. Each needs its own safe container configuration.
 - Community/presence/inactivity fixture filters: `-p two-bot-core --features db --lib community_store`, `presence_store`, `inactivity_store` separately; settings classification: `-p two-bot-core --lib settings::tests` and `config::tests` separately.
@@ -759,7 +759,7 @@ Run compiling commands on the controller through `python3 scripts/cargo_cache.py
 - **Action:** Against mock-discord REST double, script success/429/5xx/timeout/kick/moderation responses; attach fixture timestamps. Use only benign permitted staging REST during command scenarios.
 - **Expected:** 110ms pacing, retry-after+250ms, ≤4 exponential retries; kick 350ms/4 retries; moderation aborts at 5s without automatic retry.
 - **Evidence:** Attach exact-head fixture commands and PASS/NEEDS WORK result with sanitized request/response timestamps or signature/integrity assertion; fixture proof only, not a deployed-network soak receipt.
-- **Verification:** python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test executor_acceptance && python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test executor_regressions
+- **Verification:** python3 scripts/cargo_cache.py run -- test -p two-bot-discord --lib executor::tests::paced_gets_hold_110ms_floor -- --exact && python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test executor_acceptance && python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test executor_regressions
 
 ### s6-02: Discord gateway (discord.js → twilight) — intents §3; session persist + RESUME across Container restarts (restart-storage precedent)
 

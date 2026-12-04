@@ -33,6 +33,21 @@ fn command(listen_addr: &str) -> Command {
 }
 
 #[test]
+fn row_staging_flag_reaches_startup_validation() {
+    let output = command("127.0.0.1:0")
+        .arg("--row-staging")
+        .env("DATABASE_URL", "postgres://fixture@localhost/two_bot")
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|file| ("LLVM_PROFILE_FILE", file)))
+        .stdout(Stdio::piped())
+        .output()
+        .expect("start the row runtime");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("row staging requires a lane database")
+    );
+}
+
+#[test]
 fn rehearsal_command_refuses_an_unprepared_process() {
     for (extra, expected) in [
         (None, "internal-action startup refused"),
