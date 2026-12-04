@@ -330,3 +330,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   deploy config must route it to ops before music is enabled.
 - Guild settings: favorites autoplay (default off) and card accent (`state` or
   `cover`, default `state`). two-bot checks Manage Server first.
+- The Rust card renderer can take that accent choice and NNTune's optional
+  `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
+  to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord
+  reference surfaces. Missing or invalid artwork or color uses the playback
+  state color. The playback session owns passing live settings and metadata to
+  the renderer and refreshing active cards after a setting change.

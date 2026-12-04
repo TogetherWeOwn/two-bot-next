@@ -15,6 +15,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
+use music_core::card::Accent;
 use music_core::control::{Direction, Envelope};
 use rand::{rngs::SysRng, TryRng};
 use tokio::time::Instant;
@@ -77,13 +78,6 @@ pub enum Reply {
         pages: u32,
         songs: Vec<Song>,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Accent {
-    State,
-    Cover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
