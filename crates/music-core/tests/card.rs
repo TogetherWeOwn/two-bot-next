@@ -112,9 +112,15 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
 
 #[test]
 fn layouts_match_fixtures_and_discord_limits() {
-    let named = track(Art::Returned(COVER), Source::NamedFavorites(NAME));
+    let named = track(Art::Returned(COVER), Source::NamedFavorites(MEMBER));
     let placeholder = track(Art::Absent, Source::Favorites);
-    let malformed = track(Art::Returned("http://x"), Source::Queue);
+    let malformed = track(
+        Art::Returned("http://x"),
+        Source::Request {
+            position: 3,
+            member: MEMBER,
+        },
+    );
     let cases = [
         ("card_playing", Status::Playing, named),
         ("card_paused_placeholder", Status::Paused, placeholder),
@@ -134,11 +140,20 @@ fn layouts_match_fixtures_and_discord_limits() {
         let text = rendered.body.to_string();
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
+    let autoplay = render(&card(Status::Playing, track(Art::Absent, Source::Autoplay))).body;
+    assert_eq!(
+        parts(&autoplay)[0]["content"],
+        format!("{PLAYING_STATUS}\n-# Autoplay")
+    );
 }
 
 #[test]
 fn absent_art_and_placeholder_use_the_text_only_fixture() {
-    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+    let request = Source::Request {
+        position: 3,
+        member: MEMBER,
+    };
+    let mut card = card(Status::Playing, track(Art::Absent, request));
     card.placeholder = None;
     card.accent = Accent::Cover;
     card.track.as_mut().unwrap().cover_dominant_color = Some("#9090d0");

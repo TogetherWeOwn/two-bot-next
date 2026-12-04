@@ -81,14 +81,17 @@ impl CardConfig {
 }
 
 pub struct View {
-    pub favorites: Option<Option<String>>,
+    pub favorites: Option<Option<u64>>,
+    pub requester: Option<u64>,
+    pub opened_ms: u128,
     pub status: Status,
     pub track: Option<Queued>,
     pub position: Duration,
     pub terminal: bool,
     pub play: u64,
     pub seeks: u64,
-    pub upcoming: Vec<Queued>,
+    /// Visible rows with the member who requested each.
+    pub upcoming: Vec<(Queued, Option<u64>)>,
     /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
     pub queue_page: Option<(usize, usize)>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
@@ -106,6 +109,7 @@ impl View {
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites
+            && self.requester == other.requester
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
             && self.quality == other.quality
@@ -139,10 +143,14 @@ fn payload(
         duration: track.duration,
         art,
         cover_dominant_color: text("cover_dominant_color"),
-        source: match &view.favorites {
-            None => Source::Queue,
-            Some(None) => Source::Favorites,
-            Some(Some(name)) => Source::NamedFavorites(name),
+        source: match (view.requester, view.favorites) {
+            (Some(member), _) => Source::Request {
+                position: view.play,
+                member,
+            },
+            (_, Some(None)) => Source::Favorites,
+            (_, Some(Some(member))) => Source::NamedFavorites(member),
+            _ => Source::Autoplay,
         },
     });
     let ends_at = view.track.as_ref().and_then(|track| {
@@ -152,7 +160,7 @@ fn payload(
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
-        .map(|track| {
+        .map(|(track, member)| {
             let row = lookup(track);
             let field = |name| row.and_then(|row| row[name].as_str());
             let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
@@ -163,10 +171,13 @@ fn payload(
                 let seconds = track.duration.as_secs();
                 line += &format!(" · {}:{:02}", seconds / 60, seconds % 60);
             }
-            line
+            (line, *member)
         })
         .collect();
-    let upcoming: Vec<_> = upcoming.iter().map(String::as_str).collect();
+    let upcoming: Vec<_> = upcoming
+        .iter()
+        .map(|(line, member)| (line.as_str(), *member))
+        .collect();
     let quality = view.quality.map_or_else(String::new, |format| {
         let rate = format!("{:.3}", f64::from(format.sample_rate) / 1000.0);
         let rate = rate.trim_end_matches('0').trim_end_matches('.');
@@ -208,7 +219,7 @@ fn payload(
         ..card
     })
     .body;
-    json!({ "marker": config.marker, "create": create && !view.terminal,
+    json!({ "marker": config.marker, "create": create && !view.terminal, "opened_ms": view.opened_ms,
         "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
 }
 
@@ -325,7 +336,12 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 continue;
             }
             let retry = Instant::now() >= retry_at;
-            let visible = || current.track.iter().chain(&current.upcoming);
+            let visible = || {
+                current
+                    .track
+                    .iter()
+                    .chain(current.upcoming.iter().map(|(track, _)| track))
+            };
             metadata.retain(|id, row: &mut Result<Value, Error>| {
                 (!retry || !row.as_ref().is_err_and(retryable))
                     && visible().any(|track| &track.recording_mbid == id)
@@ -510,6 +526,8 @@ async fn playback_edits(
             let updated = index > 0 && !terminal;
             Some(View {
                 favorites: None,
+                requester: Some(123),
+                opened_ms: 0,
                 status,
                 terminal,
                 position: Duration::ZERO,
@@ -522,9 +540,14 @@ async fn playback_edits(
                     duration: Duration::from_secs(60),
                 }),
                 upcoming: updated
-                    .then(|| Queued {
-                        recording_mbid: NEXT.into(),
-                        duration: Duration::from_secs(60),
+                    .then(|| {
+                        (
+                            Queued {
+                                recording_mbid: NEXT.into(),
+                                duration: Duration::from_secs(60),
+                            },
+                            Some(456),
+                        )
                     })
                     .into_iter()
                     .collect(),
@@ -552,9 +575,10 @@ async fn playback_edits(
     let first = sent[0]["body"].to_string();
     assert!(first.contains("2001"));
     assert!(first.contains("<#4242>") && first.contains("Song `01` in this session"));
+    assert!(first.contains("`01`・<@123>"), "{first}");
     assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
-    assert!(updated.contains("`02` Next fixture"), "{updated}");
+    assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
     let updated_parts = sent[1]["body"]["components"][0]["components"]
         .as_array()
         .unwrap();

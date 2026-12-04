@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "**Paused** in <#481516234000000001>"
+          "content": "**Paused** in <#481516234000000001>\n-# Community Radio · from a member's favorites"
         },
         {
           "type": 9,
@@ -25,7 +25,7 @@
             },
             {
               "type": 10,
-              "content": "Song `03` in this session\n`FLAC 24-bit/96 kHz → Opus 384 kbps`\nFrom a member's favorites"
+              "content": "Song `03` in this session\n`FLAC 24-bit/96 kHz → Opus 384 kbps`"
             }
           ],
           "accessory": {
@@ -41,7 +41,7 @@
         },
         {
           "type": 10,
-          "content": "**UP NEXT**\n`04` Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
+          "content": "**UP NEXT**\n`04`・<@123456789012345678> Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
         },
         {
           "type": 14

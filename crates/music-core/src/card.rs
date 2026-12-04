@@ -40,11 +40,16 @@ pub enum Art<'a> {
     Returned(&'a str),
 }
 
-pub enum Source<'a> {
+pub enum Source {
     Queue,
+    Request {
+        position: u64,
+        member: u64,
+    },
+    Autoplay,
     Favorites,
     /// Only when `confirm` returned `show_name` on.
-    NamedFavorites(&'a str),
+    NamedFavorites(u64),
 }
 
 /// A provisioned application emoji for the asset name that was looked up.
@@ -62,7 +67,7 @@ pub struct Track<'a> {
     pub art: Art<'a>,
     /// NNTune's optional `cover_dominant_color` for this image revision.
     pub cover_dominant_color: Option<&'a str>,
-    pub source: Source<'a>,
+    pub source: Source,
 }
 
 /// The fixed image for an absent NNTune field, checked once at startup.
@@ -97,8 +102,8 @@ pub struct Card<'a> {
     pub song: u64,
     /// Queued songs beyond `up_next`.
     pub more: usize,
-    /// One row per song, already `Title — Artist`.
-    pub up_next: &'a [&'a str],
+    /// One row per song, already `Title — Artist`, with the member who requested it.
+    pub up_next: &'a [(&'a str, Option<u64>)],
     /// Set while the queue view is open; `up_next` then holds this page's rows.
     pub queue: Option<QueuePage>,
     pub shuffle: bool,
@@ -156,7 +161,10 @@ pub fn render(card: &Card) -> Rendered {
     if !card.up_next.is_empty() {
         let titles = card.up_next.iter().take(UP_NEXT).enumerate();
         let lines: Vec<_> = titles
-            .map(|(i, t)| format!("`{:02}` {}", card.song + 1 + i as u64, clean(t)))
+            .map(|(i, (row, member))| {
+                let tag = requester_tag(card.song + 1 + i as u64, *member);
+                format!("{tag} {}", clean(row))
+            })
             .collect();
         let more = match card.more {
             0 => String::new(),
@@ -227,7 +235,7 @@ fn render_queue(
         card.up_next
             .iter()
             .enumerate()
-            .map(|(i, t)| format!("`{:02}` {}", start + i as u64, clean(t))),
+            .map(|(i, (row, member))| format!("{} {}", requester_tag(start + i as u64, *member), clean(row))),
     );
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
@@ -320,7 +328,26 @@ fn status_line(card: &Card) -> String {
     if let (Status::Playing, Some(at)) = (card.status, card.ends_at) {
         line += &format!(" · ends <t:{at}:R>");
     }
+    if let Some(track) = &card.track {
+        let source = match track.source {
+            Source::Queue => return line,
+            Source::Request { position, member } => requester_tag(position, Some(member)),
+            Source::Autoplay => "Autoplay".to_owned(),
+            Source::Favorites => "Community Radio · from a member's favorites".to_owned(),
+            Source::NamedFavorites(member) => {
+                format!("Community Radio · from <@{member}>'s favorites")
+            }
+        };
+        line += &format!("\n-# {source}");
+    }
     line
+}
+
+pub fn requester_tag(position: u64, member: Option<u64>) -> String {
+    member.map_or_else(
+        || format!("`{position:02}`"),
+        |id| format!("`{position:02}`・<@{id}>"),
+    )
 }
 
 fn details(track: &Track, quality: &str, song: u64) -> Vec<Value> {
@@ -337,11 +364,6 @@ fn details(track: &Track, quality: &str, song: u64) -> Vec<Value> {
     let mut last = format!("Song `{song:02}` in this session");
     if !quality.trim().is_empty() {
         last += &format!("\n`{}`", quality.trim());
-    }
-    match track.source {
-        Source::Queue => {}
-        Source::Favorites => last += "\nFrom a member's favorites",
-        Source::NamedFavorites(name) => last += &format!("\nFrom {}'s favorites", clean(name)),
     }
     let heading = format!("### {}\n{}", clean(track.title), clean(track.artists));
     let mut lines = vec![heading, facts.join(" · "), last];
