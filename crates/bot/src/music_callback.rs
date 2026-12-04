@@ -50,7 +50,7 @@ pub(crate) struct Readback {
 }
 
 enum Actor {
-    Worker(SignedMusic),
+    Worker(Box<SignedMusic>),
     #[cfg(test)]
     Fixture(fixture::Actor),
 }
@@ -89,7 +89,7 @@ impl Readback {
         // The Worker forwards this secret to the container only while music routing is enabled.
         let key = std::env::var("MUSIC_CONTROL_HMAC").ok()?;
         let mut readback = Self::new(guild.filter(|id| *id != 0)?, lowercase_hex(&key)?, cache);
-        readback.actor = SignedMusic::new(&key).map(Actor::Worker);
+        readback.actor = SignedMusic::new(&key).map(|worker| Actor::Worker(Box::new(worker)));
         Some(readback)
     }
 
