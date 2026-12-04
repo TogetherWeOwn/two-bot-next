@@ -9,6 +9,7 @@ use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{GatewaySessionStore, MusicDeparture};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
+use two_bot_cutover::music_member::{playlist_tracks, playlists, write_playlist, PlaylistWrite};
 use two_bot_cutover::retention::{
     fulfill_user_deletion, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
 };
@@ -19,6 +20,7 @@ const OTHER_GUILD: &str = "1545644954272137298";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
+const PLAYLIST: &str = "fixture-private-playlist";
 
 #[derive(Clone, Copy, Debug)]
 enum Removal {
@@ -65,7 +67,12 @@ async fn state(pool: &PgPool, member: &str) -> (Vec<String>, bool) {
     let rows = sqlx::query_scalar(
         "SELECT to_jsonb(f)::text FROM music_favorites f WHERE guild_id = $1 AND member_user_id = $2
          UNION ALL SELECT to_jsonb(s)::text FROM music_member_settings s
-                   WHERE guild_id = $1 AND member_user_id = $2 ORDER BY 1",
+                   WHERE guild_id = $1 AND member_user_id = $2
+         UNION ALL SELECT to_jsonb(p)::text FROM music_playlists p
+                   WHERE guild_id = $1 AND owner_user_id = $2
+         UNION ALL SELECT to_jsonb(i)::text FROM music_playlist_items i
+                   JOIN music_playlists p ON p.id = i.playlist_id
+                   WHERE p.guild_id = $1 AND p.owner_user_id = $2 ORDER BY 1",
     );
     let fence = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM music_member_erasure_fences WHERE guild_id = $1
@@ -82,6 +89,14 @@ async fn state(pool: &PgPool, member: &str) -> (Vec<String>, bool) {
     )
 }
 
+async fn save_playlist(pool: &PgPool, member: &str, at: u64) -> Result<bool, WriteRefusal> {
+    let tracks = [SONG.into()];
+    let change = PlaylistWrite::Append(PLAYLIST.into(), &tracks);
+    write_playlist(pool, GUILD, member, at, change)
+        .await
+        .unwrap()
+}
+
 async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRefusal> {
     let mut verdicts = vec![];
     for change in [MusicWrite::Favorite(SONG), MusicWrite::ShowName(true)] {
@@ -89,6 +104,85 @@ async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRef
     }
     assert_eq!(verdicts[0], verdicts[1]);
     verdicts[0]
+}
+
+async fn write_music(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRefusal> {
+    let verdict = write_both(pool, member, at).await;
+    assert_eq!(
+        save_playlist(pool, member, at).await,
+        verdict.map(|()| true)
+    );
+    verdict
+}
+
+#[tokio::test]
+async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_order() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    join(pool, A).await;
+    join(pool, B).await;
+    let at = interaction(pool).await;
+    let name = "é".repeat(100);
+    let long = "é".repeat(101);
+    let tracks = [
+        SONG.into(),
+        "63ba772e-2b9c-4216-8203-ac9f28f64dd6".into(),
+        SONG.into(),
+    ];
+    let change = || PlaylistWrite::Append(name.as_str().into(), &tracks);
+    let mutate = async |owner, change| write_playlist(pool, GUILD, owner, at, change).await;
+    assert!(mutate(A, change()).await.unwrap().unwrap());
+    let saved = playlists(pool, GUILD, A).await.unwrap();
+    assert_eq!(saved[0].name.expose(), &name);
+    assert!(!format!("{saved:#?} {:?}", change()).contains(&name));
+    assert!(playlists(pool, GUILD, B).await.unwrap().is_empty());
+    let id = saved[0].id;
+    assert_eq!(
+        playlist_tracks(pool, GUILD, A, id).await.unwrap(),
+        Some(tracks.to_vec())
+    );
+    assert_eq!(playlist_tracks(pool, GUILD, B, id).await.unwrap(), None);
+    assert_eq!(
+        playlist_tracks(pool, OTHER_GUILD, A, id).await.unwrap(),
+        None
+    );
+    let rename = || PlaylistWrite::Rename(id, PLAYLIST.into());
+    assert!(!mutate(B, rename()).await.unwrap().unwrap());
+    assert!(!mutate(B, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
+    let error = mutate(A, PlaylistWrite::Append(long.as_str().into(), &tracks))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::InvalidArgument(message) if message == "invalid playlist name")
+    );
+    assert!(mutate(A, rename()).await.unwrap().unwrap());
+    assert!(save_playlist(pool, A, at).await.unwrap());
+    let mut expected = tracks.to_vec();
+    expected.push(SONG.into());
+    assert_eq!(
+        playlist_tracks(pool, GUILD, A, id).await.unwrap(),
+        Some(expected)
+    );
+    assert!(mutate(A, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
+    assert!(playlists(pool, GUILD, A).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn playlist_schema_stores_only_owner_name_and_ordered_recording_ids() {
+    let Some(db) = database().await else { return };
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT string_agg(column_name || ':' || udt_name, ' ' ORDER BY ordinal_position)
+         FROM information_schema.columns WHERE table_schema = 'public'
+           AND table_name IN ('music_playlists', 'music_playlist_items')
+         GROUP BY table_name ORDER BY table_name",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(columns, [
+        "playlist_id:int8 position:int4 recording_mbid:uuid",
+        "id:int8 guild_id:text owner_user_id:text name:text created_at:timestamptz updated_at:timestamptz",
+    ]);
 }
 
 #[tokio::test]
@@ -99,6 +193,10 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
         "WITH existing_code AS (
             INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
             VALUES ($1, sha256(convert_to($1 || ':' || $2, 'UTF8')), now())
+         ), playlist AS (
+            INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ($1, $2, 'guild purge') RETURNING id
+         ), playlist_item AS (
+            INSERT INTO music_playlist_items SELECT id, 1, '5b11f4ce-a62d-471e-81fc-a69a8278c7da'::uuid FROM playlist
          )
          INSERT INTO event_store (event_type, guild_id, user_id, event_time, received_at, dedup_key)
          VALUES ('PRESENCE_UPDATE', $1, $2, now() - interval '900 days', now(), 'old-music-guild')",
@@ -122,7 +220,7 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
     sqlx::query("INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('req-z', $1, $2)")
         .bind(GUILD).bind(B).execute(pool).await.unwrap();
     assert!(handle_guild_delete(pool, GUILD, None).await.unwrap());
-    for (completed, deferred, purged, expired) in [(25, 1, 0, 1), (1, 0, 2, 0)] {
+    for (completed, deferred, purged, expired) in [(25, 1, 0, 1), (1, 0, 4, 0)] {
         for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
             let report = run_retention(pool, mode).await.unwrap();
             assert_eq!(report.deletions_completed, completed);
@@ -169,10 +267,10 @@ async fn prove(removal: Removal) {
     join(pool, A).await;
     join(pool, B).await;
     let early = interaction(pool).await;
-    write_both(pool, A, early).await.unwrap();
-    write_both(pool, B, early).await.unwrap();
+    write_music(pool, A, early).await.unwrap();
+    write_music(pool, B, early).await.unwrap();
     let b_before = state(pool, B).await;
-    assert_eq!((b_before.0.len(), b_before.1), (2, false));
+    assert_eq!((b_before.0.len(), b_before.1), (4, false));
 
     // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
@@ -182,20 +280,20 @@ async fn prove(removal: Removal) {
 
     // A delayed write whose interaction predates the removal is fenced.
     assert_eq!(
-        write_both(pool, A, delayed).await,
+        write_music(pool, A, delayed).await,
         Err(WriteRefusal::Fenced)
     );
     // A later interaction before an authoritative rejoin fails, even after it.
     let before_rejoin = interaction(pool).await;
     let not_member = Err(WriteRefusal::NotMember);
-    assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
+    assert_eq!(write_music(pool, A, before_rejoin).await, not_member);
     join(pool, A).await;
-    assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
+    assert_eq!(write_music(pool, A, before_rejoin).await, not_member);
     assert!(state(pool, A).await.0.is_empty());
 
     // Leave → rejoin → new interaction writes again.
-    write_both(pool, A, interaction(pool).await).await.unwrap();
-    assert_eq!(state(pool, A).await.0.len(), 2);
+    write_music(pool, A, interaction(pool).await).await.unwrap();
+    assert_eq!(state(pool, A).await.0.len(), 4);
     assert_eq!(state(pool, B).await, b_before);
 
     // Hold the music locks while the removal and a pre-removal write queue on
@@ -208,11 +306,7 @@ async fn prove(removal: Removal) {
     let at = interaction(pool).await;
     let (purge_pool, write_pool) = (pool.clone(), pool.clone());
     let purge = tokio::spawn(async move { remove(&purge_pool, removal, A).await });
-    let racer = tokio::spawn(async move {
-        write(&write_pool, GUILD, A, at, MusicWrite::ShowName(false))
-            .await
-            .unwrap()
-    });
+    let racer = tokio::spawn(async move { save_playlist(&write_pool, A, at).await });
     let mut queued = false;
     for _ in 0..400 {
         let waiting: i64 = sqlx::query_scalar(
@@ -233,7 +327,7 @@ async fn prove(removal: Removal) {
     );
     gate.commit().await.unwrap();
     purge.await.unwrap();
-    assert!(matches!(racer.await.unwrap(), Ok(()) | Err(_)));
+    assert!(matches!(racer.await.unwrap(), Ok(true) | Err(_)));
     assert!(state(pool, A).await.0.is_empty(), "{removal:?} race");
 }
 
@@ -392,11 +486,11 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
     join(pool, A).await;
     join(pool, B).await;
     let at = interaction(pool).await;
-    write_both(pool, A, at).await.unwrap();
-    write_both(pool, B, at).await.unwrap();
+    write_music(pool, A, at).await.unwrap();
+    write_music(pool, B, at).await.unwrap();
     let saved_a = state(pool, A).await;
     let saved_b = state(pool, B).await;
-    assert_eq!((saved_a.0.len(), saved_b.0.len()), (2, 2));
+    assert_eq!((saved_a.0.len(), saved_b.0.len()), (4, 4));
 
     // Reject the final cursor write after the deletes and membership projection.
     sqlx::query(
@@ -445,7 +539,7 @@ async fn member_leave_with_music_off_skips_missing_table_and_purges_remaining_ro
     let pool = db.pool();
     let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
     join(pool, A).await;
-    write_both(pool, A, interaction(pool).await).await.unwrap();
+    write_music(pool, A, interaction(pool).await).await.unwrap();
     sqlx::query("DROP TABLE public.music_favorites")
         .execute(pool)
         .await
@@ -459,6 +553,14 @@ async fn member_leave_with_music_off_skips_missing_table_and_purges_remaining_ro
         .await
         .unwrap();
     assert_eq!(remaining, 0);
+    for table in ["music_playlists", "music_playlist_items"] {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
     assert!(departed(pool, A).await);
     assert_eq!(store.load().await.unwrap().unwrap().sequence, 1);
 }

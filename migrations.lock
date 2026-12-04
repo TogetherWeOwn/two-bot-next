@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0507_music_playlists.sql": {
+      "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
+      "justification": "Store private member playlists and their ordered recording IDs."
+    },
     "crates/cutover/migrations/0505_music_member_privacy.sql": {
       "sha256": "75c9306719b2b7a61e934ea990bdd1428b8f6551ac1f9726a12432a24e0a5f54",
       "justification": "Add the minimal guild-scoped music favorites and naming schema with a retained member erasure cutoff."

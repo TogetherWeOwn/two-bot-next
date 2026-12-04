@@ -3,7 +3,8 @@
 //! [`write()`] takes the same sorted locks, so it commits wholly before a
 //! removal (which deletes its row) or wholly after one (which refuses it).
 
-use sqlx::{Acquire, PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
+use two_bot_core::Secret;
 
 /// Sorted; every member-erasure lock list adds these, for one lock order.
 pub(crate) const LOCK_TABLES: [&str; 3] = [
@@ -13,6 +14,8 @@ pub(crate) const LOCK_TABLES: [&str; 3] = [
 ];
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const DELETE_PLAYLISTS: &str =
+    "DELETE FROM public.music_playlists WHERE guild_id = $1 AND owner_user_id = $2";
 
 /// One member music write.
 #[derive(Debug, Clone, Copy)]
@@ -209,12 +212,21 @@ async fn erase_departed_member_in(
     if !suppressed {
         fence_erased_member(tx, guild, member).await?;
     }
+    // Keep departures working while the database is still on the old schema.
+    let mut savepoint = tx.begin().await?;
+    let result = sqlx::query(DELETE_PLAYLISTS)
+        .bind(guild)
+        .bind(member)
+        .execute(&mut *savepoint)
+        .await
+        .map(|_| ());
+    skip_missing_table(savepoint, result).await?;
     Ok(())
 }
 
 pub(crate) enum DeparturePurge {
     Fenced,
-    DeleteOnly([bool; 2]),
+    DeleteOnly([bool; 3]),
 }
 
 impl DeparturePurge {
@@ -236,10 +248,11 @@ impl DeparturePurge {
         sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
-        let mut present = [false; 2];
+        let mut present = [false; 3];
         for (index, statement) in [
             "LOCK TABLE public.music_favorites IN SHARE ROW EXCLUSIVE MODE",
             "LOCK TABLE public.music_member_settings IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.music_playlists IN SHARE ROW EXCLUSIVE MODE",
         ]
         .into_iter()
         .enumerate()
@@ -266,6 +279,7 @@ impl DeparturePurge {
         for (present, statement) in present.into_iter().zip([
             "DELETE FROM public.music_favorites WHERE guild_id = $1 AND member_user_id = $2",
             "DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
+            DELETE_PLAYLISTS,
         ]) {
             if present {
                 sqlx::query(statement)
@@ -296,24 +310,17 @@ async fn skip_missing_table(
     }
 }
 
-/// Apply `change` for Discord interaction `interaction_id` unless the fence,
-/// a deletion request or membership refuses it under the music locks. A
-/// privacy-suppressed member can still delete favorites saved before opting out.
-pub async fn write(
-    pool: &PgPool,
+async fn begin_write<'a>(
+    pool: &'a PgPool,
     guild: &str,
     member: &str,
     interaction_id: u64,
-    change: MusicWrite<'_>,
-) -> Result<Result<(), WriteRefusal>, sqlx::Error> {
+    allow_opted_out_removal: bool,
+) -> Result<Result<Transaction<'a, Postgres>, WriteRefusal>, sqlx::Error> {
     let interaction_ms = i64::try_from((interaction_id >> 22) + DISCORD_EPOCH_MS)
         .map_err(|_| sqlx::Error::InvalidArgument("invalid interaction id".into()))?;
     let mut tx = pool.begin().await?;
     lock(&mut tx, false).await?;
-    let removes_favorites = matches!(
-        change,
-        MusicWrite::RemoveFavorite(_) | MusicWrite::ClearFavorites
-    );
     let (fenced, deletion, current): (bool, bool, bool) = sqlx::query_as(
         "WITH interaction AS (SELECT to_timestamp($3::double precision / 1000) AS at)
          SELECT (SELECT at NOT BETWEEN clock_timestamp() - interval '15 minutes'
@@ -335,7 +342,7 @@ pub async fn write(
     .bind(guild)
     .bind(member)
     .bind(interaction_ms)
-    .bind(removes_favorites)
+    .bind(allow_opted_out_removal)
     .fetch_one(&mut *tx)
     .await?;
     let refusal = match (fenced, deletion, current) {
@@ -348,6 +355,27 @@ pub async fn write(
         tx.rollback().await?;
         return Ok(Err(refusal));
     }
+    Ok(Ok(tx))
+}
+
+/// Apply `change` for Discord interaction `interaction_id` unless the fence,
+/// a deletion request or membership refuses it under the music locks. A
+/// privacy-suppressed member can still delete favorites saved before opting out.
+pub async fn write(
+    pool: &PgPool,
+    guild: &str,
+    member: &str,
+    interaction_id: u64,
+    change: MusicWrite<'_>,
+) -> Result<Result<(), WriteRefusal>, sqlx::Error> {
+    let removes_favorites = matches!(
+        change,
+        MusicWrite::RemoveFavorite(_) | MusicWrite::ClearFavorites
+    );
+    let mut tx = match begin_write(pool, guild, member, interaction_id, removes_favorites).await? {
+        Ok(tx) => tx,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let query = sqlx::query(match change {
         MusicWrite::Favorite(_) => {
             "INSERT INTO public.music_favorites (guild_id, member_user_id, recording_mbid)
@@ -376,4 +404,148 @@ pub async fn write(
     query.execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Ok(()))
+}
+
+/// A private playlist heading. Keep the name redacted in formatting.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Playlist {
+    pub id: i64,
+    #[sqlx(try_from = "String")]
+    pub name: Secret<String>,
+}
+
+/// List the authenticated member's playlists in a guild.
+pub async fn playlists(
+    pool: &PgPool,
+    guild: &str,
+    owner: &str,
+) -> Result<Vec<Playlist>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM public.music_playlists
+         WHERE guild_id = $1 AND owner_user_id = $2 ORDER BY id",
+    )
+    .bind(guild)
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+}
+
+/// Read ordered recording IDs. Missing and foreign playlists both return `None`.
+pub async fn playlist_tracks(
+    pool: &PgPool,
+    guild: &str,
+    owner: &str,
+    id: i64,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH tracks AS (SELECT recording_mbid, position FROM public.music_playlist_items
+                         WHERE playlist_id = $3)
+         SELECT ARRAY(SELECT recording_mbid::text FROM tracks ORDER BY position)
+         FROM public.music_playlists WHERE guild_id = $1 AND owner_user_id = $2 AND id = $3",
+    )
+    .bind(guild)
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug)]
+pub enum PlaylistWrite<'a> {
+    /// Append ordered recording IDs to a named playlist, creating it if needed.
+    Append(Secret<&'a str>, &'a [String]),
+    Rename(i64, Secret<&'a str>),
+    Delete(i64),
+}
+
+/// Write for the authenticated guild member under the erasure fence. Returns
+/// false for a missing or foreign ID, a name conflict, or a full collection.
+/// Each member can save 100 playlists of up to 1,000 tracks each per guild.
+pub async fn write_playlist(
+    pool: &PgPool,
+    guild: &str,
+    owner: &str,
+    interaction_id: u64,
+    change: PlaylistWrite<'_>,
+) -> Result<Result<bool, WriteRefusal>, sqlx::Error> {
+    let mut tx = match begin_write(
+        pool,
+        guild,
+        owner,
+        interaction_id,
+        matches!(change, PlaylistWrite::Delete(_)),
+    )
+    .await?
+    {
+        Ok(tx) => tx,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let query = sqlx::query(match change {
+        PlaylistWrite::Append(..) =>
+            "WITH saved AS (
+                 INSERT INTO public.music_playlists (guild_id, owner_user_id, name)
+                 SELECT $1, $2, $3 WHERE 100 > (SELECT count(*) FROM public.music_playlists
+                                               WHERE guild_id = $1 AND owner_user_id = $2 AND name <> $3)
+                 ON CONFLICT (guild_id, owner_user_id, name) DO UPDATE SET updated_at = clock_timestamp()
+                 RETURNING id
+             ), tail AS (
+                 SELECT id, coalesce((SELECT max(position) FROM public.music_playlist_items
+                                      WHERE playlist_id = saved.id), 0) AS last_position FROM saved
+             )
+             INSERT INTO public.music_playlist_items (playlist_id, position, recording_mbid)
+             SELECT id, last_position + ordinal::integer, track::uuid
+             FROM tail, unnest($4::text[]) WITH ORDINALITY AS tracks(track, ordinal)
+             WHERE last_position + cardinality($4::text[]) <= 1000",
+        PlaylistWrite::Rename(..) =>
+            "UPDATE public.music_playlists p SET name = $4, updated_at = clock_timestamp()
+             WHERE p.guild_id = $1 AND p.owner_user_id = $2 AND p.id = $3
+               AND NOT EXISTS (SELECT FROM public.music_playlists other
+                               WHERE other.guild_id = $1 AND other.owner_user_id = $2
+                                 AND other.name = $4 AND other.id <> $3)",
+        PlaylistWrite::Delete(_) =>
+            "DELETE FROM public.music_playlists WHERE guild_id = $1 AND owner_user_id = $2 AND id = $3",
+    }).bind(guild).bind(owner);
+    let query = match change {
+        PlaylistWrite::Append(name, tracks) => {
+            if !(1..=1000).contains(&tracks.len()) {
+                return Err(sqlx::Error::InvalidArgument(
+                    "invalid playlist track count".into(),
+                ));
+            }
+            query.bind(playlist_name(&name)?).bind(tracks)
+        }
+        PlaylistWrite::Rename(id, name) => query.bind(id).bind(playlist_name(&name)?),
+        PlaylistWrite::Delete(id) => query.bind(id),
+    };
+    let changed = query
+        .execute(&mut *tx)
+        .await
+        .map_err(playlist_write_error)?
+        .rows_affected()
+        != 0;
+    if changed {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(Ok(changed))
+}
+
+fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
+    let value = *name.expose();
+    if value.chars().take(101).count() > 100
+        || value.trim().is_empty()
+        || value.chars().any(char::is_control)
+    {
+        return Err(sqlx::Error::InvalidArgument("invalid playlist name".into()));
+    }
+    Ok(value)
+}
+
+fn playlist_write_error(error: sqlx::Error) -> sqlx::Error {
+    // PostgreSQL constraint diagnostics can include the bound name.
+    match error {
+        sqlx::Error::Database(_) => sqlx::Error::Protocol("playlist name write failed".into()),
+        other => other,
+    }
 }

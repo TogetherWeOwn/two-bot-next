@@ -54,6 +54,8 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "steam_member_links",
     "music_favorites",
     "music_member_settings",
+    "music_playlist_items",
+    "music_playlists",
 ];
 
 const ERASURE_FENCES: &[(&str, &str)] = &[

@@ -331,7 +331,8 @@ fn deletion_receipt_scope(guild_id: &str, requester_id: &str) -> String {
     format!(
         "guild {guild_id} member {requester_id} member-footprint erasure \
          (erasable rows in the member erasure plan; request ledger retained). \
-         This includes any saved favorites (music_favorites) and naming preference (music_member_settings)."
+         This includes any saved favorites (music_favorites), naming preference (music_member_settings), \
+         and private playlists and tracks (music_playlists, music_playlist_items)."
     )
 }
 
@@ -402,6 +403,9 @@ mod tests {
         assert!(scope.contains("request ledger retained"));
         assert!(scope.contains("saved favorites (music_favorites)"));
         assert!(scope.contains("naming preference (music_member_settings)"));
+        assert!(
+            scope.contains("private playlists and tracks (music_playlists, music_playlist_items)")
+        );
         assert!(!scope.contains("music_member_erasure_fences"));
         assert!(!scope.contains("purge queue"));
     }

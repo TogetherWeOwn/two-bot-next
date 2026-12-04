@@ -6,6 +6,16 @@
       "predicate": "guild_id = $1 AND member_user_id = $2"
     },
     {
+      "table": "music_playlist_items",
+      "columns": ["playlist_id"],
+      "predicate": "playlist_id IN (SELECT id FROM music_playlists WHERE guild_id = $1 AND owner_user_id = $2)"
+    },
+    {
+      "table": "music_playlists",
+      "columns": ["owner_user_id"],
+      "predicate": "guild_id = $1 AND owner_user_id = $2"
+    },
+    {
       "table": "music_member_settings",
       "columns": ["member_user_id"],
       "predicate": "guild_id = $1 AND member_user_id = $2"
