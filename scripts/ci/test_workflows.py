@@ -54,6 +54,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "trusted-codeql-canary.yml": {"scan"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
