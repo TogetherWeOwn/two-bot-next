@@ -341,7 +341,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     );
     let idle = Some(Reply::NowPlaying(None));
     assert_eq!(said("np", Json::Null, idle).await, "Nothing is playing.");
-    let stopped = "Stopped. TWO Music left the channel.";
+    let stopped = "Stopping playback and leaving the channel.";
     for (name, done) in [
         ("pause", "Paused."),
         ("resume", "Resumed."),
@@ -499,6 +499,76 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
                 "member_id": at.member_id.to_string(), "recording_mbid": "abcdef00-0000-4000-8000-000000000001",
             })
         );
+    }
+}
+
+#[tokio::test]
+async fn signed_player_controls_require_acknowledgment_and_match_the_readback_kind() {
+    let at = Invocation {
+        guild_id: 1,
+        channel_id: 2,
+        member_id: 3,
+        roles: Vec::new(),
+    };
+    for (control, action, code, body, expected) in [
+        (
+            Control::Pause,
+            "pause",
+            "204 No Content",
+            "",
+            Ok(Reply::Done),
+        ),
+        (
+            Control::Resume,
+            "resume",
+            "204 No Content",
+            "",
+            Ok(Reply::Done),
+        ),
+        (Control::Skip, "skip", "204 No Content", "", Ok(Reply::Done)),
+        (
+            Control::Stop,
+            "stop",
+            "409 Conflict",
+            "",
+            Err(ControlError::Unavailable),
+        ),
+        (
+            Control::NowPlaying,
+            "np",
+            "200 OK",
+            r#"{"kind":"now_playing","song":null}"#,
+            Ok(Reply::NowPlaying(None)),
+        ),
+        (
+            Control::Queue(3),
+            "queue",
+            "200 OK",
+            r#"{"kind":"queue","page":2,"pages":2,"songs":[]}"#,
+            Ok(Reply::Queue {
+                page: 2,
+                pages: 2,
+                songs: vec![],
+            }),
+        ),
+        (
+            Control::Queue(3),
+            "queue",
+            "200 OK",
+            r#"{"kind":"now_playing","song":null}"#,
+            Err(ControlError::Unavailable),
+        ),
+    ] {
+        let (music, served) = serve(code, body.to_owned()).await;
+        assert_eq!(music.control(at.clone(), control.clone()).await, expected);
+        let wire = served.await.unwrap();
+        assert!(wire.starts_with("POST /internal/session/control HTTP/1.1\r\n"));
+        let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+        let body: Json = serde_json::from_str(body).unwrap();
+        assert_eq!(body["action"], action);
+        if let Control::Queue(page) = control {
+            assert_eq!(body["page"], page);
+        }
     }
 }
 
