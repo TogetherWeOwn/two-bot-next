@@ -71,7 +71,7 @@ pub fn request_json(request: &reqwest::Request) -> Value {
     serde_json::from_slice(bytes.unwrap_or(b"null")).unwrap()
 }
 
-pub fn make_due(slot: &mut crate::Playback<'_>, action: &str) {
+pub fn make_due(slot: &mut crate::Playback, action: &str) {
     match action {
         "renew" => slot.play.as_mut().unwrap().expires_at = crate::now() + 1,
         "heartbeat" => slot.play.as_mut().unwrap().heartbeat_at = 0,

@@ -80,23 +80,48 @@ pub(crate) async fn play_fixture_with(
 }
 
 pub fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
-    let mut playback = Playback::open(Fixture).map_err(|_| Failure::Audio)?;
-    let mut chunk = Vec::new();
-    let mut pcm = Vec::new();
-    while playback.read(&mut chunk).map_err(|_| Failure::Audio)? {
-        pcm.extend_from_slice(&chunk);
-    }
-    let mut encoder = OpusEncoder::new(96_000).map_err(|_| Failure::Audio)?;
     let mut opus = Vec::new();
+    encode(Fixture, |packet| {
+        opus.push(packet);
+        Ok(true)
+    })?;
+    Ok(opus)
+}
+
+pub fn encode(
+    reader: impl RangeReader + 'static,
+    mut emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    let mut playback = Playback::open(reader).map_err(|_| Failure::Audio)?;
+    let mut encoder = OpusEncoder::new(96_000).map_err(|_| Failure::Audio)?;
+    let mut chunk = Vec::new();
     let mut frame = [0.0; FRAME_SAMPLES];
     let mut packet = [0; MAX_PACKET_BYTES];
-    for samples in pcm.chunks(FRAME_SAMPLES) {
-        frame.fill(0.0);
-        frame[..samples.len()].copy_from_slice(samples);
+    let mut used = 0;
+    let mut send = |frame: &mut [f32; FRAME_SAMPLES]| {
         let len = encoder
-            .encode(&mut frame, &mut packet)
+            .encode(frame, &mut packet)
             .map_err(|_| Failure::Audio)?;
-        opus.push(packet[..len].to_vec());
+        emit(packet[..len].to_vec())
+    };
+    while playback.read(&mut chunk).map_err(|_| Failure::Audio)? {
+        let mut samples = chunk.as_slice();
+        while !samples.is_empty() {
+            let count = samples.len().min(FRAME_SAMPLES - used);
+            frame[used..used + count].copy_from_slice(&samples[..count]);
+            used += count;
+            samples = &samples[count..];
+            if used == FRAME_SAMPLES {
+                if !send(&mut frame)? {
+                    return Ok(());
+                }
+                used = 0;
+            }
+        }
     }
-    Ok(opus)
+    if used != 0 {
+        frame[used..].fill(0.0);
+        send(&mut frame)?;
+    }
+    Ok(())
 }

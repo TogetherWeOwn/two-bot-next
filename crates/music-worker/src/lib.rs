@@ -4,6 +4,7 @@ pub mod e2ee;
 pub mod endpoint;
 pub mod gateway;
 pub mod playback;
+pub mod stream;
 pub mod udp;
 pub mod voice;
 

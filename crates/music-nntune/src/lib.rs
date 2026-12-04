@@ -1,6 +1,9 @@
 //! NNTune playback for one assigned voice channel per container.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use music_core::queue::Track;
 use reqwest::{header, RequestBuilder, Response, StatusCode, Url};
@@ -26,6 +29,8 @@ fn now() -> u64 {
 
 pub struct Client {
     api: Url,
+    stream: Option<Url>,
+    access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
     http: reqwest::Client,
     #[cfg(test)]
@@ -53,11 +58,34 @@ impl Client {
             .map_err(|_| Error::Transport)?;
         Ok(Self {
             api,
+            stream: None,
+            access: None,
             key: key.to_owned(),
             http,
             #[cfg(test)]
             capture: None,
         })
+    }
+
+    /// Pin the stream origin and bind optional Access credentials to API requests.
+    pub fn with_stream(
+        mut self,
+        origin: &str,
+        access: Option<(&str, &str)>,
+    ) -> Result<Self, Error> {
+        self.stream = Some(endpoint(origin, "/")?);
+        let sensitive = |raw: &str| {
+            if !(1..=512).contains(&raw.len()) || !raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err(Error::Contract);
+            }
+            let mut value = header::HeaderValue::from_str(raw).map_err(|_| Error::Contract)?;
+            value.set_sensitive(true);
+            Ok(value)
+        };
+        if let Some((id, secret)) = access {
+            self.access = Some((sensitive(id)?, sensitive(secret)?));
+        }
+        Ok(self)
     }
 
     pub async fn track(&self, track: &Track) -> Result<Value, Error> {
@@ -71,6 +99,12 @@ impl Client {
         let request = match body {
             Some(body) => self.http.post(url).json(&body),
             None => self.http.get(url),
+        };
+        let request = match &self.access {
+            Some((id, secret)) => request
+                .header("cf-access-client-id", id.clone())
+                .header("cf-access-client-secret", secret.clone()),
+            None => request,
         };
         let response = self.send(request.bearer_auth(&self.key)).await?;
         let body = match (response.status(), path.ends_with("/end")) {
@@ -113,7 +147,7 @@ fn endpoint(raw: &str, path: &str) -> Result<Url, Error> {
     allowed_url.then_some(url).ok_or(Error::Contract)
 }
 
-fn recording_id(track: &Track) -> Result<&str, Error> {
+pub fn recording_id(track: &Track) -> Result<&str, Error> {
     let id = &track.recording_mbid;
     let valid = id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
@@ -148,15 +182,15 @@ impl Play {
 
 /// One instance per channel assignment. Drive `maintain` at `wake_at`, including
 /// while paused. Await `stop` before releasing the assignment to another channel.
-pub struct Playback<'a> {
-    client: &'a Client,
+pub struct Playback {
+    client: Arc<Client>,
     play: Option<Play>,
     uncertain: Option<(Instant, Option<Value>)>,
     closed: bool,
 }
 
-impl<'a> Playback<'a> {
-    pub fn new(client: &'a Client) -> Self {
+impl Playback {
+    pub fn new(client: Arc<Client>) -> Self {
         Self {
             client,
             play: None,
@@ -208,7 +242,16 @@ impl<'a> Playback<'a> {
         play.session = session;
         self.fence(Some(play.receipt()));
         let time = now();
-        play.stream_url = endpoint(&play.stream_url, &format!("/play/{track}"))?.into();
+        let stream = endpoint(&play.stream_url, &format!("/play/{track}"))?;
+        if self
+            .client
+            .stream
+            .as_ref()
+            .is_some_and(|origin| stream.origin() != origin.origin())
+        {
+            return Err(Error::Contract);
+        }
+        play.stream_url = stream.into();
         let lease_ttl = play.lease_expires_at.saturating_sub(time);
         if play.expires_at <= time + TIMEOUT + 1
             || !(1..=LEASE_TTL).contains(&lease_ttl)
@@ -237,7 +280,7 @@ impl<'a> Playback<'a> {
         if time + TIMEOUT + 1 >= play.expires_at {
             return self.issue(&play.track.clone(), Some(play)).await;
         }
-        let client = self.client;
+        let client = &self.client;
         let receipt = play.receipt();
         let ack: Value = client.api("/v1/plays/heartbeat", Some(receipt)).await?;
         let expiry = ack["lease_expires_at"].as_u64().unwrap_or_default();
@@ -282,7 +325,7 @@ impl<'a> Playback<'a> {
         self.maintain().await?;
         let play = self.play.as_ref().ok_or(Error::Closed)?;
         let end = offset.saturating_add(RANGE - 1);
-        let client = self.client;
+        let client = &self.client;
         let request = client
             .http
             .get(&play.stream_url)
