@@ -337,6 +337,7 @@ async fn session(
                 }
                 udp.send_opus(dave.active_session()?, &packet).await?;
                 sent += usize::from(silence == 0);
+                stats.sent_frames = sent;
                 if silence == 5 {
                     *draining = Some(sent);
                     voice_state(false)?;

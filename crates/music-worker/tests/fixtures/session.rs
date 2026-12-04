@@ -7,15 +7,36 @@ use super::*;
 
 pub(super) const KEY: &str = "0123456789abcdef0123456789abcdef";
 pub(super) const REQUESTER: &str = "123456789012345678";
+const RECORDING: &str = "10000000-0000-4000-8000-000000000001";
 
 pub(super) fn enqueue_body() -> String {
     json!({
         "action": "enqueue",
-        "recording_mbid": "10000000-0000-4000-8000-000000000001",
+        "recording_mbid": RECORDING,
         "duration_ms": 1000,
         "requester": REQUESTER,
     })
     .to_string()
+}
+
+pub(super) fn queued_session() -> Session {
+    let mut session = Session::new();
+    session
+        .apply(serde_json::from_str(&enqueue_body()).unwrap())
+        .unwrap();
+    session
+}
+
+pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Option<usize>) {
+    let listen = reports.try_recv().unwrap();
+    assert_eq!(
+        (
+            listen.recording_mbid.as_str(),
+            listen.play,
+            listen.played_ms
+        ),
+        (RECORDING, 1, played_ms)
+    );
 }
 
 pub(super) fn router() -> Router {
@@ -70,6 +91,85 @@ pub(super) async fn stop_listener() -> (StatusCode, Result<(), Failure>) {
         .await
         .unwrap();
     (response.status(), server.await.unwrap())
+}
+
+#[tokio::test]
+async fn playback_sender_posts_track_only_reports_to_the_callback() {
+    let (capture, mut captured) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/listen", listener.local_addr().unwrap());
+    let callback = Router::new().route(
+        "/listen",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                async move {
+                    capture.send((headers, body)).unwrap();
+                    StatusCode::NO_CONTENT
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, callback).await });
+    let (client, _, _) = nntune::playback();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let epoch = HeaderValue::from_static("7");
+    let key = HeaderValue::from_static(KEY);
+    assert!(PlaybackReports::start(&http, None, &epoch, &key).is_none());
+    let (mut reporter, task) =
+        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key).unwrap();
+    let (packets, frames) = mpsc::channel(2);
+    packets.try_send(vec![1]).unwrap();
+    packets.try_send(vec![2]).unwrap();
+    let mut session = queued_session();
+    session.job = Some(Job {
+        frames: Some(frames),
+        done: tokio::spawn(async { Ok(()) }),
+    });
+    let shared = Shared {
+        session: Mutex::new(session),
+        ready: Notify::new(),
+        key: Secret::new(HeaderValue::from_static(KEY)),
+    };
+
+    let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let runner = tokio::runtime::Handle::current();
+    for (sent, packet) in [vec![1], vec![2]].into_iter().enumerate() {
+        let frame = shared.playback_frame(&client, &runner, Some(&mut reporter), sent);
+        assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
+    }
+    reporter.finish(2);
+    reporter.finish(2);
+    shared.session.lock().unwrap().stop();
+    assert!(matches!(
+        shared.playback_frame(&client, &runner, None, 2),
+        Frame::End
+    ));
+    drop(reporter);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (headers, start) = captured.try_recv().unwrap();
+    let (end_headers, end) = captured.try_recv().unwrap();
+    for headers in [headers, end_headers] {
+        assert_eq!(headers["x-music-epoch"], "7");
+        assert_eq!(headers[SESSION], KEY);
+    }
+    let started_at = start["started_at"].as_u64().unwrap();
+    assert!((earliest..=UNIX_EPOCH.elapsed().unwrap().as_secs()).contains(&started_at));
+    let expected = json!({
+        "recording_mbid": RECORDING,
+        "play": 1,
+        "started_at": started_at,
+    });
+    assert_eq!(start, expected);
+    let mut expected_end = expected;
+    expected_end["played_ms"] = json!(40);
+    assert_eq!(end, expected_end);
+    assert!(captured.try_recv().is_err());
+    server.abort();
 }
 
 pub(super) async fn next_frame(session: &mut Session, client: &Arc<Client>) -> Frame {

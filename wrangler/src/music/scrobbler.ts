@@ -70,6 +70,10 @@ function encode(track: Track, listened_at?: number): string | undefined {
   return new TextEncoder().encode(json).length <= LISTEN_BYTES ? json : undefined;
 }
 
+export function hasListenBrainzToken(env: { LISTENBRAINZ_TOKEN?: string }): boolean {
+  return !!env.LISTENBRAINZ_TOKEN && !/[^!-~]/.test(env.LISTENBRAINZ_TOKEN);
+}
+
 /** Keep one instance per GuildMusic and combine its wake deadline with other alarm work. */
 export class Scrobbler {
   readonly #sql: SqlStorage;
@@ -82,7 +86,7 @@ export class Scrobbler {
     hooks: Hooks,
   ) {
     const token = env.LISTENBRAINZ_TOKEN;
-    if (token && !/[^!-~]/.test(token)) this.#credential = new Secret(token);
+    if (token && hasListenBrainzToken(env)) this.#credential = new Secret(token);
     this.#sql = storage.sql;
     this.#hooks = hooks;
     this.#sql.exec(`CREATE TABLE IF NOT EXISTS scrobble_outbox (

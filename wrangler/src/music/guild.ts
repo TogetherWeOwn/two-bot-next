@@ -4,8 +4,11 @@ import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from 
 import { claimNonce, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
 import type { NntuneEnv } from "./nntune.ts";
+import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
+import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 
 export interface MusicEnv extends NntuneEnv {
+  LISTENBRAINZ_TOKEN?: string;
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_BOT: DurableObjectNamespace<MusicBot>;
   /** Active identities 1..K (K <= 3); anything else is an empty pool. */
@@ -138,9 +141,14 @@ export function retryDelay(failures: number, sinceEnd: number): number {
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
+  readonly #scrobbler: Scrobbler;
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
     super(ctx, env);
+    this.#scrobbler = new Scrobbler(ctx.storage, env, {
+      wake: (at) => this.#armAt(at),
+      count: (metric, value) => console.warn(metric, value),
+    });
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
@@ -234,6 +242,23 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!slot) return;
     return slot.expires! > Date.now() && slot.stopping === 0 && slot.identity <= pool
       ? { identity: slot.identity, epoch: slot.epoch } : this.#busy();
+  }
+
+  async reportPlayback(identity: number, epoch: number, report: PlaybackReport): Promise<void> {
+    const live = () => this.#rows<Slot>(
+      "SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
+      identity, epoch, Date.now(), poolSize(this.env),
+    ).length === 1;
+    if (!hasListenBrainzToken(this.env) || !live()) return;
+    const metadata = await listenMetadata(this.env, report.recording_mbid);
+    if (!metadata || !live()) return;
+    if (report.played_ms === undefined) {
+      this.ctx.waitUntil(this.#scrobbler.playingNow(metadata.track));
+      return;
+    }
+    const play_uuid = await playbackUuid(identity, epoch, report.play);
+    if (!live()) return;
+    await this.#scrobbler.record({ play_uuid, startedAt: report.started_at }, metadata.track, metadata.durationMs, report.played_ms);
   }
 
   /** Heartbeat renewal. False means the caller is stale and must exit. */
@@ -434,7 +459,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** Only ever moves the alarm earlier, so renewals cannot postpone a pending retry. */
   async #arm() {
     const now = Date.now();
-    const next = Math.max(this.#nextDue(now), now);
+    await this.#armAt(Math.max(this.#nextDue(now), now));
+  }
+
+  async #armAt(next: number) {
     const pending = await this.ctx.storage.getAlarm();
     if (next !== Infinity && (pending === null || next < pending)) await this.ctx.storage.setAlarm(next);
   }
@@ -442,7 +470,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   override async alarm() {
     // Both claim their work before any network wait; cards ended by these reaps run on the next alarm.
     const now = Date.now();
-    await Promise.all([this.#reapExpired(now), this.#cleanCards(now)]);
+    await Promise.all([this.#reapExpired(now), this.#cleanCards(now), this.#scrobbler.alarm()]);
     await this.#arm();
   }
 
