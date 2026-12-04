@@ -198,6 +198,16 @@ class WatchTests(unittest.TestCase):
         self.assertEqual((evidence["verdict"], evidence["reason"]),
                          ("superseded", "version_no_longer_serving"))
 
+    def test_scheduled_events_success_requires_readable_serving_version_at_close(self):
+        cases = ((OTHER, "superseded", "version_no_longer_serving"),
+                 (None, "error", "cloudflare_unreadable"))
+        for current, verdict, reason in cases:
+            with self.subTest(current=current):
+                # This window finishes before the next periodic version read.
+                evidence, _, _ = run(versions=(VERSION, current), duration=20)
+                self.assertEqual(evidence["scheduled_events_success_at"], CUT_START + 1)
+                self.assertEqual((evidence["verdict"], evidence["reason"]), (verdict, reason))
+
     def test_scheduled_events_rejects_missing_ambiguous_or_wrong_build_evidence(self):
         cases = (None, b"", metrics(success=0), metrics(deploy_id="2026.12.04.2+0123456"),
                  metrics() + metrics(), metrics().replace(b"} 1\n", b"} NaN\n"))

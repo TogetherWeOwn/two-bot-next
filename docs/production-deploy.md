@@ -959,11 +959,16 @@ for 30 minutes (`scripts/post_deploy_watch.py`):
   wastes processes;
 - until first confirmation, an authenticated `/ops/metrics` scrape on each
   healthy poll checks the scheduled-events mirror. The scrape must carry the
-  admitted binary's stamped deploy ID. A reported failure before confirmation
-  is a breach, even if a later attempt already reset the failure streak. A
-  success needs a nonzero success count and a completion timestamp after the
-  production ownership cut began. The watch records that timestamp in
-  `watch.json`. Missing or stale evidence at the deadline fails the watch;
+  admitted binary's stamped deploy ID. Any failure recorded before the watch
+  confirms a success is a breach, including a transient failure between scrapes.
+  The counters cover the lifetime of the running process and reset on restart. A
+  successful attempt needs a nonzero success count and a completion timestamp
+  after the production ownership cut began. The supervisor also counts an
+  intentional publication skip as a successful attempt. The watch records the
+  completion time in `watch.json`. Clock differences can delay confirmation
+  until the next attempt. The health watch still runs for its full window when
+  the scrape bearer is missing. Missing or stale evidence at the deadline fails
+  the watch;
 - every minute, and again before closing the watch or reporting a breach:
   the promoted Worker version still serves 100%. If an operator rollback, a manual
   Cloudflare change, or a traffic split moved traffic, the watch stops
