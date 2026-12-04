@@ -35,7 +35,7 @@ fn guild(fixture: &Value) -> u64 {
 }
 
 fn router(guild_id: u64) -> InteractionRouter {
-    InteractionRouter::new(RouterGates {
+    let mut router = InteractionRouter::new(RouterGates {
         configured_guild: Some(guild_id),
         scorecard: true,
         automations: true,
@@ -47,7 +47,9 @@ fn router(guild_id: u64) -> InteractionRouter {
         self_roles: true,
         onboarding_picker: true,
         session_picker: true,
-    })
+    });
+    router.enable_mod_preflight(1469137636663758888);
+    router
 }
 
 fn roles(fixture: &Value) -> BTreeMap<String, u64> {
@@ -146,8 +148,8 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 49 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 490, "matrix size drifted");
+    // 50 routes x 10 roles: a silently emptied fixture must not pass.
+    assert_eq!(checked, 500, "matrix size drifted");
 }
 
 #[test]
@@ -172,6 +174,7 @@ fn guild_fence_and_unresolved_permissions() {
                         | "automod-preview"
                         | "tempban-list"
                         | "moderation-recent"
+                        | "mod-preflight"
                 );
             let open = route_row["allow"] == "*";
             let expected_key = if is_moderation {

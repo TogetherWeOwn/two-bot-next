@@ -134,8 +134,8 @@ pub mod fixtures {
     }
 
     /// Every identity that must not run a job gated on automations or
-    /// announcements: the live pair (cleared for self_roles only), an unknown
-    /// guild, a mismatched pair, and a missing or unparseable token or guild.
+    /// announcements: the live pair, an unknown guild, a mismatched pair,
+    /// and a missing or unparseable token or guild.
     #[must_use]
     pub fn refused() -> Vec<(&'static str, BootActivation)> {
         vec![
@@ -208,7 +208,10 @@ mod tests {
             assert!(staging().permitted(capability));
             assert_eq!(
                 live().permitted(capability),
-                capability == LiveCapability::SelfRoles
+                matches!(
+                    capability,
+                    LiveCapability::SelfRoles | LiveCapability::ModPreflight
+                )
             );
         }
     }
@@ -233,9 +236,9 @@ mod tests {
     #[test]
     fn go_live_delivery_is_staging_only() {
         // Boot calls `go_live_delivery_permitted` once when delivery is
-        // enabled: staging posts, and every other identity (the live pair,
-        // cleared for self_roles only, plus unknown/mismatched/missing
-        // identities) refuses startup. Pinning the helper (not just the
+        // enabled: staging posts, and every other identity (the live pair
+        // plus unknown/mismatched/missing identities) refuses startup.
+        // Pinning the helper (not just the
         // generic fence) fails if the capability choice widens to a
         // live-cleared capability; the boot call site stays a one-line
         // delegation to this helper.

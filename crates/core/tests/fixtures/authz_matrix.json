@@ -1,6 +1,6 @@
 {
   "comment": "Role x route x expected-outcome table for the slash-command authorization boundary (InteractionRouter::route_slash with every feature gate on) plus the member-moderation policy table (assert_moderation_allowed). Permission bits are literal Discord values on purpose: they must not be derived from the production constants they check. Administrator (8) is accepted for game-mix only; legacy commands retain their resolved-bit checks in docs/parity.md section 1.",
-  "guild_id": 2222,
+  "guild_id": 1545644954272137297,
   "roles": {
     "everyone": 0,
     "ban_members": 4,
@@ -38,6 +38,7 @@
     {"name": "lockdown-preview", "allow": ["manage_channels", "all_bits"], "deny": "LockdownPreviewPermission"},
     {"name": "automod-preview", "allow": ["manage_guild", "all_bits"], "deny": "AutomodPreviewPermission"},
     {"name": "moderation-recent", "allow": ["moderate_members", "all_bits"], "deny": "ModerationRecentPermission"},
+    {"name": "mod-preflight", "allow": ["moderate_members", "all_bits"], "deny": "ModPreflightPermission"},
     {"name": "attendance", "allow": ["manage_events", "all_bits"], "deny": "ManageEventsRequired"},
     {"name": "lfg", "allow": ["manage_events", "all_bits"], "deny": "ManageEventsRequired"},
     {"name": "lfg-close", "allow": ["manage_events", "all_bits"], "deny": "ManageEventsRequired"},
@@ -67,7 +68,7 @@
   "context_cases": [
     {
       "context": "unresolved_permissions_in_guild",
-      "guild_id": 2222,
+      "guild_id": 1545644954272137297,
       "permissions": null,
       "comment": "Missing resolved bits deny every restricted command and allow the open ones.",
       "moderation": "ModerationPermission",

@@ -272,7 +272,17 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     use two_bot_core::command_permissions::{CommandSurface, COMMAND_PERMISSIONS};
 
     let _permission_audit_guard = PERMISSION_AUDIT_LOCK.lock().unwrap();
-    let router = InteractionRouter::new(all_on());
+    const STAGING: u64 = 1545644954272137297;
+    let mut router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(STAGING),
+        ..all_on()
+    });
+    router.enable_mod_preflight(1469137636663758888);
+    let invoke = |name, permissions| {
+        let mut interaction = slash(name, permissions);
+        interaction.guild_id = Some(Id::new(STAGING));
+        interaction
+    };
     let audit = PermissionAudit::default();
     let restricted: Vec<_> = COMMAND_PERMISSIONS
         .iter()
@@ -282,12 +292,12 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     // command-clone, command-disable, command-enable, command-edit, giveaway
     // and welcome-preview, plus purge-preview, channel-inspect, lockdown-preview,
     // automod-preview, lfg-edit, lfg-list, feed-inspect, game-mix, tempban-list
-    // and moderation-recent. Discord defaults never replace any runtime
+    // moderation-recent, and mod-preflight. Discord defaults never replace any runtime
     // permission gate.
     assert_eq!(
         restricted.len(),
-        42,
-        "23 legacy restricted rows plus nineteen Next-only management commands"
+        43,
+        "23 legacy restricted rows plus twenty Next-only management commands"
     );
     tracing::subscriber::with_default(audit.clone(), || {
         for row in &restricted {
@@ -301,7 +311,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
             for permissions in [None, Some(0), Some(missing_bits)] {
                 // Discord delivered a real ApplicationCommand despite the picker
                 // defaults; bot permissions must not authorize the invoker.
-                let mut interaction = slash(row.command, permissions);
+                let mut interaction = invoke(row.command, permissions);
                 interaction.app_permissions = Some(Permissions::all());
                 let RoutedInteraction::Slash { outcome, .. } =
                     route_interaction(&router, &interaction, Some(true))
@@ -319,7 +329,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
                 assert_eq!(data.flags, Some(MessageFlags::EPHEMERAL));
                 assert_eq!(data.content, Some(refusal.message()));
             }
-            let allowed = slash(row.command, Some(row.required_permissions));
+            let allowed = invoke(row.command, Some(row.required_permissions));
             assert!(matches!(
                 route_interaction(&router, &allowed, None),
                 RoutedInteraction::Slash {
@@ -341,7 +351,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
                 row.required_permissions.to_string()
             );
             // IDs are decimal strings, never debug Some(..) (docs/logging.md).
-            assert_eq!(event["guild_id"], GUILD_ID.to_string());
+            assert_eq!(event["guild_id"], STAGING.to_string());
             // Exact metadata allowlist excludes tokens, options and user text.
             // A missing permission set leaves no key at all.
             let mut expected = vec![
@@ -383,11 +393,15 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
 fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
-    assert_eq!(COMMAND_PERMISSIONS.len(), 52);
-    let router = InteractionRouter::new(all_on());
+    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
+    let mut router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(1545644954272137297),
+        ..all_on()
+    });
+    router.enable_mod_preflight(1469137636663758888);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 47);
+    assert_eq!(commands.len(), 48);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(
