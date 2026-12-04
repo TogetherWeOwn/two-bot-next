@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use time::{Duration, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
@@ -16,6 +18,67 @@ fn message(at: OffsetDateTime, sequence: u64, author: Option<u64>) -> Historical
         id: Id::new(id),
         author: author.map(Id::new),
     }
+}
+
+#[tokio::test]
+async fn protected_preview_checks_the_cursor_and_leaves_expired_history_untouched() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
+    let db = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+    let options = db.pool().connect_options();
+    let (authority, _) = url.rsplit_once('/').unwrap();
+    let fixture_url = format!("{authority}/{}", options.get_database().unwrap());
+    two_bot_testsupport::guard_database_url(&fixture_url).unwrap();
+
+    for (checkpoint, success, diagnostic) in [
+        (
+            "2",
+            false,
+            "Stored cursor differs from the requested checkpoint.",
+        ),
+        (
+            "start",
+            true,
+            "dry-run: 0 source rows, no history writes.\n",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
+        command
+            .env_clear()
+            .env("TWO_DATABASE_URL", &fixture_url)
+            .env("TWO_DATABASE_TLS", "local-only")
+            .env("DISCORD_TOKEN", "test-token-protected-preview")
+            .args([
+                "--protected-history=dry-run",
+                "--guild=10000000000000010",
+                "--channel=20",
+                "--max-rows=1",
+                "--before=1",
+                "--expected-cursor",
+                checkpoint,
+            ]);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), success, "{:?}", output.stderr);
+        if success {
+            assert_eq!(String::from_utf8_lossy(&output.stdout), diagnostic);
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+            assert!(output.stdout.is_empty());
+        }
+    }
+
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT (EXISTS (SELECT FROM event_store)
+                  OR EXISTS (SELECT FROM backfill_metadata_daily_counts)
+                  OR EXISTS (SELECT FROM backfill_cursors))",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(empty);
+    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -72,6 +135,23 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(old, 6, Some(43)),
         message(old, 5, Some(opted_back_in)),
     ];
+    sqlx::query(
+        "INSERT INTO guild_analytics_settings (guild_id, activity_enabled) VALUES ($1, false)",
+    )
+    .bind(&guild)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        scope.record_page(pool, None, &page).await,
+        Err(HistoryError::Invalid)
+    ));
+    assert_eq!(scope.cursor(pool).await.unwrap(), None);
+    sqlx::query("UPDATE guild_analytics_settings SET activity_enabled = true WHERE guild_id = $1")
+        .bind(&guild)
+        .execute(pool)
+        .await
+        .unwrap();
     // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
                  VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'activity:message:' || $3 || ':20:' || $1)")
