@@ -5,7 +5,10 @@ use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
     },
-    channel::message::MessageFlags,
+    channel::message::{
+        component::{ActionRow, Button, ButtonStyle},
+        Component, MessageFlags,
+    },
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot_core::{
@@ -149,13 +152,39 @@ pub async fn complete_rsvp_interaction(
     let Some((handler, interaction)) = prepared.deferred else {
         return Ok(prepared.handled);
     };
-    let result = execute(handler, pool, executor, classifier, &interaction).await;
+    let (result, event_link) =
+        match execute(handler, pool, executor, classifier, &interaction).await {
+            Ok(RsvpReply::Saved {
+                text,
+                guild_id,
+                event_id,
+            }) => {
+                let button = Component::Button(Button {
+                    custom_id: None,
+                    disabled: false,
+                    emoji: None,
+                    id: None,
+                    label: Some("Open event".to_owned()),
+                    sku_id: None,
+                    style: ButtonStyle::Link,
+                    url: Some(format!("https://discord.com/events/{guild_id}/{event_id}")),
+                });
+                let row = Component::ActionRow(ActionRow {
+                    components: vec![button],
+                    id: None,
+                });
+                (Ok(text), Some([row]))
+            }
+            Ok(RsvpReply::Text(text)) => (Ok(text), None),
+            Err(refusal) => (Err(refusal), None),
+        };
     let embed = rsvp_reply_embed(result);
     executor
-        .edit_interaction_response_embed_with_blocked_retry(
+        .edit_interaction_response_embed_and_components_with_blocked_retry(
             interaction.application_id.get(),
             &interaction.token,
             &embed,
+            event_link.as_ref().map(|row| row.as_slice()),
         )
         .await?;
     Ok(true)
@@ -305,13 +334,23 @@ async fn revalidate_attendance(
     }
 }
 
+#[derive(Debug)]
+enum RsvpReply {
+    Text(String),
+    Saved {
+        text: String,
+        guild_id: String,
+        event_id: String,
+    },
+}
+
 async fn execute(
     handler: HandlerId,
     pool: &Pool<Postgres>,
     executor: &ActionExecutor,
     classifier: &dyn ClassifierProvider,
     interaction: &Interaction,
-) -> Result<String, String> {
+) -> Result<RsvpReply, String> {
     // Fail closed: only the RSVP handlers execute here. A foreign handler id
     // (an unregistered or sibling-slice id reaching this dispatcher) refuses
     // with the existing invalid-payload string before any store or network
@@ -396,10 +435,10 @@ async fn execute(
                     }
                     None => "You have no saved response for this event.".to_owned(),
                 };
-                return Ok(format!(
+                return Ok(RsvpReply::Text(format!(
                     "Stored RSVPs for event `{event_id}`\n{}\n{personal}\nHistorical saved responses; live event availability is not checked.",
                     attendance_totals_text(&partition_rsvps(&rows))
-                ));
+                )));
             }
             let status = RsvpStatus::parse(string_option("status")?).map_err(|e| e.to_string())?;
             let actor_id = interaction
@@ -488,10 +527,15 @@ async fn execute(
             // changed or saved again). Pasted links confirm with the stable
             // numeric identity they normalized to; a first response with a raw
             // id keeps the legacy sentence byte-identical.
-            Ok(if pasted_link {
+            let text = if pasted_link {
                 rsvp_saved_text_for_transition_with_event(&transition, &record.event_id)
             } else {
                 rsvp_saved_text_for_transition(&transition)
+            };
+            Ok(RsvpReply::Saved {
+                text,
+                guild_id: record.guild_id,
+                event_id: record.event_id,
             })
         }
         HandlerId::ScorecardAttendance => {
@@ -660,10 +704,10 @@ async fn execute(
                 | RsvpStoreError::UnknownStatus(_) => "Attendance was not recorded.".to_owned(),
             })?;
             if !inserted {
-                return Ok(checkin_duplicate_text(
+                return Ok(RsvpReply::Text(checkin_duplicate_text(
                     &member_id_str,
                     &resolved.canonical_id,
-                ));
+                )));
             }
             // A retried audit id dedupes while the fact still records: name
             // the collision at DEBUG instead of discarding the boolean. The
@@ -707,10 +751,10 @@ async fn execute(
                 }
                 return Err(refusal);
             }
-            Ok(checkin_recorded_text(
+            Ok(RsvpReply::Text(checkin_recorded_text(
                 &member_id_str,
                 &resolved.canonical_id,
-            ))
+            )))
         }
         _ => Err("Invalid command payload.".to_owned()),
     }

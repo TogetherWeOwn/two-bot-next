@@ -27,17 +27,22 @@
 //! duplicating the daily roster scan, and a holder older than
 //! `PRESENCE_PROBE_LEASE_MS` is presumed dead and taken over.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 use two_bot_core::community_store::{
     mark_stream_coverage, run_closed_week, CommunityStoreError, ScorecardLoad,
 };
+use two_bot_core::inactivity_store::{GuildSweep, SweepBudget};
 use two_bot_core::settings::{to_env_string, LiveSettings};
 use two_bot_core::{
-    bot_floor_due, decide_probe_cycle, decide_probe_lease, format_iso_millis, inactivity_store,
-    now_iso, parse_inactivity_days, parse_iso_millis, presence_store, previous_closed_week,
+    bot_floor_due, decide_probe_cycle, decide_probe_lease, format_iso_millis, now_iso,
+    parse_inactivity_days, parse_iso_millis, presence_store, previous_closed_week,
     release_probe_lease, sanitize_presence_count, scorecard_tick, ClassifierConfig, ProbeLease,
     ProbeLeaseDecision, ScorecardGates, BOT_FLOOR_MAX_AGE_MS, CAPTURED_STREAMS,
     INACTIVITY_SWEEP_INTERVAL_MS, PRESENCE_PROBE_INTERVAL_MS, PRESENCE_PROBE_LEASE_MS,
@@ -51,6 +56,10 @@ use crate::{
 };
 
 pub const NAMES: [&str; 3] = ["presence_probe", "community_scorecard", "inactivity"];
+
+const INACTIVITY_PASS_PAGES: usize = 1;
+const INACTIVITY_PASS_BUDGET: Duration = Duration::from_secs(24);
+const INACTIVITY_PASS_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[path = "community_scorecard_retry.rs"]
 mod scorecard_retry;
@@ -96,6 +105,8 @@ pub(crate) struct State {
     gates: ScorecardGates,
     /// `TWO_INACTIVITY_DAYS`; unreachable when the inactivity job is parked.
     inactivity_days: u64,
+    /// Process-local progress survives a failed or cancelled attempt.
+    inactivity_sweep: Mutex<Option<GuildSweep>>,
     /// Held across a scorecard attempt; cancellation drops the guard. Durable
     /// budget/backoff/completion are stored in `community_scorecard_attempts`.
     scorecard_lane: Mutex<()>,
@@ -304,6 +315,7 @@ pub(crate) fn register(context: Arc<Context>) -> Registration {
             correction_cycles: 0,
         }),
         inactivity_days: gates.inactivity_days.unwrap_or(0),
+        inactivity_sweep: Mutex::new(None),
         scorecard_lane: Mutex::new(()),
         probe_lease: Mutex::new(None),
     });
@@ -625,7 +637,7 @@ async fn scorecard_once(
     Ok(())
 }
 
-/// One quiet-member sweep (legacy `flagInactive`). Read-only: the outcome
+/// One pass of the configured guild's quiet-member sweep. The outcome
 /// carries no channel/message/DM field, so it cannot feed a send path.
 async fn inactivity_tick(
     pool: &PgPool,
@@ -633,15 +645,40 @@ async fn inactivity_tick(
     state: &State,
     now_ms: i64,
 ) -> Result<(), ErrorClass> {
-    // Live horizon: a stored row moves the cutoff within one poll; an
-    // absent or unparsable row keeps the boot value.
-    let days = live_inactivity_days(guild, state.inactivity_days);
-    let outcome = inactivity_store::run_sweep(pool, &format_iso_millis(now_ms), days)
-        .await
-        .map_err(|_| ErrorClass::Database)?;
+    let started = Instant::now();
+    let mut resume = state.inactivity_sweep.lock().await;
+    let sweep = match &mut *resume {
+        Some(sweep) => sweep,
+        slot @ None => {
+            let days = live_inactivity_days(guild, state.inactivity_days);
+            slot.insert(GuildSweep::new(guild, now_ms, days))
+        }
+    };
+    let days = sweep.days();
+    let budget = SweepBudget {
+        max_pages: INACTIVITY_PASS_PAGES,
+        deadline: started + INACTIVITY_PASS_BUDGET,
+    };
+    // Let an active transaction settle after the soft deadline. If it stalls,
+    // cancellation leaves the scheduler holding the last safe checkpoint.
+    let (outcome, completed) = tokio::time::timeout_at(
+        (started + INACTIVITY_PASS_TIMEOUT).into(),
+        sweep.run_pass(pool, budget),
+    )
+    .await
+    .map_err(|_| ErrorClass::Timeout)?
+    .map_err(|_| ErrorClass::Database)?;
+    let status = if completed {
+        *resume = None;
+        "completed"
+    } else {
+        "partial"
+    };
     tracing::info!(
         job = "inactivity",
         days,
+        status,
+        elapsed_ms = started.elapsed().as_millis(),
         flagged = outcome.flagged.len(),
         "inactivity_scan"
     );

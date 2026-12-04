@@ -200,4 +200,31 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
         None
     );
     assert_eq!(mirror_rows(db.pool(), GUILD).await.len(), 2);
+
+    assert_eq!(
+        replace_events(db.pool(), GUILD, T3, &[])
+            .await
+            .expect("equal-stamp deletion commits"),
+        None
+    );
+    write_counter(db.pool(), OTHER_GUILD, T0, 7)
+        .await
+        .expect("pin contract to other guild again");
+    assert_eq!(
+        replace_events(
+            db.pool(),
+            GUILD,
+            T3,
+            &[
+                event("event-1", "Sunday Squad"),
+                event("event-9", "Ghost Revival"),
+            ],
+        )
+        .await
+        .expect("tombstone-suppressed claim commits"),
+        None
+    );
+    assert!(mirror_rows(db.pool(), GUILD).await.is_empty());
+    assert_eq!(claim_epoch(db.pool(), GUILD).await.as_deref(), Some(T3));
+    assert_eq!(meta_guild(db.pool()).await.as_deref(), Some(GUILD));
 }

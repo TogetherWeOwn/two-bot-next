@@ -153,6 +153,48 @@ fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn published_tasks_are_visible_on_the_first_private_page() {
+    let mut defs: Vec<_> = ["rank", "help", "privacy", "reopen", "rsvp", "name"]
+        .into_iter()
+        .map(|name| CommandDefinition::new(name, "Test command"))
+        .collect();
+    defs.push(
+        CommandDefinition::new("textchannels", "Voice room administration")
+            .permissions(two_bot_core::commands::PERM_MANAGE_CHANNELS),
+    );
+    let plan = DiscoveryPlan::new(&defs, 1, 2).expect("bounded plan");
+    let first = wire(&plan.first(ACTOR, EXPIRY).expect("first page"));
+    let description = &first["data"]["embeds"][0]["description"];
+    let instructions = description.as_str().expect("description");
+    assert!(instructions.contains("**Check your progress** · Run `/rank`"));
+    assert!(
+        instructions.contains("**Rename your voice room** · In your temporary room, run `/name`")
+    );
+    let buttons = first["data"]["components"][0]["components"]
+        .as_array()
+        .expect("buttons");
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0]["label"], "Go to page 2");
+    let next = Cursor::parse(buttons[0]["custom_id"].as_str().expect("next id")).expect("next");
+    let second = wire(&plan.navigate(next, ACTOR, NOW).expect("second page"));
+    let next_description = second["data"]["embeds"][0]["description"]
+        .as_str()
+        .expect("description");
+    assert!(!next_description.contains("`/rank`"));
+    assert!(!next_description.contains("`/name`"));
+    let back = second["data"]["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .and_then(Cursor::parse)
+        .expect("back");
+    let returned = wire(
+        &plan
+            .navigate(back, ACTOR, NOW)
+            .expect("returned to page one"),
+    );
+    assert_eq!(&returned["data"]["embeds"][0]["description"], description);
+}
+
 fn click_fixture() -> Value {
     let pages: Vec<_> = (1..=2)
         .map(|index| Page {

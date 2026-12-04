@@ -89,7 +89,6 @@ All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until th
 `TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
 `TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
-`TWO_EVENT_STORE_PREMIUM=1` captures app lifecycle signals for internal analytics when offering Discord app SKUs. Guild-less events require a current membership record.
 Use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-first-production-boot) when changing subscriptions.
 
 Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
