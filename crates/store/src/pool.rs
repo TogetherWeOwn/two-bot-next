@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Pool, Postgres};
 use thiserror::Error;
@@ -147,9 +148,39 @@ pub fn connect_lazy_pool_with_tls(
         .connect_lazy_with(options))
 }
 
+struct IdleProbe {
+    conn: PoolConnection<Postgres>,
+    reusable: bool,
+}
+
+impl Drop for IdleProbe {
+    fn drop(&mut self) {
+        // A failed or cancelled query can leave the socket unresponsive.
+        // SQLx bounds close-on-drop, while its normal return ping can hang.
+        if !self.reusable {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Ping the database: `true` when a trivial query answers.
 pub async fn ping(pool: &Pool<Postgres>) -> bool {
-    sqlx::query("SELECT 1").fetch_one(pool).await.is_ok()
+    // The simple query is both the health check and a single wire exchange.
+    // try_acquire preserves pool fairness and skips the checkout ping.
+    if let Some(conn) = pool.try_acquire() {
+        let mut probe = IdleProbe {
+            conn,
+            reusable: false,
+        };
+        probe.reusable = sqlx::raw_sql("SELECT 1")
+            .fetch_one(&mut *probe.conn)
+            .await
+            .is_ok();
+        if probe.reusable {
+            return true;
+        }
+    }
+    sqlx::raw_sql("SELECT 1").fetch_one(pool).await.is_ok()
 }
 
 fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, ConnectError> {
@@ -168,3 +199,6 @@ fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions
     Ok(database_tls::apply(parsed, tls)
         .options([("statement_timeout", format!("{STATEMENT_TIMEOUT_MS}ms"))]))
 }
+
+#[cfg(test)]
+mod tests;

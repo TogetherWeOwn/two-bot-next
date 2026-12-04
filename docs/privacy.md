@@ -94,7 +94,7 @@ are outside this implementation's scope.
   enum fields only, no free text, plus invite rows with the code hash and the
   inviter ID and scheduled-event rows with IDs and status/entity-type enums)
   stores actor/target/user/inviter member IDs, erased as any one of them.
-- Additional guild dispatches keep IDs, flags and counts, including daily typing counts and premium lifecycle metadata. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
+- Additional guild dispatches keep IDs, flags and counts, including daily typing counts. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
 - Automod violation counts and once-per-message ledgers store member and message
   IDs and filter names, never content (`automod_violations`,
   `automod_processed_messages`). Per-delivery replay claims may keep a matched
@@ -167,6 +167,8 @@ can remove them on request.
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
+The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
+analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,
