@@ -20,6 +20,7 @@ export async function playbackReport(request: Request): Promise<PlaybackReport |
     return { recording_mbid, play, started_at, ...(played_ms === undefined ? {} : { played_ms }) };
   } catch { /* malformed report */ }
 }
+
 /** Build only ListenBrainz's track fields from NNTune's recording response. */
 export async function listenMetadata(env: NntuneEnv, recording: string): Promise<{ track: Track; durationMs: number } | undefined> {
   if (!MBID.test(recording)) return;

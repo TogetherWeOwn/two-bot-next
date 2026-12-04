@@ -220,11 +220,13 @@ impl PlaybackReports {
     }
 
     fn start(
-        http: reqwest::Client,
-        endpoint: String,
-        epoch: HeaderValue,
-        key: HeaderValue,
-    ) -> (Self, JoinHandle<()>) {
+        http: &reqwest::Client,
+        endpoint: Option<&str>,
+        epoch: &HeaderValue,
+        key: &HeaderValue,
+    ) -> Option<(Self, JoinHandle<()>)> {
+        let endpoint = endpoint?.to_owned();
+        let (http, epoch, key) = (http.clone(), epoch.clone(), key.clone());
         let (sender, mut receiver) = mpsc::channel::<Listen>(16);
         let task = tokio::spawn(async move {
             while let Some(listen) = receiver.recv().await {
@@ -237,7 +239,7 @@ impl PlaybackReports {
                     .await;
             }
         });
-        (Self::new(sender), task)
+        Some((Self::new(sender), task))
     }
 
     fn observe(&mut self, sent: usize, session: &Session, frame: &Frame) {
@@ -494,16 +496,13 @@ pub async fn serve(
                 },
             ))
         });
-        let (mut reports, report_task) = report_listens
-            .then(|| {
-                PlaybackReports::start(
-                    http.clone(),
-                    "https://music.internal/listen".into(),
-                    epoch.clone(),
-                    shared.key.expose().clone(),
-                )
-            })
-            .unzip();
+        let (mut reports, report_task) = PlaybackReports::start(
+            &http,
+            report_listens.then_some("https://music.internal/listen"),
+            &epoch,
+            shared.key.expose(),
+        )
+        .unzip();
         let runner = tokio::runtime::Handle::current();
         let mut voice = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()

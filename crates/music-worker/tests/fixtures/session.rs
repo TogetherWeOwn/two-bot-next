@@ -113,12 +113,11 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let server = tokio::spawn(async move { axum::serve(listener, callback).await });
     let (client, _, _) = nntune::playback();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let (mut reporter, task) = PlaybackReports::start(
-        http,
-        endpoint,
-        HeaderValue::from_static("7"),
-        HeaderValue::from_static(KEY),
-    );
+    let epoch = HeaderValue::from_static("7");
+    let key = HeaderValue::from_static(KEY);
+    assert!(PlaybackReports::start(&http, None, &epoch, &key).is_none());
+    let (mut reporter, task) =
+        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key).unwrap();
     let (packets, frames) = mpsc::channel(2);
     packets.try_send(vec![1]).unwrap();
     packets.try_send(vec![2]).unwrap();
@@ -140,6 +139,12 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
     }
     reporter.finish(2);
+    reporter.finish(2);
+    shared.session.lock().unwrap().stop();
+    assert!(matches!(
+        shared.playback_frame(&client, &runner, None, 2),
+        Frame::End
+    ));
     drop(reporter);
     timeout(Duration::from_secs(3), task)
         .await
