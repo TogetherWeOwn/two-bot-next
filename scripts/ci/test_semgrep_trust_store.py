@@ -107,10 +107,10 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         workflow = yaml.load((ROOT / ".github/workflows/check.yml").read_text(), Loader=yaml.BaseLoader)
         lane = workflow["jobs"]["check"]
         step = next(step for step in lane["steps"] if step.get("name") == "Semgrep Rust rules (HARD)")
-        self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(step["uses"]), step["uses"])
+        self.assertEqual(step["uses"], "./.github/actions/semgrep")
+        for job_step in lane["steps"]:
+            self.assertFalse(job_step.get("uses", "").startswith("docker://semgrep/semgrep"), job_step)
         self.assertNotIn("run", step)
-        self.assertEqual(step["with"], {"entrypoint": "/bin/sh", "args": "scripts/ci/semgrep-gate.sh"})
-        self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")
         self.assertLessEqual({"QUALITY_BASE", "QUALITY_HEAD"}, set(step["env"]))
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("continue-on-error", lane)
@@ -118,6 +118,23 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertIn("check", workflow["jobs"]["ci-ok"]["needs"])
         self.assertTrue(any("scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py'" in s.get("run", "")
                             for s in lane["steps"]))
+
+        manifest = ROOT / step["uses"] / "action.yml"
+        action = yaml.load(manifest.read_text(), Loader=yaml.BaseLoader)["runs"]
+        self.assertEqual(action["using"], "composite")
+        self.assertEqual(len(action["steps"]), 1)
+        [scanner] = action["steps"]
+        self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(scanner["uses"]), scanner["uses"])
+        self.assertEqual(scanner["with"], {"entrypoint": "/bin/sh", "args": "scripts/ci/semgrep-gate.sh"})
+        self.assertEqual(scanner["env"], {
+            "SEMGREP_SEND_METRICS": "off",
+            "SEMGREP_ENABLE_VERSION_CHECK": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "*",
+        })
+        self.assertNotIn("if", scanner)
+        self.assertNotIn("continue-on-error", scanner)
 
         # The gate checks the image's installed certifi bundle before scanning.
         lines = GATE.read_text().splitlines()

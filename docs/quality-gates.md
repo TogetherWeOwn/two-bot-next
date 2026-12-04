@@ -188,9 +188,11 @@ HARD exit codes is one part of that evidence.
 
 ## Scanner dependency triage
 
-The HARD Semgrep step runs the official `semgrep/semgrep` 1.187.0 image, pinned
-by digest in `.github/workflows/check.yml`, as a container action that calls
-`scripts/ci/semgrep-gate.sh`. The repo tracks no Python manifest for the
+The HARD Semgrep step calls the local composite action in
+`.github/actions/semgrep/action.yml`. It runs the official digest-pinned
+`semgrep/semgrep` 1.187.0 image as a container action that calls
+`scripts/ci/semgrep-gate.sh`. The runner pulls the image when the Rust selector
+allows the local action to start. The repo tracks no Python manifest for the
 scanner. The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api`
 and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992),
 [#12018](https://github.com/semgrep/semgrep/issues/12018),
@@ -200,8 +202,7 @@ an OpenTelemetry exporter. It does call `wcmatch` glob matching on checkout
 paths ([GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf));
 the worst case is a stalled scan that fails closed at the 600-second timeout. Like any container action, the image gets the
 job-scoped `ACTIONS_RUNTIME_TOKEN` and the Docker socket; the `check` job has
-`contents: read` and no repository secrets. GitHub pulls the image at job setup,
-even when the `rust` selector skips the step.
+`contents: read` and no repository secrets.
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
 the 1.187.0 image ships 2026.11.20.
 Before scanning, the gate runs
