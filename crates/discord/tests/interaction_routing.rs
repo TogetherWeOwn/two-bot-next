@@ -394,10 +394,14 @@ fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
     assert_eq!(COMMAND_PERMISSIONS.len(), 53);
-    let router = InteractionRouter::new(all_on());
+    let mut router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(1545644954272137297),
+        ..all_on()
+    });
+    router.enable_mod_preflight(1469137636663758888);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 47);
+    assert_eq!(commands.len(), 48);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(
