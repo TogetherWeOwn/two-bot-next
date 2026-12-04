@@ -290,18 +290,23 @@ async fn measure_heartbeat_replay(output: &std::path::Path) {
     let (db, observer) = add_observer(&test_url, db)
         .await
         .expect("benchmark observer");
-    let refresh = db.independent_pool().await.expect("gateway refresh pool");
-    // Keep progress polls outside the SQL totals while observing the very
-    // same durable rows. The writer and refresh pools retain completion logs.
-    let reader = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            db.pool()
-                .connect_options()
-                .as_ref()
-                .clone()
-                .options([("log_min_duration_statement", "-1")]),
-        )
+    let connect_pool = |log_duration| {
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(
+                db.pool()
+                    .connect_options()
+                    .as_ref()
+                    .clone()
+                    .options([("log_min_duration_statement", log_duration)]),
+            )
+    };
+    // Log the measured writer and refresh connections even when the disposable
+    // server defaults to unlogged sessions. Keep reader polls out of the count.
+    let writer = connect_pool("0").await.expect("logged checkpoint writer");
+    let refresh = connect_pool("0").await.expect("logged checkpoint refresh");
+    let reader = connect_pool("-1")
         .await
         .expect("unlogged checkpoint reader");
     let reader_logging: String = sqlx::query_scalar("SHOW log_min_duration_statement")
@@ -309,15 +314,17 @@ async fn measure_heartbeat_replay(output: &std::path::Path) {
         .await
         .expect("read checkpoint observer logging mode");
     assert_eq!(reader_logging, "-1", "checkpoint polls must be unlogged");
-    let writer_store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0)
+    let writer_store = GatewaySessionStore::new(writer.clone(), GUILD.to_owned(), 0)
         .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
             Some("ws://127.0.0.1:1"),
         ))
-        .with_refresh_pool(refresh);
+        .with_refresh_pool(refresh.clone());
     let reader_store = GatewaySessionStore::new(reader.clone(), GUILD.to_owned(), 0);
 
     replay_heartbeat_advances(&writer_store, &reader_store, true).await;
     reader.close().await;
+    refresh.close().await;
+    writer.close().await;
     let profile = completed_statement_profile(observer.pool(), db.name()).await;
     db.close().await.expect("drop gateway replay database");
     observer.close().await.expect("drop benchmark observer");
