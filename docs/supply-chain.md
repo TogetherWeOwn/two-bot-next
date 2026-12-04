@@ -72,10 +72,11 @@ also selected by dependency manifests (`Cargo.toml`, `Cargo.lock`, `deny.toml`,
 and the selectors or their regression suites themselves; any other
 unrecognised path fails closed to full jobs. The only `.github/` files that
 select nothing are `CODEOWNERS`, `dependabot.yml` and the PR template.
-Docs-only and worker-UI-only PRs skip it. Drafts limited to the allowlisted
-offline soak tooling and fixtures defer the scan when both the PR head and
-merge candidate meet the selector's Docker exclusion and diff checks. The
-ready-for-review run scans the lockfile and images. The full policy lives in
+Docs-only and worker-UI-only PRs skip it. A draft can defer the scan when
+GitHub confirms it is still a draft at the event head, the head and merge
+candidate diffs contain only allowlisted soak tooling and fixture files, and
+both Docker contexts exclude those files. The ready-for-review run scans the
+lockfile and images. The full policy lives in
 `scripts/job-inputs.py`, which is authoritative when this guide and the
 selector disagree.
 

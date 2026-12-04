@@ -508,24 +508,39 @@ class GitCandidateSelectionTests(unittest.TestCase):
         merge = self.git("rev-parse", "HEAD")
 
         selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        check = selector_job.split("id: draft\n", 1)[1].split("\n      - name:", 1)[0]
+        live_check = textwrap.dedent(check.split("run: |\n", 1)[1])
         step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
         output = self.root / ".git/job-inputs-outputs"
         env = {**os.environ, "REUSE": "false", "RUNNER_TEMP": str(self.root),
                "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
 
+        def confirm(response, status="0", number="17"):
+            output.write_text("")
+            gh = ('gh() { [[ "$1" == api && "$2" == "repos/owner/repo/pulls/17" ]] || return 99; '
+                  'printf "%s\\n" "$RESPONSE"; return "$STATUS"; }\n'
+                  'timeout() { [[ "$1" == 10s ]] || return 99; shift; "$@"; }\n')
+            run = subprocess.run(
+                ["bash", "-e", "-c", gh + live_check], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "PR_NUMBER": number, "HEAD_SHA": head, "GITHUB_REPOSITORY": "owner/repo",
+                     "RESPONSE": response, "STATUS": status})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return output.read_text().removeprefix("confirmed=").strip()
+
         def plan(candidate_base, candidate_head, draft="true", event="pull_request",
-                 full="false", merge_ref=None):
+                 full="false", merge_ref=None, confirmed="true"):
             output.write_text("")
             run = subprocess.run(
                 ["bash", "-e", "-c", script], cwd=self.root, capture_output=True, text=True, timeout=5,
                 env={**env, "EVENT_NAME": event, "PR_DRAFT": draft, "FULL_SUITE": full,
+                     "PR_DRAFT_CONFIRMED": confirmed,
                      "BASE_SHA": candidate_base, "HEAD_SHA": candidate_head,
                      "MERGE_SHA": merge_ref or self.git("rev-parse", "HEAD")})
             self.assertEqual(run.returncode, 0, run.stderr)
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
-        draft = plan(base, head)
+        draft = plan(base, head, confirmed=confirm(f"true\t{head}"))
         self.assertEqual(draft[SUPPLY], "false")
         for lane in (RUST, WORKER, PARITY, inputs.WORKFLOW_FIXTURES):
             self.assertEqual(draft[lane], "true")
@@ -540,6 +555,15 @@ class GitCandidateSelectionTests(unittest.TestCase):
             with self.subTest(draft=draft_value, event=event, full=full):
                 self.assertEqual(plan(base, head, draft_value, event, full)[SUPPLY], "true")
         self.assertEqual(plan(base, head, merge_ref=head)[SUPPLY], "true")
+        # A late draft event may replace the ready event. A closed or ready
+        # PR, moved head, malformed response or failed lookup still scans.
+        for response, status, number in ((f"false\t{head}", "0", "17"),
+                                         (f"true\t{base}", "0", "17"),
+                                         (f"true {head}", "0", "17"),
+                                         (f"true\t{head}", "124", "17"),
+                                         (f"true\t{head}", "0", "/bad")):
+            with self.subTest(response=response, status=status, number=number):
+                self.assertEqual(plan(base, head, confirmed=confirm(response, status, number))[SUPPLY], "true")
 
         # A merge candidate can appear offline-only while the separately
         # inventoried head differs in a runtime input. Test the actual head.

@@ -3110,7 +3110,7 @@ jobs:
     permissions:
       contents: read
       actions: read # main-push tree-reuse lookup reads the source PR's check.yml run and jobs
-      pull-requests: read # main-push tree-reuse lookup resolves the PR merged as this commit
+      pull-requests: read # tree reuse and live draft confirmation
     # Runner routing: see the note on the first job above.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
@@ -3207,6 +3207,25 @@ jobs:
           printf 'mode: reuse=%s full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
             "$reuse" "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
           printf 'reuse=%s\nfull-suite=%s\ntested-base=%s\n' "$reuse" "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
+      - name: Confirm PR is still a draft at the event head
+        id: draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A delayed draft event can replace a ready run in this PR's
+          # concurrency group. Fresh state must authorize the deferral.
+          if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            && current=$(timeout 10s gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '[.state == "open" and (.draft == true), .head.sha] | @tsv' 2>/dev/null) \
+            && [[ "$current" == $'true\t'"$HEAD_SHA" ]]; then
+            echo 'confirmed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'job-inputs: live draft head unconfirmed; using regular scan selection'
+          fi
       - name: Select jobs or run all
         id: select
         env:
@@ -3214,6 +3233,7 @@ jobs:
           REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_DRAFT_CONFIRMED: ${{ steps.draft.outputs.confirmed }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
@@ -3250,7 +3270,7 @@ jobs:
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
             draft_args=()
-            if [[ "${PR_DRAFT:-}" == true && "$FULL_SUITE" == false ]]; then
+            if [[ "${PR_DRAFT:-}" == true && "${PR_DRAFT_CONFIRMED:-}" == true && "$FULL_SUITE" == false ]]; then
               draft_args+=(--pr-draft)
             fi
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
