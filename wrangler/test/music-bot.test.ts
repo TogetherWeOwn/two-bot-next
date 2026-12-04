@@ -6,6 +6,9 @@ import { MusicBot } from "../src/music/bot.ts";
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
 const KEY = "ab".repeat(16); // a fixture launch key, not a credential
+const APP = "400000000000000001";
+const OTHER_APP = "400000000000000002";
+const MARKER = "abcdefghij0123456789";
 const SESSION = { guild: GUILD, channel: A, identity: 1, epoch: 3, key: KEY, phase: "running" };
 
 function bot(session?: object, running = true, fence?: number, renewed = (epoch: number) => epoch === 3) {
@@ -124,6 +127,56 @@ test("a launch hands its container the complete NNTune configuration", async () 
   await configured.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
   const vars = JSON.parse(configured.calls.at(-1)!).startOptions.envVars;
   assert.deepEqual(Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))), nntune);
+});
+
+test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
+  const assets = { nt_play: { id: APP, animated: false } };
+  for (const qualification of [undefined, true] as const) {
+    const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
+    Object.assign(fresh.instance.env, {
+      MUSIC_BOT_APP_1: APP, MUSIC_BOT_APP_2: OTHER_APP,
+      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
+      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { nt_stop: { id: OTHER_APP } } }),
+    });
+    const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;
+    await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
+    const vars = JSON.parse(fresh.calls[0]!).startOptions.envVars;
+    if (qualification) {
+      assert.equal(vars.MUSIC_CARD_MARKER, undefined);
+      continue;
+    }
+    assert.deepEqual(JSON.parse(vars.MUSIC_CARD_EMOJIS), assets);
+    assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
+    const { key } = fresh.values.get("session") as { key: string };
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "state" }) }) as never;
+    assert.equal(await fresh.instance.heartbeat(4, key, true), "state");
+  }
+});
+
+test("the private card route rejects a wrong launch key before reading the body", async () => {
+  const live = bot({ ...SESSION, cardMarker: MARKER });
+  const handler = MusicBot.outboundByHost![MUSIC_HOST]!;
+  const env = { MUSIC_BOT: { idFromString: (id: string) => id, get: () => live.instance } };
+  const context = { containerId: "container-1", className: "MusicBot", params: undefined };
+  const request = (key: string, marker: string) => new Request("http://music.internal/card", {
+    method: "POST", headers: { "x-music-epoch": "3", "x-music-session": key },
+    body: JSON.stringify({ marker, create: true, body: { components: [] }, fallback: null }),
+  });
+  const wrongKey = request("0".repeat(32), MARKER);
+  assert.equal((await handler(wrongKey, env, context)).status, 409);
+  assert.equal(wrongKey.bodyUsed, false);
+  assert.equal((await handler(request(KEY, "0".repeat(20)), env, context)).status, 409);
+  const guild = live.instance.env.GUILD_MUSIC.getByName(GUILD);
+  live.instance.env.GUILD_MUSIC.getByName = () => ({
+    ...guild, publishCard: async (identity: number, epoch: number) => {
+      assert.deepEqual([identity, epoch], [1, 3]);
+      return { status: 429, after: "2" };
+    },
+  }) as never;
+  const response = await handler(request(KEY, MARKER), env, context);
+  assert.deepEqual([response.status, response.headers.get("retry-after")], [429, "2"]);
 });
 
 test("a failed or stopped launch never leaves a credentialed process holding a released lease", async () => {

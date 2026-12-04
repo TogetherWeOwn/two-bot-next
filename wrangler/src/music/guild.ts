@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
 import { claimNonce, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
 import type { NntuneEnv } from "./nntune.ts";
@@ -13,6 +14,8 @@ export interface MusicEnv extends NntuneEnv {
   MUSIC_GUILD_ID?: string;
   /** two-bot's control key; its signed `/internal/settings` changes land here. */
   MUSIC_CONTROL_HMAC?: string;
+  MUSIC_PLACEHOLDER_IMAGE_URL?: string;
+  MUSIC_APPLICATION_EMOJIS?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
   /** Each identity's application public key (hex), for its Interactions Endpoint. */
   [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
@@ -46,8 +49,8 @@ const ADMINISTRATOR = 1n << 3n;
 const VIEW_CHANNEL = 1n << 10n;
 const READ_MESSAGE_HISTORY = 1n << 16n;
 const DISCORD_EPOCH = 1_420_070_400_000n;
-// music-core card_message.rs: 20 lowercase letters and digits.
-const MARKER = /^[a-z0-9]{20}$/;
+// music-core card_message.rs: same-nonce retries must stay in this window.
+const NONCE_TRUST_MS = 2 * MINUTE;
 // A stop claim older than this was abandoned by a reset and is retried. A failed
 // stop backdates its claim so the next attempt, from any caller, waits a minute.
 const STOP_CLAIM_MS = 2 * MINUTE;
@@ -86,13 +89,14 @@ const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop
 const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
-function carries(value: unknown, marker: string): boolean {
-  if (Array.isArray(value)) return value.some((item) => carries(item, marker));
+function carries(value: unknown, marker: string, depth = 8): boolean {
+  if (depth === 0) return false;
+  if (Array.isArray(value)) return value.some((item) => carries(item, marker, depth - 1));
   if (!value || typeof value !== "object") return false;
   const { type, custom_id: id, components, accessory } = value as Record<string, unknown>;
   const control = type === 2 && typeof id === "string" ? CONTROL.exec(id) : null;
   if (control?.[1] === marker && BigInt(control[2]!) <= MAX_REVISION) return true;
-  return carries(components, marker) || carries(accessory, marker);
+  return carries(components, marker, depth - 1) || carries(accessory, marker, depth - 1);
 }
 
 async function discord(token: string, path: string, method = "GET"): Promise<Response> {
@@ -133,6 +137,7 @@ export function retryDelay(failures: number, sinceEnd: number): number {
  */
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
+  readonly #cardWrites = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
     super(ctx, env);
@@ -282,6 +287,54 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (message !== null && !SNOWFLAKE.test(message)) throw RangeError("invalid message");
     this.sql.exec("UPDATE cards SET state = ?, message = ? WHERE marker = ? AND identity = ? AND epoch = ? AND state = 'unresolved' AND ended IS NULL",
       message === null ? "failed" : "created", message, marker, identity, epoch);
+  }
+
+  /** Called by MusicBot after it verifies the launch key and marker. */
+  async publishCard(identity: number, epoch: number, update: CardUpdate): Promise<CardResult> {
+    const { marker, body, fallback } = update;
+    const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
+    const bot = this.env[`MUSIC_BOT_APP_${identity}`];
+    const lease = () => this.#rows<{ channel: string; message: string | null; started: number | null }>(
+      `SELECT slots.channel, cards.message, cards.started FROM slots LEFT JOIN cards
+        ON cards.marker = ? AND cards.identity = slots.identity AND cards.epoch = slots.epoch AND cards.ended IS NULL
+        WHERE slots.identity = ? AND slots.epoch = ? AND slots.expires > ? AND slots.stopping = 0 AND slots.identity <= ?`,
+      marker, identity, epoch, Date.now(), poolSize(this.env))[0];
+    const target = lease();
+    if (!token || !bot || !target) return { status: 409 };
+    if (!MARKER.test(marker) || !carries(body.components, marker) || (fallback && !carries(fallback.components, marker))) {
+      return { status: 400 };
+    }
+    if (this.#cardWrites.has(marker)) return { status: 429, after: "1" };
+    const { channel, message, started } = target;
+    const beforeCutoff = () => started === null || Date.now() - started < NONCE_TRUST_MS;
+    this.#cardWrites.add(marker);
+    try {
+      if (!message && (!update.create || !beforeCutoff() || !await this.cardBegin(identity, epoch, marker))) {
+        return { status: 409 };
+      }
+      const live = () => !!lease() && (!!message || beforeCutoff());
+      if (!live()) return { status: 409 };
+      const response = await sendCard(token, channel, message, update, live);
+      if (message || !response.ok) {
+        await response.body?.cancel();
+        const after = response.status === 429 ? response.headers.get("retry-after") : null;
+        return { status: response.ok ? 204 : response.status, ...(after ? { after } : {}) };
+      }
+      const created = await cardMessage(response, channel, bot);
+      if (!created || !carries(created.components, marker)) return { status: 502 };
+      if (started === null) {
+        await this.cardSettled(identity, epoch, marker, created.id);
+      } else {
+        // An earlier attempt may still land. Keep the cleanup record unresolved even with an edit target.
+        this.sql.exec("UPDATE cards SET message = ? WHERE marker = ? AND identity = ? AND epoch = ? AND ended IS NULL",
+          created.id, marker, identity, epoch);
+      }
+      return { status: 204 };
+    } catch {
+      return { status: 502 };
+    } finally {
+      this.#cardWrites.delete(marker);
+    }
   }
 
   /**
