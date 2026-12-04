@@ -12,8 +12,9 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use crate::rsvp::MAX_RSVPS_PER_EVENT;
 use crate::scheduled::format_iso_ms;
 
-/// Default lead time; the first tick inside this window sends.
-pub const EVENT_REMINDER_LEAD_MS: u64 = crate::guild_event_tools::DEFAULT_LEAD as u64 * 60_000;
+const DEFAULT_LEAD_MINUTES: i16 = 15;
+/// Default delivery window for a guild without a saved rule.
+pub const EVENT_REMINDER_LEAD_MS: u64 = DEFAULT_LEAD_MINUTES as u64 * 60_000;
 // Leave room in the existing ticker's timeout for scheduled-message cleanup.
 const EVENT_REMINDER_BATCH_LIMIT: i64 = 2;
 /// Replay evidence is retained, not recycled. A full guild stops admission.
@@ -40,17 +41,7 @@ pub async fn due_event_reminders(
     guild: &str,
     now: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_event_reminders_before(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
-}
-
-pub async fn due_event_reminders_with_access(
-    pool: &PgPool,
-    guild: &str,
-    now: u64,
-    entitled: &(dyn Fn() -> bool + Sync),
-) -> Result<Vec<EventReminder>, sqlx::Error> {
-    let lead_ms = reminder_lead_ms(pool, guild, entitled).await?;
-    due_in_window(pool, guild, now, now.saturating_add(lead_ms)).await
+    due_event_reminders_before(pool, guild, now, u64::MAX).await
 }
 
 /// Apply an earlier start cutoff before reading any candidate's attendee roster.
@@ -61,21 +52,7 @@ pub async fn due_event_reminders_before(
     now: u64,
     latest_start: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_in_window(
-        pool,
-        guild,
-        now,
-        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
-    )
-    .await
-}
-
-async fn due_in_window(
-    pool: &PgPool,
-    guild: &str,
-    now: u64,
-    latest_start: u64,
-) -> Result<Vec<EventReminder>, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild).await?;
     sqlx::query_as(
         "SELECT e.event_id, e.name, e.starts_at, e.channel_id,
                 ARRAY(SELECT r.user_id FROM event_rsvps r
@@ -97,7 +74,7 @@ async fn due_in_window(
     )
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(latest_start))
+    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
     .fetch_all(pool)
@@ -112,6 +89,7 @@ pub async fn has_pending_event_reminders_before(
     now: u64,
     latest_start: u64,
 ) -> Result<bool, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild).await?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM scheduled_events e
           WHERE e.guild_id = $1 AND e.status = 'scheduled'
@@ -121,11 +99,44 @@ pub async fn has_pending_event_reminders_before(
     )
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(
-        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
-    ))
+    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
     .fetch_one(pool)
     .await
+}
+
+pub async fn configured_lead_minutes<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+) -> Result<i16, sqlx::Error> {
+    let lead = sqlx::query_scalar("SELECT lead_minutes FROM guild_event_tools WHERE guild_id = $1")
+        .bind(guild)
+        .fetch_optional(executor)
+        .await?;
+    Ok(lead.unwrap_or(DEFAULT_LEAD_MINUTES))
+}
+
+async fn reminder_lead_ms<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+) -> Result<u64, sqlx::Error> {
+    Ok(configured_lead_minutes(executor, guild).await? as u64 * 60_000)
+}
+
+async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
+        .bind(guild)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_guild(&mut tx, guild).await?;
+    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
+                 ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
+        .bind(guild).bind(lead).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 /// Revalidate the mirror, attendees and time at dispatch, then atomically arm a
@@ -152,61 +163,9 @@ pub async fn begin_event_reminder_delivery_with_clock(
     event: &EventReminder,
     clock: &impl Fn() -> u64,
 ) -> Result<bool, sqlx::Error> {
-    begin_event_reminder_delivery_with_access(pool, guild, event, clock, &|| false).await
-}
-
-async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
-        .bind(guild)
-        .execute(connection)
-        .await?;
-    Ok(())
-}
-
-pub async fn configured_lead_minutes<'e>(
-    executor: impl PgExecutor<'e>,
-    guild: &str,
-) -> Result<i16, sqlx::Error> {
-    let lead = sqlx::query_scalar("SELECT lead_minutes FROM guild_event_tools WHERE guild_id = $1")
-        .bind(guild)
-        .fetch_optional(executor)
-        .await?;
-    Ok(lead.unwrap_or(crate::guild_event_tools::DEFAULT_LEAD))
-}
-
-pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock_guild(&mut tx, guild).await?;
-    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
-                 ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
-        .bind(guild).bind(lead).execute(&mut *tx).await?;
-    tx.commit().await
-}
-
-async fn reminder_lead_ms<'e>(
-    executor: impl PgExecutor<'e>,
-    guild: &str,
-    entitled: &(dyn Fn() -> bool + Sync),
-) -> Result<u64, sqlx::Error> {
-    if entitled() {
-        let minutes = configured_lead_minutes(executor, guild).await?;
-        if entitled() {
-            return Ok(minutes as u64 * 60_000);
-        }
-    }
-    Ok(EVENT_REMINDER_LEAD_MS)
-}
-
-pub async fn begin_event_reminder_delivery_with_access(
-    pool: &PgPool,
-    guild: &str,
-    event: &EventReminder,
-    clock: &impl Fn() -> u64,
-    entitled: &(dyn Fn() -> bool + Sync),
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    lock_guild(&mut tx, guild).await?;
-    let lead_ms = reminder_lead_ms(&mut *tx, guild, entitled).await?;
+    let lead_ms = reminder_lead_ms(&mut *tx, guild).await?;
     let now = clock();
     let inserted = sqlx::query(
         "INSERT INTO automation_audit_log
