@@ -114,11 +114,10 @@ impl Client {
             None => request,
         };
         let response = self.send(request.bearer_auth(&self.key)).await?;
-        let body = match (response.status(), path.ends_with("/end")) {
-            (StatusCode::OK, false) => bounded(response, 64 * 1024).await?,
-            (StatusCode::NO_CONTENT, true) => b"null".to_vec(),
-            (StatusCode::TOO_MANY_REQUESTS, false) => return Err(Error::Busy),
-            (status, _) => return Err(Error::Status(status)),
+        let body = match response.status() {
+            StatusCode::OK => bounded(response, 64 * 1024).await?,
+            StatusCode::TOO_MANY_REQUESTS => return Err(Error::Busy),
+            status => return Err(Error::Status(status)),
         };
         serde_json::from_slice(&body).map_err(|_| Error::Contract)
     }
@@ -185,6 +184,20 @@ impl Play {
     fn receipt(&self) -> Value {
         json!({"session_id": self.session, "play_id": self.play_id, "lease_epoch": self.lease_epoch})
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EndState {
+    Released,
+    Expired,
+    Superseded,
+}
+
+#[derive(Deserialize)]
+struct EndAck {
+    lease: EndState,
+    lease_epoch: u64,
 }
 
 /// One instance per channel assignment. Drive `maintain` at `wake_at`, including
@@ -315,8 +328,13 @@ impl Playback {
         if let Some((_, receipt)) = pending.filter(|(until, _)| Instant::now() < *until) {
             let receipt = receipt.clone().ok_or(Error::Busy)?;
             let id = receipt["play_id"].as_str().ok_or(Error::Contract)?;
+            let epoch = receipt["lease_epoch"].as_u64().ok_or(Error::Contract)?;
             let path = format!("/v1/plays/{id}/end");
-            self.client.api::<()>(&path, Some(receipt)).await?;
+            let body = json!({"session_id": receipt["session_id"], "lease_epoch": epoch});
+            let ack: EndAck = self.client.api(&path, Some(body)).await?;
+            if !matches!(ack.lease, EndState::Superseded) && ack.lease_epoch != epoch {
+                return Err(Error::Contract);
+            }
         }
         self.uncertain = None;
         Ok(())

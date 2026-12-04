@@ -1,6 +1,6 @@
 {
   "first": {
-    "tracks": [
+    "items": [
       {
         "mbid": "10000000-0000-4000-8000-000000000001",
         "title": "Café Rain",
@@ -14,7 +14,7 @@
     "next_cursor": "next/one+two="
   },
   "last": {
-    "tracks": [
+    "items": [
       {
         "mbid": "10000000-0000-4000-8000-000000000002",
         "title": "Rain Again",
