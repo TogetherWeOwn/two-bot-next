@@ -228,8 +228,11 @@ fn seek_encodes_only_the_remaining_frames() {
 
 #[test]
 fn seek_past_the_flac_end_finishes_without_packets() {
+    let mut packets = 0;
     encode(Fixture, Duration::from_secs(2), |_| {
-        panic!("a seek past the FLAC end must emit no packets")
+        packets += 1;
+        Ok(true)
     })
     .unwrap();
+    assert_eq!(packets, 0);
 }
