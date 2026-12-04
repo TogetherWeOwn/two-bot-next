@@ -92,7 +92,7 @@ export async function catalogueReceiptMac(secret: string, nonce: string, version
 }
 
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "humans-present" | "favorites-for" | "confirm" | "favorite" | "history", payload: object,
+  secret: string, route: "channel-members" | "humans-present" | "favorites-for" | "confirm" | "favorite" | "history" | "requesters", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);

@@ -45,6 +45,29 @@ pub enum WriteRefusal {
     NotMember,
 }
 
+/// Members whose requester tags may appear in this live session.
+pub async fn visible_requesters(
+    pool: &PgPool,
+    guild: &str,
+    members: &[String],
+    opened_ms: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT member FROM unnest($2::text[]) AS ids(member)
+         WHERE NOT EXISTS (SELECT FROM public.retention_deletion_requests
+                           WHERE guild_id = $1 AND user_id = member AND status = 'pending')
+           AND NOT EXISTS (SELECT FROM public.music_member_erasure_fences
+                           WHERE guild_id = $1
+                             AND member_key = sha256(convert_to($1 || ':' || member, 'UTF8'))
+                             AND fenced_at >= to_timestamp($3::double precision / 1000) - interval '1 second')",
+    )
+    .bind(guild)
+    .bind(members)
+    .bind(opened_ms)
+    .fetch_all(pool)
+    .await
+}
+
 /// Advance the member's cutoff. The caller holds [`LOCK_TABLES`] and commits
 /// this with the purge.
 pub(crate) async fn fence_erased_member(

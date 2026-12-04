@@ -15,7 +15,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use music_core::card::Accent;
+use music_core::card::{requester_tag, Accent};
 use music_core::control::{Direction, Envelope};
 use music_core::queue::LoopMode;
 use rand::{rngs::SysRng, TryRng};
@@ -62,6 +62,7 @@ const _: () = assert!(SESSION_TIMEOUT.as_secs() + 2 <= 10);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
+    pub requester: Option<String>,
     pub mbid: String,
     pub title: String,
     pub artist: String,
@@ -1140,12 +1141,23 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
         Ok(Reply::Queue { page, pages, songs }) => {
             let shown = &songs[..songs.len().min(MAX_ROWS)];
-            let units = BUDGET / shown.len() - 6;
+            let units = BUDGET / shown.len() - 33;
             let offset = page.saturating_sub(1) as usize * QUEUE_PAGE_SIZE;
             let rows: String = shown
                 .iter()
                 .enumerate()
-                .map(|(index, song)| format!("\n{}. {}", offset + index + 1, line(song, units)))
+                .map(|(index, song)| {
+                    let member = song
+                        .requester
+                        .as_deref()
+                        .and_then(|id| id.parse::<std::num::NonZeroU64>().ok());
+                    let position = offset + index + 1;
+                    let label = member.map_or_else(
+                        || format!("{position}."),
+                        |id| requester_tag(position as u64, Some(id.get())),
+                    );
+                    format!("\n{label} {}", line(song, units))
+                })
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }

@@ -1,4 +1,5 @@
-import { boundedBody } from "./control.ts";
+import { relayControl } from "../music-bridge.ts";
+import { boundedBody, callbackRequest } from "./control.ts";
 import { SNOWFLAKE, type MusicEnv } from "./guild.ts";
 
 export const MARKER = /^[a-z0-9]{20}$/;
@@ -6,7 +7,7 @@ const COMPONENTS_V2 = 1 << 15;
 const CARD_BYTES = 32 * 1024;
 type CardBody = { components: unknown[] };
 type Component = { type: number; components?: Component[]; custom_id?: string; disabled?: boolean; style?: number; label?: string };
-export type CardUpdate = { marker: string; create: boolean; body: CardBody; fallback: CardBody | null };
+export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null };
 export type CardResult = { status: number; after?: string };
 
 /** Add Lyrics beside Favorite, the track-only control on the second row. */
@@ -49,10 +50,41 @@ export async function cardUpdate(request: Request): Promise<CardUpdate | undefin
     const update = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
     if (typeof update?.marker === "string" && MARKER.test(update.marker) && typeof update.create === "boolean"
       && Array.isArray(update.body?.components) && (update.fallback === null || Array.isArray(update.fallback?.components))) {
-      return { marker: update.marker, create: update.create, body: { components: update.body.components },
+      return { marker: update.marker, create: update.create, opened_ms: update.opened_ms, body: { components: update.body.components },
         fallback: update.fallback && { components: update.fallback.components } };
     }
   } catch { /* malformed */ }
+}
+
+/** Consult the guild's deletion ledger at delivery time. An unavailable check hides tags. */
+export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_ms: unknown, ids: string[], expires = Date.now() + 3_000) {
+  const user_ids = [...new Set(ids)];
+  const empty = new Set<string>();
+  if (!user_ids.length || user_ids.length > 5 || user_ids.some((id) => !SNOWFLAKE.test(id))
+    || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return empty;
+  try {
+    const signal = AbortSignal.timeout(expires - Date.now());
+    const request = await callbackRequest(env.MUSIC_CONTROL_HMAC, "requesters", { guild_id, opened_ms, user_ids }, signal);
+    if (!request) return empty;
+    const response = await relayControl((forward) => env.TWO_BOT!.fetch(forward), request, signal);
+    const allowed = response.ok ? await response.json<unknown>() : null;
+    return Array.isArray(allowed) ? new Set(user_ids.filter((id) => allowed.includes(id))) : empty;
+  } catch { return empty; }
+}
+
+// The renderer escapes metadata and emits attribution only in top-level text displays.
+const TAG = /(・|from )<@([1-9]\d{0,19})>/g;
+
+export async function scrubCard(env: MusicEnv, guild: string, update: CardUpdate): Promise<void> {
+  const text = [update.body, update.fallback].flatMap((body) => body?.components.flatMap((container: any) =>
+    Array.isArray(container?.components) ? container.components.filter((part: any) =>
+      part?.type === 10 && typeof part.content === "string") : []) ?? []);
+  const ids = text.flatMap(({ content }) => Array.from((content as string).matchAll(TAG), (match) => match[2]!));
+  const visible = await visibleRequesters(env, guild, update.opened_ms, ids);
+  for (const part of text) {
+    part.content = part.content.replace(TAG, (tag: string, prefix: string, id: string) =>
+      visible.has(id) ? tag : prefix === "・" ? "" : "from a member");
+  }
 }
 
 export async function cardMessage(response: Response, channel: string, bot: string) {

@@ -8,15 +8,12 @@ pub const ACTIONS: [&str; 9] = [
     "previous", "play", "pause", "skip", "stop", "queue", "shuffle", "loop", "favorite",
 ];
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
-/// An opted-in name with Markdown and a bidi override.
-pub const NAME: &str = "Ri_ck*\u{202e}";
 /// Raw text that must never reach a card unescaped.
-pub const UNESCAPED: [&str; 7] = [
+pub const UNESCAPED: [&str; 6] = [
     "1. The",
     "<@123>",
     "<t:1:R>",
     "Third *Song*",
-    "Ri_ck",
     "\u{2028}",
     "\u{202e}",
 ];
@@ -92,7 +89,7 @@ pub fn no_emoji(_: &str) -> Option<Emoji> {
 }
 
 /// A track with hostile text, so every snapshot also proves escaping.
-pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static>> {
+pub fn track(art: Art<'static>, source: Source) -> Option<Track<'static>> {
     Some(Track {
         title: "Night <@123> Drive @everyone <t:1:R>",
         artists: "1. The Example\u{2028}& Friend\u{202e}",

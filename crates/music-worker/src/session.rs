@@ -137,7 +137,8 @@ struct RoomStatus {
 struct Session {
     queue: Queue,
     pick: Option<Pick>,
-    attribution: Option<Option<String>>,
+    attribution: Option<Option<u64>>,
+    opened_ms: u128,
     paused: bool,
     room_hold: bool,
     stay_247: bool,
@@ -180,12 +181,15 @@ impl Session {
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
-            favorites: self.attribution.clone(),
+            favorites: self.attribution,
+            opened_ms: self.opened_ms,
+            requester: self.queue.current_requester(),
             upcoming: self
                 .queue
                 .upcoming()
-                .take(music_core::card::UP_NEXT)
                 .cloned()
+                .zip(self.queue.upcoming_requesters())
+                .take(music_core::card::UP_NEXT)
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
             loop_mode: self.queue.loop_mode(),
@@ -209,6 +213,7 @@ impl Session {
             stay_247: false,
             pick: None,
             attribution: None,
+            opened_ms: UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
             stopped: false,
             activity: Instant::now(),
             started_at: SystemTime::now(),
@@ -249,12 +254,7 @@ impl Session {
         Ok(())
     }
 
-    fn finish_pick(
-        &mut self,
-        attempt: &str,
-        confirmed: Option<bool>,
-        name: Option<String>,
-    ) -> Result<(), StatusCode> {
+    fn finish_pick(&mut self, attempt: &str, confirmed: Option<bool>) -> Result<(), StatusCode> {
         let pick = self
             .pick
             .take_if(|pick| pick.confirmation.attempt_id == attempt)
@@ -267,7 +267,11 @@ impl Session {
             .ok_or(StatusCode::CONFLICT)?;
         self.accept_current();
         self.activity = Instant::now();
-        self.attribution = Some(name.filter(|_| show_name));
+        self.attribution = Some(
+            show_name
+                .then(|| pick.confirmation.user_id.parse().ok())
+                .flatten(),
+        );
         Ok(())
     }
 
@@ -496,8 +500,10 @@ impl Session {
                 None => return Frame::Idle,
             }
             if job.frames.is_some() {
-                self.attribution = None;
                 self.queue.finish();
+                if self.queue.current_requester().is_some() || self.queue.current().is_none() {
+                    self.attribution = None;
+                }
                 self.accept_current();
             }
             self.job = None;
@@ -939,6 +945,8 @@ async fn control(
     if matches!(command, Control::Status) {
         return Ok(Json(json!({
             "current": session.queue.current().map(|track| &track.recording_mbid),
+            "opened_ms": session.opened_ms,
+            "requesters": session.queue.upcoming_requesters().map(|id| id.map(|id| id.to_string())).collect::<Vec<_>>(),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
             "paused": session.is_paused(),
             "queue_revision": session.queue.autoplay_revision(),
@@ -1208,7 +1216,7 @@ async fn private_controls_admit_tracks_and_clear_session() {
     let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(state["paused"], true);
     assert_eq!(state["upcoming"].as_array().unwrap().len(), 1);
-    assert!(!String::from_utf8_lossy(&body).contains(fixture::REQUESTER));
+    assert_eq!(state["requesters"], json!([fixture::REQUESTER]));
     for action in ["skip", "resume", "stop"] {
         let body = json!({"action": action}).to_string();
         assert_eq!(post(&app, KEY, &body).await.unwrap().status(), 204);

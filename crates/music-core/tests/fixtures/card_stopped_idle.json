@@ -21,7 +21,7 @@
         },
         {
           "type": 10,
-          "content": "**Up next**\n1. Second Song\n2. Third \\*Song\\*\n3. Fourth Song"
+          "content": "**Up next**\n`01`・<@123456789012345678> Second Song\n`02` Third \\*Song\\*\n`03` Fourth Song"
         },
         {
           "type": 1,
