@@ -168,9 +168,10 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     rank.unwrap();
     let requests = mock.requests();
     assert_eq!(requests.len(), 3, "one two-page scan and one guild read");
-    assert!(requests[0].path.ends_with("members?limit=1000&after=0"));
-    assert!(requests[1].path.ends_with("members?limit=1000&after=1000"));
-    assert!(requests[2].path.ends_with(LIVE_GUILD_ID));
+    assert_eq!(
+        discord_route(&requests[2].path),
+        format!("/guilds/{LIVE_GUILD_ID}")
+    );
     let read = || {
         sqlx::query_as::<_, (String, i32, String)>(
         "SELECT s.rank_key, s.member_count, s.snapshot_at FROM rank_snapshots s JOIN rank_ladder r USING (rank_key) WHERE s.guild_id=$1 AND s.rank_key='legend' AND r.role_id='15'",
@@ -195,7 +196,15 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     assert_eq!(read().await.unwrap(), before);
     let requests = mock.requests();
     assert_eq!(requests.len(), 5);
-    assert!(requests[3].path.ends_with("members?limit=1000&after=0"));
+    let member_route = format!("/guilds/{LIVE_GUILD_ID}/members");
+    for (index, after) in [(0, "after=0"), (1, "after=1000"), (3, "after=0")] {
+        let path = &requests[index].path;
+        assert_eq!(discord_route(path), member_route);
+        let (_, query) = path.split_once('?').unwrap();
+        let mut params: Vec<_> = query.split('&').collect();
+        params.sort_unstable();
+        assert_eq!(params, [after, "limit=1000"]);
+    }
     assert!(requests.iter().all(|request| request.method == "GET"));
     mock.shutdown().await;
     fixture
