@@ -1,0 +1,53 @@
+name: Trusted CodeQL scanner canary
+on:
+  push:
+    branches: [ci/trusted-codeql]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install canary tools and fetch locked dependencies
+        env:
+          CARGO_HOME: ${{ runner.temp }}/canary-cargo
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --unshare-user --disable-userns --ro-bind /usr /usr \
+            --ro-bind /lib /lib --ro-bind /lib64 /lib64 -- /usr/bin/true
+          rustup toolchain install 1.100.0 --profile minimal --component rust-src
+          rustup run 1.100.0 cargo fetch --locked
+      - name: Download pinned CodeQL bundles
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6
+          curl --fail --silent --show-error --location --retry 3 -O "$base/codeql-bundle-rust-linux64.tar.zst"
+          curl --fail --silent --show-error --location --retry 3 -O "$base/codeql-bundle-javascript-linux64.tar.zst"
+          sha256sum --check <<'DIGESTS'
+          f414638c092843f32185745676a9f737aa7bfbb47606f7756668e94cdad30896  codeql-bundle-rust-linux64.tar.zst
+          872a02eaa11b6ed6dac33796d1b964827d12ab93582db5479de579ea8f6a3539  codeql-bundle-javascript-linux64.tar.zst
+          DIGESTS
+          mkdir rust javascript-typescript
+          tar --extract --file codeql-bundle-rust-linux64.tar.zst --directory rust
+          tar --extract --file codeql-bundle-javascript-linux64.tar.zst --directory javascript-typescript
+      - name: Analyze the exact canary head
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 scripts/trusted_codeql.py --pr 3109 --head "$HEAD_SHA" \
+            --bundle "$RUNNER_TEMP" \
+            --rust-toolchain "$(rustup run 1.100.0 rustc --print sysroot)" \
+            --cargo-cache "$RUNNER_TEMP/canary-cargo" --output "$RUNNER_TEMP/canary-reports"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trusted-codeql-${{ github.sha }}
+          path: ${{ runner.temp }}/canary-reports
+          if-no-files-found: error
+          retention-days: 2

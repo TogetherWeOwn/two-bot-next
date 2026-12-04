@@ -6,17 +6,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
 
+from script_intake import decode_json, no_redirect_opener, read_with_overflow
 from trusted_codeql import LANGUAGES, MAX_SARIF, REPOSITORY, SHA, blocked_findings
 
 
 CHECK = "Trusted CodeQL canary"
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+MAX_RESPONSE = 1_000_000
 
 
 def github(token, endpoint, payload=None):
@@ -25,15 +22,18 @@ def github(token, endpoint, payload=None):
         "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
         "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28",
     })
-    with build_opener(NoRedirect, ProxyHandler({})).open(request, timeout=30) as response:
-        return json.load(response)
+    with no_redirect_opener(use_proxy=False).open(request, timeout=30) as response:
+        raw = read_with_overflow(response, MAX_RESPONSE)
+    if len(raw) > MAX_RESPONSE:
+        raise ValueError("GitHub response exceeds the size limit")
+    return decode_json(raw)
 
 
 def verdict(directory, pr, head):
     report_file = directory / "receipt.json"
     if not 0 < report_file.stat().st_size <= 4096:
         raise ValueError("missing or oversized scan receipt")
-    receipt = json.loads(report_file.read_bytes())
+    receipt = decode_json(report_file.read_bytes())
     if (receipt["repository"], receipt["pr"], receipt["head"]) != (REPOSITORY, pr, head):
         raise ValueError("the receipt belongs to a different PR head")
     if set(receipt["analyses"]) != LANGUAGES.keys():

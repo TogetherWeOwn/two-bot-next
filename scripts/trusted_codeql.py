@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
+from script_intake import decode_json
+
 
 REPOSITORY = "TogetherWeOwn/two-bot-next"
 LANGUAGES = {"rust": "rust", "javascript-typescript": "javascript"}
@@ -143,7 +145,7 @@ def rust_environment(root, source, toolchain, cache):
 def blocked_findings(path, language):
     if not 0 < path.stat().st_size <= MAX_SARIF:
         raise ValueError("missing or oversized analysis result")
-    sarif = json.loads(path.read_bytes())
+    sarif = decode_json(path.read_bytes())
     if sarif["version"] != "2.1.0" or len(sarif["runs"]) != 1:
         raise ValueError("unexpected CodeQL SARIF envelope")
     run = sarif["runs"][0]
@@ -185,6 +187,7 @@ def blocked_findings(path, language):
 
 
 def scan(args, root):
+    args.output.mkdir(mode=0o700)
     home = root / "home"
     home.mkdir()
     env = {
@@ -221,7 +224,6 @@ def scan(args, root):
             "blocked_findings": blocked_findings(sarif, language),
             "sha256": hashlib.sha256(sarif.read_bytes()).hexdigest(),
         }
-    args.output.mkdir(mode=0o700)
     for language in LANGUAGES:
         shutil.copyfile(root / language / f"{language}.sarif", args.output / f"{language}.sarif")
     receipt = {"repository": REPOSITORY, "pr": args.pr, "head": args.head, "analyses": result}

@@ -61,6 +61,9 @@ class TrustedCodeqlTests(unittest.TestCase):
         self.results(extracted=False)
         with self.assertRaisesRegex(ValueError, "no successfully extracted files"):
             verdict(self.root, 123, HEAD)
+        (self.root / "receipt.json").write_text('{"pr":1,"pr":123}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            verdict(self.root, 123, HEAD)
 
     def test_high_findings_fail_the_app_check(self):
         self.results("7.0")
@@ -90,6 +93,6 @@ class TrustedCodeqlTests(unittest.TestCase):
         self.assertEqual(argv.count("--bind"), 1)
         self.assertEqual(argv[argv.index("--bind") + 1:argv.index("--bind") + 3], [scratch, scratch])
         self.assertIn(source, argv)
-        self.assertNotIn(self.root / "db-rust", argv)
+        self.assertNotIn(self.root / "rust/database", argv)
         with self.assertRaisesRegex(ValueError, "working directory"):
             rust_helper_arguments(source, scratch, toolchain, toolchain / "bin/cargo", working_dir=self.root)
