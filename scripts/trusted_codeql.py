@@ -262,8 +262,9 @@ def scan(args, root):
         ], {**env, **extractor})
         if language == "rust":
             require_rust_check(root / "wrappers", source)
+        # Set the evaluator budget explicitly on the 16 GiB hosted runner.
         command([
-            *isolated, engine, "database", "analyze", database, "--threads=2",
+            *isolated, engine, "database", "analyze", database, "--threads=2", "--ram=12000",
             "--format=sarifv2.1.0", f"--output={sarif}",
             f"--sarif-category=/language:{language}",
         ], env)
