@@ -1,7 +1,6 @@
 """Verify the production identity index or grade the disposable capture replay."""
 
 import argparse
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -9,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from production_schema_gate import verify_binding
 from schema_gate_common import Refused
+from script_intake import decode_json
 
 INDEX_SQL = """
 SELECT EXISTS (
@@ -78,8 +78,8 @@ def main():
         if args.command == "index":
             print("identify_armed=" + ("true" if verify_index() else "false"))
         else:
-            print(verify_budget(*(json.loads(path.read_text()) for path in args.reports)))
-    except (Refused, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            print(verify_budget(*(decode_json(path.read_bytes()) for path in args.reports)))
+    except (Refused, ValueError, KeyError, TypeError, OSError, RecursionError, subprocess.SubprocessError):
         parser.exit(1, f"Statbot {args.command} gate refused. Check the index or capture replay budget.\n")
 
 

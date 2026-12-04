@@ -1,13 +1,12 @@
 """Check which paired secrets a protected Worker upload can inherit."""
 
-import json
 import os
 from pathlib import Path
 import sys
 import time
 
 from production_deploy import CAPTURE_FLAGS, MEASURED_CAPTURE_FLAGS
-
+from script_intake import decode_json
 from staging_rollout import Client, GateError, mapping, require, sequence
 from worker_container_rollback import VERSION_ID, serving_version
 
@@ -100,7 +99,7 @@ def main(env):
         client = Client(env.get("CLOUDFLARE_ACCOUNT_ID"), env.get("CLOUDFLARE_API_TOKEN"),
                         deadline=time.monotonic() + 55)
         root = Path(env["RUNNER_TEMP"])
-        snapshot = json.loads((root / "production-rollback-snapshot.json").read_text())
+        snapshot = decode_json((root / "production-rollback-snapshot.json").read_bytes())
         if capture_state(client, snapshot, env["ENABLE_STATBOT_CAPTURE"] == "true"):
             require(env.get("STATBOT_IDENTIFY_ARMED") == "true", "statbot_first_identify_not_armed")
             (root / "statbot-fresh-required").touch()
@@ -110,7 +109,7 @@ def main(env):
     except GateError as error:
         print(f"Production bindings check refused ({error})", file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, RecursionError):
         print("Production binding evidence is unavailable", file=sys.stderr)
         return 1
 
