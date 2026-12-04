@@ -1,10 +1,9 @@
 use super::*;
+use crate::activation::fixtures::LIVE_TOKEN;
 use serde_json::{json, Value};
+use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID as HOME};
 use two_bot_core::router::MOD_PREFLIGHT_COMMAND;
 
-const HOME: u64 = 326474832151838730;
-const APP: u64 = 1539711683898118154;
-const TOKEN: &str = "MTUzOTcxMTY4Mzg5ODExODE1NA.mock.signature";
 const STAFF: u64 = 88;
 const BOT: u64 = 99;
 
@@ -14,8 +13,8 @@ fn invocation() -> Interaction {
         STAFF,
         Permissions::MODERATE_MEMBERS | Permissions::VIEW_CHANNEL | Permissions::USE_SLASH_COMMANDS,
     );
-    event.application_id = Id::new(APP);
-    set_guild(&mut event, Some(Id::new(HOME)));
+    event.application_id = Id::new(LIVE_BOT_APPLICATION_ID.parse().expect("application ID"));
+    set_guild(&mut event, Some(Id::new(HOME.parse().expect("guild ID"))));
     event.channel.as_mut().expect("channel").guild_id = event.guild_id;
     event
 }
@@ -26,15 +25,15 @@ fn evidence() -> [Value; 5] {
         | Permissions::MANAGE_MESSAGES
         | Permissions::MANAGE_CHANNELS;
     [
-        json!({"id":HOME.to_string(),"owner_id":"55","roles":[
-            {"id":HOME.to_string(),"position":0,"permissions":Permissions::VIEW_CHANNEL.bits().to_string()},
+        json!({"id":HOME,"owner_id":"55","roles":[
+            {"id":HOME,"position":0,"permissions":Permissions::VIEW_CHANNEL.bits().to_string()},
             {"id":"33","position":1,"permissions":(Permissions::MODERATE_MEMBERS | Permissions::USE_SLASH_COMMANDS).bits().to_string()},
             {"id":"34","position":2,"permissions":bot_permissions.bits().to_string()}
         ]}),
         json!({"user":{"id":STAFF.to_string()},"roles":["33"],"communication_disabled_until":null}),
         json!({"id":BOT.to_string(),"bot":true}),
         json!({"user":{"id":BOT.to_string(),"bot":true},"roles":["34"]}),
-        json!({"id":CHANNEL.to_string(),"guild_id":HOME.to_string(),"type":0,"permission_overwrites":[]}),
+        json!({"id":CHANNEL.to_string(),"guild_id":HOME,"type":0,"permission_overwrites":[]}),
     ]
 }
 
@@ -64,7 +63,7 @@ async fn invoke_script(
     let mut script = vec![RestResponse::status(200)];
     script.extend(reads);
     let (mock, origin) = MockRest::start_script(script).await;
-    activation_runtime(HOME, TOKEN, origin)
+    activation_runtime(HOME.parse().expect("guild ID"), LIVE_TOKEN, origin)
         .on_interaction(event)
         .await;
     let calls = mock.requests();
