@@ -177,14 +177,17 @@ class FixtureTests(unittest.TestCase):
         )
         files[tests + "it/main.rs"] = '#[path = "../integration_tests.rs"]\nmod suites;\n'
         files[registry] = "mod plain;\n"
-        for declarations, expected in (
-            ("mod plain;\n", []),
-            ("", ["unregistered=['plain']"]),
-            ("mod plain;\nmod missing;\n", ["missing=['missing']"]),
-            ("mod plain;\nmod db_store;\n", ["must be disjoint"]),
+        for declarations, extra_file, expected in (
+            ("mod plain;\n", None, []),
+            ("", None, ["unregistered=['plain']"]),
+            ("mod plain;\nmod missing;\n", None, ["missing=['missing']"]),
+            ("mod plain;\nmod db_store;\n", None, ["must be disjoint"]),
+            ("mod plain;\n", "extra/main.rs", ["unregistered folder-style integration target"]),
         ):
-            with self.subTest(declarations=declarations):
+            with self.subTest(declarations=declarations, extra_file=extra_file):
                 files[registry] = declarations
+                if extra_file:
+                    files[tests + extra_file] = "#[test]\nfn it() {}\n"
                 tmp, root = make_root(files)
                 try:
                     errors = gate.check(root)

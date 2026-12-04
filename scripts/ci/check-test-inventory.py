@@ -347,6 +347,8 @@ def consolidated_layout(tests, targets):
     harness = {"name": "it", "path": "tests/it/main.rs"}
     if targets.count(harness) != 1:
         raise ValueError("missing or conditional shared integration target")
+    if any(path != tests / "it/main.rs" for path in tests.glob("*/main.rs")):
+        raise ValueError("unregistered folder-style integration target")
     entry = (tests / harness["path"].removeprefix("tests/")).read_text()
     if entry.strip() != '#[path = "../integration_tests.rs"]\nmod suites;':
         raise ValueError("shared integration target must load the suite registry")
