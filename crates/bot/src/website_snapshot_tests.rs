@@ -271,17 +271,21 @@ async fn rank_rescans_after_an_expired_handoff_or_a_failed_counter_tick() {
             .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
     }
 
-    for failed_counter in [false, true] {
+    for (handoff_guild, age, failed_counter) in [
+        (
+            guild,
+            MAX_SHARED_ROSTER_AGE + Duration::from_millis(1),
+            false,
+        ),
+        (guild, Duration::ZERO, true),
+        ("3333", Duration::ZERO, false),
+    ] {
         let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
         let rest = executor(&mock);
         let (_stop, shutdown) = watch::channel(false);
         let observation = ObservationLane::new(Some(CounterRoster {
-            guild: guild.to_owned(),
-            started_at: if failed_counter {
-                Instant::now()
-            } else {
-                Instant::now() - MAX_SHARED_ROSTER_AGE - Duration::from_millis(1)
-            },
+            guild: handoff_guild.to_owned(),
+            started_at: Instant::now() - age,
             members: Vec::new(),
         }));
         if failed_counter {
