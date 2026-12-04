@@ -1253,7 +1253,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix || needs.coverage-plan.outputs.local-matrix) }}
     # Runner routing: see the note on `check`.
-    runs-on: &coverage_runner >-
+    runs-on: >-
       ${{ github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
@@ -2070,7 +2070,7 @@ jobs:
       contents: read
     needs: [job-inputs]
     if: needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline
-    runs-on: *coverage_runner
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
     container: *coverage_container
     env: *coverage_environment
@@ -2079,8 +2079,7 @@ jobs:
       archive-sha256: ${{ steps.build.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+        with: {persist-credentials: false}
       - run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update -qq
@@ -2088,8 +2087,7 @@ jobs:
           rustup component add llvm-tools-preview
       - name: Start sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          disable_annotations: 'true'
+        with: {disable_annotations: 'true'}
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -2126,7 +2124,7 @@ jobs:
     needs: [job-inputs, coverage-plan, coverage-build]
     if: needs.coverage-build.result == 'success' && needs.coverage-plan.result == 'success'
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
-    runs-on: *coverage_runner
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
     container: *coverage_container
     env: *coverage_environment
