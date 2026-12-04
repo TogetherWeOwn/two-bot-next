@@ -74,26 +74,27 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
     use crate::discord_test_common::{MockRest, ScriptedResponse};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const RECENT_MESSAGES: &str = "/channels/12/messages?limit=100";
+    const RECENT_MESSAGES: &str = "/api/v10/channels/12/messages?limit=100";
     crate::gateway::ensure_crypto_provider();
     let posted = AtomicBool::new(false);
     let guild = TWO_STAGING_GUILD_ID;
     let app = STAGING_BOT_APPLICATION_ID;
     let mock = MockRest::with_responder(move |request| {
-        let path = request.path.strip_prefix("/api/v10").unwrap();
+        let path = request.path.as_str();
         let body = match (request.method.as_str(), path) {
-            ("GET", "/users/@me") => json!({"bot": true, "id": app}),
-            ("GET", "/channels/12" | "/channels/13") => {
-                let id = path.rsplit('/').next().unwrap();
+            ("GET", "/api/v10/users/@me") => json!({"bot": true, "id": app}),
+            ("GET", "/api/v10/channels/12" | "/api/v10/channels/13") => {
+                let id = if path.ends_with("/12") { "12" } else { "13" };
                 let name = if id == "12" { "start-here" } else { "general" };
                 json!({"id":id,"guild_id":guild,"type":0,"name":name})
             }
             ("GET", RECENT_MESSAGES) if !posted.load(Ordering::Relaxed) => json!([]),
             ("GET", RECENT_MESSAGES) => json!([{"id":"98","author":{"id":app},
                 "components":[{"components":[{"custom_id":START_BUTTON_ID}]}]}]),
-            ("POST", "/channels/12/messages") => {
+            ("POST", "/api/v10/channels/12/messages") => {
                 assert!(!posted.swap(true, Ordering::Relaxed));
-                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let body: Value =
+                    serde_json::from_slice(&request.body).expect("publisher sends JSON");
                 let button = &body["components"][0]["components"][0];
                 assert_eq!(button["custom_id"], START_BUTTON_ID);
                 assert_eq!(body["allowed_mentions"]["parse"], json!([]));
@@ -114,6 +115,6 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
     let wrong_channel = ["13".into(), "--apply".into()];
     assert!(dispatch(&wrong_channel, &vars).await.is_err());
     let apply = ["12".into(), "--apply".into()];
-    dispatch(&apply, &vars).await.unwrap();
-    dispatch(&apply, &vars).await.unwrap();
+    assert_eq!(dispatch(&apply, &vars).await, Ok(()));
+    assert_eq!(dispatch(&apply, &vars).await, Ok(()));
 }
