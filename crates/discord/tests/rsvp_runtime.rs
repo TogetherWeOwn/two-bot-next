@@ -294,14 +294,37 @@ fn assert_single_failure(failures: Vec<Value>, write: &str) {
 }
 
 fn assert_reply(mock: &MockRest, content: &str, deferred: bool) {
-    assert_reply_kind(mock, content, deferred, EmbedKind::Danger);
+    let body = assert_reply_kind(mock, content, deferred, EmbedKind::Danger);
+    assert!(body["components"].is_null());
+    assert!(body["data"]["components"].is_null());
 }
 
 fn assert_success_reply(mock: &MockRest, content: &str) {
-    assert_reply_kind(mock, content, true, EmbedKind::Ok);
+    let body = assert_reply_kind(mock, content, true, EmbedKind::Ok);
+    assert!(body["components"].is_null());
 }
 
-fn assert_reply_kind(mock: &MockRest, content: &str, deferred: bool, kind: EmbedKind) {
+fn assert_rsvp_success_reply(mock: &MockRest, content: &str) {
+    let body = assert_reply_kind(mock, content, true, EmbedKind::Ok);
+    assert_event_link(&body);
+}
+
+fn assert_event_link(body: &Value) {
+    assert_eq!(
+        body["components"],
+        json!([{
+            "type": 1,
+            "components": [{
+                "type": 2,
+                "style": 5,
+                "label": "Open event",
+                "url": format!("https://discord.com/events/{GUILD}/{EVENT}"),
+            }],
+        }])
+    );
+}
+
+fn assert_reply_kind(mock: &MockRest, content: &str, deferred: bool, kind: EmbedKind) -> Value {
     let requests = mock.requests();
     let last = requests.last().unwrap();
     let body: Value = serde_json::from_slice(&last.body).unwrap();
@@ -323,6 +346,7 @@ fn assert_reply_kind(mock: &MockRest, content: &str, deferred: bool, kind: Embed
         assert_eq!(body["data"]["flags"], 64);
         assert_eq!(body["data"]["content"], content);
     }
+    body
 }
 
 fn capture_reply(mock: &MockRest, filename: &str) {
@@ -408,7 +432,7 @@ async fn transitions_totals_and_audits_round_trip_through_router() {
         .enumerate()
     {
         run(fixture.pool(), &mock, &rsvp(100 + i as u64, status)).await;
-        assert_success_reply(&mock, want);
+        assert_rsvp_success_reply(&mock, want);
         let stored: String = sqlx::query_scalar(
             "SELECT status FROM event_rsvps WHERE guild_id=$1 AND event_id=$2 AND user_id=$3",
         )
@@ -1410,7 +1434,7 @@ async fn rsvp_refused_rewrite_restores_previous_response() {
     )
     .await;
     run(fixture.pool(), &saved, &rsvp(810, "going")).await;
-    assert_success_reply(&saved, "RSVP saved: going.");
+    assert_rsvp_success_reply(&saved, "RSVP saved: going.");
     assert_eq!(saved.requests().len(), 6);
     capture_reply(&saved, "saved.json");
     saved.shutdown().await;

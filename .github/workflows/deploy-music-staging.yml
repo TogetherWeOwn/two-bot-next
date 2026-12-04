@@ -83,6 +83,7 @@ jobs:
             --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id' | wc -l)
           if (( held != 0 )); then echo "::error::deploy-music-production has run a production or drain action"; exit 1; fi
           python3 scripts/music-deploy.py qualify
+          python3 scripts/music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA" --run "music qualify run $GITHUB_RUN_ID"
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT
@@ -178,8 +179,12 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JOINS: ${{ inputs.joins }}
         run: |
           set -euo pipefail
+          if [ "$JOINS" = 0 ]; then
+            python3 scripts/music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA" --run "music qualify run $GITHUB_RUN_ID"
+          fi
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT
