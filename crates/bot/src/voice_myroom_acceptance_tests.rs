@@ -451,7 +451,7 @@ async fn myroom_lobby_requires_live_creator_and_both_permissions() {
             ..Default::default()
         },
         LobbyMemberAccess {
-            timeout_until: Some("2099-01-01T00:00:00Z".parse().unwrap()),
+            timeout_until: Some("2099-01-01T00:00:00+00:00".parse().unwrap()),
             ..Default::default()
         },
         LobbyMemberAccess {
