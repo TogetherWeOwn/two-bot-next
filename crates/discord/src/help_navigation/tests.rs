@@ -62,6 +62,14 @@ fn rows_and_footers_match_every_position() {
             format!("Together We Own · Help · Page {current} of {count}")
         };
         assert_eq!(embed["footer"]["text"], footer);
+        let safe = interaction_response(&response).expect("safe callback");
+        let actual = discovery_footer(&safe).expect("discovery footer");
+        let kind = if current == 1 {
+            DiscoveryCallbackKind::Slash
+        } else {
+            DiscoveryCallbackKind::Component
+        };
+        assert!(approved_footer_text(&actual.text, kind));
         assert_eq!(embed["title"], HELP_TITLE);
         assert_eq!(embed["color"], EmbedKind::Default.color());
         assert!(embed["timestamp"].is_null());
@@ -87,6 +95,35 @@ fn rows_and_footers_match_every_position() {
             );
         }
     }
+}
+
+#[test]
+fn discovery_receipts_require_the_exact_footer_shape() {
+    use DiscoveryCallbackKind::{Component, Slash};
+
+    for text in [
+        "Together We Own",
+        "Together We Own · Events",
+        "Together We Own · Help · Page 1 of 1",
+        "Together We Own · Help · Page 0 of 2",
+        "Together We Own · Help · Page 02 of 3",
+        "Together We Own · Help · Page +2 of 3",
+        "Together We Own · Help · Page 3 of 2",
+        "Together We Own · Help · Page 1 of 129",
+        "Together We Own · Help · Page 1 of 2 extra",
+    ] {
+        assert!(!approved_footer_text(text, Slash), "{text}");
+        assert!(!approved_footer_text(text, Component), "{text}");
+    }
+    assert!(!approved_footer_text("Together We Own · Help", Component));
+    assert!(!approved_footer_text(
+        "Together We Own · Help · Page 2 of 3",
+        Slash
+    ));
+    assert!(approved_footer_text(
+        "Together We Own · Help · Page 1 of 3",
+        Component
+    ));
 }
 
 #[test]
