@@ -12,8 +12,8 @@ use two_bot_voice_probe::discovery::encode_response;
 
 pub const SSRC: u32 = 9;
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
-/// The player user a listener counts media from.
-pub const PLAYER: u64 = 77;
+/// The player user a listener counts media from, matching the fake DAVE roster.
+pub const PLAYER: u64 = 6;
 
 /// Op 5: `PLAYER` speaking from this SSRC.
 pub fn speaking(ssrc: u32) -> Step {
