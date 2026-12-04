@@ -20,8 +20,9 @@ from unittest.mock import Mock, patch
 import yaml
 
 from runner_policy import (
-    CHECK_PR_GATES, IGNORED_DB_RUNTIME_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT,
-    PUBLIC_RUNNER, RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
+    BENCHMARK_RUNNER, CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
+    IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
+    RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -12436,12 +12437,13 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        self.assertTrue(runner_allowed("container", self.workflows["check.yml"]["jobs"]["container"]["runs-on"]))
-        for runs_on in (LEGACY_ROUTED_RUNNER.format(job="worker"),
+        job_id = "audio-receive"
+        self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
+        for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
                         "${{ vars.CI_OVERFLOW_RUNNER }}", "${{ matrix.runner }}"):
             with self.subTest(runs_on=runs_on):
-                self.assertFalse(runner_allowed("worker", runs_on))
+                self.assertFalse(runner_allowed(job_id, runs_on))
 
     def test_rust_tests_boat_is_scoped_to_rust_tests(self):
         weakened_fork_guard = RUST_TESTS_RUNNER.replace(
@@ -12580,6 +12582,81 @@ for (const optIn of ["false", "true"]) {
         ))
         self.assertNotIn("runs-on", size_jobs["pr-size-weekly"].get("with", {}))
 
+    def test_heavy_blacksmith_routes_by_scope_and_budget(self):
+        label = "blacksmith-2vcpu-ubuntu-2404"
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.repository": repository,
+            "github.event_name": "pull_request",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.base_ref": "main",
+            "github.ref": "refs/pull/42/merge",
+            "vars.CI_BLACKSMITH_HEAVY": "true",
+            "vars.CI_BLACKSMITH_2VCPU": label,
+            "inputs.allow_blacksmith": True,
+        }
+        cases = (
+            ("same-repository PR to main", {}, label),
+            ("fork PR", {"github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("missing PR source", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
+            ("stacked PR", {"github.base_ref": "topic"}, PUBLIC_RUNNER),
+            ("other repository", {"github.repository": "fork/two-bot-next",
+                                  "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            ("disabled opt-in", {"vars.CI_BLACKSMITH_HEAVY": "false"}, PUBLIC_RUNNER),
+            ("unset allocation", {"vars.CI_BLACKSMITH_2VCPU": ""}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("different size", {"vars.CI_BLACKSMITH_2VCPU": "blacksmith-4vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("tag push", {"github.event_name": "push", "github.ref": "refs/tags/v1"}, PUBLIC_RUNNER),
+            ("merge queue", {"github.event_name": "merge_group", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+            ("privileged PR trigger", {"github.event_name": "pull_request_target", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+        )
+        for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image"),
+                              ("check.yml", "container")):
+            with self.subTest(workflow=workflow, job=job):
+                expression = self.workflows[workflow]["jobs"][job]["runs-on"]
+                pr_only = job == "container"
+                expected = {"container": IMAGE_SMOKE_RUNNER, "image": SBOM_IMAGE_RUNNER}
+                self.assertEqual(expression, expected.get(job, HEAVY_BLACKSMITH_RUNNER))
+                main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
+                                    PUBLIC_RUNNER if pr_only else label)
+                                   for event in ("push", "schedule", "workflow_dispatch"))
+                self.assert_runner_cases(expression, defaults, cases + main_cases)
+
+        sbom = self.workflows["sbom.yml"]
+        opt_in = sbom["on"]["workflow_call"]["inputs"]["allow_blacksmith"]
+        self.assertEqual(opt_in["type"], "boolean")
+        self.assertEqual(opt_in["default"], "false")
+        self.assertEqual(self.workflows["check.yml"]["jobs"]["supply-chain"]["with"]["allow_blacksmith"], "true")
+        self.assertNotIn("allow_blacksmith", self.workflows["release.yml"]["jobs"]["release-sbom"]["with"])
+        self.assert_runner_cases(sbom["jobs"]["image"]["runs-on"], defaults, (
+            ("release dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                                  "inputs.allow_blacksmith": False}, PUBLIC_RUNNER),
+        ))
+
+        benchmark = self.workflows["pipeline-benchmark.yml"]
+        probe = benchmark["on"]["workflow_dispatch"]["inputs"]["blacksmith_probe"]
+        self.assertEqual((probe["type"], probe["default"]), ("boolean", "false"))
+        job = benchmark["jobs"]["benchmark"]
+        self.assertEqual(job["runs-on"], BENCHMARK_RUNNER)
+        defaults = {**defaults, "github.event_name": "workflow_dispatch",
+                    "github.ref": "refs/heads/main", "inputs.blacksmith_probe": True}
+        self.assert_runner_cases(job["runs-on"], defaults, (
+            ("main pilot probe", {}, label),
+            ("ordinary main dispatch", {"inputs.blacksmith_probe": False}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            *((event, {"github.event_name": event}, PUBLIC_RUNNER)
+              for event in ("pull_request", "schedule", "push")),
+        ))
+        comparison = next(step for step in job["steps"] if step.get("name") == "Compare committed baseline")
+        self.assertEqual(comparison["if"],
+                         "!(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+                         "&& inputs.blacksmith_probe) "
+                         "&& hashFiles('docs/pipeline-benchmark-baseline.json') != ''")
+
     def assert_runner_cases(self, expression, defaults, cases):
         expression = expression.removeprefix("${{").removesuffix("}}").strip()
         for name, overrides, expected in cases:
@@ -12589,7 +12666,7 @@ for (const optIn of ["false", "true"]) {
                 # the spelling of the label returned from the variable.
                 text = re.sub(r"toJSON\((github\.[\w.]+)\)",
                               lambda match: repr(json.dumps(context[match[1]])), expression)
-                text = re.sub(r"\b(?:github|vars)\.[\w.]+",
+                text = re.sub(r"\b(?:github|vars|inputs)\.[\w.]+",
                               lambda match: repr(context[match[0]]), text)
                 tree = ast.parse(text.replace("&&", " and ").replace("||", " or "), mode="eval")
                 allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,

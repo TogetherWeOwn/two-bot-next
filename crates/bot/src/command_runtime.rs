@@ -329,6 +329,7 @@ pub struct CommandRuntime {
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
+    game_price: OnceLock<two_bot::game_price::PriceLookup>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -426,6 +427,7 @@ impl CommandRuntime {
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
+            game_price: OnceLock::new(),
             live_override: Mutex::new(None),
         })
     }
@@ -436,6 +438,12 @@ impl CommandRuntime {
 
     pub(crate) fn enable_music(&self) {
         self.interactions.router.enable_music();
+    }
+
+    pub(crate) fn enable_game_price(&self, lookup: two_bot::game_price::PriceLookup) {
+        if self.game_price.set(lookup).is_ok() {
+            self.interactions.router.enable_game_price();
+        }
     }
 
     pub(crate) fn set_automod(&self, activation: Arc<crate::automod_gateway::ProductionAutomod>) {
@@ -590,9 +598,16 @@ impl CommandRuntime {
         } else {
             None
         };
-        Some(Self::from_gates(
+        let runtime = Self::from_gates(
             pool, executor, gates, self_roles, tickets, member, onboarding, activation,
-        ))
+        );
+        if let Some(lookup) = two_bot::game_price::PriceLookup::from_settings(
+            std::env::var("TWO_GAME_PRICE").ok().as_deref(),
+            std::env::var("GAME_DATA_API_KEY").ok(),
+        ) {
+            runtime.enable_game_price(lookup);
+        }
+        Some(runtime)
     }
 
     /// Composition seam shared by boot and mock-Discord tests. Only narrowed
@@ -1581,6 +1596,9 @@ impl CommandRuntime {
             .publish_guild_commands(application_id, self.guild_id, &commands)
             .await
             .map_err(|_| RegistrySyncError::Publish)?;
+        self.interactions
+            .router
+            .confirm_game_price_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -1791,6 +1809,22 @@ impl CommandRuntime {
         let SlashOutcome::Handled { handler } = outcome else {
             return;
         };
+        if handler == HandlerId::GamePrice {
+            let Some(title) = game_price_title(interaction) else {
+                self.answer(interaction, ephemeral("Enter a full game title."))
+                    .await;
+                return;
+            };
+            if let Some(lookup) = self.game_price.get() {
+                if self
+                    .defer(interaction, two_bot_core::commands::GAME_PRICE_COMMAND)
+                    .await
+                {
+                    self.finish(interaction, lookup.reply(title).await).await;
+                }
+            }
+            return;
+        }
         if handler == HandlerId::AutomodPreview {
             let result = handle_automod_preview(
                 self.automod.get().map(Arc::as_ref),
@@ -3524,6 +3558,22 @@ pub(crate) fn feed_list_page_request(interaction: &Interaction) -> FeedListPage 
     }
 }
 
+fn game_price_title(interaction: &Interaction) -> Option<&str> {
+    let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+        return None;
+    };
+    if data.kind != twilight_model::application::command::CommandType::ChatInput {
+        return None;
+    }
+    let [option] = data.options.as_slice() else {
+        return None;
+    };
+    match (option.name.as_str(), &option.value) {
+        ("title", CommandOptionValue::String(title)) => Some(title),
+        _ => None,
+    }
+}
+
 /// Strict `/game-mix` browse selectors, decoded before any storage read.
 ///
 /// Every option must be one of the published selectors, appear at most
@@ -3884,7 +3934,7 @@ pub(crate) fn publication_definitions(
     gates: RouterGates,
     custom: Option<&[two_bot_core::CustomCommand]>,
 ) -> Result<Option<Vec<two_bot_core::CommandDefinition>>, RegistrySyncError> {
-    if gates.automations && custom.is_none() {
+    if (gates.automations || router.game_price_enabled()) && custom.is_none() {
         warn!("registry publication deferred: custom-command store unavailable");
         return Ok(None);
     }

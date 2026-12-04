@@ -178,8 +178,8 @@ const WRITE_PAGE_SQL: &str = "
         )
     ), raw AS (
         INSERT INTO public.event_store
-            (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
-        SELECT 'MESSAGE_CREATE', $1, $2, message_id, author_id, event_time,
+            (event_type, guild_id, channel_id, message_id, user_id, event_time, received_at, dedup_key)
+        SELECT 'MESSAGE_CREATE', $1, $2, message_id, author_id, event_time, now(),
                'activity:message:' || $1 || ':' || $2 || ':' || message_id
         FROM eligible
         WHERE event_time > now() - make_interval(secs => $5::bigint)
