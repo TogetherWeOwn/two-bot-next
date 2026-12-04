@@ -1263,7 +1263,7 @@ jobs:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
       CARGO_TERM_COLOR: always
-      COVERAGE_ARCHIVE_SELECTED: ${{ !inputs.coverage_archive_baseline && (matrix.legs == 'sweep-nonignored:1/8 sweep-ignored:6/8' || matrix.legs == 'sweep-nonignored:2/8 sweep-ignored:5/8') }}
+      COVERAGE_ARCHIVE_SELECTED: ${{ !inputs.coverage_archive_baseline && (contains(format(' {0} ', matrix.legs), ' sweep-nonignored:1/') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:2/')) }}
       TWO_CUSTOM_COMMAND_TEST_CI: "1"
       TWO_AUTOMATION_TRANSFER_TEST_CI: "1"
       # Disk hygiene for standard hosted runners: the integration
@@ -1604,17 +1604,6 @@ jobs:
           artifact-ids: ${{ needs.coverage-build.outputs.artifact-id }}
           path: ${{ runner.temp }}/coverage-build
 
-      - name: Restore exact-tree instrumented build
-        id: restore_archive
-        if: env.COVERAGE_ARCHIVE_SELECTED == 'true'
-        shell: bash
-        env:
-          ARCHIVE_SHA256: ${{ needs.coverage-build.outputs.sha256 }}
-        run: |
-          python3 scripts/ci/coverage_archive.py unpack \
-            "$RUNNER_TEMP/coverage-build/coverage-build.tar.gz" "${ARCHIVE_SHA256:?}"
-          printf 'RUSTC_WRAPPER=\n' >> "$GITHUB_ENV"
-
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
       # `patch-coverage` merge. The `always()` gate still collects coverage
@@ -1631,7 +1620,7 @@ jobs:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           PLANNED_LEGS: ${{ needs.coverage-plan.outputs.legs }}
-          COVERAGE_ARCHIVE_RESTORED: ${{ steps.restore_archive.outcome }}
+          ARCHIVE_SHA256: ${{ needs.coverage-build.outputs.sha256 }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -1642,9 +1631,9 @@ jobs:
           TWO_GATEWAY_HEARTBEAT_REPORT: ${{ runner.temp }}/two-bot-coverage-tests/gateway-heartbeat-replay.json
         run: |
           set -euo pipefail
-          if [[ "${COVERAGE_ARCHIVE_SELECTED:-false}" == true && "${COVERAGE_ARCHIVE_RESTORED:-}" != success ]]; then
-            echo "::error::selected coverage archive did not restore" >&2
-            exit 1
+          if [[ "${COVERAGE_ARCHIVE_SELECTED:-false}" == true ]]; then
+            python3 scripts/ci/coverage_archive.py unpack "$RUNNER_TEMP/coverage-build/coverage-build.tar.gz" "${ARCHIVE_SHA256:?}"
+            unset RUSTC_WRAPPER
           fi
           # Each shard runs a leg subset on its own runner, so no earlier
           # leg can be relied on to create the scratch dir (the monolith's
@@ -2121,6 +2110,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -B -m unittest discover -s scripts/ci -p test_coverage_archive.py
           if ! timeout 30s sccache rustc --print cfg >/dev/null 2>&1; then
             echo "::warning::compiler cache unavailable; coverage will compile without sccache"
             unset RUSTC_WRAPPER

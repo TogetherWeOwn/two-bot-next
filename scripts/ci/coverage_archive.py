@@ -30,18 +30,20 @@ def identity():
             "workspace": str(Path.cwd())}
 
 
+def runtime_env(env):
+    return {k: v for k, v in env.items() if k in RUN_ENV or k.startswith("CARGO_PKG_")}
+
+
 def record(binary):
-    env = {k: v for k, v in os.environ.items() if k in RUN_ENV or k.startswith("CARGO_PKG_")}
     with open(os.environ["COVERAGE_INVOCATIONS"], "a", encoding="utf-8") as out:
-        print(json.dumps({"binary": binary, "cwd": str(Path.cwd()), "env": env}), file=out)
+        print(json.dumps({"binary": binary, "cwd": str(Path.cwd()), "env": runtime_env(os.environ)}), file=out)
 
 
 def pack(cov, archive):
     binding = identity()
     with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
         plan = Path(scratch, "plan.jsonl")
-        # llvm-cov owns the flags and target layout. Its CLI cannot forward
-        # Cargo's message format, so add that flag only to its cargo test call.
+        # Add Cargo's JSON message flag only to llvm-cov's cargo test invocation.
         cargo = Path(scratch, "cargo")
         cargo.write_text("""#!/bin/sh
 if [ "$1" = test ]; then
@@ -51,8 +53,7 @@ export CARGO="$COVERAGE_REAL_CARGO"
 exec "$CARGO" "$@"
 """)
         cargo.chmod(0o700)
-        # Cargo selects and orders the harnesses and supplies their package CWD
-        # and runtime environment. The recorder returns before running any test.
+        # The Cargo runner records each invocation without executing the harness.
         runner_var = f"CARGO_TARGET_{os.uname().machine.upper()}_UNKNOWN_LINUX_GNU_RUNNER"
         env = os.environ | {runner_var: f"python3 {Path(__file__).resolve()} record",
                             "COVERAGE_INVOCATIONS": str(plan), "CARGO": str(cargo),
@@ -106,19 +107,27 @@ def unpack(archive, digest):
         remaining = MAX_BYTES
         for item in tar:
             path = Path(item.name)
+            dest = TARGET / path
+            marker = item.isdir() and path.name == "fingerprint"
             remaining -= item.size
-            if (not (item.isfile() or (item.isdir() and path.name == "fingerprint"))
+            if (not (item.type in (tarfile.REGTYPE, tarfile.AREGTYPE) or marker)
                     or path.is_absolute() or ".." in path.parts
                     or not (path == Path(MANIFEST) or path.parts[:1] == ("debug",))
-                    or remaining < 0 or (TARGET / path).exists()):
+                    or item.size < 0 or remaining < 0 or dest.exists()):
                 raise ValueError(f"invalid coverage archive member {item.name!r}")
-            tar.extract(item, TARGET, filter="data")
+            if marker:
+                dest.mkdir(parents=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(item) as source, dest.open("xb") as out:
+                shutil.copyfileobj(source, out)
+            dest.chmod(0o755 if item.mode & 0o100 else 0o644)
     manifest = load_plan()
     for test in manifest["tests"]:
-        binary, cwd = Path(test["binary"]), Path(test["cwd"])
+        binary, cwd = Path(test["binary"]).resolve(), Path(test["cwd"]).resolve()
         if (not binary.is_relative_to(TARGET.resolve()) or not binary.is_file()
                 or not os.access(binary, os.X_OK) or not cwd.is_relative_to(Path.cwd())
-                or not cwd.is_dir()):
+                or not cwd.is_dir() or runtime_env(test["env"]) != test["env"]):
             raise ValueError("coverage archive contains an invalid test invocation")
     print(f"restored coverage archive {manifest['binding']}: {len(manifest['tests'])} harnesses, sha256={digest}")
 
