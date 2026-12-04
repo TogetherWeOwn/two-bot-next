@@ -6,7 +6,7 @@ const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, time};
+use tokio::{net::TcpStream, sync::watch, time};
 use tokio_websockets::{
     ClientBuilder, Error as WsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
@@ -27,6 +27,16 @@ pub struct Join {
     pub(crate) endpoint: String,
     pub(crate) session: Secret<String>,
     pub(crate) token: Secret<String>,
+}
+
+/// What a voice session does once DAVE has keyed it.
+#[derive(Clone)]
+pub enum Role {
+    Play,
+    /// The qualification listener: the second DAVE member a player needs. It
+    /// sends no audio, counts only ingress from this player user's announced
+    /// SSRC, and leaves once `stop` turns true.
+    Listen(watch::Receiver<bool>, u64),
 }
 
 #[derive(Deserialize)]
@@ -83,12 +93,27 @@ pub async fn play(
     join: &Join,
     next: &mut impl FnMut(usize) -> Frame,
     stats: &mut Stats,
-    left: tokio::sync::watch::Receiver<bool>,
+    left: watch::Receiver<bool>,
+    voice_state: impl Fn(bool) -> Result<(), Failure>,
+) -> Result<usize, Failure> {
+    run(join, next, Role::Play, stats, left, voice_state).await
+}
+
+pub async fn run(
+    join: &Join,
+    next: &mut impl FnMut(usize) -> Frame,
+    role: Role,
+    stats: &mut Stats,
+    left: watch::Receiver<bool>,
     // Self-deafened voice state: true rejoins this channel, false leaves it.
     voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
     let mut draining = None;
-    let result = session(join, next, stats, left, voice_state, &mut draining).await;
+    let listen = match role {
+        Role::Play => None,
+        Role::Listen(stop, player) => Some((stop, player)),
+    };
+    let result = session(join, next, listen, stats, left, voice_state, &mut draining).await;
     // Once the leave is sent the audio has played; a later failure only cuts the ingress count short.
     if let (Err(_), Some(sent)) = (&result, draining) {
         stats.unobserved = true;
@@ -100,8 +125,9 @@ pub async fn play(
 async fn session(
     join: &Join,
     next: &mut impl FnMut(usize) -> Frame,
+    listen: Option<(watch::Receiver<bool>, u64)>,
     stats: &mut Stats,
-    mut left: tokio::sync::watch::Receiver<bool>,
+    mut left: watch::Receiver<bool>,
     voice_state: impl Fn(bool) -> Result<(), Failure>,
     draining: &mut Option<usize>,
 ) -> Result<usize, Failure> {
@@ -128,6 +154,10 @@ async fn session(
     let mut hello = false;
     // The voice WebSocket closed while draining; only the gateway can confirm the leave now.
     let mut socket_closed = false;
+    let listening = listen.is_some();
+    let (mut stop, player) = listen.unzip();
+    // The player's current SSRC, and whether its media has arrived yet.
+    let mut speaker: Option<(u32, bool)> = None;
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
     // After the last frame, leave and keep counting ingress until Discord confirms it.
@@ -158,6 +188,8 @@ async fn session(
                         if resumed_once || !resumable || !keyed {
                             return Err(Failure::Socket);
                         }
+                        // A stopped listener must not rejoin: skip the resume so the stop branch leaves.
+                        if stop.as_ref().is_some_and(|stop| *stop.borrow()) { socket_closed = true; continue; }
                         resumed_once = true;
                         resuming = true;
                         voice_state(true)?;
@@ -174,6 +206,11 @@ async fn session(
                 };
                 if let Some(text) = message.as_text() {
                     let Control { op, seq: cursor, d } = serde_json::from_str(text).map_err(|_| Failure::Protocol)?;
+                    let from_player = player.is_some() && d["user_id"].as_str().and_then(|user| user.parse().ok()) == player;
+                    // Only the player's departure ends a join, so only it lets the next join (even on a reused SSRC) count.
+                    if op == 13 && from_player { speaker = None; }
+                    // Another user now holds the player's SSRC: stop attributing it, keeping this join's credit.
+                    if let Some((known, _)) = speaker.as_mut().filter(|(known, _)| op == 5 && !from_player && d["ssrc"].as_u64() == Some(u64::from(*known))) { *known = 0; }
                     match op {
                         2 if udp.is_none() && !resuming => {
                             let ready: Ready = serde_json::from_value(d).map_err(|_| Failure::Protocol)?;
@@ -193,6 +230,8 @@ async fn session(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
+                            // deploy-music-staging starts the joins only after this line.
+                            if listening { tracing::info!("music listener ready"); }
                             send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
@@ -213,6 +252,11 @@ async fn session(
                             send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await?;
                             heartbeat.reset();
                         }
+                        5 if from_player => {
+                            let ssrc = d["ssrc"].as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).ok_or(Failure::Protocol)?;
+                            // A new SSRC within one join moves attribution but cannot earn that join a second credit.
+                            match speaker.as_mut() { Some((known, _)) => *known = ssrc, None => speaker = Some((ssrc, false)) }
+                        }
                         2 | 4 | 8 | 9 => return Err(Failure::Protocol),
                         _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
                     }
@@ -232,7 +276,15 @@ async fn session(
             media = async {
                 match udp.as_ref() { Some(udp) => udp.ingress().await, None => std::future::pending().await }
             } => {
-                if media? { stats.media_datagrams += 1; }
+                match (media?, speaker.as_mut()) {
+                    (Some(_), _) if !listening => stats.media_datagrams += 1,
+                    // Credit only once this listener is itself an MLS member of the call.
+                    (Some(ssrc), Some((known, heard))) if ssrc == *known && ssrc != 0 && dave.ready() => {
+                        stats.media_datagrams += 1;
+                        if !*heard { *heard = true; stats.heard += 1; }
+                    }
+                    _ => {}
+                }
             }
             _ = heartbeat.tick(), if !socket_closed => {
                 if !acknowledged { return Err(Failure::Timeout); }
@@ -254,8 +306,15 @@ async fn session(
                 stats.unobserved = true;
                 return Ok(sent);
             }
-            () = &mut stall, if draining.is_none() => return Err(Failure::Timeout),
-            _ = frame.tick(), if !resuming && draining.is_none() && dave.ready() => {
+            () = &mut stall, if !listening && draining.is_none() => return Err(Failure::Timeout),
+            _ = async {
+                match stop.as_mut() { Some(stop) => { let _ = stop.wait_for(|stop| *stop).await; } None => std::future::pending().await }
+            }, if listening && draining.is_none() => {
+                *draining = Some(sent);
+                voice_state(false)?;
+                drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
+            }
+            _ = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
                 let packet = match frame {

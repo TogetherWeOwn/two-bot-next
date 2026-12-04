@@ -1,9 +1,10 @@
 use std::{cell::Cell, time::Duration};
 
-use tokio::time::timeout;
+use tokio::{sync::watch, time::timeout};
 use twilight_gateway::{
     Config, ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt,
 };
+use twilight_model::gateway::payload::outgoing::UpdateVoiceState;
 use twilight_model::id::{
     marker::{ChannelMarker, GuildMarker, UserMarker},
     Id,
@@ -12,7 +13,7 @@ use two_bot_core::Secret;
 
 use crate::{
     voice,
-    voice::{Frame, Join},
+    voice::{Frame, Join, Role},
     voice_state, Failure, Stats,
 };
 
@@ -46,6 +47,38 @@ pub async fn play(
     play_with(config(token).build(), guild, channel, opus, stats).await
 }
 
+/// Join as the qualification listener (`Role::Listen`) for `player`'s audio until `stop` turns true.
+pub async fn listen(
+    token: &Secret<String>,
+    guild: u64,
+    channel: u64,
+    stop: watch::Receiver<bool>,
+    player: u64,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    listen_with(config(token).build(), guild, channel, stop, player, stats).await
+}
+
+pub(crate) async fn listen_with(
+    config: Config,
+    guild: u64,
+    channel: u64,
+    stop: watch::Receiver<bool>,
+    player: u64,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    run_with(
+        config,
+        guild,
+        channel,
+        |_| Frame::End,
+        stats,
+        true,
+        Role::Listen(stop, player),
+    )
+    .await
+}
+
 /// The shard, which must not be polled again once it has ended.
 struct Link {
     shard: Shard,
@@ -73,9 +106,23 @@ struct Target {
     guild: Id<GuildMarker>,
     channel: Id<ChannelMarker>,
     user: Id<UserMarker>,
+    /// The listener joins undeafened (and muted) so Discord forwards it the player's audio.
+    listening: bool,
 }
 
 impl Target {
+    fn state(&self, channel: Option<Id<ChannelMarker>>) -> UpdateVoiceState {
+        if self.listening {
+            UpdateVoiceState::new(self.guild, channel, false, true)
+        } else {
+            voice_state(self.guild, channel)
+        }
+    }
+
+    fn flags(&self, self_deaf: bool) -> bool {
+        self_deaf != self.listening
+    }
+
     fn own(&self, user: Id<UserMarker>, guild: Option<Id<GuildMarker>>) -> bool {
         user == self.user && guild == Some(self.guild)
     }
@@ -99,9 +146,21 @@ pub async fn run(
     config: Config,
     guild: u64,
     channel: u64,
+    next: impl FnMut(usize) -> Frame,
+    stats: &mut Stats,
+    replayable: bool,
+) -> Result<usize, Failure> {
+    run_with(config, guild, channel, next, stats, replayable, Role::Play).await
+}
+
+async fn run_with(
+    config: Config,
+    guild: u64,
+    channel: u64,
     mut next: impl FnMut(usize) -> Frame,
     stats: &mut Stats,
     replayable: bool,
+    role: Role,
 ) -> Result<usize, Failure> {
     let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
     let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
@@ -124,18 +183,22 @@ pub async fn run(
         guild,
         channel,
         user,
+        listening: matches!(role, Role::Listen(..)),
     };
     let mut retried = false;
     loop {
+        if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
+            return Ok(0);
+        }
         // Every attempt starts with one join and fresh credentials.
-        link.shard.command(&voice_state(guild, Some(channel)));
+        link.shard.command(&target.state(Some(channel)));
         // Only an attempt whose credentials both arrived may be retried: after a
         // partial exchange, a late server update could pair with the next join.
         let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
                 Ok(Ok(join)) => {
                     let (result, confirmed) =
-                        session(&mut link, &target, &join, &mut next, stats).await;
+                        session(&mut link, &target, &join, &mut next, role.clone(), stats).await;
                     (result, confirmed, true)
                 }
                 Ok(Err(failure)) => (Err(failure), false, false),
@@ -164,7 +227,7 @@ async fn credentials(link: &mut Link, target: &Target) -> Result<Join, Failure> 
     loop {
         match link.next().await? {
             Event::VoiceStateUpdate(update) if target.own(update.user_id, update.guild_id) => {
-                if update.channel_id != Some(target.channel) || !update.self_deaf {
+                if update.channel_id != Some(target.channel) || !target.flags(update.self_deaf) {
                     return Err(Failure::Gateway);
                 }
                 state = Some(Secret::new(update.0.session_id));
@@ -198,16 +261,17 @@ async fn session(
     target: &Target,
     join: &Join,
     next: &mut impl FnMut(usize) -> Frame,
+    role: Role,
     stats: &mut Stats,
 ) -> (Result<usize, Failure>, bool) {
     let sender = link.shard.sender();
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
-    let mut play = Box::pin(voice::play(join, next, stats, departure, |rejoin| {
+    let mut play = Box::pin(voice::run(join, next, role, stats, departure, |rejoin| {
         leaving.set(!rejoin);
         let channel = rejoin.then_some(target.channel);
         sender
-            .command(&voice_state(target.guild, channel))
+            .command(&target.state(channel))
             .map_err(|_| Failure::Gateway)
     }));
     let result = loop {
@@ -216,7 +280,7 @@ async fn session(
                 Ok(Event::VoiceStateUpdate(update)) if target.own(update.user_id, update.guild_id) => {
                     if leaving.get() && update.channel_id.is_none() {
                         let _ = left.send(true);
-                    } else if update.channel_id != Some(target.channel) || !update.self_deaf {
+                    } else if update.channel_id != Some(target.channel) || !target.flags(update.self_deaf) {
                         break Err(Failure::Gateway);
                     }
                 }
@@ -224,7 +288,7 @@ async fn session(
                     break Err(Failure::Gateway);
                 }
                 // A resumed session keeps its voice state; only a pending leave is repeated.
-                Ok(Event::Resumed) if leaving.get() => link.shard.command(&voice_state(target.guild, None)),
+                Ok(Event::Resumed) if leaving.get() => link.shard.command(&target.state(None)),
                 // Without the gateway a move or undeafen would go unseen, so stop sending.
                 // While leaving, no audio is sent and a resume repeats the leave.
                 Ok(Event::GatewayClose(_)) if !leaving.get() => break Err(Failure::Gateway),
@@ -242,7 +306,7 @@ async fn session(
 /// Leave the channel and wait for Discord to confirm it. Polling the shard
 /// also writes the queued leave before the gateway is released.
 async fn leave(link: &mut Link, target: &Target) -> bool {
-    link.shard.command(&voice_state(target.guild, None));
+    link.shard.command(&target.state(None));
     let confirmed = async {
         loop {
             match link.next().await {
@@ -254,7 +318,7 @@ async fn leave(link: &mut Link, target: &Target) -> bool {
                 }
                 // A new or resumed session may have lost the leave.
                 Ok(Event::Ready(_) | Event::Resumed) => {
-                    link.shard.command(&voice_state(target.guild, None));
+                    link.shard.command(&target.state(None));
                 }
                 Ok(_) => {}
                 // Twilight reconnects after a recoverable error; an ended shard must not be polled.

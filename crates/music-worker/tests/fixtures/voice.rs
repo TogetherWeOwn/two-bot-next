@@ -12,6 +12,21 @@ use two_bot_voice_probe::discovery::encode_response;
 
 pub const SSRC: u32 = 9;
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
+/// The player user a listener counts media from, matching the fake DAVE roster.
+pub const PLAYER: u64 = 6;
+
+/// Op 5: `PLAYER` speaking from this SSRC.
+pub fn speaking(ssrc: u32) -> Step {
+    Step::Send(
+        5,
+        json!({"user_id": PLAYER.to_string(), "ssrc": ssrc, "speaking": 1}),
+    )
+}
+
+/// Op 13: `PLAYER` left the call.
+pub fn departs() -> Step {
+    Step::Send(13, json!({"user_id": PLAYER.to_string()}))
+}
 
 pub enum Step {
     /// Accept the next WebSocket connection.
@@ -26,6 +41,10 @@ pub enum Step {
     Discover,
     /// Send one inbound media datagram to the worker.
     Media,
+    /// Send one inbound RTP datagram with this SSRC.
+    MediaFrom(u32),
+    /// Send a bare RTP header with this SSRC: too short to be sealed media.
+    ShortFrom(u32),
     /// Read until the worker has sent this many RTP datagrams in total.
     Frames(usize),
     /// For this many milliseconds, without reading the WebSocket, assert that no RTP arrives.
@@ -110,6 +129,21 @@ impl VoiceServer {
                 Step::Media => {
                     let media = [0x80, 0x78, 0, 1, 0, 0, 0, 0];
                     self.udp.send_to(&media, worker.unwrap()).await.unwrap();
+                }
+                Step::MediaFrom(ssrc) => {
+                    let media = [
+                        &[0x80, 0x78, 0, 1, 0, 0, 0, 0][..],
+                        &ssrc.to_be_bytes(),
+                        // Opaque stand-ins for the sealed payload, AEAD tag and nonce suffix.
+                        &[7; 24],
+                    ]
+                    .concat();
+                    self.udp.send_to(&media, worker.unwrap()).await.unwrap();
+                }
+                Step::ShortFrom(ssrc) => {
+                    let header =
+                        [&[0x80, 0x78, 0, 1, 0, 0, 0, 0][..], &ssrc.to_be_bytes()].concat();
+                    self.udp.send_to(&header, worker.unwrap()).await.unwrap();
                 }
                 Step::Frames(total) => {
                     while seen.frames < total {
@@ -293,6 +327,42 @@ pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Pla
     });
     let timeout = std::time::Duration::from_secs(10);
     let result = tokio::time::timeout(timeout, result).await.unwrap();
+    Played {
+        result,
+        stats,
+        updates: updates.into_inner(),
+        server,
+    }
+}
+
+/// Listen (`Role::Listen`) against `script` until `stop_after`, with the leave confirmed at once.
+pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) -> Played {
+    music_worker_dave::use_fixture().unwrap();
+    let server = VoiceServer::bind().await;
+    let join = join_at(&server.endpoint);
+    let script = script(server.ready());
+    let server = tokio::spawn(server.run(script));
+    let (left, departure) = tokio::sync::watch::channel(false);
+    let (stopper, stop) = tokio::sync::watch::channel(false);
+    let updates = std::cell::RefCell::new(Vec::new());
+    let mut stats = crate::Stats::default();
+    let role = crate::voice::Role::Listen(stop, PLAYER);
+    let mut next = |_| panic!("a listener never asks for an audio frame");
+    let result = crate::voice::run(&join, &mut next, role, &mut stats, departure, |rejoin| {
+        updates.borrow_mut().push(rejoin);
+        let _ = left.send(!rejoin);
+        Ok(())
+    });
+    let stopping = async {
+        tokio::time::sleep(std::time::Duration::from_millis(stop_after)).await;
+        let _ = stopper.send(true);
+        std::future::pending::<()>().await;
+    };
+    let timeout = std::time::Duration::from_secs(10);
+    let result = tokio::select! {
+        result = tokio::time::timeout(timeout, result) => result.unwrap(),
+        () = stopping => unreachable!(),
+    };
     Played {
         result,
         stats,

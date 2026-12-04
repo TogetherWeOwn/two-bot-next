@@ -13,6 +13,18 @@ pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 /// truncated by the kernel, so at most this much of any media is ever copied.
 const CONTROL: usize = DISCOVERY_LEN + 1;
 
+/// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
+fn rtp_ssrc(datagram: &[u8]) -> Option<u32> {
+    match datagram {
+        [first, second, _, _, _, _, _, _, a, b, c, d, ..]
+            if datagram.len() > 12 + 16 + 4 && first & 0xC0 == 0x80 && second & 0x7F == 120 =>
+        {
+            Some(u32::from_be_bytes([*a, *b, *c, *d]))
+        }
+        _ => None,
+    }
+}
+
 pub struct VoiceUdp {
     socket: UdpSocket,
     pub ssrc: u32,
@@ -72,13 +84,17 @@ impl VoiceUdp {
         Ok(())
     }
 
-    /// Reads one inbound datagram without decrypting or buffering it. True
-    /// when it is neither a keepalive echo nor an IP-discovery reply: media.
-    pub async fn ingress(&self) -> Result<bool, Failure> {
+    /// Reads one inbound datagram without decrypting or buffering it. For media
+    /// (neither a keepalive echo nor an IP-discovery reply) only the clear RTP
+    /// header's SSRC is read, and only from a datagram shaped like an encrypted
+    /// Opus RTP packet; anything else reports SSRC 0.
+    pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
         let mut datagram = [0; CONTROL];
         let size = self.socket.recv(&mut datagram).await?;
         let datagram = &datagram[..size];
-        Ok(datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err())
+        let media =
+            datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err();
+        Ok(media.then(|| rtp_ssrc(datagram).unwrap_or(0)))
     }
 
     pub async fn keepalive(&self) -> Result<(), Failure> {
