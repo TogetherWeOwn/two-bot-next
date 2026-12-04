@@ -284,7 +284,7 @@ async fn checkpoint_leave(
     let guild_id = GUILD.parse().unwrap();
     let member_id = member.parse().unwrap();
     store
-        .commit_dispatch_with_captures(
+        .commit_dispatch_with_music_departure(
             &GatewaySession {
                 session_id: "music-leave".into(),
                 sequence,

@@ -164,7 +164,6 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
                 None,
                 None,
                 std::slice::from_ref(&edit),
-                None,
             )
             .await
             .expect("lifecycle commit");

@@ -1728,7 +1728,7 @@ fn apply_dispatch<I: InviteSource>(
                 generation,
                 failures,
                 deadline,
-                store.commit_dispatch_with_captures(
+                store.commit_dispatch_with_music_departure(
                     &checkpoint,
                     batch,
                     durable_job,

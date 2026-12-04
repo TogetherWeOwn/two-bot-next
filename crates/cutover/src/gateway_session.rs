@@ -486,11 +486,23 @@ impl GatewaySessionStore {
         job: Option<GatewayJob>,
         capture: Option<GatewayCapture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
-        self.commit_dispatch_with_captures(session, batch, job, capture, &[], None)
+        self.commit_dispatch_with_captures(session, batch, job, capture, &[])
             .await
     }
 
     pub async fn commit_dispatch_with_captures(
+        &self,
+        session: &GatewaySession,
+        batch: FunnelBatch,
+        job: Option<GatewayJob>,
+        capture: Option<GatewayCapture>,
+        lifecycle: &[LifecycleCapture],
+    ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        self.commit_dispatch_with_music_departure(session, batch, job, capture, lifecycle, None)
+            .await
+    }
+
+    pub async fn commit_dispatch_with_music_departure(
         &self,
         session: &GatewaySession,
         batch: FunnelBatch,
