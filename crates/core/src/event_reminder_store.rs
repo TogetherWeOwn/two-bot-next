@@ -155,15 +155,32 @@ pub async fn begin_event_reminder_delivery_with_clock(
     begin_event_reminder_delivery_with_access(pool, guild, event, clock, &|| false).await
 }
 
-pub(crate) async fn lock_guild(
-    connection: &mut PgConnection,
-    guild: &str,
-) -> Result<(), sqlx::Error> {
+async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
         .bind(guild)
         .execute(connection)
         .await?;
     Ok(())
+}
+
+pub async fn configured_lead_minutes<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+) -> Result<i16, sqlx::Error> {
+    let lead = sqlx::query_scalar("SELECT lead_minutes FROM guild_event_tools WHERE guild_id = $1")
+        .bind(guild)
+        .fetch_optional(executor)
+        .await?;
+    Ok(lead.unwrap_or(crate::guild_event_tools::DEFAULT_LEAD))
+}
+
+pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_guild(&mut tx, guild).await?;
+    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
+                 ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
+        .bind(guild).bind(lead).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 async fn reminder_lead_ms<'e>(
@@ -172,7 +189,7 @@ async fn reminder_lead_ms<'e>(
     entitled: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, sqlx::Error> {
     if entitled() {
-        let minutes = crate::guild_event_tools::lead_minutes(executor, guild).await?;
+        let minutes = configured_lead_minutes(executor, guild).await?;
         if entitled() {
             return Ok(minutes as u64 * 60_000);
         }

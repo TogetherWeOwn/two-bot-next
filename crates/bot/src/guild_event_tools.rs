@@ -8,7 +8,8 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::{
-    guild_event_tools::{lead_minutes, set_lead_minutes, LEAD_MAX, LEAD_MIN, TEMPLATE_SLOTS},
+    event_reminder_store::{configured_lead_minutes, set_lead_minutes},
+    guild_event_tools::{LEAD_MAX, LEAD_MIN, TEMPLATE_SLOTS},
     internal_actions::{EventInput, EventPlace},
     message_safety::neutralize_mentions,
     scheduled::{format_iso_ms, validate_schedule_at},
@@ -97,7 +98,9 @@ impl Pilot {
                         .map_err(store_error)?;
                     *value as i16
                 }
-                None => lead_minutes(pool, &guild).await.map_err(store_error)?,
+                None => configured_lead_minutes(pool, &guild)
+                    .await
+                    .map_err(store_error)?,
                 _ => return Err(INVALID),
             };
             return Ok(format!(

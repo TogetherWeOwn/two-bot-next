@@ -507,7 +507,7 @@ async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
 #[tokio::test]
 async fn guild_plus_rule_moves_only_its_guilds_reminder() {
     use crate::scheduled_jobs::tick_with_reminder_access;
-    use two_bot_core::guild_event_tools::set_lead_minutes;
+    use two_bot_core::event_reminder_store::set_lead_minutes;
 
     let db = required_fixture().await;
     let pool = db.pool();

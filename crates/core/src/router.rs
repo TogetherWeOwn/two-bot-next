@@ -2055,6 +2055,46 @@ mod tests {
     }
 
     #[test]
+    fn event_tools_publication_preserves_same_name_custom_commands() {
+        let router = router();
+        let name = crate::guild_event_tools::COMMAND;
+        assert!(router
+            .publish_set(&[])
+            .unwrap()
+            .iter()
+            .all(|c| c.name != name));
+        router.enable_event_tools();
+        assert!(router
+            .publish_set(&[])
+            .unwrap()
+            .iter()
+            .any(|c| c.name == name));
+        let context = ctx(name, Some(GUILD), Some(PERM_MANAGE_EVENTS));
+        assert_eq!(
+            router.route_slash(&context),
+            SlashOutcome::Handled {
+                handler: HandlerId::GuildEventTools
+            }
+        );
+        router
+            .publish_set(&[CustomCommand {
+                name: name.into(),
+                description: "Existing command".into(),
+                enabled: true,
+            }])
+            .unwrap();
+        assert_eq!(
+            router.route_slash(&SlashContext {
+                custom_row: Some(true),
+                ..context
+            }),
+            SlashOutcome::Handled {
+                handler: HandlerId::AutomationCustom
+            }
+        );
+    }
+
+    #[test]
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {

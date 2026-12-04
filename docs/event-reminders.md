@@ -41,7 +41,10 @@ With `TWO_GUILD_PLUS_EVENT_TOOLS=1`, automations enabled and an active guild
 entitlement, hosts with Manage Events can `save`, `show` or `delete` any of 20
 slots with `/event-tools`. `schedule` creates a one-hour guild event in a voice
 channel where the host can create events. Use a start time with a UTC offset or
-`Z`. The usual Discord event mirror and RSVP workflow pick up the event.
+`Z`. The usual Discord event mirror and RSVP workflow pick up the event. A
+template can contain host-written free text. Hosts can remove a template from
+active settings. Logical backups include the guild's settings, and guild purge
+removes the settings from the database.
 
 `/event-tools reminder` shows the guild's lead time. Supply 5–120 minutes to
 change it, or 15 minutes to restore the default. The scheduler rechecks the rule

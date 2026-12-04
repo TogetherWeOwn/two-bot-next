@@ -14101,18 +14101,6 @@ async fn event_tools_templates_are_gated_and_guild_scoped() {
     use two_bot_core::guild_event_tools::COMMAND;
 
     assert!(Pilot::new(None, GUILD, |_| true).is_none());
-    let router = router_with_commands(gates(true, true));
-    assert!(!router
-        .publish_set(&[])
-        .unwrap()
-        .iter()
-        .any(|c| c.name == COMMAND));
-    router.enable_event_tools();
-    assert!(router
-        .publish_set(&[])
-        .unwrap()
-        .iter()
-        .any(|c| c.name == COMMAND));
 
     let db = TestDb::new().await;
     let response = serde_json::json!({
@@ -14146,6 +14134,30 @@ async fn event_tools_templates_are_gated_and_guild_scoped() {
     let denied = Pilot::new(Some("1"), GUILD, |_| false).unwrap();
     assert!(!denied.allows(&command("show", None, GUILD)));
     assert!(!pilot.allows(&command("show", None, 7777)));
+    let reminder = |minutes: Option<i64>| {
+        let mut interaction = command("reminder", None, GUILD);
+        let Some(InteractionData::ApplicationCommand(data)) = &mut interaction.data else {
+            panic!("expected application command");
+        };
+        data.options[0].value = CommandOptionValue::SubCommand(
+            minutes
+                .into_iter()
+                .map(|value| option("minutes", CommandOptionValue::Integer(value)))
+                .collect(),
+        );
+        interaction
+    };
+    for (minutes, expected) in [(None, "15"), (Some(45), "45"), (None, "45")] {
+        let reply = pilot
+            .execute(&db.pool, &rest, &reminder(minutes), 0)
+            .await
+            .unwrap();
+        assert!(reply.contains(&format!(" {expected} minutes")));
+    }
+    assert!(pilot
+        .execute(&db.pool, &rest, &reminder(Some(121)), 0)
+        .await
+        .is_err());
     for title in ["Original", "Updated"] {
         pilot
             .execute(&db.pool, &rest, &command("save", Some(title), GUILD), 0)
@@ -14176,8 +14188,7 @@ async fn event_tools_templates_are_gated_and_guild_scoped() {
                 CommandOptionValue::String("2027-01-30T20:00:00Z".into()),
             ),
         ]);
-        let permissions =
-            Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::CREATE_EVENTS;
+        let permissions = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
         data.resolved = Some(
             serde_json::from_value(serde_json::json!({
                 "channels": { (CHANNEL.to_string()): {
@@ -14193,7 +14204,20 @@ async fn event_tools_templates_are_gated_and_guild_scoped() {
         .execute(&db.pool, &rest, &schedule, now)
         .await
         .is_err());
+    assert!(pilot
+        .execute(&db.pool, &rest, &schedule, now)
+        .await
+        .is_err());
     assert!(mock.requests().is_empty());
+    if let Some(InteractionData::ApplicationCommand(data)) = &mut schedule.data {
+        data.resolved
+            .as_mut()
+            .unwrap()
+            .channels
+            .get_mut(&Id::new(CHANNEL))
+            .unwrap()
+            .permissions |= Permissions::CREATE_EVENTS;
+    }
     assert!(pilot
         .execute(&db.pool, &rest, &schedule, now)
         .await

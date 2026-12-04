@@ -1,5 +1,3 @@
-use sqlx::{PgExecutor, PgPool};
-
 use crate::commands::{
     CommandDefinition, CommandOption as OptionDef, CommandOptionType, PERM_MANAGE_EVENTS,
 };
@@ -43,7 +41,9 @@ pub fn command() -> CommandDefinition {
                     OptionDef::new("channel", "Event voice channel", Channel)
                         .channel_types(vec![2])
                         .required(),
-                    OptionDef::new("at", "Start time with a UTC offset or Z", String).required(),
+                    OptionDef::new("at", "Start time with a UTC offset or Z", String)
+                        .max_length(crate::scheduled::MAX_AT_CHARS as u32)
+                        .required(),
                 ],
             ),
             sub(
@@ -55,24 +55,4 @@ pub fn command() -> CommandDefinition {
                 ],
             ),
         ])
-}
-
-pub async fn lead_minutes<'e>(
-    executor: impl PgExecutor<'e>,
-    guild: &str,
-) -> Result<i16, sqlx::Error> {
-    let lead = sqlx::query_scalar("SELECT lead_minutes FROM guild_event_tools WHERE guild_id = $1")
-        .bind(guild)
-        .fetch_optional(executor)
-        .await?;
-    Ok(lead.unwrap_or(DEFAULT_LEAD))
-}
-
-pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    crate::event_reminder_store::lock_guild(&mut tx, guild).await?;
-    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
-                 ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
-        .bind(guild).bind(lead).execute(&mut *tx).await?;
-    tx.commit().await
 }
