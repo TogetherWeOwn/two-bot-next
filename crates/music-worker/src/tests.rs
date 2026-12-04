@@ -722,6 +722,8 @@ async fn gateway_refuses_an_invalid_target_before_connecting() {
 
 #[tokio::test]
 async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
+    use std::time::{Duration, Instant};
+
     use gateway_server::{After, Gateway, CHANNEL, GUILD};
     use voice_server::{Step::*, VoiceServer, MODE};
 
@@ -751,7 +753,7 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
         _ => Some("token".into()),
     };
-    let accepted = std::time::Instant::now();
+    let accepted = Instant::now();
     let played =
         playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
             let config = gateway::config(token).proxy_url(url).build();
