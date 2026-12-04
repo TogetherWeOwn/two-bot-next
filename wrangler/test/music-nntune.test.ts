@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { nntuneApi, nntuneContainerEnv } from "../src/music/nntune.ts";
+import { nntuneApi, nntuneContainerEnv, nntunePlaybackSession } from "../src/music/nntune.ts";
 
 const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
 const full = {
@@ -48,4 +48,15 @@ test("a playback container gets the complete NNTune configuration or none of it"
   assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_ACCESS_CLIENT_SECRET: "   " }), {});
   assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_ACCESS_CLIENT_ID: "", NNTUNE_ACCESS_CLIENT_SECRET: "" }), {});
   assert.deepEqual(nntuneContainerEnv({}), {});
+});
+
+test("the NNTune session is stable and scoped to the app, guild and service key", async () => {
+  const app = "123456789012345678";
+  const guild = "234567890123456789";
+  const tag = await nntunePlaybackSession("ntk_fixture_only", app, guild);
+  assert.match(tag, /^[0-9a-f]{32}$/);
+  assert.equal(tag, await nntunePlaybackSession("ntk_fixture_only", app, guild));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", "123456789012345679", guild));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", app, "234567890123456780"));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_other", app, guild));
 });

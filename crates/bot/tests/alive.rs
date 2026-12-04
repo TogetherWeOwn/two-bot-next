@@ -247,17 +247,13 @@ impl Bot {
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile);
         }
-        // No gateway override is a strict-boot probe: onboarding must reject.
+        // Give each probe without a mock gateway its own send lane.
         let token = match gateway {
             Some(gateway) => {
                 command.env("DISCORD_GATEWAY_URL", gateway);
                 fixture_token(&db.schema)
             }
-            None => {
-                command.env("TWO_ONBOARDING_MODE", "invalid-probe");
-                // A force-killed probe must not leave the next boot's lane held.
-                fixture_token(&TestDb::new_schema_name())
-            }
+            None => fixture_token(&TestDb::new_schema_name()),
         };
         let mut child = command
             .envs(onboarding_override)
@@ -752,11 +748,20 @@ async fn raw_url(db: &TestDb) -> Option<String> {
 }
 
 async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &Logs, saved: &str) {
-    for (url, both_fail) in [
-        (saved, false),
-        ("wss://remote.invalid", false),
-        (saved, true),
-    ] {
+    let invalid_mode = Some(("TWO_ONBOARDING_MODE", "invalid-probe"));
+    let invalid_gates = ("onboarding_gates_invalid", "onboarding_gates");
+    let cases = [
+        (saved, None, invalid_mode, invalid_gates),
+        ("wss://remote.invalid", None, invalid_mode, invalid_gates),
+        (
+            saved,
+            Some(saved),
+            Some(("DISCORD_GUILD_ID", "1")),
+            ("checkpoint_load_failed", "checkpoint_load"),
+        ),
+    ];
+    for (url, gateway, env, (class, step)) in cases {
+        let both_fail = gateway.is_some();
         logs.lock().await.clear();
         seed_raw(db, url).await;
         if both_fail {
@@ -771,15 +776,8 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
             .unwrap()
             .local_addr()
             .unwrap();
-        let gateway = both_fail.then_some(saved);
-        let env = both_fail.then_some(("DISCORD_GUILD_ID", "1"));
         bots.push(Bot::spawn(db, addr, gateway, api, logs, env));
         let bot = bots.last_mut().unwrap();
-        let (class, step) = if both_fail {
-            ("checkpoint_load_failed", "checkpoint_load")
-        } else {
-            ("onboarding_gates_invalid", "onboarding_gates")
-        };
         let class_field = format!("\"error_class\":\"{class}\"");
         let step_field = format!("\"failed_step\":\"{step}\"");
         timeout(STEP, async {
