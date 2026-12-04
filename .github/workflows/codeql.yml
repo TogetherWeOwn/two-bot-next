@@ -1,0 +1,80 @@
+name: CodeQL
+
+on:
+  # Merge protection expects a real result for each language on ready PRs.
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/codeql.yml'
+      - '.cargo/**'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '**/*.rs'
+      - '**/*.js'
+      - '**/*.jsx'
+      - '**/*.cjs'
+      - '**/*.mjs'
+      - '**/*.es'
+      - '**/*.es6'
+      - '**/*.ts'
+      - '**/*.tsx'
+      - '**/*.cts'
+      - '**/*.mts'
+      - '**/*.htm'
+      - '**/*.html'
+      - '**/*.vue'
+      - 'bin/**'
+      - 'scripts/**'
+      - 'wrangler/**'
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Keep main scans, manual reruns and non-scanning PR events from replacing a PR scan.
+  group: >-
+    codeql-${{ github.event.pull_request.number || github.ref }}-${{
+    (github.event_name != 'pull_request' || github.run_attempt != '1'
+    || github.event.pull_request.draft
+    || (github.event.action == 'edited' && !github.event.changes.base.ref.from))
+    && github.run_id || 'scan' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: >-
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request' && !github.event.pull_request.draft
+      && (github.event.action != 'edited' || github.event.changes.base.ref.from))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write # Publish analysis results for merge protection.
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, rust]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
