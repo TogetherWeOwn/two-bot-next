@@ -193,7 +193,7 @@ impl PreparedDispatch {
         // Use the gateway worker's persistence entry point. The synthetic events
         // supply funnel effects only, with no jobs or additional captures.
         let (action, _) = store
-            .commit_dispatch_with_captures(&self.checkpoint, self.batch, None, None, &[])
+            .commit_dispatch_with_captures(&self.checkpoint, self.batch, None, None, &[], None)
             .await?;
         ensure!(
             action == DispatchAction::Apply,

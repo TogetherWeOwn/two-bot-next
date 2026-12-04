@@ -2,6 +2,11 @@
 //! real `/privacy delete`, operator erasure and `GUILD_MEMBER_REMOVE` purges.
 
 use sqlx::PgPool;
+use twilight_model::id::Id;
+use two_bot_core::gateway_funnel::FunnelBatch;
+use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
+use two_bot_core::{EventType, FunnelEvent};
+use two_bot_cutover::gateway_session::{GatewaySessionStore, MusicDeparture};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
 use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
@@ -268,4 +273,134 @@ async fn opted_out_member_leave_refuses_delayed_writes() {
         state(pool, A).await.0.is_empty(),
         "delayed write recreated rows"
     );
+}
+
+async fn checkpoint_leave(
+    store: &GatewaySessionStore,
+    member: &str,
+    sequence: u64,
+    fence: bool,
+) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+    let guild_id = GUILD.parse().unwrap();
+    let member_id = member.parse().unwrap();
+    store
+        .commit_dispatch_with_captures(
+            &GatewaySession {
+                session_id: "music-leave".into(),
+                sequence,
+                resume_url: "wss://gateway.discord.gg".into(),
+                updated_at_ms: 1_800_000_000_000,
+            },
+            FunnelBatch {
+                events: vec![FunnelEvent {
+                    guild_id,
+                    member_id: Some(member_id),
+                    event_type: EventType::MemberLeave,
+                    occurred_at: "2027-01-15T08:00:00Z".into(),
+                    source: "gateway".into(),
+                    metadata: None,
+                    dedupe_token: None,
+                }],
+                ..Default::default()
+            },
+            None,
+            None,
+            &[],
+            Some(MusicDeparture {
+                guild: Id::new(guild_id),
+                member: Id::new(member_id),
+                fence,
+            }),
+        )
+        .await
+}
+
+async fn departed(pool: &PgPool, member: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT left_at IS NOT NULL FROM members WHERE guild_id = $1 AND member_id = $2",
+    )
+    .bind(GUILD)
+    .bind(member)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    join(pool, A).await;
+    join(pool, B).await;
+    let at = interaction(pool).await;
+    write_both(pool, A, at).await.unwrap();
+    write_both(pool, B, at).await.unwrap();
+    let saved_a = state(pool, A).await;
+    let saved_b = state(pool, B).await;
+    assert_eq!((saved_a.0.len(), saved_b.0.len()), (2, 2));
+
+    // Reject the final cursor write after the deletes and membership projection.
+    sqlx::query(
+        "ALTER TABLE gateway_sessions ADD CONSTRAINT fixture_hold_checkpoint CHECK (seq = 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (member, sequence, fence, saved) in [(A, 1, false, &saved_a), (B, 2, true, &saved_b)] {
+        let error = checkpoint_leave(&store, member, sequence, fence)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("fixture_hold_checkpoint")
+        );
+        assert_eq!(&state(pool, member).await, saved);
+        assert!(!departed(pool, member).await);
+        assert!(store.load().await.unwrap().is_none());
+    }
+    sqlx::query("ALTER TABLE gateway_sessions DROP CONSTRAINT fixture_hold_checkpoint")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        checkpoint_leave(&store, A, 1, false).await.unwrap().0,
+        DispatchAction::Apply
+    );
+    assert_eq!(state(pool, A).await, (vec![], false));
+    assert!(departed(pool, A).await);
+    assert_eq!(state(pool, B).await, saved_b);
+    assert_eq!(store.load().await.unwrap().unwrap().sequence, 1);
+    assert_eq!(
+        checkpoint_leave(&store, B, 2, true).await.unwrap().0,
+        DispatchAction::Apply
+    );
+    assert_eq!(state(pool, B).await, (vec![], true));
+    assert!(departed(pool, B).await);
+    assert_eq!(store.load().await.unwrap().unwrap().sequence, 2);
+}
+
+#[tokio::test]
+async fn member_leave_with_music_off_skips_missing_table_and_purges_remaining_rows() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    join(pool, A).await;
+    write_both(pool, A, interaction(pool).await).await.unwrap();
+    sqlx::query("DROP TABLE public.music_favorites")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        checkpoint_leave(&store, A, 1, false).await.unwrap().0,
+        DispatchAction::Apply
+    );
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM public.music_member_settings")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert!(departed(pool, A).await);
+    assert_eq!(store.load().await.unwrap().unwrap().sequence, 1);
 }

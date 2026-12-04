@@ -11,16 +11,13 @@ are outside this implementation's scope.
   IDs and an internal row ID for ordering. The only member music preference
   (`music_member_settings`) is whether to show the member's name when their
   favorite is picked. It defaults to off. Both tables are covered by
-  guild-scoped member erasure. `/privacy delete`, operator erasure and a
-  leave received while music is on (`TWO_MUSIC=1`) delete both and advance
-  `music_member_erasure_fences`. A leave by a privacy-suppressed member deletes
-  both but records no departure time or fence, as the gateway projection does.
-  With music off, a leave writes nothing for music, and the gateway projection
-  records the leave of a member who is not suppressed. Music rows saved before
-  music was turned off are kept through a later leave. `/privacy delete`,
-  operator erasure or the guild's music decommission purge removes them. Writes
-  need a current join, a fresh interaction after it and the cutoff, and no
-  deletion request.
+  guild-scoped member erasure. `/privacy delete`, operator erasure and leaving
+  the server delete both tables' rows for the member. A leave purges the rows
+  in the gateway checkpoint transaction even while music is off. With music on
+  (`TWO_MUSIC=1`), a leave also advances `music_member_erasure_fences`. A
+  privacy-suppressed member's leave records neither a departure time nor a
+  fence. Writes need a current join, a fresh interaction after it and the
+  cutoff, and no deletion request.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions

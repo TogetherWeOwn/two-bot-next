@@ -3,7 +3,7 @@
 //! [`write()`] takes the same sorted locks, so it commits wholly before a
 //! removal (which deletes its row) or wholly after one (which refuses it).
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 
 /// Sorted; every member-erasure lock list adds these, for one lock order.
 pub(crate) const LOCK_TABLES: [&str; 3] = [
@@ -83,6 +83,15 @@ pub async fn erase_departed_member(
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, true).await?;
+    erase_departed_member_in(&mut tx, guild, member).await?;
+    tx.commit().await
+}
+
+async fn erase_departed_member_in(
+    tx: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
     let suppressed: bool = sqlx::query_scalar(
         "WITH favorites AS (DELETE FROM public.music_favorites
                             WHERE guild_id = $1 AND member_user_id = $2),
@@ -100,9 +109,92 @@ pub async fn erase_departed_member(
     .fetch_one(&mut *tx)
     .await?;
     if !suppressed {
-        fence_erased_member(&mut tx, guild, member).await?;
+        fence_erased_member(tx, guild, member).await?;
     }
-    tx.commit().await
+    Ok(())
+}
+
+pub(crate) enum DeparturePurge {
+    Fenced,
+    DeleteOnly([bool; 2]),
+}
+
+impl DeparturePurge {
+    /// Acquire music locks before the checkpoint takes its privacy lock.
+    /// Savepoints let partially migrated schemas skip only absent tables.
+    pub(crate) async fn prepare(
+        tx: &mut PgConnection,
+        fence: bool,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        if fence {
+            let mut savepoint = tx.begin().await?;
+            let result = lock(&mut savepoint, true).await;
+            return Ok(skip_missing_table(savepoint, result)
+                .await?
+                .then_some(Self::Fenced));
+        }
+
+        sqlx::query("LOCK TABLE public.members IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let mut present = [false; 2];
+        for (index, statement) in [
+            "LOCK TABLE public.music_favorites IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.music_member_settings IN SHARE ROW EXCLUSIVE MODE",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut savepoint = tx.begin().await?;
+            let result = sqlx::query(statement)
+                .execute(&mut *savepoint)
+                .await
+                .map(|_| ());
+            present[index] = skip_missing_table(savepoint, result).await?;
+        }
+        Ok(Some(Self::DeleteOnly(present)))
+    }
+
+    pub(crate) async fn apply(
+        self,
+        tx: &mut PgConnection,
+        guild: &str,
+        member: &str,
+    ) -> Result<(), sqlx::Error> {
+        let Self::DeleteOnly(present) = self else {
+            return erase_departed_member_in(tx, guild, member).await;
+        };
+        for (present, statement) in present.into_iter().zip([
+            "DELETE FROM public.music_favorites WHERE guild_id = $1 AND member_user_id = $2",
+            "DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
+        ]) {
+            if present {
+                sqlx::query(statement)
+                    .bind(guild)
+                    .bind(member)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn skip_missing_table(
+    savepoint: sqlx::Transaction<'_, sqlx::Postgres>,
+    result: Result<(), sqlx::Error>,
+) -> Result<bool, sqlx::Error> {
+    match result {
+        Ok(()) => {
+            savepoint.commit().await?;
+            Ok(true)
+        }
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
+            savepoint.rollback().await?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Apply `change` for Discord interaction `interaction_id` unless the fence,
