@@ -41,6 +41,33 @@ No Gatus or third-party monitor is used.
   revision. The Worker version ID is distinct from the Git SHA. Production
   release tags are created by the successful promotion flow, not by hand.
 
+## Production Worker inventory
+
+| Worker | Wrangler configuration | Logs and traces | HTML |
+| --- | --- | --- | --- |
+| `two-bot-next-production` | [`wrangler.toml`](../wrangler/wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction | `GET /ops/dashboard` serves the Web Analytics beacon when the production site tag is set and Global Privacy Control is off. Other routes return data, plain text, or redirects. |
+| `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Dormant configuration with `MUSIC_POOL_SIZE=0`, Workers.dev off, and no explicit production observability block | RUM is N/A. Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
+
+Before enabling Music traces, move its Discord follow-up out of the traced
+Worker fetch path. Cloudflare spans store outbound URL paths, and Discord
+requires the interaction credential in the follow-up URL path. Query-string
+redaction cannot protect that credential.
+[Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
+
+HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
+forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
+Ray ID, with a generated ID as the fallback. To query native invocation
+logs, strip `RAY0000000` and lowercase the remainder. Unexpected HTTP
+exceptions return a 500 and emit `worker_request_failed` with the full ID
+and a bounded error class. For Music refusals, search for the full ID in
+`music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
+without incrementing the failed-command count.
+
+After promotion, use Cloudflare's Worker script settings API to read
+`observability` for each deployed bot script. Check the serving SHA and the
+`x-request-id` header on `/readyz`, then check the beacon on `/ops/dashboard`
+at the production origin.
+
 ## Command counts
 
 Query `two_bot_command_production` or `two_bot_command_staging`. Blobs 1–5

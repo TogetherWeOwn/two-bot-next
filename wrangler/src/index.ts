@@ -162,6 +162,7 @@ import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
 import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
+import { withRequestId } from "./worker-request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,
@@ -2851,11 +2852,12 @@ export class MusicCallback extends WorkerEntrypoint<Env> {
   }
 }
 
-export default {
+const worker = {
   async fetch(
     request: Request,
     env: Env,
     ctx: ExecutionContext,
+    requestId: string,
   ): Promise<Response> {
     const url = new URL(request.url);
 
@@ -2916,6 +2918,7 @@ export default {
         env.CONTAINER_RELEASE,
         liveSnapshotScope(env)?.keyId,
         webJobsSigning(env)?.keyId,
+        requestId,
       );
     }
 
@@ -2932,6 +2935,7 @@ export default {
           return env.TWO_BOT.getByName(SINGLETON_NAME).fetch(sanitized);
         },
         env.CONTAINER_RELEASE,
+        requestId,
       );
     }
 
@@ -3037,12 +3041,11 @@ export default {
       try {
         deployment = deploymentId(env.CF_VERSION_METADATA?.id);
       } catch (error) { return refused(error); }
-      const probeId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
       let response: Response;
       try {
         const sanitized = new Request(clean.toString(), {
           method: request.method,
-          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: probeId },
+          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: requestId },
         });
         if (preview) {
           sanitized.headers.set(PREVIEW_HEADER, request.headers.get(PREVIEW_HEADER)!);
@@ -3279,5 +3282,11 @@ export default {
       status: result.status,
       headers: result.headers,
     });
+  },
+};
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId));
   },
 };

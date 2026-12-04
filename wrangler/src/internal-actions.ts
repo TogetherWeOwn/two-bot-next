@@ -303,10 +303,10 @@ export async function handleActionsIngress(
   release: unknown = UNKNOWN_RELEASE,
   snapshotKeyId?: string,
   requiredKeyId?: string,
+  requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   if (!isActionsRequest(request)) return notFound();
   const started = performance.now();
-  const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
   const verdict = actionsBuckets.take(clientKey);
   if (!verdict.allowed) {
     return refuse(429, "rate_limited", true, { "retry-after": String(verdict.retryAfter) }, requestId, release);
