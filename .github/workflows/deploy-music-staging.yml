@@ -74,6 +74,8 @@ jobs:
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
+          listener_token=$MUSIC_BOT_TOKEN_2
+          unset MUSIC_BOT_TOKEN_2
           # The Discord apps are shared: never arm while production may hold them.
           # Durable evidence first: production music deploys only through
           # deploy-music-production, which has never run a production or drain action.
@@ -91,13 +93,12 @@ jobs:
           deadline=$(( $(date +%s) + 115 * 60 ))
           # S2 never reaches Cloudflare: it is only the listener on this runner.
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
-          listener_token=$MUSIC_BOT_TOKEN_2
           # The listener counts only media from S1's own announced SSRC.
           MUSIC_LISTEN_FOR=$(printf 'header = "Authorization: Bot %s"\n' "$MUSIC_BOT_TOKEN_1" | \
             curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id')
           if ! [[ "$MUSIC_LISTEN_FOR" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           export MUSIC_LISTEN_FOR
-          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          unset MUSIC_BOT_TOKEN_1
           # The listener runs the same worker image; this build also warms wrangler's.
           docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
           # workers.dev is on only for this armed upload; the disarm upload uses
@@ -159,10 +160,10 @@ jobs:
               '{join: $join, status: $status, at: (now | todate), body: $body}' >> "$scratch/receipts"
             echo "join $join: HTTP $status"
           done
-          # SIGTERM makes the listener leave and print its result; only the gate's typed fields
-          # of its last, bounded line reach the log. The container (and its token) goes now.
+          # Keep one byte beyond the verdict's limit so truncation cannot turn bad output into
+          # valid JSON. Under pipefail, a failed log read or missing result fails qualification.
           docker stop --time 15 music-listener > /dev/null
-          docker logs music-listener 2> /dev/null | grep '^{"listener"' | tail -n 1 | head -c 512 > "$scratch/listener" || true
+          docker logs music-listener 2> /dev/null | grep '^{"listener"' | head -c 1025 > "$scratch/listener"
           docker rm music-listener > /dev/null
           # Phase 4c transport gate; the listener hearing S1's SSRC shows each join reached a member.
           python3 ../scripts/ci/music_gate.py "$JOINS" "$scratch/listener" < "$scratch/receipts" > "$scratch/verdict" && gate=0 || gate=$?

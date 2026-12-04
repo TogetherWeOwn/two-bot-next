@@ -17,15 +17,20 @@ UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 def lines(bodies, statuses=None):
     """One workflow line per join, numbered 1..N; a body is a dict or raw text."""
     return [{"join": n, "status": (statuses or {}).get(n, "200" if body is DELIVERED else "503"), "at": "t",
-             "body": json.dumps({"receipt": body if isinstance(body, str) else json.dumps(body), "stop_confirmed": True})}
+             "body": json.dumps({"receipt": body if isinstance(body, str) else json.dumps({"ssrc": n, **body}), "stop_confirmed": True})}
             for n, body in enumerate(bodies, 1)]
+
+
+def listener_result(ssrcs, **fields):
+    value = {"ok": True, "close_4017": 0, "joins_heard": len(ssrcs), "heard_ssrcs": ssrcs, **fields}
+    return json.dumps({"listener": value}) + "\n"
 
 
 def gate(rows, joins=50, listener=None):
     """`listener` is the result file's raw text; by default a listener that heard every join."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
     if listener is None:
-        listener = json.dumps({"listener": {"ok": True, "close_4017": 0, "joins_heard": joins}}) + "\n"
+        listener = listener_result(list(range(1, joins + 1)))
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch, "listener")
         path.write_text(listener)
@@ -90,16 +95,26 @@ class MusicGateTests(unittest.TestCase):
 
     def test_the_listener_must_stay_and_hear_the_player_on_each_join(self):
         def result(**fields):
-            value = {"ok": True, "failure": None, "media_datagrams": 2750, "close_4017": 0, "joins_heard": 50, **fields}
-            return '{"level":"INFO"}\n' + json.dumps({"listener": value}) + "\n"
-        self.assertTrue(gate(lines([DELIVERED] * 50), listener=result(joins_heard=49)))
+            return listener_result(list(range(1, 51)), **fields)
+        self.assertTrue(gate(lines([DELIVERED] * 50), listener=listener_result(list(range(1, 50)))))
         # Media on one join only, a lost or failed listener, or untyped counters all fail.
         for listener in ["", result(joins_heard=1), result(joins_heard=48), result(joins_heard=None),
                          result(ok=False, failure="Gateway"), result(close_4017=1), result(close_4017=False),
                          result(close_4017=0.0), result(joins_heard=50.0), json.dumps({"listener": [1]}) + "\n",
-                         result(failure="x" * 600)]:
+                         result(failure="x" * 1024), result() + result()]:
             with self.subTest(listener=listener[-80:]):
                 self.assertFalse(gate(lines([DELIVERED] * 50), listener=listener))
+
+    def test_delivery_and_listener_credit_must_match_the_same_joins(self):
+        attempts = lines([DELIVERED] * 49 + [FAILED])
+        self.assertFalse(gate(attempts, listener=listener_result(list(range(2, 51)))))
+        self.assertTrue(gate(attempts, listener=listener_result(list(range(1, 50)))))
+        for invalid in ([*range(1, 50), 49], [*range(1, 50), 51], list(range(1, 52))):
+            with self.subTest(observations=invalid):
+                self.assertFalse(gate(attempts, listener=listener_result(invalid)))
+        # A reused SSRC cannot prove which attempt the listener heard.
+        ambiguous = lines([DELIVERED] * 49 + [{**FAILED, "ssrc": 49}])
+        self.assertFalse(gate(ambiguous, listener=listener_result(list(range(1, 50)))))
 
 
 if __name__ == "__main__":

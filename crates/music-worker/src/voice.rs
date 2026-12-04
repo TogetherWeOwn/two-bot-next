@@ -219,6 +219,7 @@ async fn session(
                             }
                             send(&mut socket, json_message(15, json!({"any": 0}))).await?;
                             let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
+                            if !listening { stats.ssrc = Some(ready.ssrc); }
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
                                 "address": address.ip().to_string(), "port": address.port(), "mode": MODE,
@@ -281,7 +282,11 @@ async fn session(
                     // Credit only once this listener is itself an MLS member of the call.
                     (Some(ssrc), Some((known, heard))) if ssrc == *known && ssrc != 0 && dave.ready() => {
                         stats.media_datagrams += 1;
-                        if !*heard { *heard = true; stats.heard += 1; }
+                        if !*heard {
+                            if stats.heard_ssrcs.len() == 50 { return Err(Failure::Protocol); }
+                            stats.heard_ssrcs.push(ssrc);
+                            *heard = true;
+                        }
                     }
                     _ => {}
                 }

@@ -219,10 +219,11 @@ silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
 Actions runner; S2 never reaches Cloudflare). It then sends one keyed
 `POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
 release), stops the listener and applies `scripts/ci/music_gate.py`: every join
-recorded, at least 98 % delivered, zero player close 4017, zero player inbound
-media, every stop confirmed, and a listener that stayed without a 4017 and
-heard S1's own announced SSRC on at least 98 % of the joins. A join that fails after connecting has no counters, so the gate
-fails: diagnose the driver before retry.
+recorded, every stop confirmed, zero player inbound media, and zero 4017 closes
+on both sides. At least 98 % of joins must both send media and match one of the
+listener's observations by the player's Discord-assigned SSRC. Repeated or
+unmatched SSRCs make the evidence inconclusive. The run summary omits SSRCs.
+A join that fails after connecting has no counters, so the gate fails.
 It always re-uploads disarmed from the committed config (pool 0, key replaced,
 tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;

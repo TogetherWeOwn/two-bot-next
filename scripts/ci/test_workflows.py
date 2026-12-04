@@ -257,7 +257,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "8a063cf5632588091aa5ef0c32de4c12bc13b15f9a17b58cd6c024ec80700fdb",
+    "deploy-music-staging.yml": "8553d1e8c734d934e68e4db80050ecfb7414b55734b8c6d47853bbddceb52916",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9987,6 +9987,18 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('MUSIC_BOT_TOKEN_2: "disarmed"', deploys[0]["run"])
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
+        armed = deploys[0]["run"]
+        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
+        collect = next(line for line in armed.splitlines() if '> "$scratch/listener"' in line)
+        with tempfile.TemporaryDirectory() as scratch:
+            log = b'{"listener":{}}'.ljust(1024) + b"x\n"
+            for status in (0, 1):
+                result = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c", f"docker() {{ cat; return {status}; }}\n{collect}"],
+                    env={**os.environ, "scratch": scratch}, input=log, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(Path(scratch, "listener").read_bytes(), log[:1025])
         changed = deepcopy(self.workflows)
         changed[name]["jobs"]["qualify"]["environment"] = "production"
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
