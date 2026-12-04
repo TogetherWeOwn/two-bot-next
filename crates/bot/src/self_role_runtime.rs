@@ -1216,7 +1216,7 @@ impl SelfRoleRuntime {
 
     /// Claim first, exclusive lane second, authoritative policy/member last.
     /// No gateway/cache role set or permission mask participates in planning.
-    #[cfg(test)]
+    /// Use for an immutable boot catalogue that has no live settings revision.
     pub async fn prepare(
         &self,
         request: &SelfRoleRequest,

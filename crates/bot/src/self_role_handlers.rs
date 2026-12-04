@@ -88,10 +88,9 @@ fn catalogue_allowed(
 /// live settings. The home pilot uses its protected boot catalogue.
 pub(crate) const PANELS_KEY: &str = "TWO_SELF_ROLE_PANELS";
 
-/// Effective panel catalogue: the live snapshot wins over the boot catalogue,
-/// an absent or unparsable row falls back to boot (a bypassed write guard
-/// must not blank live pickers). A stored empty array resolves to no panels.
-/// Pure for tests via `live`.
+/// A staging snapshot overrides the boot catalogue. An absent or unparsable
+/// row falls back to boot, and a stored empty array resolves to no panels.
+/// The home pilot always uses the boot catalogue.
 pub(crate) fn live_panels_with(
     guild: &str,
     boot: &[SelfRolePanel],
@@ -242,6 +241,9 @@ impl SelfRoleService {
     ) -> Option<Arc<Self>> {
         let guild_id = guild_id.to_string();
         if !catalogue_allowed(&guild_id, &gates.panels, staging_allowlist, home_pilot) {
+            if guild_id == TWO_GUILD_ID && !gates.panels.is_empty() {
+                warn!("home self-role catalogue does not match pilot pins; self-roles disabled");
+            }
             return None;
         }
         let bot_id =
@@ -259,7 +261,11 @@ impl SelfRoleService {
             guild_id,
             bot_id,
         };
-        Self::from_validated_catalogue(runtime, gates).map(Arc::new)
+        let service = Self::from_validated_catalogue(runtime, gates)?;
+        if service.runtime.guild_id == TWO_GUILD_ID {
+            tracing::info!(dry_run = service.dry_run, "home self-role pilot configured");
+        }
+        Some(Arc::new(service))
     }
 
     /// Test-only per-instance live reader: real component, reaction and
@@ -490,23 +496,29 @@ impl SelfRoleService {
     }
 
     pub async fn handle(&self, input: &SelfRoleInput) -> SelfRoleResult {
-        // Pin the catalogue and revision together. The store rechecks this
-        // revision under the settings writer lock before creating durable work.
-        let snapshot = self.live_source().map(|live| live.snapshot());
+        let home_pilot = self.runtime.guild_id == TWO_GUILD_ID;
+        let snapshot = if home_pilot {
+            None
+        } else {
+            self.live_source().map(|live| live.snapshot())
+        };
         let panels =
             panels_from_snapshot(&self.runtime.guild_id, &self.panels, snapshot.as_deref());
         if !panels.contains(&input.panel) {
             return SelfRoleResult::Ignored;
         }
-        let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
-        self.handle_admission(
+        let admission = if home_pilot {
+            // The protected boot catalogue has no live settings revision.
+            self.runtime.prepare(&input.request, &input.panel).await
+        } else {
+            // Recheck the staging catalogue's revision under the settings writer lock.
+            let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
             self.runtime
                 .prepare_at_revision(&input.request, &input.panel, revision)
-                .await,
-            &input.panel,
-            &input.request.event_id,
-        )
-        .await
+                .await
+        };
+        self.handle_admission(admission, &input.panel, &input.request.event_id)
+            .await
     }
 
     /// Await the sweep inside the existing supervisor's attempt, not a detached
