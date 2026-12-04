@@ -236,6 +236,10 @@ impl Bot {
     fn spawn(db: &TestDb, addr: SocketAddr, gateway: Option<&str>, api: &str, logs: &Logs) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_two-bot"));
         command.env_clear();
+        // Keep the coverage harness's per-process profile destination.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         // No gateway override is a strict-boot probe: onboarding must reject.
         let token = match gateway {
             Some(gateway) => {
