@@ -297,7 +297,12 @@ impl Bot {
         );
     }
 
-    async fn terminate(&mut self, exit_code: i32) {
+    async fn terminate(&mut self) {
+        let status = self.terminate_with_status().await;
+        assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
+    }
+
+    async fn terminate_with_status(&mut self) -> std::process::ExitStatus {
         self.assert_alive();
         let pid = self.child.id().expect("running child PID");
         // Bash's builtin works even in slim test containers without /bin/kill.
@@ -312,12 +317,8 @@ impl Bot {
             .await
             .expect("SIGTERM exit deadline")
             .unwrap();
-        if exit_code == 0 {
-            assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
-        } else {
-            assert_eq!(status.code(), Some(exit_code), "unexpected exit: {status}");
-        }
         self.drain().await;
+        status
     }
 
     async fn cleanup(&mut self) -> bool {
@@ -782,20 +783,19 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
         let class_field = format!("\"error_class\":\"{class}\"");
         let step_field = format!("\"failed_step\":\"{step}\"");
         timeout(STEP, async {
-            while !logs
-                .lock()
-                .await
-                .lines()
-                .any(|line| line.contains(&class_field) && line.contains(&step_field))
-            {
+            while !logs.lock().await.lines().any(|line| {
+                let expected_class = line.contains(&class_field);
+                expected_class && line.contains(&step_field)
+            }) {
                 bot.assert_alive();
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("startup did not report {class}/{step}"));
+        .expect("positive post-load onboarding failure deadline");
         wait_http(bot, addr, "/healthz", 200).await;
-        bot.terminate(1).await;
+        let status = bot.terminate_with_status().await;
+        assert_eq!(status.code(), Some(1), "unexpected exit: {status}");
         if both_fail {
             assert!(logs
                 .lock()
@@ -1067,7 +1067,7 @@ async fn lifecycle(
         }
         bot.assert_alive();
         assert_ready_correlation(&logs.lock().await);
-        bot.terminate(0).await;
+        bot.terminate().await;
         assert_attendance_capture_dormant(db).await;
         let rebound = TcpListener::bind(addr)
             .await
