@@ -3,6 +3,7 @@ import { MUSIC_HOST } from "../music-bridge.ts";
 import { ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
 import { boundedBody } from "./control.ts";
+import { nntuneContainerEnv } from "./nntune.ts";
 
 const SESSION = "session";
 const REFUSALS = new Map<unknown, string>([
@@ -86,7 +87,7 @@ export class MusicBot extends Container<MusicEnv> {
     const run = this.startAndWaitForPorts({ startOptions: { envVars: {
       MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
       MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
-      NNTUNE_API_BASE: this.env.NNTUNE_API_BASE ?? "", NNTUNE_API_KEY: this.env.NNTUNE_API_KEY ?? "",
+      ...nntuneContainerEnv(this.env),
     } } });
     this.launching = run.catch(() => {});
     try {
@@ -177,7 +178,8 @@ export class MusicBot extends Container<MusicEnv> {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
         ? await boundedBody(response, 1024) : (await response.body?.cancel(), undefined);
-      return body ? { status: response.status, body: new TextDecoder().decode(body) } : null;
+      // Fatal and BOM-preserving: malformed or prefixed text reaches the gate as sent, never repaired.
+      return body ? { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body) } : null;
     } catch {
       return null;
     }

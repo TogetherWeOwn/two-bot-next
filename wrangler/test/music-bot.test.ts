@@ -105,7 +105,25 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   const vars = options.startOptions.envVars;
   assert.equal(vars.MUSIC_DISCORD_TOKEN, "token-1");
   assert.ok(!JSON.stringify(options).includes("token-2"));
+  // No NNTune configuration: the container gets no NNTune variables at all.
+  assert.deepEqual(Object.keys(vars).filter((name) => name.startsWith("NNTUNE_")), []);
   assert.deepEqual(fresh.values.get("session"), { guild: GUILD, channel: A, identity: 1, epoch: 4, key: vars.MUSIC_HEARTBEAT_KEY, phase: "running" });
+});
+
+test("a launch hands its container the complete NNTune configuration", async () => {
+  const nntune = {
+    NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture",
+  };
+  const configured = bot(undefined, false, 3);
+  Object.assign((configured.instance as unknown as { env: object }).env, nntune);
+  configured.instance.startAndWaitForPorts = async (options: unknown) => {
+    configured.calls.push(JSON.stringify(options));
+    configured.runtime.running = true;
+  };
+  await configured.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
+  const vars = JSON.parse(configured.calls.at(-1)!).startOptions.envVars;
+  assert.deepEqual(Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))), nntune);
 });
 
 test("a failed or stopped launch never leaves a credentialed process holding a released lease", async () => {
@@ -141,12 +159,17 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
 });
 
 test("a receipt comes only from this epoch's running process, under its own epoch", async () => {
-  const answer = (epoch: string, status = 200) => {
+  const answer = (epoch: string, status = 200, body: BodyInit = '{"opus_frames_sent":55}') => {
     const live = bot(SESSION);
     Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (url: string) => (
-      live.calls.push(url), Response.json({ opus_frames_sent: 55 }, { status, headers: { "x-music-epoch": epoch } })) }) });
+      live.calls.push(url), new Response(body, { status, headers: { "x-music-epoch": epoch } })) }) });
     return live;
   };
+  // Malformed UTF-8 is refused, not repaired into a valid-looking receipt.
+  assert.equal(await answer("3", 200, new Uint8Array([...new TextEncoder().encode('{"x":"'), 0xff, 0x22, 0x7d])).instance.receipt(3), null);
+  // A leading BOM stays in the text, so the gate's strict decoder still sees and refuses it.
+  assert.deepEqual(await answer("3", 200, new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("{}")])).instance.receipt(3),
+    { status: 200, body: "\ufeff{}" });
   const live = answer("3");
   assert.deepEqual(await live.instance.receipt(3), { status: 200, body: '{"opus_frames_sent":55}' });
   assert.deepEqual(live.calls, ["http://music/receipt"]);

@@ -2,8 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import { claimNonce, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
+import type { NntuneEnv } from "./nntune.ts";
 
-export interface MusicEnv {
+export interface MusicEnv extends NntuneEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_BOT: DurableObjectNamespace<MusicBot>;
   /** Active identities 1..K (K <= 3); anything else is an empty pool. */
@@ -12,8 +13,6 @@ export interface MusicEnv {
   MUSIC_GUILD_ID?: string;
   /** two-bot's control key; its signed `/internal/settings` changes land here. */
   MUSIC_CONTROL_HMAC?: string;
-  NNTUNE_API_BASE?: string;
-  NNTUNE_API_KEY?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
   /** Each identity's application public key (hex), for its Interactions Endpoint. */
   [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
