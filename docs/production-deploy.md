@@ -1456,7 +1456,9 @@ drain checks refuse it. So write every slot while that Worker serves pool 0
 and before its qualifying upload. After the last write, dispatch
 `deploy-music-production.yml` (`staging` for staging, `production` for
 production) for the SHA that should be served, and confirm it verifies that
-SHA at 100% before any promotion or drain.
+SHA at 100% before any promotion or drain. If the Worker must stay drained,
+that SHA must commit `MUSIC_POOL_SIZE = "0"`: `production` serves the
+committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
 
 | Secret | Value |
 |---|---|
