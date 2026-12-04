@@ -3,8 +3,8 @@
 Mirrors the `scripts/test_container_smoke.py` pattern: pure decision logic
 tested hermetically. The workflow-yaml surface (selector job wiring, step
 gating, push-always-build) is asserted by parsing check.yml as text, the
-same stdlib-only technique as `scripts/test-secret-scan.py`. The one diff test
-runs the real git binary on a throwaway repo and skips without it.
+same stdlib-only technique as `scripts/test-secret-scan.py`. Diff fixtures
+run the real git binary on a throwaway repo and skip without it.
 """
 
 import importlib.util
@@ -12,7 +12,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -93,6 +95,50 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(inputs.needs_image_build(
             ["docs/runbook.md", "crates/core/src/lib.rs"]))
 
+    def test_only_known_player_rust_sources_skip(self):
+        skip = [
+            "crates/music-audio/src/lib.rs",
+            "crates/music-nntune/src/lib.rs",
+            "crates/music-worker/src/lib.rs",
+            "crates/music-worker-dave/src/lib.rs",
+        ]
+        self.assertFalse(inputs.needs_image_build(skip))
+        for path in [
+            "crates/music-core/src/lib.rs",
+            "crates/music-unknown/src/lib.rs",
+            "crates/music-worker/Cargo.toml",
+            "crates/music-worker/Dockerfile",
+            "crates/music-worker/build.rs",
+            "crates/music-worker/native-components.json",
+            "crates/music-worker/src/unknown.bin",
+            " crates/music-worker/src/lib.rs",
+        ]:
+            with self.subTest(path=path):
+                self.assertTrue(inputs.needs_image_build([*skip, path]))
+
+    def test_player_source_exceptions_are_outside_bot_dependency_graph(self):
+        # Cargo.lock includes dev and target-specific edges, so this is a
+        # conservative superset of the Dockerfile's release build graph.
+        graph = {}
+        with (ROOT / "Cargo.lock").open("rb") as lockfile:
+            for package in tomllib.load(lockfile)["package"]:
+                graph.setdefault(package["name"], set()).update(
+                    dep.split()[0] for dep in package.get("dependencies", []))
+        pending = ["two-bot"]
+        reachable = set()
+        while pending:
+            name = pending.pop()
+            if name not in reachable:
+                reachable.add(name)
+                pending.extend(graph[name] - reachable)
+        self.assertIn("music-core", reachable)
+        for crate in inputs.PLAYER_SOURCE_CRATES:
+            with self.subTest(crate=crate):
+                with (ROOT / "crates" / crate / "Cargo.toml").open("rb") as manifest:
+                    name = tomllib.load(manifest)["package"]["name"]
+                self.assertIn(name, graph)
+                self.assertNotIn(name, reachable, f"remove {crate} from the source exceptions")
+
     def test_empty_diff_skips(self):
         self.assertFalse(inputs.needs_image_build([]))
 
@@ -163,6 +209,7 @@ class SelectionTests(unittest.TestCase):
                     inputs.main(["--base-ref", "a", "--head-ref", "b"]), 2)
 
 
+@unittest.skipUnless(shutil.which("git"), "git binary required")
 class ChangedFilesTests(unittest.TestCase):
     """`changed_files` against a throwaway repo; needs only the git binary."""
 
@@ -172,27 +219,66 @@ class ChangedFilesTests(unittest.TestCase):
             ["git", "-C", str(root), "-c", "commit.gpgsign=false", *args],
             check=True, capture_output=True)
 
-    @unittest.skipUnless(shutil.which("git"), "git binary required")
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git(self.root, "init", "-q")
+        self.git(self.root, "config", "user.email", "ci@example.invalid")
+        self.git(self.root, "config", "user.name", "ci")
+        self.git(self.root, "config", "diff.renames", "true")
+
+    def commit_files(self, files):
+        for path, content in files.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "-q", "-m", "fixture")
+
     def test_rename_into_docs_lists_both_paths(self):
         # With rename detection, `git mv src/lib.rs docs/lib.md` lists only the
         # destination, the diff looks docs-only and the image build is skipped.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.git(root, "init", "-q")
-            self.git(root, "config", "user.email", "ci@example.invalid")
-            self.git(root, "config", "user.name", "ci")
-            # Rename detection on, whatever the host's global git config says.
-            self.git(root, "config", "diff.renames", "true")
-            (root / "src").mkdir()
-            (root / "docs").mkdir()
-            (root / "src" / "lib.rs").write_text("pub fn one() -> u32 {\n    1\n}\n" * 4)
-            self.git(root, "add", "-A")
-            self.git(root, "commit", "-q", "-m", "base")
-            self.git(root, "mv", "src/lib.rs", "docs/lib.md")
-            self.git(root, "commit", "-q", "-m", "move")
-            changed = inputs.changed_files("HEAD~1", "HEAD", root=root)
-            self.assertCountEqual(changed, ["src/lib.rs", "docs/lib.md"])
-            self.assertTrue(inputs.needs_image_build(changed))
+        self.commit_files({"src/lib.rs": "pub fn one() -> u32 { 1 }\n"})
+        (self.root / "docs").mkdir()
+        self.git(self.root, "mv", "src/lib.rs", "docs/lib.md")
+        self.commit_files({})
+        changed = inputs.changed_files("HEAD~1", "HEAD", root=self.root)
+        self.assertCountEqual(changed, ["src/lib.rs", "docs/lib.md"])
+        self.assertTrue(inputs.needs_image_build(changed))
+
+    def test_player_only_skips_but_player_and_lockfile_build(self):
+        player = "crates/music-worker/src/lib.rs"
+        self.commit_files({player: "// base\n", "Cargo.lock": "# base\n"})
+        self.commit_files({player: "// updated\n"})
+        changed = inputs.changed_files("HEAD~1", "HEAD", root=self.root)
+        self.assertEqual(changed, [player])
+        self.assertFalse(inputs.needs_image_build(changed))
+        self.commit_files({"Cargo.lock": "# updated\n"})
+        mixed = inputs.changed_files("HEAD~2", "HEAD", root=self.root)
+        self.assertCountEqual(mixed, [player, "Cargo.lock"])
+        self.assertTrue(inputs.needs_image_build(mixed))
+
+    def test_rename_from_shared_crate_into_player_still_builds(self):
+        shared = "crates/music-core/src/shared.rs"
+        player = "crates/music-worker/src/shared.rs"
+        self.commit_files({shared: "pub struct Shared;\n"})
+        (self.root / player).parent.mkdir(parents=True)
+        self.git(self.root, "mv", shared, player)
+        self.commit_files({})
+        changed = inputs.changed_files("HEAD~1", "HEAD", root=self.root)
+        self.assertCountEqual(changed, [shared, player])
+        self.assertTrue(inputs.needs_image_build(changed))
+
+    def test_missing_base_ref_exits_without_a_skip(self):
+        self.commit_files({"crates/music-worker/src/lib.rs": "// fixture\n"})
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/container-inputs.py"),
+             "--base-ref", "missing", "--head-ref", "HEAD"],
+            cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("selecting a full build", result.stdout)
+        self.assertNotIn("false", result.stdout)
 
 
 class WorkflowSurfaceTests(unittest.TestCase):
