@@ -730,7 +730,8 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
     let url = gateway.url.clone();
     let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
     // Keyed, one inbound datagram, then nothing sent until the deadline's leave closes it.
-    let voice = tokio::spawn(voice.run(keyed(voice.ready(), [Media, Until])));
+    let script = keyed(voice.ready(), [Media, Until]);
+    let voice = tokio::spawn(voice.run(script));
     let env = |key: &str| match key {
         "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
         "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
