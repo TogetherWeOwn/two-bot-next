@@ -17,6 +17,7 @@ use axum::{http::StatusCode, routing::get, Json, Router};
 use tokio::{net::TcpListener, sync::RwLock};
 use tower_http::trace::{MakeSpan, TraceLayer};
 use tracing::{instrument::WithSubscriber, Instrument};
+use twilight_model::gateway::Intents;
 use two_bot_core::{ComponentStatus, HealthReport};
 
 use crate::gateway::GatewayState;
@@ -288,6 +289,18 @@ pub(crate) struct ReadinessReport {
     pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
+}
+
+pub(crate) fn update_statbot_capture_active(
+    active: &AtomicBool,
+    capture_writer: bool,
+    capture_guild: bool,
+    activity_writer: bool,
+    intents: Intents,
+) {
+    let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+    let configured = capture_writer && capture_guild && activity_writer;
+    active.store(configured && intents.contains(required), Ordering::Relaxed);
 }
 
 /// Shared readiness computation for `/readyz` and the read-only `/ops`
@@ -801,7 +814,19 @@ mod tests {
         );
         guard.observe_status(401, true);
         let state = state(GatewayState::Connected);
-        state.statbot_capture_active.store(true, Ordering::Relaxed);
+        let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+        let active = &state.statbot_capture_active;
+        for (writer, guild, activity, intents) in [
+            (false, true, true, required),
+            (true, false, true, required),
+            (true, true, false, required),
+            (true, true, true, Intents::GUILD_PRESENCES),
+            (true, true, true, Intents::GUILD_SCHEDULED_EVENTS),
+        ] {
+            update_statbot_capture_active(active, writer, guild, activity, intents);
+            assert!(!active.load(Ordering::Relaxed));
+        }
+        update_statbot_capture_active(active, true, true, true, required);
         let app = router_with_guard(state, crate::jobs::statuses(&[], true), guard);
         let response = app
             .clone()

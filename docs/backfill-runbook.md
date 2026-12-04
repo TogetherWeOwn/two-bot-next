@@ -337,10 +337,9 @@ production writer and Discord admission credentials there. The database login
 needs the existing history writer and admission grants, plus scoped delete
 and update access for restore. Verify the approved grants before binding it.
 
-Dispatch `dry-run` first. The runner reads a single page through the live bot's
-Discord REST admission lane and leaves history and the cursor unchanged.
-Pin the exclusive Discord snowflake at live capture start as `before` in
-the Environment and dispatch. This keeps the first page behind live capture.
+Dispatch `dry-run` first through the live bot's Discord REST admission lane.
+Pin the capture-start snowflake as the exclusive `before` in the Environment
+and dispatch to keep history behind live capture.
 Use `start` for the first apply and the exact stored channel checkpoint for
 later applies. Each dispatch handles at most 100 source rows and 120 seconds.
 The page and checkpoint commit together. Check the stored cursor before

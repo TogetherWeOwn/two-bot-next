@@ -1088,15 +1088,12 @@ async fn run(cli_args: &[String]) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
-                    statbot_capture_active.store(
-                        shard_state.capture.is_some()
-                            && shard_state.capture_guild.is_some()
-                            && shard_state.channel_activity.is_some()
-                            && intents.contains(
-                                twilight_model::gateway::Intents::GUILD_PRESENCES
-                                    | twilight_model::gateway::Intents::GUILD_SCHEDULED_EVENTS,
-                            ),
-                        std::sync::atomic::Ordering::Relaxed,
+                    server::update_statbot_capture_active(
+                        &statbot_capture_active,
+                        shard_state.capture.is_some(),
+                        shard_state.capture_guild.is_some(),
+                        shard_state.channel_activity.is_some(),
+                        intents,
                     );
                     // Voice-room game names need GUILD_PRESENCES; record
                     // whether this boot requested it so a missing game
