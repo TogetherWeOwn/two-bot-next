@@ -652,6 +652,8 @@ class StaticGuardTests(unittest.TestCase):
                         contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                     client.return_value.api.side_effect = resources.__getitem__
                     status = event_social.main(env)
+                    if snapshot is None:
+                        client.return_value.api.assert_not_called()
                 if error is None:
                     self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (0, "false\n", ""))
                 else:

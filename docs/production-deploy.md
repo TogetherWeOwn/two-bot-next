@@ -258,10 +258,10 @@ production drill record.
 
 ## Automatic promotion
 
-Once Statbot capture is live, the binding gate refuses automatic and scheduled
-promotions. Promote with `enable_statbot_capture: true` and a passing capture
-budget replay for the exact release SHA. The protected rollback restores the
-pinned Worker version and container image together, including their capture bindings.
+Once Statbot capture is live, every promotion requires an explicit dispatch
+with `enable_statbot_capture: true` and a passing capture budget replay for the
+exact release SHA. The protected rollback restores the pinned Worker version
+and container image together, including their capture bindings.
 
 While Statbot capture is off, a green staging commit can reach production
 automatically. The workflow starts on every completed `deploy-staging` and
