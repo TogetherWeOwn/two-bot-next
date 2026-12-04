@@ -102,7 +102,7 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
                 assert_eq!(body["enforce_nonce"], true);
                 return ScriptedResponse::json(201, json!({"id":"98"}));
             }
-            _ => panic!("unexpected publisher request: {} {path}", request.method),
+            _ => return ScriptedResponse::status(500),
         };
         ScriptedResponse::json(200, body)
     })
@@ -112,8 +112,8 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
         ("DISCORD_TOKEN".to_owned(), "onboarding-fixture".to_owned()),
         ("DISCORD_API_BASE".to_owned(), mock.origin()),
     ]);
-    let wrong_channel = ["13".into(), "--apply".into()];
-    assert!(dispatch(&wrong_channel, &vars).await.is_err());
+    let refusal = dispatch(&["13".into(), "--apply".into()], &vars).await;
+    assert!(matches!(refusal, Err(error) if error.starts_with("CHANNEL_ID ")));
     let apply = ["12".into(), "--apply".into()];
     assert_eq!(dispatch(&apply, &vars).await, Ok(()));
     assert_eq!(dispatch(&apply, &vars).await, Ok(()));
