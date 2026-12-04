@@ -121,6 +121,12 @@ pub struct SignedMusic {
 }
 
 impl SignedMusic {
+    #[cfg(test)]
+    pub(crate) fn at_fixture(mut self, addr: std::net::SocketAddr) -> Self {
+        self.origin = format!("http://{addr}");
+        self
+    }
+
     /// Signs to the one host two-bot's Worker forwards to the music binding,
     /// with the 32-byte lowercase hex key the Worker accepts.
     #[must_use]
@@ -172,6 +178,14 @@ impl SignedMusic {
         }
         let body = Limited::new(response.into_body(), MAX_RESPONSE);
         Some(body.collect().await.ok()?.to_bytes())
+    }
+
+    /// Ask the actor to reserve its live attempt without starting playback.
+    pub(crate) async fn reserve_autoplay(&self, body: &[u8], attempt: &str) -> bool {
+        self.post("/internal/autoplay/reserve", body.to_vec())
+            .await
+            .and_then(|body| serde_json::from_slice::<String>(&body).ok())
+            .is_some_and(|accepted| accepted == attempt)
     }
 }
 

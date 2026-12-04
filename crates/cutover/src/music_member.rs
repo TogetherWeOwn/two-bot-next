@@ -58,10 +58,21 @@ pub(crate) async fn fence_erased_member(
 
 /// `members` sorts first, matching the erasure paths that lock it too.
 async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
+    lock_music(tx, members, false).await
+}
+
+async fn lock_music(tx: &mut PgConnection, members: bool, nowait: bool) -> Result<(), sqlx::Error> {
+    let (timeouts, wait) = if nowait {
+        ("SET LOCAL statement_timeout = '1s'; SET LOCAL idle_in_transaction_session_timeout = '2s';", " NOWAIT")
+    } else {
+        (
+            "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';",
+            "",
+        )
+    };
     let tables = members.then_some("members").into_iter().chain(LOCK_TABLES);
     let sql = format!(
-        "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
-         LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE;",
+        "{timeouts} LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE{wait}",
         tables
             .map(|table| format!("public.{table}"))
             .collect::<Vec<_>>()
@@ -69,6 +80,89 @@ async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(tx).await?;
     Ok(())
+}
+
+/// One candidate from a single snapshot of the favorite and erasure cutoff.
+#[derive(sqlx::FromRow)]
+pub struct Candidate {
+    pub user_id: String,
+    pub recording_mbid: String,
+    pub fingerprint: Vec<u8>,
+    pub show_name: bool,
+}
+
+async fn candidates<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    guild: &str,
+    members: &[String],
+    recording: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Candidate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT f.member_user_id AS user_id, f.recording_mbid::text AS recording_mbid,
+                sha256(convert_to(f.guild_id || ':' || f.member_user_id || ':' ||
+                                 f.recording_mbid::text, 'UTF8') ||
+                       int8send(f.id) || coalesce(timestamptz_send(e.fenced_at), ''::bytea))
+                AS fingerprint, coalesce(s.show_name, false) AS show_name
+         FROM public.music_favorites f
+         LEFT JOIN public.music_member_erasure_fences e ON e.guild_id = f.guild_id
+           AND e.member_key = sha256(convert_to(f.guild_id || ':' || f.member_user_id, 'UTF8'))
+         LEFT JOIN public.music_member_settings s ON $3::uuid IS NOT NULL
+           AND (s.guild_id, s.member_user_id) = (f.guild_id, f.member_user_id)
+         WHERE f.guild_id = $1 AND f.member_user_id = ANY($2)
+           AND ($3::uuid IS NULL OR f.recording_mbid = $3::uuid)
+         LIMIT $4",
+    )
+    .bind(guild)
+    .bind(members)
+    .bind(recording)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Read candidates for a voice-verified batch. The caller handles overflow.
+pub async fn favorites(
+    pool: &PgPool,
+    guild: &str,
+    members: &[String],
+    limit: i64,
+) -> Result<Vec<Candidate>, sqlx::Error> {
+    candidates(pool, guild, members, None, limit).await
+}
+
+pub enum Confirmation {
+    Stale,
+    Refused,
+    Accepted { show_name: bool },
+}
+
+/// Order confirmation with music writes and erasure. The actor may reserve
+/// the queue turn during `accept` and may consume it only after this commits.
+pub async fn confirm(
+    pool: &PgPool,
+    guild: &str,
+    member: String,
+    recording: &str,
+    matches_version: impl FnOnce(&Candidate) -> bool,
+    accept: impl std::future::Future<Output = bool>,
+) -> Result<Confirmation, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_music(&mut tx, false, true).await?;
+    let Some(candidate) = candidates(&mut *tx, guild, &[member], Some(recording), 1)
+        .await?
+        .pop()
+        .filter(matches_version)
+    else {
+        return Ok(Confirmation::Stale);
+    };
+    if !accept.await {
+        return Ok(Confirmation::Refused);
+    }
+    tx.commit().await?;
+    Ok(Confirmation::Accepted {
+        show_name: candidate.show_name,
+    })
 }
 
 /// `GUILD_MEMBER_REMOVE`: purge music rows, record the departure [`write()`]
