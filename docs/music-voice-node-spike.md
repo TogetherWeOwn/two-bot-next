@@ -278,6 +278,30 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Cloudflare refuses a binding to a missing Worker; until then the handler
   answers 503.
 
+### Application emojis (Phase 8.3)
+
+The card uses a separate emoji inventory per Discord application. Keep each
+inventory with the application ID as staging identities are renamed for
+production. In the approved rollout window, run this once per identity with
+its bot token injected as `MUSIC_DISCORD_BOT_TOKEN`.
+
+```sh
+python3 scripts/provision_music_emojis.py "$application_id" --apply "$asset_dir"
+```
+
+Use the reviewed asset directory with the filenames listed in
+[`provision_music_emojis.py`](../scripts/provision_music_emojis.py). The
+exports are 128 × 128 PNGs plus the animated `nt_playing.gif`, up to 256 KiB
+each. The tool checks the token's application, creates only missing assets
+and verifies the resulting inventory before emitting the app ID, emoji IDs
+and animation flags as JSON. Run one instance at a time for each application.
+If Discord refuses an upload, fix the cause and rerun. The next run inventories
+the application again before deciding what to upload.
+
+Omit `--apply` to verify the inventory before rollout. That mode performs
+reads and exits unsuccessfully if the inventory is incomplete or ambiguous.
+The map contains public IDs. Keep the bot token in the credential channel.
+
 ### Session leases (Phase 5a.1)
 
 - `GuildMusic` (one per guild, pinned to `MUSIC_GUILD_ID`) is the single writer
