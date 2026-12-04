@@ -322,8 +322,9 @@ the toolchain and builder-image pins together.
 
 ### Nightly test partitions
 
-`nightly.yml` runs at 03:17 UTC and on manual dispatch, with 180 minutes per
-heavy job. The benchmark runs on its watched PR paths, including root `Cargo.lock`.
+`nightly.yml` runs on Tuesdays at 03:17 UTC and on manual dispatch, with 180 minutes
+per heavy job. The daily `check.yml` run includes the workspace advisory scan.
+The benchmark also runs on its watched PR paths, including root `Cargo.lock`.
 
 - `sweep-plan`: generate the command reference, compile Cargo's default workspace
   test selection (`--no-run`, including ordinary examples), and discover each

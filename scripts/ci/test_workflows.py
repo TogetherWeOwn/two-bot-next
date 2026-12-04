@@ -12896,6 +12896,12 @@ for (const optIn of ["false", "true"]) {
         # BaseLoader keeps scalars as strings; "45" is the 45-minute ceiling.
         self.assertEqual(job.get("timeout-minutes"), "45")
 
+    def test_nightly_sweep_runs_once_a_week(self):
+        self.assertEqual(
+            self.workflows["nightly.yml"]["on"]["schedule"],
+            [{"cron": "17 3 * * 2"}],
+        )
+
     def test_nightly_sweep_timeout_ceilings_are_pinned(self):
         # Schedule/dispatch get 180 minutes for the serial ignored sweep;
         # every other event keeps 45. The allow-list form fails closed, so a
