@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, Notify},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{sleep, timeout, timeout_at, Instant as TurnDeadline},
 };
 use two_bot_core::Secret;
 
@@ -32,7 +32,7 @@ use crate::now_playing::{self, CardConfig, Delivery, View};
 
 const IDLE: Duration = Duration::from_secs(300);
 const SESSION: &str = "x-music-session";
-const TURN_MS: u64 = 5_000;
+const TURN: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -48,14 +48,8 @@ struct Pick {
     confirmation: Confirmation,
     track: Track,
     revision: u64,
-    expires: u64,
+    expires: TurnDeadline,
     reserved: bool,
-}
-
-fn now_ms() -> u64 {
-    UNIX_EPOCH
-        .elapsed()
-        .map_or(u64::MAX, |now| now.as_millis() as u64)
 }
 
 #[derive(Deserialize)]
@@ -136,14 +130,14 @@ impl Session {
         }
     }
 
-    fn reserve(&mut self, confirmation: &Confirmation, now: u64) -> Result<(), StatusCode> {
+    fn reserve(&mut self, confirmation: &Confirmation) -> Result<(), StatusCode> {
         let pick = self
             .pick
             .as_mut()
             .filter(|pick| {
                 !self.stopped
                     && !pick.reserved
-                    && now < pick.expires
+                    && TurnDeadline::now() < pick.expires
                     && pick.confirmation == *confirmation
                     && self.queue.autoplay_revision() == Some(pick.revision)
             })
@@ -155,7 +149,6 @@ impl Session {
     fn finish_pick(
         &mut self,
         attempt: &str,
-        now: u64,
         confirmed: Option<bool>,
         name: Option<String>,
     ) -> Result<(), StatusCode> {
@@ -164,7 +157,7 @@ impl Session {
             .take_if(|pick| pick.confirmation.attempt_id == attempt)
             .ok_or(StatusCode::CONFLICT)?;
         let show_name = confirmed
-            .filter(|_| pick.reserved && !self.stopped && now < pick.expires)
+            .filter(|_| pick.reserved && !self.stopped && TurnDeadline::now() < pick.expires)
             .ok_or(StatusCode::CONFLICT)?;
         self.queue
             .commit_autoplay(pick.revision, pick.track)
@@ -477,11 +470,14 @@ async fn control(
                 candidate_version,
                 attempt_id: attempt_id.clone(),
             };
-            let now = now_ms();
-            let expires = now.saturating_add(TURN_MS);
-            let request = http.post(endpoint)
-                .header(SESSION, shared.key.expose().clone()).header("x-music-epoch", epoch.clone())
-                .json(&json!({ "confirmation": confirmation, "switch_revision": switch_revision, "expires_at_ms": expires }));
+            // Start the actor's clock before GuildMusic starts its own turn.
+            let now = TurnDeadline::now();
+            let expires = now + TURN;
+            let request = http
+                .post(endpoint)
+                .header(SESSION, shared.key.expose().clone())
+                .header("x-music-epoch", epoch.clone())
+                .json(&json!({ "confirmation": confirmation, "switch_revision": switch_revision }));
             {
                 let mut session = shared.lock()?;
                 if session.stopped
@@ -500,7 +496,7 @@ async fn control(
                 });
             }
             return tokio::spawn(async move {
-                let confirmed = timeout(Duration::from_millis(TURN_MS), async {
+                let confirmed = timeout_at(expires, async {
                     let response = request.send().await.ok()?.error_for_status().ok()?;
                     let body = response.json::<serde_json::Value>().await.ok()?;
                     if body["attempt_id"].as_str()? != attempt_id {
@@ -511,10 +507,9 @@ async fn control(
                 .await
                 .ok()
                 .flatten();
-                let result =
-                    shared
-                        .lock()?
-                        .finish_pick(&attempt_id, now_ms(), confirmed, display_name);
+                let result = shared
+                    .lock()?
+                    .finish_pick(&attempt_id, confirmed, display_name);
                 shared.settled.notify_waiters();
                 result?;
                 shared.ready.notify_one();
@@ -524,7 +519,7 @@ async fn control(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         Control::ReserveAutoplay { confirmation } => {
-            shared.lock()?.reserve(&confirmation, now_ms())?;
+            shared.lock()?.reserve(&confirmation)?;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         _ => {}
@@ -533,19 +528,18 @@ async fn control(
         let settled = shared.settled.notified();
         tokio::pin!(settled);
         settled.as_mut().enable();
-        let delay = {
+        let deadline = {
             let session = shared.lock()?;
-            let delay = session
-                .pick
-                .as_ref()
-                .filter(|pick| pick.reserved)
-                .map_or(0, |pick| pick.expires.saturating_sub(now_ms()));
-            if delay == 0 || session.stopped || matches!(command, Control::Status) {
+            let Some(pick) = session.pick.as_ref().filter(|pick| {
+                pick.reserved
+                    && pick.expires > TurnDeadline::now()
+                    && !matches!(command, Control::Status | Control::Stop)
+            }) else {
                 break session;
-            }
-            delay
+            };
+            pick.expires
         };
-        let _ = timeout(Duration::from_millis(delay), settled).await;
+        let _ = timeout_at(deadline, settled).await;
     };
     if session.stopped {
         return Err(StatusCode::GONE);
@@ -560,6 +554,9 @@ async fn control(
         })).into_response());
     }
     session.apply(command)?;
+    if session.stopped {
+        shared.settled.notify_waiters();
+    }
     if session.stopped || session.queue.current().is_some() {
         shared.ready.notify_one();
     }

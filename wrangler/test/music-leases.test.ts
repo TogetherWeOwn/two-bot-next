@@ -42,14 +42,18 @@ test("autoplay keeps the live epoch and switch revision fenced across an object 
   const attempt = "ab".repeat(16);
   await music.updateSettings(GUILD, { autoplay: true });
   const revision = music.autoplayRevision()!;
-  assert.equal(music.admitAutoplay(GUILD, 1, 2, revision, attempt, time.now + 5000), false);
-  assert.equal(music.admitAutoplay(GUILD, 1, 1, revision, attempt, time.now + 5000), true);
+  assert.equal(music.admitAutoplay(GUILD, 1, 2, revision, attempt), null);
+  assert.equal(music.admitAutoplay(GUILD, 1, 1, revision, attempt), time.now + 5000);
   const restarted = guild(t, "1", undefined, db).music;
-  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, "cd".repeat(16), time.now + 5000), false);
+  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, "cd".repeat(16)), null);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const disable = restarted.updateSettings(GUILD, { autoplay: false });
+  assert.equal(restarted.autoplayRevision(), revision);
   time.now += 5000;
-  await restarted.updateSettings(GUILD, { autoplay: false });
+  t.mock.timers.tick(5000);
+  assert.equal((await disable).autoplay, false);
   await restarted.updateSettings(GUILD, { autoplay: true });
-  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, attempt, time.now + 5000), false);
+  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, attempt), null);
 });
 
 test("leases pick the channel's identity, then a free one, and name busy channels", async (t) => {

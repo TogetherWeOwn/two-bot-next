@@ -120,6 +120,8 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
     for (order, show_name) in [
         ("before", true),
         ("aborted", true),
+        ("expired", true),
+        ("stopped", true),
         ("reserved", false),
         ("reserved", true),
     ] {
@@ -166,6 +168,19 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
         if order != "before" {
             assert!(futures_util::poll!(&mut enqueue).is_pending());
         }
+        if order == "expired" {
+            shared.lock().unwrap().pick.as_mut().unwrap().expires = TurnDeadline::now();
+        }
+        if order == "stopped" {
+            assert_eq!(
+                post(&router, KEY, r#"{"action":"stop"}"#)
+                    .await
+                    .unwrap()
+                    .status(),
+                204
+            );
+            assert_eq!(enqueue.as_mut().await.unwrap().status(), 410);
+        }
         let attempt = if order == "aborted" {
             "wrong".into()
         } else {
@@ -180,7 +195,9 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
         );
         let expected = (order == "reserved").then(|| show_name.then(|| "canary".to_owned()));
         assert_eq!(shared.lock().unwrap().attribution, expected);
-        assert_eq!(enqueue.await.unwrap().status(), 204);
+        if order != "stopped" {
+            assert_eq!(enqueue.await.unwrap().status(), 204);
+        }
     }
     server.abort();
 }

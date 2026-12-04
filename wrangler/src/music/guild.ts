@@ -446,16 +446,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = 1")[0]?.revision ?? null;
   }
 
-  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, expires: number): boolean {
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
     this.#bind(guild);
-    const now = Date.now();
-    if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || !Number.isSafeInteger(expires) || expires <= now
-      || expires > now + AUTOPLAY_TURN_MS || typeof revision !== "number" || this.autoplayRevision() !== revision
-      || this.#switchWriters || this.#autoplayTurn()) return false;
+    if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
+      || this.autoplayRevision() !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+    const expires = Date.now() + AUTOPLAY_TURN_MS;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
-      identity, epoch, expires, poolSize(this.env)).length) return false;
+      identity, epoch, expires, poolSize(this.env)).length) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
-    return true;
+    return expires;
   }
 
   #autoplayTurn(): AutoplayTurn | undefined {

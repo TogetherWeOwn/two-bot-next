@@ -233,7 +233,7 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /** The container supplies a selected candidate, bound to its launch and an absolute deadline. */
+  /** The container supplies a selected candidate bound to its launch. */
   async confirmAutoplay(epoch: number, key: string, request: Request): Promise<Response> {
     const refused = () => new Response(null, { status: 409 });
     const session = await MusicBot.#session(this);
@@ -246,11 +246,11 @@ export class MusicBot extends Container<MusicEnv> {
     if (!token || !callback) return refused();
     try {
       const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
-      const { confirmation, switch_revision, expires_at_ms } = JSON.parse(new TextDecoder().decode(body));
+      const { confirmation, switch_revision } = JSON.parse(new TextDecoder().decode(body));
       if (confirmation.guild_id !== session.guild || typeof confirmation.user_id !== "string"
-        || !SNOWFLAKE.test(confirmation.user_id) || !await guild.admitAutoplay(session.guild, session.identity, epoch,
-          switch_revision, confirmation.attempt_id, expires_at_ms)) return refused();
-      const left = expires_at_ms - Date.now();
+        || !SNOWFLAKE.test(confirmation.user_id)) return refused();
+      const expires = await guild.admitAutoplay(session.guild, session.identity, epoch, switch_revision, confirmation.attempt_id);
+      const left = (expires ?? 0) - Date.now();
       if (left <= 0) return refused();
       const signal = AbortSignal.timeout(left);
       const voice = await fetch(`https://discord.com/api/v10/guilds/${session.guild}/voice-states/${confirmation.user_id}`, {
@@ -260,7 +260,7 @@ export class MusicBot extends Container<MusicEnv> {
       const member = JSON.parse(new TextDecoder().decode(state));
       if (member.channel_id !== session.channel || member.deaf !== false || member.self_deaf !== false) return refused();
       const signed = await confirmationRequest(this.env.MUSIC_CONTROL_HMAC ?? "", confirmation, signal);
-      if (signed && Date.now() < expires_at_ms) return relayControl((forward) => callback.fetch(forward), signed, signal);
+      if (signed && !signal.aborted) return relayControl((forward) => callback.fetch(forward), signed, signal);
     } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
     return refused();
   }
