@@ -209,7 +209,7 @@ def up(fresh=False):
         try:
             runner_exec(["sh", "-c",
                          "apt-get update -qq && apt-get install -y -qq --no-install-recommends "
-                         "python3 postgresql-client socat >/dev/null && rm -rf /var/lib/apt/lists/* && "
+                         "python3 postgresql-client socat cmake >/dev/null && rm -r -- /var/lib/apt/lists/* && "
                          "mkdir -p /cache/home /cache/cargo /cache/rustup /target/scratch && "
                          f"chown {os.getuid()}:{os.getgid()} /cache /cache/home /cache/cargo "
                          "/cache/rustup /target /target/scratch"], root=True)

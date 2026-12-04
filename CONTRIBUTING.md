@@ -585,8 +585,8 @@ workflow's steps and logs rather than mirroring those lanes locally.
 
 ### Pre-push checklist
 
-Inspect the diff and run only focused static checks appropriate to the changed
-files; this is **not** a local CI checklist. For documentation changes, use:
+Inspect the diff and run focused checks appropriate to the changed files.
+For documentation changes, use:
 
 ```sh
 git diff --check
@@ -594,19 +594,22 @@ python3 scripts/check_docs_index.py --json
 ```
 
 A formatting-only check such as `cargo fmt --all -- --check` does not compile.
+For Rust diffs, the [affected package command](AGENTS.md#before-pushing-rust-changes)
+runs scoped pre-push checks and sends builds from the shared host to guarded Boat compute.
 Do not execute a local full suite or CI mirror, including
 `python3 scripts/local_testdb.py test`, workspace-wide Cargo test/Clippy/build
 commands, or a `bin/local-ci.sh` wrapper. This repository has no tracked
-`bin/local-ci.sh`; do not copy a local-CI recipe from another repo. The legacy
-testdb harness remains implementation code, not an approved verification path.
-Do not run it to verify documentation.
+`bin/local-ci.sh`. The affected package command runs Postgres-backed package
+tests inside a disposable Boat sandbox using the testdb runner's `exec` mode.
+Actions runs the backup publication and game-activity report tests that require
+dedicated database inputs.
 
 ### Focused failure reproduction only
 
-Local test execution is allowed only to reproduce **one failing test or crate**,
-not as routine pre-push CI. Record the failing Actions job, narrow command and
-result. Heavy focused builds use the guarded `boat` PATH wrapper with its sizing,
-budget and security controls, `--no-env`, a source-only export of gitleaks-clean
+Outside the affected package command, local test execution is allowed only to
+reproduce **one failing test or crate**. Record the failing Actions job, narrow
+command and result. Heavy focused builds use the guarded `boat` PATH wrapper with
+its sizing, budget and security controls, `--no-env`, a source-only export of gitleaks-clean
 tracked files and verified box cleanup. Never bypass the wrapper or upload
 credentials, `.env`, incidental
 untracked files or a whole unchecked working tree. Preserve the tested source
