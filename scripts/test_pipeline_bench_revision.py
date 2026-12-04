@@ -69,9 +69,8 @@ class RevisionTests(unittest.TestCase):
         block = jobs[job]
         self.assertIn("    steps:\n", block, job)
         service = block.split("    steps:\n", 1)[0]
-        parts = re.split(r"^    services:(?: &[\w-]+)?\n", service, maxsplit=1, flags=re.MULTILINE)
-        self.assertEqual(len(parts), 2, job)
-        service = parts[1]
+        self.assertIn("    services:\n", service, job)
+        service = service.split("    services:\n", 1)[1]
         self.assertIn("POSTGRES_INITDB_ARGS:", service, job)
         self.assertIn("-c logging_collector=on -c log_destination=jsonlog", service, job)
         self.assertIn("-c log_rotation_age=0 -c log_rotation_size=0", service, job)
