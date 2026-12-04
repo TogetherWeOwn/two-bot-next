@@ -176,16 +176,20 @@ fn registry_receipt(count: usize, first_id: u64) -> ScriptedResponse {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn additional_guild_automation_registries_and_runs_are_isolated() {
-    let pool = test_pool().await;
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
+    let database =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("create migrated fixture");
+    let pool = database.pool();
     for (guild, name, template) in [
         ("2222", "faq", "First guild"),
         ("2222", "exclusive", "First guild only"),
         ("7777", "faq", "Second guild"),
     ] {
         two_bot_core::custom_command_service::put(
-            &pool,
+            pool,
             true,
             guild,
             "3333",
@@ -274,11 +278,11 @@ async fn additional_guild_automation_registries_and_runs_are_isolated() {
         .handle_interaction(&in_second(404, "command-remove", &[("name", "faq")]), None)
         .await
         .unwrap());
-    assert!(store::get_command(&pool, "2222", "faq")
+    assert!(store::get_command(pool, "2222", "faq")
         .await
         .unwrap()
         .is_some());
-    assert!(store::get_command(&pool, "7777", "faq")
+    assert!(store::get_command(pool, "7777", "faq")
         .await
         .unwrap()
         .is_none());
@@ -322,7 +326,7 @@ async fn additional_guild_automation_registries_and_runs_are_isolated() {
         assert_eq!(names, expected_names);
     }
     mock.shutdown().await;
-    pool.close().await;
+    database.close().await.expect("verify teardown");
 }
 
 /// Serializes the two tests that touch the process-global refused series.
