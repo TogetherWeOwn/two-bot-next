@@ -551,7 +551,8 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
     };
     let run = voice_server::listen(script, 2200).await;
     assert_eq!(format!("{:?}", run.result), "Ok(0)");
-    assert_eq!((run.stats.media_datagrams, run.stats.heard), (3, 2));
+    assert_eq!(run.stats.media_datagrams, 3);
+    assert_eq!(run.stats.heard_ssrcs, [5, 9]);
     assert!(!run.stats.unobserved);
     assert_eq!(run.updates, [false]);
     let seen = run.server.await.unwrap();
@@ -772,10 +773,8 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
     .await;
     assert!(matches!(heard.0, Ok(0)), "{heard:?}");
     let stats = heard.1.unwrap();
-    assert_eq!(
-        (stats.close_4017, stats.media_datagrams, stats.heard),
-        (0, 1, 1)
-    );
+    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
+    assert_eq!(stats.heard_ssrcs, [5]);
     assert_eq!(voice.await.unwrap().frames, 0);
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
     // A missing setting connects nothing: a zero measurement.

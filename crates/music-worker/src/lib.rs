@@ -23,14 +23,16 @@ use twilight_model::{
 pub const LOG_FILTER: &str = "off,music_worker=info";
 
 /// Qualification counters for one container run (plan §4.4, Phase 4c).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
     /// Inbound UDP datagrams other than keepalive echoes and discovery replies.
     pub media_datagrams: u64,
-    /// Listener only: player sessions (Discord-announced SSRCs) it received media from.
-    pub heard: u32,
+    /// Player only: the SSRC assigned by Discord to this transport.
+    pub ssrc: Option<u32>,
+    /// Listener only: one clear SSRC per player join heard, in observation order.
+    pub heard_ssrcs: Vec<u32>,
     /// A voice session ended before its own exit was observed, so the counts are incomplete.
     pub unobserved: bool,
 }

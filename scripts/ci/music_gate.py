@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Phase 4c join gate (deploy-music-staging.yml): one JSON line per join on stdin, each
-{join, status, at, body} with the Worker's answer raw. Passes (exit 0) only with exactly one
-receipt per join 1..N, every receipt measured, >=98% delivered, and zero 4017 and media."""
+{join, status, at, body} with the Worker's answer raw, and the DAVE listener's result file.
+Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measured, >=98%
+sent and heard on the same joins, zero 4017 and player ingress, and a listener that
+stayed without a 4017."""
 import json
 import sys
 from pathlib import Path
@@ -10,10 +12,15 @@ from script_intake import decode_json
 
 COUNTERS = ("opus_frames_sent", "close_4017", "media_datagrams")
 STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
+LISTENER_LIMIT = 1024
 
 
 def count(value) -> bool:
     return type(value) is int and value >= 0
+
+
+def valid_ssrc(value) -> bool:
+    return type(value) is int and 0 < value <= 0xFFFFFFFF
 
 
 def strict(text) -> dict | None:
@@ -36,31 +43,67 @@ def receipt(line: dict) -> dict | None:
     body = strict(answer.get("receipt")) if answer and answer.get("stop_confirmed") is True else None
     if body is None or type(body.get("self_deaf")) is not bool or not all(count(body.get(k)) for k in COUNTERS):
         return None
+    ssrc = body.get("ssrc")
+    if "ssrc" not in body or (ssrc is not None or body["opus_frames_sent"] > 0) and not valid_ssrc(ssrc):
+        return None
     return body
 
 
-def verdict(lines: list, joins: int) -> dict:
+def heard(text: str, joins: int) -> tuple[dict, set[int] | None]:
+    """One bounded result. Its SSRCs stay private to the join matcher."""
+    line = strict(text)
+    value = line.get("listener") if line else None
+    value = value if isinstance(value, dict) else {}
+    ssrcs = value.get("heard_ssrcs")
+    total = value.get("joins_heard")
+    if (not count(total) or not isinstance(ssrcs, list) or not len(ssrcs) == total <= joins
+            or not all(valid_ssrc(ssrc) for ssrc in ssrcs) or len(set(ssrcs)) != total):
+        ssrcs = None
+    closes = value.get("close_4017")
+    return ({"ok": value.get("ok") if type(value.get("ok")) is bool else None,
+             "close_4017": closes if count(closes) else None,
+             "joins_heard": total if ssrcs is not None else None},
+            set(ssrcs) if ssrcs is not None else None)
+
+
+def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | None) -> dict:
     ids = [line.get("join") for line in lines]
     measured = [(line, r) for line in lines if (r := receipt(line)) is not None]
+    player_ssrcs = [r["ssrc"] for _, r in measured if r["ssrc"] is not None]
+    known = set(player_ssrcs)
+    delivered = [r["ssrc"] for line, r in measured
+                 if line.get("status") == "200" and r["self_deaf"] and r["opus_frames_sent"] > 0]
+    matched = None
+    if heard_ssrcs is not None and len(known) == len(player_ssrcs) and heard_ssrcs <= known:
+        matched = len(set(delivered) & heard_ssrcs)
     out = {"joins": joins, "attempts": len(lines), "unmeasured": len(lines) - len(measured),
            "every_join_once": all(type(i) is int for i in ids) and sorted(ids) == list(range(1, joins + 1)),
-           "delivered": sum(line.get("status") == "200" and r["self_deaf"] and r["opus_frames_sent"] > 0 for line, r in measured),
+           "delivered": len(delivered), "delivered_and_heard": matched,
            "close_4017": sum(r["close_4017"] for _, r in measured), "media_datagrams": sum(r["media_datagrams"] for _, r in measured)}
     # Typed evidence per join; the raw bodies stay out of the log and summary.
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
                         **({k: r[k] for k in ("self_deaf", *COUNTERS)} if (r := receipt(line)) else {"measured": False})}
                        for line in lines]
-    out["pass"] = (out["every_join_once"] and out["delivered"] * 50 >= joins * 49 and out["unmeasured"] == 0
-                   and out["close_4017"] == 0 and out["media_datagrams"] == 0)
+    out["listener"] = listener
+    stayed = listener["ok"] is True and listener["close_4017"] == 0
+    out["pass"] = (out["every_join_once"] and out["unmeasured"] == 0
+                   and out["close_4017"] == 0 and out["media_datagrams"] == 0
+                   and stayed and matched is not None and matched * 50 >= joins * 49)
     return out
 
 
 if __name__ == "__main__":
-    joins = int(sys.argv[1]) if len(sys.argv) == 2 and sys.argv[1].isdigit() else 0
+    joins = int(sys.argv[1]) if len(sys.argv) == 3 and sys.argv[1].isdigit() else 0
     if not 1 <= joins <= 50:
         sys.exit("joins must be 1 to 50")
     lines = [decode_json(line) for line in sys.stdin if line.strip()]
-    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins)
+    try:
+        with Path(sys.argv[2]).open("rb") as file:
+            data = file.read(LISTENER_LIMIT + 1)
+        listener = data.decode("utf-8") if len(data) <= LISTENER_LIMIT else ""
+    except (OSError, UnicodeDecodeError):
+        listener = ""
+    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(listener, joins))
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)

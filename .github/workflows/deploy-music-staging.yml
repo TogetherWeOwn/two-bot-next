@@ -1,6 +1,7 @@
 # Phase 4c voice qualification for TWO Music (docs/music-voice-node-spike.md).
 # Uploads this main commit to two-music-staging only, armed with a per-run smoke
-# key, S1/S2 tokens and a pool of 2, runs the synthetic joins, then always
+# key, the S1 token and a pool of 1, runs the synthetic joins with S2 in the channel as
+# a DAVE listener from this runner (a sole DAVE member never keys), then always
 # re-uploads disarmed (pool 0, key expired and replaced, tokens overwritten,
 # workers.dev off) and verifies it.
 # joins 0 only disarms: the recovery when an earlier run lost its cleanup. Its uploads carry the
@@ -73,6 +74,8 @@ jobs:
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
+          listener_token=$MUSIC_BOT_TOKEN_2
+          unset MUSIC_BOT_TOKEN_2
           # The Discord apps are shared: never arm while production may hold them.
           # Durable evidence first: production music deploys only through
           # deploy-music-production, which has never run a production or drain action.
@@ -88,8 +91,16 @@ jobs:
           export MUSIC_SMOKE_AUTH
           # One deadline, inside the job's timeout, bounds the key and every join.
           deadline=$(( $(date +%s) + 115 * 60 ))
-          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2, MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
-          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          # S2 never reaches Cloudflare: it is only the listener on this runner.
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
+          # The listener counts only media from S1's own announced SSRC.
+          MUSIC_LISTEN_FOR=$(printf 'header = "Authorization: Bot %s"\n' "$MUSIC_BOT_TOKEN_1" | \
+            curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id')
+          if ! [[ "$MUSIC_LISTEN_FOR" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
+          export MUSIC_LISTEN_FOR
+          unset MUSIC_BOT_TOKEN_1
+          # The listener runs the same worker image; this build also warms wrangler's.
+          docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
           # workers.dev is on only for this armed upload; the disarm upload uses
           # the committed config, which turns it off again.
           python3 - <<'PY'
@@ -102,7 +113,7 @@ jobs:
           PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
           npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
-            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:2 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:1 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
           rm -- "$scratch/secrets.json"
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
@@ -119,7 +130,25 @@ jobs:
             sleep 5
           done
           sleep 15
+          # Real playback always has a listener, and DAVE keys a group only once a second
+          # member is in the call. S2 joins as a silent member and stays for every join.
+          trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; docker rm music-listener > /dev/null 2>&1 || true; rm -r -- "$scratch"' EXIT
+          MUSIC_DISCORD_TOKEN=$listener_token MUSIC_ROLE=listen MUSIC_CHANNEL_ID=$MUSIC_SMOKE_CHANNEL_ID \
+            MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name music-listener --network host \
+            --env MUSIC_DISCORD_TOKEN --env MUSIC_ROLE --env MUSIC_GUILD_ID --env MUSIC_CHANNEL_ID --env MUSIC_LISTEN_SECONDS --env MUSIC_LISTEN_FOR \
+            two-music-listener > /dev/null
+          # The worker logs readiness after it sends its DAVE key package.
+          for (( try = 1; ; try++ )); do
+            # grep -c reads all input: grep -q could SIGPIPE docker logs under pipefail.
+            [[ $(docker logs music-listener 2> /dev/null | grep -c '"music listener ready"') -gt 0 ]] && break
+            if (( try >= 12 )); then echo "::error::the listener never joined the channel"; exit 1; fi
+            sleep 5
+          done
           for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
+            if ! running=$(docker inspect --format '{{.State.Running}}' music-listener 2> /dev/null) || [[ "$running" != true ]]; then
+              echo "::error::the listener exited before join $join"
+              exit 1
+            fi
             : > "$scratch/receipt"
             left=$(( deadline - $(date +%s) ))
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
@@ -135,8 +164,13 @@ jobs:
               '{join: $join, status: $status, at: (now | todate), body: $body}' >> "$scratch/receipts"
             echo "join $join: HTTP $status"
           done
-          # Phase 4c transport gate; a person listening in the channel confirms audibility.
-          python3 ../scripts/ci/music_gate.py "$JOINS" < "$scratch/receipts" > "$scratch/verdict" && gate=0 || gate=$?
+          # Keep one byte beyond the verdict's limit so truncation cannot turn bad output into
+          # valid JSON. Under pipefail, a failed log read or missing result fails qualification.
+          docker stop --time 15 music-listener > /dev/null
+          docker logs music-listener 2> /dev/null | grep '^{"listener"' | head -c 1025 > "$scratch/listener"
+          docker rm music-listener > /dev/null
+          # Phase 4c transport gate; the listener hearing S1's SSRC shows each join reached a member.
+          python3 ../scripts/ci/music_gate.py "$JOINS" "$scratch/listener" < "$scratch/receipts" > "$scratch/verdict" && gate=0 || gate=$?
           { echo '```json'; jq . "$scratch/verdict"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$gate"
       - name: Re-upload disarmed and verify the served pool

@@ -35,11 +35,13 @@ async fn main() -> Result<(), Failure> {
 
 /// The one line the workflow's gate reads from the listener's stdout.
 fn listener_line((result, stats): Played) -> String {
+    let stats = stats.as_ref();
     let line = serde_json::json!({"listener": {
         "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
         "media_datagrams": stats.map(|stats| stats.media_datagrams),
         "close_4017": stats.map(|stats| stats.close_4017),
-        "joins_heard": stats.map(|stats| stats.heard),
+        "joins_heard": stats.map(|stats| stats.heard_ssrcs.len()),
+        "heard_ssrcs": stats.map(|stats| &stats.heard_ssrcs),
     }});
     format!("{line}\n")
 }
@@ -58,8 +60,13 @@ fn receipt_app(
     epoch: HeaderValue,
     playback: impl Future<Output = Played> + Send + 'static,
 ) -> axum::Router {
-    let playback =
-        playback.inspect(|played| tracing::info!(?played, "music staging playback finished"));
+    let playback = playback.inspect(|(result, stats)| {
+        tracing::info!(
+            ?result,
+            measured = stats.is_some(),
+            "music staging playback finished"
+        );
+    });
     let playback = tokio::spawn(playback)
         .map(|played| played.unwrap_or((Err(Failure::Gateway), None)))
         .shared();
@@ -67,12 +74,14 @@ fn receipt_app(
         "/receipt",
         axum::routing::get(move || async move {
             let (result, stats) = playback.await;
+            let stats = stats.as_ref();
             let status = result.map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK);
             let receipt = serde_json::json!({
                 "self_deaf": true, "opus_frames_sent": result.unwrap_or(0),
                 "failure": result.err().map(|failure| format!("{failure:?}")),
                 "close_4017": stats.map(|stats| stats.close_4017),
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
+                "ssrc": stats.and_then(|stats| stats.ssrc),
             });
             (status, [("x-music-epoch", epoch)], axum::Json(receipt))
         }),
@@ -97,19 +106,27 @@ mod tests {
         let counted = Some(Stats {
             close_4017: 1,
             media_datagrams: 2,
-            heard: 0,
-            unobserved: false,
+            ssrc: Some(12),
+            ..Stats::default()
         });
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         let zero = Some(Stats::default());
         let cases = [
-            ((Ok(55), counted), StatusCode::OK, 55, json!(1), json!(2)),
+            (
+                (Ok(55), counted),
+                StatusCode::OK,
+                55,
+                json!(1),
+                json!(2),
+                json!(12),
+            ),
             (
                 (Err(Failure::Config), zero),
                 unavailable,
                 0,
                 json!(0),
                 json!(0),
+                json!(null),
             ),
             (
                 (Err(Failure::Gateway), None),
@@ -117,9 +134,10 @@ mod tests {
                 0,
                 json!(null),
                 json!(null),
+                json!(null),
             ),
         ];
-        for (played, status, frames, closes, media) in cases {
+        for (played, status, frames, closes, media, ssrc) in cases {
             let request = Request::get("/receipt").body(Body::empty()).unwrap();
             let app = receipt_app(epoch.clone(), async move { played });
             let response = app.oneshot(request).await.unwrap();
@@ -133,6 +151,7 @@ mod tests {
             // `get`: a missing key must not pass as an explicit null.
             assert_eq!(receipt.get("close_4017"), Some(&closes));
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
+            assert_eq!(receipt.get("ssrc"), Some(&ssrc));
         }
     }
 
@@ -140,12 +159,12 @@ mod tests {
     fn listener_line_is_one_json_line_with_its_counters() {
         let stats = Stats {
             media_datagrams: 3,
-            heard: 2,
+            heard_ssrcs: vec![5, 9],
             ..Stats::default()
         };
         let heard: serde_json::Value =
             serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
-        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2});
+        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2, "heard_ssrcs": [5, 9]});
         assert_eq!(heard, json!({"listener": expected}));
         let lost = listener_line((Err(Failure::Gateway), None));
         assert!(lost.ends_with("}\n") && lost.matches('\n').count() == 1);
