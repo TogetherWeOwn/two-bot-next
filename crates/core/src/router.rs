@@ -511,8 +511,7 @@ impl InteractionRouter {
         }
     }
 
-    /// Activate the read-only preflight for the token-derived application in
-    /// its own TWO guild, independently of the moderation mutation gate.
+    /// Activate the read-only preflight for the token-derived application in its paired guild.
     pub fn enable_mod_preflight(&mut self, application_id: u64) {
         let guild = self.gates.configured_guild.map(|id| id.to_string());
         if assert_activation_permitted(
@@ -1402,7 +1401,6 @@ impl InteractionRouter {
         {
             merged.commands.push(crate::commands::game_price_command());
         }
-        // Like other optional reads, preflight uses a spare slot.
         if self.mod_preflight_application.is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
             merged.commands.push(
                 CommandDefinition::new(
