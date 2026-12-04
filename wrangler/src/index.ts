@@ -200,6 +200,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_MUSIC_ENABLED?: string;
   /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
   MUSIC_CONTROL_HMAC?: string;
+  TWO_GAME_PRICE?: string;
+  GAME_DATA_API_KEY?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
   CF_VERSION_METADATA?: { id: string };
   /** Dedicated control bearer secret; absent means no control operations. */
@@ -806,6 +808,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  if (env.TWO_GAME_PRICE === "1" && env.GAME_DATA_API_KEY) {
+    vars["TWO_GAME_PRICE"] = "1";
+    vars["GAME_DATA_API_KEY"] = env.GAME_DATA_API_KEY;
+  }
   // The cutover is deployment configuration and cannot be an ops override.
   if (env.V12_EFFECTIVE_AT !== undefined) {
     vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;

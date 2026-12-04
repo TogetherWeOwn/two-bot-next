@@ -12105,6 +12105,29 @@ async fn sole_ephemeral_reply(mock: &MockRest, case: &str) -> String {
     reply["data"]["content"].as_str().unwrap().to_owned()
 }
 
+#[tokio::test]
+async fn game_price_slash_edits_its_ephemeral_defer() {
+    use two_bot_core::commands::{game_price_command, GAME_PRICE_COMMAND};
+    let (mock, origin) = MockRest::start(vec![]).await;
+    let runtime = runtime_with_failing_store(gates(false, false), false, origin);
+    let lookup =
+        two_bot::game_price::PriceLookup::from_settings(Some("1"), Some("fixture-key".into()))
+            .expect("lookup");
+    runtime.enable_game_price(lookup);
+    runtime
+        .router()
+        .confirm_game_price_publication(&[game_price_command()]);
+    let title = option("title", CommandOptionValue::String("<@fixture>".into()));
+    runtime
+        .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
+        .await;
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(
+        mock.deferred_reply()["content"],
+        "Enter a game title, without Discord mentions or IDs."
+    );
+}
+
 // The router is the only answerer of `/kick`. A passing moderation gate or the
 // guild fence decides the interaction before the voice delegate is consulted,
 // so sitting in a voice room never shields a member from a moderator and a
