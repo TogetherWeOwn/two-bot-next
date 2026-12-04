@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use twilight_model::application::interaction::application_command::CommandOptionValue;
-use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
+use twilight_model::application::interaction::{Interaction, InteractionData};
 use twilight_model::channel::message::{ComponentType, MessageFlags};
 use twilight_model::gateway::event::Event;
 use two_bot_core::onboarding::*;
@@ -18,7 +18,7 @@ use two_bot_core::{
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
-    defer_ephemeral, picker_components, start_picker_components, START_BUTTON_ID,
+    defer_ephemeral, picker_components, start_picker_components,
 };
 use two_bot_discord::onboarding_permissions::MemberAccess;
 use two_bot_discord::{route_interaction, ActionExecutor, RoutedInteraction};
@@ -30,10 +30,8 @@ mod welcome_preview;
 pub(crate) use welcome_preview::{is_preview_control, owns_welcome_preview};
 
 fn component_id(interaction: &Interaction) -> Option<&str> {
-    match (interaction.kind, interaction.data.as_ref()) {
-        (InteractionType::MessageComponent, Some(InteractionData::MessageComponent(data))) => {
-            Some(data.custom_id.as_str())
-        }
+    match interaction.data.as_ref() {
+        Some(InteractionData::MessageComponent(data)) => Some(data.custom_id.as_str()),
         _ => None,
     }
 }
@@ -416,20 +414,6 @@ impl OnboardingRuntime {
             .executor
             .command_identities()
             .resolve_interaction(interaction)?;
-        let human = interaction
-            .member
-            .as_ref()
-            .and_then(|member| member.user.as_ref())
-            .is_some_and(|user| !user.bot);
-        if !human {
-            return None;
-        }
-        if is_start_control(&interaction) && !self.owns_start_control(&interaction) {
-            return None;
-        }
-        if component_id(&interaction) == Some(START_BUTTON_ID) {
-            return Some(interaction);
-        }
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(self.guild_id),
             scorecard: false,
@@ -443,32 +427,39 @@ impl OnboardingRuntime {
             onboarding_picker: true,
             session_picker: true,
         });
-        let eligible = if owns_welcome_preview(&interaction) {
-            // Refusals belong here too: defer before private authorization
-            // guidance, but never read settings for a non-admin.
-            !matches!(
-                route_interaction(&router, &interaction, None),
-                RoutedInteraction::Slash {
-                    outcome: two_bot_core::SlashOutcome::Ignore,
-                    ..
-                } | RoutedInteraction::Ignore
-            )
-        } else {
-            matches!(
-                route_interaction(&router, &interaction, None),
-                RoutedInteraction::Component {
-                    outcome: ComponentOutcome::Handled {
-                        handler: ComponentHandler::GamePicker | ComponentHandler::SessionPicker
-                    },
-                    ..
-                } | RoutedInteraction::Slash {
-                    outcome: SlashOutcome::Handled {
-                        handler: HandlerId::Reopen
-                    },
-                    ..
-                }
-            )
-        };
+        let eligible = interaction
+            .member
+            .as_ref()
+            .and_then(|member| member.user.as_ref())
+            .is_some_and(|user| !user.bot)
+            && (if owns_welcome_preview(&interaction) {
+                // Refusals belong here too: defer before private authorization
+                // guidance, but never read settings for a non-admin.
+                !matches!(
+                    route_interaction(&router, &interaction, None),
+                    RoutedInteraction::Slash {
+                        outcome: two_bot_core::SlashOutcome::Ignore,
+                        ..
+                    } | RoutedInteraction::Ignore
+                )
+            } else if is_start_control(&interaction) {
+                self.owns_start_control(&interaction)
+            } else {
+                matches!(
+                    route_interaction(&router, &interaction, None),
+                    RoutedInteraction::Component {
+                        outcome: ComponentOutcome::Handled {
+                            handler: ComponentHandler::GamePicker | ComponentHandler::SessionPicker
+                        },
+                        ..
+                    } | RoutedInteraction::Slash {
+                        outcome: SlashOutcome::Handled {
+                            handler: HandlerId::Reopen
+                        },
+                        ..
+                    }
+                )
+            });
         eligible.then_some(interaction)
     }
 
@@ -483,10 +474,9 @@ impl OnboardingRuntime {
         {
             return false;
         }
-        let Some(InteractionData::MessageComponent(data)) = interaction.data.as_ref() else {
-            return false;
-        };
-        let Some(message) = interaction.message.as_ref() else {
+        let (Some(InteractionData::MessageComponent(data)), Some(message)) =
+            (interaction.data.as_ref(), interaction.message.as_ref())
+        else {
             return false;
         };
         let ephemeral = message
@@ -806,7 +796,7 @@ impl OnboardingRuntime {
         at: &str,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
-            return self.reopen_menu(config, interaction, true).await;
+            return self.reopen_menu(config, interaction).await;
         }
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(config.guild_id),
@@ -831,7 +821,7 @@ impl OnboardingRuntime {
                 ..
             }
         ) {
-            return self.reopen_menu(config, interaction, false).await;
+            return self.reopen_menu(config, interaction).await;
         }
         let RoutedInteraction::Component {
             custom_id,
@@ -869,10 +859,7 @@ impl OnboardingRuntime {
                 .preview_game_selection(config, interaction, &keys, user.id.get())
                 .await;
         }
-        let from_start = matches!(
-            custom_id.as_str(),
-            START_GAME_SELECT_ID | START_SESSION_SELECT_ID
-        );
+        let from_start = is_start_control(interaction);
         if from_start {
             if let Err(content) = self.start_member_roles(user.id.get()).await {
                 return self.reply(interaction, content).await;
@@ -889,47 +876,44 @@ impl OnboardingRuntime {
         )
         .await
         .unwrap_or(Err(RuntimeError::Discord));
-        let error = match result {
-            Ok(completed) => {
-                if completed && from_start {
-                    two_bot_core::metrics::global().onboarding_start_completed();
-                }
-                return Ok(());
-            }
-            Err(error) => error,
-        };
-        tracing::warn!(
-            ?error,
-            ?handler,
-            "onboarding picker failed; attempting deferred error reply"
-        );
-        // The success rows commit before the reply, so a reply that never
-        // reached the member (or a timeout past the commit) must not leave
-        // them counted for a selection the member is told failed. Keys
-        // are per submission, so this is a no-op when nothing committed.
-        if let Err(retract) = retract_picker_rows(
-            &self.pool,
-            &config.guild_id.to_string(),
-            &user.id.get().to_string(),
-            at,
-        )
-        .await
-        {
+        if let Err(error) = result {
             tracing::warn!(
-                ?retract,
-                "could not retract picker rows after a failed reply"
+                ?error,
+                ?handler,
+                "onboarding picker failed; attempting deferred error reply"
             );
+            // The success rows commit before the reply, so a reply that never
+            // reached the member (or a timeout past the commit) must not leave
+            // them counted for a selection the member is told failed. Keys
+            // are per submission, so this is a no-op when nothing committed.
+            if let Err(retract) = retract_picker_rows(
+                &self.pool,
+                &config.guild_id.to_string(),
+                &user.id.get().to_string(),
+                at,
+            )
+            .await
+            {
+                tracing::warn!(
+                    ?retract,
+                    "could not retract picker rows after a failed reply"
+                );
+            }
+            let content = if matches!(error, RuntimeError::Role) {
+                PICKER_ROLE_FAILURE_REPLY
+            } else if handler == ComponentHandler::GamePicker {
+                "I couldn't finish your selection. Some game roles may already have changed. Please open the menu and try again."
+            } else {
+                "I couldn't finish routing your session selection. Please open the menu and try again."
+            };
+            // A delivered failure reply is terminal, not a reason to replay a
+            // member's command. Only failure to finish the defer stays retryable.
+            return self.reply(interaction, content).await;
         }
-        let content = if matches!(error, RuntimeError::Role) {
-            PICKER_ROLE_FAILURE_REPLY
-        } else if handler == ComponentHandler::GamePicker {
-            "I couldn't finish your selection. Some game roles may already have changed. Please open the menu and try again."
-        } else {
-            "I couldn't finish routing your session selection. Please open the menu and try again."
-        };
-        // A delivered failure reply is terminal, not a reason to replay a
-        // member's command. Only failure to finish the defer stays retryable.
-        self.reply(interaction, content).await
+        if from_start && matches!(result, Ok(true)) {
+            two_bot_core::metrics::global().onboarding_start(true);
+        }
+        Ok(())
     }
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
@@ -938,9 +922,7 @@ impl OnboardingRuntime {
             Ok(FreshRecipient::Ineligible) => {
                 Err("Accept the server rules, then open onboarding again.")
             }
-            Err(_) => {
-                Err("I couldn't check your membership. Please open onboarding and try again.")
-            }
+            Err(_) => Err("I couldn't check your membership. Open onboarding and try again."),
         }
     }
 
@@ -959,7 +941,6 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         interaction: &Interaction,
-        from_start: bool,
     ) -> Result<(), RuntimeError> {
         let Some(user) = interaction
             .member
@@ -971,13 +952,11 @@ impl OnboardingRuntime {
         if user.bot {
             return Ok(());
         }
-        let kind = if from_start {
-            Some(match config.gates.mode {
-                OnboardingMode::Session => PickerKind::Session,
-                OnboardingMode::Legacy | OnboardingMode::Anchor => PickerKind::Games,
-            })
-        } else {
-            reopen_kind(interaction)
+        let from_start = component_id(interaction) == Some(START_BUTTON_ID);
+        let kind = match (from_start, config.gates.mode) {
+            (true, OnboardingMode::Session) => Some(PickerKind::Session),
+            (true, OnboardingMode::Legacy | OnboardingMode::Anchor) => Some(PickerKind::Games),
+            (false, _) => reopen_kind(interaction),
         };
         let Some(kind) = kind else {
             return self
@@ -1055,7 +1034,7 @@ impl OnboardingRuntime {
         self.reply_with_menu(interaction, caption, &components)
             .await?;
         if from_start {
-            two_bot_core::metrics::global().onboarding_start_opened();
+            two_bot_core::metrics::global().onboarding_start(false);
         }
         Ok(())
     }

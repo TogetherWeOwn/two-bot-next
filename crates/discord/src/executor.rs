@@ -3113,34 +3113,6 @@ impl ActionExecutor {
         })
     }
 
-    /// Fetch the channel's most recent pin page for operator publication.
-    pub async fn fetch_channel_pins(
-        &self,
-        channel_id: &str,
-    ) -> Result<serde_json::Value, DiscordError> {
-        let req = Self::request_of(self.inner.factory.pins(snowflake(channel_id)?).limit(50))?;
-        let (res, _) = self.send_with_timeout(&req, Some(false)).await?;
-        if res.status != 200 {
-            return Err(throw_for_status(&res));
-        }
-        serde_json::from_slice(&res.body)
-            .map_err(|_| DiscordError::Unavailable("invalid channel pins response".into()))
-    }
-
-    pub async fn pin_message(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-    ) -> Result<(), DiscordError> {
-        let req = Self::request_of(
-            self.inner
-                .factory
-                .create_pin(snowflake(channel_id)?, snowflake(message_id)?),
-        )?;
-        let mut res = self.call_once_raw_paced(req, &[204]).await?;
-        res.complete_confirmed().await
-    }
-
     /// `PUT /channels/{c}/permissions/{g}` with decimal-string masks
     /// (legacy `putEveryoneOverwrite`, 200/204).
     pub async fn put_everyone_overwrite(

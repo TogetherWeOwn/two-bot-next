@@ -111,39 +111,17 @@ Discord or staging/production database test is needed to preview rendering.
 
 ## Reopen onboarding from #start-here
 
-The pinned **Open onboarding** button opens a new private picker in TWO after
-the member accepts the server rules. Session mode opens the session picker.
-Legacy and anchor modes open the games picker with the member's current roles
-preselected. Members can also use `/reopen` with `games` or `session`.
+After deployment, check the pins for **Open onboarding**. If absent, use the
+[command CLI bindings](command-publish.md) to run
+`two-bot commands onboarding-entry CHANNEL_ID --apply`. Add `--allow-live-guild`
+in TWO. Pin the reported message. To roll back, delete it.
 
-After the approved bot build is serving, use the same bot identity and shared
-send-admission bindings as the [command operator CLI](command-publish.md).
-In TWO Staging, use its bot and the staging `#start-here` channel ID. In TWO,
-add `--allow-live-guild` to each invocation.
-
-```sh
-two-bot commands onboarding-entry CHANNEL_ID
-two-bot commands onboarding-entry CHANNEL_ID --apply
-```
-
-The first command verifies the target and reports whether a pin exists. The
-second posts and pins one bot-authored message with mentions disabled. If the
-pin could not be confirmed, inspect the reported link and pin the existing
-message. The CLI recognizes a matching pin or recent unpinned post on retry.
-For rollback, remove this specific message after confirming its link.
-
-For the newcomer smoke, use a regular test member who has accepted the rules.
-Open the pin directly, confirm the picker is private, then submit an available
-option and check the private result. Compare the before and after values of
-`two_bot_onboarding_start_opens_total` and
-`two_bot_onboarding_start_completions_total` through the private
-[`/ops/metrics` scrape](runbook.md#logs-and-keepalive). An open counts after
-Discord accepts the private picker. A completion counts after a successful
-game-role apply or clear, or a session submission with a reachable destination,
-and after Discord accepts its reply. Preview, refused, failed and game dry-run
-submissions do not count. The two process counters have no labels or member-level
-records. Monitor their changes over the first seven days using scrape history
-to account for process restarts.
+For smoke, accept the rules as a regular test member, click the pinned button,
+verify the picker is private, and complete an available pick.
+In [`/ops/metrics`](runbook.md#logs-and-keepalive), confirm one additional
+`two_bot_onboarding_start_opens_total` and `two_bot_onboarding_start_completions_total`.
+These unlabelled process totals count opens and delivered game applies, clears
+or reachable session routes. Use scrape history across restarts.
 
 ## Prompt decisions
 

@@ -807,8 +807,7 @@ struct Values {
     disconnects: u64,
     missed_events: u64,
     rsvp_refused: u64,
-    onboarding_start_opens: u64,
-    onboarding_start_completions: u64,
+    onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
     interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
@@ -1175,20 +1174,13 @@ impl Metrics {
         values.rsvp_refused = values.rsvp_refused.saturating_add(1);
     }
 
-    pub fn onboarding_start_opened(&self) {
+    pub fn onboarding_start(&self, completed: bool) {
         let mut values = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.onboarding_start_opens = values.onboarding_start_opens.saturating_add(1);
-    }
-
-    pub fn onboarding_start_completed(&self) {
-        let mut values = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.onboarding_start_completions = values.onboarding_start_completions.saturating_add(1);
+        let count = &mut values.onboarding_start[usize::from(completed)];
+        *count = count.saturating_add(1);
     }
 
     /// One fire-and-forget voice command refused by the actor inbox gate.
@@ -2028,18 +2020,13 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out = String::with_capacity(16_384);
-        scalar(
-            &mut out,
+        let names = [
             "two_bot_onboarding_start_opens_total",
-            "counter",
-            values.onboarding_start_opens,
-        );
-        scalar(
-            &mut out,
             "two_bot_onboarding_start_completions_total",
-            "counter",
-            values.onboarding_start_completions,
-        );
+        ];
+        for (name, count) in names.into_iter().zip(values.onboarding_start) {
+            scalar(&mut out, name, "counter", count);
+        }
         // Process-lifetime identity, independent of image, clock and PID reuse.
         // Fixed numeric limbs avoid both unbounded labels and f64 precision loss.
         static PROCESS_INCARNATION: OnceLock<[u32; 4]> = OnceLock::new();
