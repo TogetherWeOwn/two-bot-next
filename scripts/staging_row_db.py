@@ -96,17 +96,23 @@ def main():
     action, lane = sys.argv[1:]
     if action not in {"create", "reset", "drop", "sweep", "verify"} or lane not in LANES:
         raise ValueError("invalid row lane or database command")
-    database = f"two_bot_staging_{lane}"
+    database = f"ts-two-bot-next-{lane}-db"
     target, role = (database, database) if action == "verify" else (CONTROL_DB, CONTROL_ROLE)
     env = connection(os.environ["ROW_DB_URL"], os.environ["ROW_DB_HOST"],
                      os.environ["ROW_DB_BRANCH"], target, role)
     if action == "verify":
         if psql(env, "SELECT current_database(), current_user") != f"{database}|{database}":
             raise ValueError("unexpected lane database or role")
+        run = os.environ["GITHUB_RUN_ID"]
+        marker = psql(env, "SELECT shobj_description(oid, 'pg_database') FROM pg_database"
+                           " WHERE datname = current_database() AND pg_get_userbyid(datdba) = 'two_bot_row_control'")
+        if not run.isdecimal() or not re.fullmatch(rf"two-bot-row:{run}:[0-9]+", marker):
+            raise ValueError("database is not owned by this workflow run")
         if psql(env, "SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)"
                      " AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)"
+                     " AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setrole = r.oid)"
                      " AND NOT EXISTS (SELECT FROM pg_database WHERE datallowconn"
-                     " AND datname NOT IN (current_database(), 'template1', 'postgres')"
+                     " AND datname NOT IN (current_database(), 'template1')"
                      " AND has_database_privilege(datname, 'CONNECT'))"
                      " FROM pg_roles r WHERE rolname = current_user") != "t":
             raise ValueError("lane login has elevated permissions, memberships, or access to another database")

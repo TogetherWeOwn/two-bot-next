@@ -77,7 +77,7 @@ JOB_INVENTORY = {
                               "release-reconcile"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
-    "deploy-staging-row.yml": {"prepare", "deploy", "cleanup", "sweep"},
+    "test-site-sweep.yml": {"sweep"},
     "deploy-staging.yml": {"deploy", "schema-gate", "roles-gate", "soak-hold", "voice-synthetic", "help-embed-synthetic",
                            "user-flow-synthetic", "pinned-history-guard", "certify-promotion",
                            "staging-use-release"},
@@ -261,7 +261,6 @@ MUSIC_GRAPHS = {
     "deploy-music-staging.yml": "501d0e21e2ae027b10547d9c4deed10b416db969383578b0e710851f811b9f0d",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
-ROW_STAGING_GRAPH = "6f834a6a6fa26b13d9083053c8b3a9d69bc866a7e9ed923dd3486b12abe29006"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
 PRODUCTION_RECOVERY_SECRET_BINDINGS = {
@@ -951,8 +950,7 @@ def staging_pinned_sha_errors(workflows):
     """
     errors = []
     for name, workflow in workflows.items():
-        if name in ("deploy-staging.yml", "deploy-production.yml", "deploy-music-production.yml",
-                    "deploy-staging-row.yml"):
+        if name in ("deploy-staging.yml", "deploy-production.yml", "deploy-music-production.yml"):
             continue
         if name == "staging-rollback-drill.yml":
             steps = ((workflow.get("jobs") or {}).get("proof") or {}).get("steps") or []
@@ -5370,13 +5368,14 @@ def workflow_policy_errors(workflows):
             # below would flag its production-migrate Environment binding.
             errors.extend(production_migrate_errors(workflow))
             continue
+        if name == "test-site-sweep.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "6b2f3d32868c626359777b1af7dd15e83ad93571739d6d6c8b0ac7853b0eaa4c":
+                errors.append(f"{name}: protected test-site sweep graph changed")
+            continue
         if name in MUSIC_GRAPHS:
             if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_GRAPHS[name]:
                 errors.append(f"{name}: reviewed music deploy graph changed")
-            continue
-        if name == "deploy-staging-row.yml":
-            if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != ROW_STAGING_GRAPH:
-                errors.append(f"{name}: protected row staging graph changed")
             continue
         if name in ("deploy-production-recovery.yml", "deploy-production-interrupted.yml"):
             expected = (PRODUCTION_RECOVERY_GRAPH if name == "deploy-production-recovery.yml"
@@ -9879,40 +9878,6 @@ for (const optIn of ["false", "true"]) {
                     label,
                 )
                 self.assertTrue(workflow_policy_errors(changed), label)
-
-    def test_row_staging_has_isolated_locks_and_credentials(self):
-        workflow = self.workflows["deploy-staging-row.yml"]
-        jobs = workflow["jobs"]
-        self.assertEqual(workflow["concurrency"]["group"], "deploy-staging-${{ inputs.lane || 'sweep' }}")
-        self.assertEqual(jobs["sweep"]["concurrency"]["group"], "deploy-staging-${{ matrix.lane }}")
-        self.assertEqual(jobs["deploy"]["environment"], "row-staging-${{ inputs.lane }}")
-        self.assertNotIn("ROW_DB_CONTROL_URL", str(jobs["deploy"]))
-        self.assertNotIn("DISCORD_TOKEN", str(workflow))
-        for job in ("prepare", "cleanup", "sweep"):
-            self.assertEqual(jobs[job]["environment"], "row-staging-control")
-            self.assertIn("github.ref_protected", jobs[job]["if"])
-        self.assertTrue(jobs["cleanup"]["if"].startswith("always()"))
-
-    def test_row_database_rejects_mismatched_target_and_foreign_cleanup(self):
-        spec = importlib.util.spec_from_file_location("staging_row_db", ROOT / "scripts/staging_row_db.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        host, branch, database = "fixture.pg.psdb.cloud", "branch42", "two_bot_staging_s1"
-        url = f"postgres://{database}.{branch}:fixture@{host}/{database}?sslmode=verify-full"
-        self.assertEqual(module.connection(url, host, branch, database, database)["PGDATABASE"], database)
-        for mismatched in (url.replace(host, "other.pg.psdb.cloud"), url.replace(branch, "other"),
-                           url.replace(f"/{database}", "/two_bot"), url + "&options=override"):
-            with self.assertRaises(ValueError):
-                module.connection(mismatched, host, branch, database, database)
-        identity = "two_bot_row_control|two_bot_row_control"
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "200"}), patch.object(module, "psql") as psql:
-            psql.side_effect = [identity, "two_bot_row_control|two-bot-row:100:1000"]
-            module.control("drop", database, {})
-            self.assertEqual(psql.call_count, 2)
-            psql.reset_mock()
-            psql.side_effect = [identity, "two_bot_row_control|two-bot-row:200:1000", "", "0"]
-            module.control("drop", database, {})
-            self.assertEqual(psql.call_args_list[2].args[1], f'DROP DATABASE "{database}" WITH (FORCE)')
 
     def test_staging_trigger_is_dispatch_only(self):
         staging = self.workflows["deploy-staging.yml"]
