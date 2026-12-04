@@ -283,6 +283,11 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   The private response includes a display name only when confirmation opts in
   and Discord provides one. A definite member refusal lets the same pick try
   another candidate. An uncertain confirmation keeps its fence until expiry.
+  When playback drains the queue, the actor captures its empty revision and
+  runs one pick for that revision. It shuffles across members, excludes the
+  last 50 recordings and tries up to four candidates. An intervening request
+  wins the queue turn. With no confirmed pick the idle card prompts listeners
+  to queue a track, and the session retains its five-minute idle limit.
 - Member-typed search text travels only in the signed body of
   `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
   characters). No control

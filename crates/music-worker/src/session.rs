@@ -12,7 +12,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use chacha20poly1305::aead::rand_core::{OsRng, RngCore};
 use futures_util::FutureExt;
 use music_core::card::Status;
 use music_core::queue::{Limits, Queue, Track};
@@ -31,8 +30,12 @@ use two_bot_core::Secret;
 use crate::now_playing::{self, CardConfig, Delivery, View};
 
 const IDLE: Duration = Duration::from_secs(300);
+const MAX_TRACK_LENGTH: Duration = Duration::from_secs(20 * 60);
 const SESSION: &str = "x-music-session";
-const TURN: Duration = Duration::from_secs(5);
+
+#[path = "session_autoplay.rs"]
+mod autoplay;
+use autoplay::Autoplay;
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -55,15 +58,6 @@ struct Pick {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
-    AutoplayPick {
-        user_id: String,
-        recording_mbid: String,
-        candidate_version: String,
-        duration_ms: u64,
-        queue_revision: u64,
-        switch_revision: u64,
-        display_name: Option<String>,
-    },
     ReserveAutoplay {
         confirmation: Confirmation,
     },
@@ -117,7 +111,7 @@ impl Session {
         Self {
             queue: Queue::new(Limits {
                 per_member: 10,
-                max_track_length: Duration::from_secs(20 * 60),
+                max_track_length: MAX_TRACK_LENGTH,
                 fair: true,
             }),
             paused: false,
@@ -131,6 +125,7 @@ impl Session {
     }
 
     fn reserve(&mut self, confirmation: &Confirmation) -> Result<(), StatusCode> {
+        let revision = self.autoplay_revision();
         let pick = self
             .pick
             .as_mut()
@@ -139,7 +134,7 @@ impl Session {
                     && !pick.reserved
                     && TurnDeadline::now() < pick.expires
                     && pick.confirmation == *confirmation
-                    && self.queue.autoplay_revision() == Some(pick.revision)
+                    && revision == Some(pick.revision)
             })
             .ok_or(StatusCode::CONFLICT)?;
         pick.reserved = true;
@@ -205,9 +200,7 @@ impl Session {
             }
             Control::Stop => self.stop(),
             Control::Status => return Ok(()),
-            Control::AutoplayPick { .. } | Control::ReserveAutoplay { .. } => {
-                return Err(StatusCode::BAD_REQUEST)
-            }
+            Control::ReserveAutoplay { .. } => return Err(StatusCode::BAD_REQUEST),
         }
         self.activity = Instant::now();
         Ok(())
@@ -391,7 +384,8 @@ struct Shared {
     session: Mutex<Session>,
     ready: Notify,
     key: Secret<HeaderValue>,
-    autoplay: (reqwest::Client, HeaderValue, u64, String),
+    autoplay: Autoplay,
+    autoplay_ready: Notify,
     settled: Notify,
 }
 
@@ -412,7 +406,11 @@ impl Shared {
         let Ok(mut session) = self.session.lock() else {
             return Frame::End;
         };
+        let before = session.autoplay_revision();
         let frame = session.frame(client, runner);
+        if before.is_none() && session.autoplay_revision().is_some() {
+            self.autoplay_ready.notify_one();
+        }
         if let Some(reports) = reports {
             reports.observe(sent, &session, &frame);
         }
@@ -442,87 +440,9 @@ async fn control(
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let command = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    match command {
-        Control::AutoplayPick {
-            user_id,
-            recording_mbid,
-            candidate_version,
-            duration_ms,
-            queue_revision,
-            switch_revision,
-            display_name,
-        } => {
-            let mut rng = [0; 16];
-            OsRng
-                .try_fill_bytes(&mut rng)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let attempt_id = format!("{:032x}", u128::from_be_bytes(rng));
-            let (http, epoch, guild, endpoint) = &shared.autoplay;
-            let track = Track {
-                recording_mbid: recording_mbid.clone(),
-                duration: Duration::from_millis(duration_ms),
-            };
-            music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let confirmation = Confirmation {
-                guild_id: guild.to_string(),
-                user_id,
-                recording_mbid,
-                candidate_version,
-                attempt_id: attempt_id.clone(),
-            };
-            // Start the actor's clock before GuildMusic starts its own turn.
-            let now = TurnDeadline::now();
-            let expires = now + TURN;
-            let request = http
-                .post(endpoint)
-                .header(SESSION, shared.key.expose().clone())
-                .header("x-music-epoch", epoch.clone())
-                .json(&json!({ "confirmation": confirmation, "switch_revision": switch_revision }));
-            {
-                let mut session = shared.lock()?;
-                if session.stopped
-                    || session.pick.as_ref().is_some_and(|pick| pick.expires > now)
-                    || session.queue.autoplay_revision() != Some(queue_revision)
-                    || session.queue.recently_played(&track.recording_mbid)
-                {
-                    return Err(StatusCode::CONFLICT);
-                }
-                session.pick = Some(Pick {
-                    confirmation,
-                    track,
-                    revision: queue_revision,
-                    expires,
-                    reserved: false,
-                });
-            }
-            return tokio::spawn(async move {
-                let confirmed = timeout_at(expires, async {
-                    let response = request.send().await.ok()?.error_for_status().ok()?;
-                    let body = response.json::<serde_json::Value>().await.ok()?;
-                    if body["attempt_id"].as_str()? != attempt_id {
-                        return None;
-                    }
-                    body["show_name"].as_bool()
-                })
-                .await
-                .ok()
-                .flatten();
-                let result = shared
-                    .lock()?
-                    .finish_pick(&attempt_id, confirmed, display_name);
-                shared.settled.notify_waiters();
-                result?;
-                shared.ready.notify_one();
-                Ok(StatusCode::NO_CONTENT.into_response())
-            })
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        }
-        Control::ReserveAutoplay { confirmation } => {
-            shared.lock()?.reserve(&confirmation)?;
-            return Ok(StatusCode::NO_CONTENT.into_response());
-        }
-        _ => {}
+    if let Control::ReserveAutoplay { confirmation } = command {
+        shared.lock()?.reserve(&confirmation)?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let mut session = loop {
         let settled = shared.settled.notified();
@@ -553,11 +473,16 @@ async fn control(
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
         })).into_response());
     }
+    let before = session.autoplay_revision();
     session.apply(command)?;
+    if before.is_none() && session.autoplay_revision().is_some() {
+        shared.autoplay_ready.notify_one();
+    }
     if session.stopped {
         shared.settled.notify_waiters();
     }
-    if session.stopped || session.queue.current().is_some() {
+    if session.stopped || session.queue.current().is_some() || session.autoplay_revision().is_some()
+    {
         shared.ready.notify_one();
     }
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -617,12 +542,13 @@ pub async fn serve(
         ready: Notify::new(),
         key,
         settled: Notify::new(),
-        autoplay: (
-            http.clone(),
-            epoch.clone(),
+        autoplay_ready: Notify::new(),
+        autoplay: Autoplay {
+            http: http.clone(),
+            epoch: epoch.clone(),
             guild,
-            "https://music.internal/autoplay".into(),
-        ),
+            endpoint: "https://music.internal/autoplay".into(),
+        },
     });
     let app = app(shared.clone());
     let cards = CardConfig::from_env(&env);
@@ -664,6 +590,7 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        let autoplay = tokio::spawn(shared.clone().run_autoplay(client.clone()));
         let publisher = cards.clone().map(|config| {
             let shared = shared.clone();
             let mut headers = axum::http::HeaderMap::new();
@@ -730,6 +657,8 @@ pub async fn serve(
             s.stop();
             s.job.take()
         });
+        autoplay.abort();
+        let _ = autoplay.await;
         for mut task in [publisher, report_task].into_iter().flatten() {
             if timeout(Duration::from_secs(6), &mut task).await.is_err() {
                 task.abort();
