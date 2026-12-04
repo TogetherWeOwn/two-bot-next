@@ -65,10 +65,7 @@ export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
 }
 
-/**
- * Exactly a guild then one setting, byte for byte as two-bot writes it, so a
- * repeated or escaped key can't hide a second value. Anything else is refused.
- */
+/** A guild then one setting, byte for byte as two-bot writes it: no repeated or escaped key. */
 function settingsChange(body: Uint8Array): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);

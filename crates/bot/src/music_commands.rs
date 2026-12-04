@@ -79,7 +79,6 @@ pub enum Reply {
     },
 }
 
-/// How the now-playing card picks its accent color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Accent {
@@ -87,7 +86,6 @@ pub enum Accent {
     Cover,
 }
 
-/// One staff change to the guild's music settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
     Autoplay(bool),

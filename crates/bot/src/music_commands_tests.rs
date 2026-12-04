@@ -717,13 +717,11 @@ impl MusicControl for Staffed {
     }
     fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
         self.0.lock().unwrap().push((guild_id, setting));
-        let accent = Accent::Cover;
-        Box::pin(async move {
-            Ok(Settings {
-                autoplay: true,
-                accent,
-            })
-        })
+        let saved = Settings {
+            autoplay: true,
+            accent: Accent::Cover,
+        };
+        Box::pin(async move { Ok(saved) })
     }
 }
 

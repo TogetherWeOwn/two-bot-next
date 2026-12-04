@@ -80,11 +80,8 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
 test("the control entrypoint routes settings to the deployment guild's object only", async () => {
   const seen: string[] = [];
   const object = (name: string) => ({ fetch: async () => (seen.push(name), new Response("ok")) });
-  const env = {
-    MUSIC_GUILD_ID: GUILD,
-    GUILD_MUSIC: { getByName: (name: string) => object(`guild:${name}`) },
-    CATALOGUE: { getByName: (name: string) => object(`catalogue:${name}`) },
-  };
+  const named = (kind: string) => ({ getByName: (name: string) => object(`${kind}:${name}`) });
+  const env = { MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: named("guild"), CATALOGUE: named("catalogue") };
   const control = new MusicControl({} as ExecutionContext, env as never);
   const post = (path: string) => new Request(`https://two-music.internal${path}`, { method: "POST" });
   assert.equal((await control.fetch(post(TARGET))).status, 200);
