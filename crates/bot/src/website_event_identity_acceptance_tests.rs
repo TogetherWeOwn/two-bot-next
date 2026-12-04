@@ -174,7 +174,7 @@ fn identity_invalid_snapshots() -> Vec<(&'static str, Value)> {
 async fn tick_events(
     pool: &PgPool,
     rest: &ActionExecutor,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(), ErrorClass> {
     run_once(
@@ -221,7 +221,7 @@ async fn identity_invalid_snapshots_never_reach_storage() {
     )
     .await;
     let pool = poison_pool();
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
     for (label, _) in &snapshots {
         assert_eq!(
@@ -294,7 +294,7 @@ async fn identity_invalid_snapshots_preserve_mirror_and_valid_controls_publish()
     let expected_requests = responses.len();
     let mock = MockRest::start(responses, ScriptedResponse::status(500)).await;
     let rest = executor(&mock);
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
 
     tick_events(&pool, &rest, &observation, &shutdown)

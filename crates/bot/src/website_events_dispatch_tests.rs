@@ -46,7 +46,7 @@ fn wired_context(mock: &MockRest) -> Context {
         pool,
         rest: executor(mock),
         guild: GUILD.to_owned(),
-        observation: Mutex::new(()),
+        observation: ObservationLane::default(),
         events_gate: JobGate::default(),
     }
 }
