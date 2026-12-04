@@ -101,7 +101,6 @@ fn payload(
         let now = UNIX_EPOCH.elapsed().ok()?;
         Some(now.as_secs() + track.duration.saturating_sub(view.position).as_secs())
     });
-    let emoji = |name: &str| config.emoji(name);
     let card = Card {
         marker: &config.marker,
         revision: rev,
@@ -115,7 +114,7 @@ fn payload(
         resumable: view.track.is_some(),
         quality: "",
         placeholder: &config.placeholder,
-        emoji: &emoji,
+        emoji: &|name| config.emoji(name),
     };
     let rendered = render(&card);
     if rendered.art_contract_failure {
@@ -190,7 +189,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
     send: impl Fn(Value) -> F,
 ) {
     let mut posted = None;
-    let mut created = false;
     let mut metadata = Value::Null;
     let mut cached = None;
     let mut first = None;
@@ -222,7 +220,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
             if posted.as_ref() != Some(&state) || current.terminal {
                 revision += 1;
                 let now = Instant::now().into_std();
-                let create = !created && retry_create(Some(*first.get_or_insert(now)), now);
+                let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let update = payload(&config, &current, &metadata, accent, revision, create);
                 let delivery = send(update).await;
                 if current.terminal {
@@ -231,10 +229,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 match delivery {
                     Delivery::End => return,
                     Delivery::Backoff(wait) => sleep(wait).await,
-                    Delivery::Delivered => {
-                        created = true;
-                        posted = Some(state);
-                    }
+                    Delivery::Delivered => posted = Some(state),
                 }
             }
         }

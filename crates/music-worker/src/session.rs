@@ -265,9 +265,18 @@ pub async fn serve(
         key,
     });
     let app = app(shared.clone());
-    let http = reqwest::Client::builder()
+    // The Containers proxy mounts this CA at runtime. Trust it only for the private hop.
+    let pem =
+        std::fs::read("/etc/cloudflare/certs/cloudflare-containers-ca.crt").unwrap_or_default();
+    let mut http = reqwest::Client::builder()
+        .https_only(true)
+        .tls_built_in_root_certs(false)
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    for ca in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| Failure::Config)? {
+        http = http.add_root_certificate(ca);
+    }
+    let http = http
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| Failure::Config)?;
@@ -277,7 +286,7 @@ pub async fn serve(
             loop {
                 sleep(Duration::from_secs(30)).await;
                 let result = http
-                    .post("http://music.internal/heartbeat")
+                    .post("https://music.internal/heartbeat")
                     .header("x-music-epoch", epoch.clone())
                     .header(SESSION, shared.key.expose().clone())
                     .header("x-music-card", if cards.is_some() { "1" } else { "0" })
@@ -338,7 +347,7 @@ pub async fn serve(
                 },
                 move |body| {
                     let request = http
-                        .post("http://music.internal/card")
+                        .post("https://music.internal/card")
                         .headers(headers.clone())
                         .timeout(Duration::from_secs(15))
                         .json(&body);
