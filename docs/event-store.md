@@ -133,10 +133,8 @@ The reader has a two-second deadline and does not run as a background job.
 
 ### Sizing telemetry
 
-Scrape `/metrics?view=event-store` or the authenticated Worker route
-`/ops/metrics?view=event-store` for the `two_bot_event_store_` metrics below.
-The sampler reads every 15 minutes with capture and retention execute
-enabled, and serves zeros without sampling when capture is off.
+Read `two_bot_event_store_` metrics from the authenticated `/ops/metrics?view=event-store` route (`/metrics?view=event-store` in the container).
+The sampler reads every 15 minutes with capture and retention execute enabled and serves zeros with capture off.
 
 | Metric suffix | Reading |
 | --- | --- |

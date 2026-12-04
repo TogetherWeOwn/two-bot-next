@@ -163,6 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn scrape_exposes_statbot_zeros_without_capture() {
+        let _sample_guard = crate::event_store_metrics::SAMPLE_TEST_LOCK.lock().await;
         let app = router();
         let body = scrape_path(&app, "/metrics?view=event-store").await;
         assert!(body

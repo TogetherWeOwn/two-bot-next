@@ -6,34 +6,28 @@ use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(900);
 const DAY: Duration = Duration::from_secs(86_400);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Closed vocabulary. Historical or newly introduced kinds outside this list
-// contribute to `other` until they are explicitly added.
+// Kinds outside this fixed vocabulary contribute to `other`.
 const KINDS: &str = "
-AUTO_MODERATION_ACTION_EXECUTION AUTO_MODERATION_RULE_CREATE AUTO_MODERATION_RULE_DELETE
-AUTO_MODERATION_RULE_UPDATE CHANNEL_PINS_UPDATE ENTITLEMENT_CREATE ENTITLEMENT_DELETE
-ENTITLEMENT_UPDATE GUILD_AUDIT_LOG_ENTRY_CREATE GUILD_BAN_ADD GUILD_BAN_REMOVE
-GUILD_EMOJIS_UPDATE GUILD_INTEGRATIONS_UPDATE GUILD_MEMBER_ADD GUILD_MEMBER_REMOVE
-GUILD_MEMBER_UPDATE GUILD_SCHEDULED_EVENT_CREATE GUILD_SCHEDULED_EVENT_DELETE
-GUILD_SCHEDULED_EVENT_UPDATE GUILD_SCHEDULED_EVENT_USER_ADD GUILD_SCHEDULED_EVENT_USER_REMOVE
-GUILD_SOUNDBOARD_SOUND_CREATE GUILD_SOUNDBOARD_SOUND_DELETE GUILD_SOUNDBOARD_SOUND_UPDATE
-GUILD_SOUNDBOARD_SOUNDS_UPDATE GUILD_STICKERS_UPDATE INTEGRATION_CREATE INTEGRATION_DELETE
-INTEGRATION_UPDATE INTERACTION_CREATE INVITE_CREATE INVITE_DELETE MESSAGE_CREATE MESSAGE_DELETE
-MESSAGE_DELETE_BULK MESSAGE_POLL_CREATE MESSAGE_POLL_VOTE_ADD MESSAGE_POLL_VOTE_REMOVE
-MESSAGE_REACTION_ADD MESSAGE_REACTION_REMOVE MESSAGE_REACTION_REMOVE_ALL
+AUTO_MODERATION_ACTION_EXECUTION AUTO_MODERATION_RULE_CREATE AUTO_MODERATION_RULE_DELETE AUTO_MODERATION_RULE_UPDATE
+CHANNEL_PINS_UPDATE ENTITLEMENT_CREATE ENTITLEMENT_DELETE ENTITLEMENT_UPDATE GUILD_AUDIT_LOG_ENTRY_CREATE GUILD_BAN_ADD
+GUILD_BAN_REMOVE GUILD_EMOJIS_UPDATE GUILD_INTEGRATIONS_UPDATE GUILD_MEMBER_ADD GUILD_MEMBER_REMOVE GUILD_MEMBER_UPDATE
+GUILD_SCHEDULED_EVENT_CREATE GUILD_SCHEDULED_EVENT_DELETE GUILD_SCHEDULED_EVENT_UPDATE GUILD_SCHEDULED_EVENT_USER_ADD
+GUILD_SCHEDULED_EVENT_USER_REMOVE GUILD_SOUNDBOARD_SOUND_CREATE GUILD_SOUNDBOARD_SOUND_DELETE GUILD_SOUNDBOARD_SOUND_UPDATE
+GUILD_SOUNDBOARD_SOUNDS_UPDATE GUILD_STICKERS_UPDATE INTEGRATION_CREATE INTEGRATION_DELETE INTEGRATION_UPDATE
+INTERACTION_CREATE INVITE_CREATE INVITE_DELETE MESSAGE_CREATE MESSAGE_DELETE MESSAGE_DELETE_BULK MESSAGE_POLL_CREATE
+MESSAGE_POLL_VOTE_ADD MESSAGE_POLL_VOTE_REMOVE MESSAGE_REACTION_ADD MESSAGE_REACTION_REMOVE MESSAGE_REACTION_REMOVE_ALL
 MESSAGE_REACTION_REMOVE_EMOJI MESSAGE_UPDATE PRESENCE_UPDATE SNAPSHOT_AUDIT_LOG SNAPSHOT_CHANNEL
-SNAPSHOT_PERMISSION_OVERWRITE SNAPSHOT_PIN SNAPSHOT_POLL_VOTER SNAPSHOT_REACTION_USER
-SNAPSHOT_ROLE SNAPSHOT_THREAD STAGE_INSTANCE_CREATE STAGE_INSTANCE_DELETE STAGE_INSTANCE_UPDATE
-SUBSCRIPTION_CREATE SUBSCRIPTION_DELETE SUBSCRIPTION_UPDATE THREAD_CREATE THREAD_DELETE
-THREAD_LIST_SYNC THREAD_MEMBER_ADD THREAD_MEMBER_REMOVE THREAD_MEMBER_UPDATE THREAD_UPDATE
-TYPING_START_ROLLUP VOICE_CHANNEL_EFFECT_SEND VOICE_CHANNEL_STATUS_UPDATE VOICE_SERVER_UPDATE
-VOICE_STATE_UPDATE WEBHOOKS_UPDATE room_created room_deleted room_peak room_renamed
+SNAPSHOT_PERMISSION_OVERWRITE SNAPSHOT_PIN SNAPSHOT_POLL_VOTER SNAPSHOT_REACTION_USER SNAPSHOT_ROLE SNAPSHOT_THREAD
+STAGE_INSTANCE_CREATE STAGE_INSTANCE_DELETE STAGE_INSTANCE_UPDATE SUBSCRIPTION_CREATE SUBSCRIPTION_DELETE SUBSCRIPTION_UPDATE
+THREAD_CREATE THREAD_DELETE THREAD_LIST_SYNC THREAD_MEMBER_ADD THREAD_MEMBER_REMOVE THREAD_MEMBER_UPDATE THREAD_UPDATE
+TYPING_START_ROLLUP VOICE_CHANNEL_EFFECT_SEND VOICE_CHANNEL_STATUS_UPDATE VOICE_SERVER_UPDATE VOICE_STATE_UPDATE
+WEBHOOKS_UPDATE room_created room_deleted room_peak room_renamed
 ";
 
 #[derive(Default)]
@@ -61,6 +55,8 @@ struct Rollup {
 }
 
 static SAMPLE: LazyLock<RwLock<Sample>> = LazyLock::new(RwLock::default);
+#[cfg(test)]
+pub(crate) static SAMPLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3]) -> bool {
     capture_flags
@@ -68,11 +64,7 @@ pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3])
         .any(|flag| two_bot::event_capture::enabled(flag, retention))
 }
 
-pub(crate) fn start(
-    pool: PgPool,
-    guild: u64,
-    mut shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
+pub(crate) fn start(pool: PgPool, guild: u64, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
     publish(Sample {
         enabled: true,
         ..Sample::default()
@@ -80,7 +72,7 @@ pub(crate) fn start(
     tokio::spawn(async move {
         tokio::select! {
             biased;
-            _ = shutdown.wait_for(|stopping| *stopping) => {}
+            _ = stop.wait_for(|stopping| *stopping) => {}
             () = run(pool, guild) => {}
         }
     })
@@ -149,8 +141,7 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     )
     .fetch_one(&mut *tx)
     .await?;
-    // pg_stats exposes ANALYZE's table-wide estimates. The query never scans
-    // event_store or returns event values outside the fixed metric vocabulary.
+    // Read table-wide ANALYZE estimates for the fixed vocabulary from pg_stats.
     let estimates: Vec<(String, f32)> = sqlx::query_as(
         "SELECT kind, frequency FROM pg_stats s,
              unnest(s.most_common_vals::text::text[], s.most_common_freqs) AS m(kind, frequency)
@@ -160,8 +151,7 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     .bind(KINDS.split_ascii_whitespace().collect::<Vec<_>>())
     .fetch_all(&mut *tx)
     .await?;
-    // The existing history cursor is updated atomically with a committed page.
-    // Its timestamp measures progress staleness during a run.
+    // The history cursor is updated atomically with each committed page.
     let backfill_lag = sqlx::query_scalar(
         "SELECT CASE WHEN count(*) <= 1024 THEN
               extract(epoch FROM statement_timestamp() - least(statement_timestamp(),
@@ -212,8 +202,7 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
         ),
         None => ("NULL::float8", String::new()),
     };
-    // Only the aggregate exits Postgres. The provider may restrict query
-    // stats to the current user, which is also the normal rollup login.
+    // Return only aggregates for the current database login.
     let totals = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT sum(s.calls)::bigint AS calls,
                 coalesce(sum(s.total_exec_time) / nullif(sum(s.calls), 0) / 1000, 0) AS mean_seconds,
@@ -233,6 +222,7 @@ pub(crate) fn exposition() -> String {
     let sample = SAMPLE.read().unwrap_or_else(|error| error.into_inner());
     let mut out = String::new();
     let storage = &sample.storage;
+    let backfill_lag = storage.backfill_lag;
     let rollup = &sample.rollup;
     let mut gauge = |name: &str, value: f64| {
         let _ = writeln!(
@@ -246,11 +236,8 @@ pub(crate) fn exposition() -> String {
     gauge("table_bytes", storage.table_bytes as f64);
     gauge("index_bytes", storage.index_bytes as f64);
     gauge("growth_bytes_per_day", sample.bytes_per_day);
-    gauge("backfill_lag_seconds", storage.backfill_lag.unwrap_or(0.0));
-    gauge(
-        "backfill_lag_observed",
-        flag(storage.backfill_lag.is_some()),
-    );
+    gauge("backfill_lag_seconds", backfill_lag.unwrap_or(0.0));
+    gauge("backfill_lag_observed", flag(backfill_lag.is_some()));
     gauge("rollup_calls", rollup.calls.unwrap_or(0) as f64);
     gauge("rollup_latency_observed", flag(rollup.calls.is_some()));
     gauge("rollup_latency_seconds", rollup.mean_seconds);
@@ -304,7 +291,21 @@ mod tests {
                ('history-metadata:7:2', now() - interval '60 seconds'),
                ('history-metadata:77:1', now());")
             .execute(pool).await.unwrap();
-        let storage = storage(pool, 7).await.unwrap();
+        let _sample_guard = SAMPLE_TEST_LOCK.lock().await;
+        let (shutdown, stopping) = watch::channel(false);
+        let task = start(pool.clone(), 7, stopping);
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            while SAMPLE.read().unwrap().timestamp == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        let sample = std::mem::take(&mut *SAMPLE.write().unwrap());
+        observed.expect("sampler should publish its first snapshot");
+        assert!(sample.enabled);
+        let storage = sample.storage;
         assert_eq!(storage.rows["MESSAGE_CREATE"], 50.0);
         assert_eq!(storage.rows["other"], 50.0);
         assert!(storage.table_bytes > 0 && storage.index_bytes > 0);
