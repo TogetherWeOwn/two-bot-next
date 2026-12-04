@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
 import { interaction } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
+import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
 export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";
@@ -9,11 +10,9 @@ export { ContainerProxy } from "@cloudflare/containers";
 
 const utf8 = new TextEncoder();
 
-interface Env {
+interface Env extends NntuneEnv {
   CATALOGUE: DurableObjectNamespace<Catalogue>;
   MUSIC_CONTROL_HMAC: string;
-  NNTUNE_API_BASE: string;
-  NNTUNE_API_KEY: string;
 }
 
 const HOUR = 60 * 60 * 1000;
@@ -91,14 +90,11 @@ function trackRow(value: Record<string, unknown>) {
 }
 
 async function page(env: Env, cursor: string | null) {
-  const base = new URL(env.NNTUNE_API_BASE);
-  if (base.origin !== env.NNTUNE_API_BASE.replace(/\/$/, "") || base.protocol !== "https:"
-    || base.port || !(base.hostname === "nntune.com" || base.hostname.endsWith(".nntune.com"))
-    || !env.NNTUNE_API_KEY?.startsWith("ntk_")) throw Error("invalid NNTune configuration");
+  const { base, headers } = nntuneApi(env);
   const url = new URL("/v1/tracks", base);
   if (cursor !== null) url.searchParams.set("cursor", cursor);
   const response = await fetch(url, {
-    headers: { authorization: `Bearer ${env.NNTUNE_API_KEY}` },
+    headers,
     redirect: "manual", signal: AbortSignal.timeout(10_000),
   });
   if (response.status !== 200 || !response.body) throw Error("catalogue response failed");

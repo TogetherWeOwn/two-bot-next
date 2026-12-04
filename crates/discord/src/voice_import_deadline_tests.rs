@@ -71,7 +71,7 @@ fn recorded() -> Recorded {
 /// real `https://cdn.discordapp.com/...` URL, so production URL
 /// validation is exercised unchanged.
 fn api_for(addr: SocketAddr) -> RoomHttp {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mut api = RoomHttp::with_origin(
         "loopback-only-test-token".to_owned(),
         "http://127.0.0.1/api/v10".to_owned(),

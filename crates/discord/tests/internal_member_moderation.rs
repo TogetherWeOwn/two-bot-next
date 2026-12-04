@@ -39,7 +39,7 @@ const NOW_ISO: &str = "2023-11-14T22:13:20.000Z";
 // Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    two_bot_testsupport::rustls_provider()
         .secure_random
         .fill(&mut bytes)
         .expect("OS randomness for the test audit key");
@@ -89,7 +89,7 @@ fn executor<S>(store: S, mock: &MockRest) -> InternalMemberExecutor<S>
 where
     S: two_bot_core::member_moderation::MemberModerationStore + Clone,
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     InternalMemberExecutor::new(
         store,
         ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap(),
@@ -568,7 +568,7 @@ async fn ledger_rows_match_slash_path_exactly() {
 #[tokio::test]
 async fn disabled_config_or_unresolved_identity_refuses_before_store() {
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let closed = InternalMemberExecutor::new(
         MemMemberStore::new(),
         ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap(),
@@ -747,7 +747,7 @@ impl TestDb {
 }
 
 fn pg_executor(db: &TestDb, mock: &MockRest) -> InternalMemberExecutor<PgMemberModerationStore> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     InternalMemberExecutor::new(
         PgMemberModerationStore::new(db.fixture.pool().clone(), GUILD),
         ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap(),

@@ -1,16 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import type { Press } from "./interactions.ts";
+import type { NntuneEnv } from "./nntune.ts";
 
-export interface MusicEnv {
+export interface MusicEnv extends NntuneEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_BOT: DurableObjectNamespace<MusicBot>;
   /** Active identities 1..K (K <= 3); anything else is an empty pool. */
   MUSIC_POOL_SIZE?: string;
   /** The one guild this deployment serves; the pool's credentials never span guilds. */
   MUSIC_GUILD_ID?: string;
-  NNTUNE_API_BASE?: string;
-  NNTUNE_API_KEY?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
   /** Each identity's application public key (hex), for its Interactions Endpoint. */
   [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;

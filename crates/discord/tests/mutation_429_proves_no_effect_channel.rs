@@ -43,7 +43,7 @@ const TIME: &str = "2026-09-30T00:00:00.000Z";
 // Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    two_bot_testsupport::rustls_provider()
         .secure_random
         .fill(&mut bytes)
         .expect("OS randomness for the test audit key");
@@ -558,7 +558,7 @@ fn request(action: &str, extra: Value) -> InternalChannelRequest {
 }
 
 fn executor(pool: PgPool, mock: &MockRest) -> InternalChannelExecutor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     InternalChannelExecutor::new(
         ChannelModerationStore::from_pool(pool),
         ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap(),

@@ -1389,7 +1389,7 @@ mod tests {
 
     impl RoleRest {
         async fn start(script: Vec<(u16, Value)>) -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = two_bot_testsupport::rustls_provider().install_default();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let script = Arc::new(Mutex::new(VecDeque::from(script)));
             let recorded = Arc::clone(&requests);

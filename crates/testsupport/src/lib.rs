@@ -11,6 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+/// The rustls crypto provider tests install before building twilight or
+/// hyper-rustls clients: aws-lc-rs, the same provider as production, which
+/// offers hybrid X25519MLKEM768 key exchange first.
+pub fn rustls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Validate before any connection is opened. Errors never echo the URL.
 ///
 /// Only the passwordless test principal on the named disposable service is

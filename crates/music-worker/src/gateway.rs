@@ -145,7 +145,7 @@ async fn run_with(
 ) -> Result<usize, Failure> {
     let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
     let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut link = Link {
         shard: Shard::with_config(ShardId::ONE, config),
         ended: false,

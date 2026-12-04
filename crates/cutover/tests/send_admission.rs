@@ -22,7 +22,7 @@ struct MockDiscord {
 
 impl MockDiscord {
     async fn start(status: u16, body: &'static str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let count = Arc::new(AtomicUsize::new(0));

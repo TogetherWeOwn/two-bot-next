@@ -1,4 +1,6 @@
 FROM rust:1.100-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS native-builder
+# Build aws-lc-sys from its bundled, lockfile-pinned sources, never a system AWS-LC.
+ENV AWS_LC_SYS_USE_SYSTEM=0
 WORKDIR /native
 # Keep the signed package indexes at the snapshot that contains these versions.
 RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/archive/\1/20261202T000000Z@' /etc/apt/sources.list.d/debian.sources \
