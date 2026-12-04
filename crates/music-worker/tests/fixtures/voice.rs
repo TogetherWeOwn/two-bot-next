@@ -312,8 +312,13 @@ pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Pla
     let (left, departure) = tokio::sync::watch::channel(false);
     let updates = std::cell::RefCell::new(Vec::new());
     let mut stats = crate::Stats::default();
-    let opus = [vec![1, 2, 3]];
-    let result = crate::voice::play(&join, &opus, &mut stats, departure, |rejoin| {
+    let mut idle = true;
+    let mut next = |sent| match (std::mem::take(&mut idle), sent) {
+        (true, _) => crate::voice::Frame::Idle,
+        (false, 0) => crate::voice::Frame::Audio(vec![1, 2, 3]),
+        (false, _) => crate::voice::Frame::End,
+    };
+    let result = crate::voice::play(&join, &mut next, &mut stats, departure, |rejoin| {
         updates.borrow_mut().push(rejoin);
         if confirm {
             let _ = left.send(!rejoin);
@@ -342,7 +347,8 @@ pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) ->
     let updates = std::cell::RefCell::new(Vec::new());
     let mut stats = crate::Stats::default();
     let role = crate::voice::Role::Listen(stop, PLAYER);
-    let result = crate::voice::run(&join, role, &mut stats, departure, |rejoin| {
+    let mut next = |_| panic!("a listener never asks for an audio frame");
+    let result = crate::voice::run(&join, &mut next, role, &mut stats, departure, |rejoin| {
         updates.borrow_mut().push(rejoin);
         let _ = left.send(!rejoin);
         Ok(())

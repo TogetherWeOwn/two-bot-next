@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
+import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
@@ -12,6 +13,8 @@ const utf8 = new TextEncoder();
 
 interface Env extends NntuneEnv {
   CATALOGUE: DurableObjectNamespace<Catalogue>;
+  GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
+  MUSIC_GUILD_ID?: string;
   MUSIC_CONTROL_HMAC: string;
 }
 
@@ -26,6 +29,7 @@ function route({ url, method }: Request) {
   if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
+  if (target.pathname === "/internal/settings") return "settings";
 }
 
 // Internal control routes are reachable only through the MusicControl
@@ -40,8 +44,13 @@ export default {
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {
   override fetch(request: Request) {
-    if (!route(request)) return new Response(null, { status: 404 });
-    return this.env.CATALOGUE.getByName("nntune").fetch(request);
+    const action = route(request);
+    if (!action) return new Response(null, { status: 404 });
+    if (action !== "settings") return this.env.CATALOGUE.getByName("nntune").fetch(request);
+    // One deployment serves one guild, so its settings live in that guild's object.
+    const guild = this.env.MUSIC_GUILD_ID ?? "";
+    if (!SNOWFLAKE.test(guild)) return new Response(null, { status: 503 });
+    return this.env.GUILD_MUSIC.getByName(guild).fetch(request);
   }
 }
 
@@ -147,7 +156,7 @@ export class Catalogue extends DurableObject<Env> {
 
   async fetch(request: Request) {
     const action = route(request);
-    if (!action) return new Response(null, { status: 404 });
+    if (action !== "search" && action !== "sync") return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
     const claimed = signed && claimNonce(this.ctx.storage, signed);
     if (!claimed) return new Response(null, { status: 401 });

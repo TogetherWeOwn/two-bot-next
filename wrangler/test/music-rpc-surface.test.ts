@@ -11,7 +11,7 @@ import { Catalogue } from "../src/music/index.ts";
 // to be; every helper is an ECMAScript #private method or an instance field.
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch"]],
-  [GuildMusic, ["alarm", "cardBegin", "cardSettled", "lease", "press", "release", "renew", "settings", "updateSettings"]],
+  [GuildMusic, ["alarm", "cardBegin", "cardSettled", "fetch", "lease", "press", "release", "renew", "settings", "updateSettings"]],
   [MusicBot, ["fetch", "heartbeat", "launch", "onStop", "press", "receipt", "stopAndConfirm"]],
 ]);
 
