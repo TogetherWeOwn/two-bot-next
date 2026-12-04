@@ -158,3 +158,31 @@ live webhook delivery.
   <https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#access-storage>.
 - Discord webhook JSON supports `content` and `allowed_mentions`:
   <https://docs.discord.com/developers/resources/webhook#execute-webhook>.
+
+## Row staging lanes
+
+Dispatch `deploy-staging-row.yml` from protected `main` with the booked `lane`,
+PR number and full PR head `sha`. A same-repository PR may be open or merged.
+Each lane builds the root Dockerfile and reaches the container at
+`staging-<lane>.localhost` on the runner. Smoke checks the in-process build
+identity, PostgreSQL readiness and parked Discord gateway. The job summary
+records the SHA and smoke interval. Use the existing release staging proof for
+Cloudflare, the Discord gateway and voice.
+
+Restrict the `row-staging-control` and `row-staging-s1` through `row-staging-s3`
+GitHub environments to `main`. Set `ROW_DB_HOST` to the direct PlanetScale
+staging endpoint and `ROW_DB_BRANCH` to its branch ID in each environment. Set
+`ROW_DB_CONTROL_URL` to connect as `two_bot_row_control` to the dedicated
+`two_bot_row_control` database. That role needs `CREATEDB` and the ability to
+terminate orphaned lane sessions. `ROW_DB_LANE_URL` connects to
+`two_bot_staging_<lane>` as the matching role. Use direct URLs with
+`sslmode=verify-full` and PlanetScale's `.branch_id` login suffix. Lane roles
+need no memberships or elevated privileges and must have access only to their
+own application database. The control job grants the lane's PostgreSQL schema
+privileges when it creates the empty database.
+
+The image applies both embedded migration chains and the web contract. Any
+acceptance fixture must be synthetic. An independent job verifies deletion on
+completion. Set the repository variable `ROW_STAGING_SWEEP=true` once the
+control binding is provisioned to reap databases left by interrupted runs
+after six hours. Dispatch a fresh run for retries with `lane_reset` enabled.
