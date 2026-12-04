@@ -1,0 +1,49 @@
+{
+  "name": "staging-lfg-acl-readback",
+  "on": {
+    "workflow_dispatch": {
+      "inputs": {
+        "channel_id": {
+          "description": "Private qa-lfg-private text channel in TWO Staging",
+          "type": "string",
+          "required": "true"
+        }
+      }
+    }
+  },
+  "permissions": {},
+  "concurrency": {
+    "group": "staging-lfg-acl-readback",
+    "cancel-in-progress": "false"
+  },
+  "jobs": {
+    "readback": {
+      "if": "github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main' && github.ref_protected",
+      "environment": "staging",
+      "permissions": {
+        "contents": "read"
+      },
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": "3",
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": "false"
+          }
+        },
+        {
+          "name": "Verify permission evaluator fixtures",
+          "run": "python3 scripts/test_staging_lfg_acl_readback.py -v"
+        },
+        {
+          "name": "Check staging fixture permissions",
+          "env": {
+            "STAGING_VOICE_MOVE_OBSERVER_TOKEN": "${{ secrets.STAGING_VOICE_MOVE_OBSERVER_TOKEN }}"
+          },
+          "run": "python3 scripts/staging_lfg_acl_readback.py"
+        }
+      ]
+    }
+  }
+}

@@ -114,6 +114,7 @@ JOB_INVENTORY = {
     # Manual read-only authenticated MCP prove-out (TOG-23456); pinned shape below.
     "staging-mcp-proveout.yml": {"proveout"},
     "staging-voice-move.yml": {"verify-lease"},
+    "staging-lfg-acl-readback.yml": {"readback"},
     # Manual Web Jobs receiver qualification; pinned to its reviewed fixture.
     "staging-web-jobs-qualify.yml": {"qualify"},
     "staging-automod-preview.yml": {"dry-run"},
@@ -5332,6 +5333,11 @@ def workflow_policy_errors(workflows):
             contract = Path(__file__).parent / "fixtures/staging_voice_move_workflow.json"
             if workflow != json.loads(contract.read_text()):
                 errors.append(f"{name}: expected the reviewed dispatch, lease and cleanup steps")
+            continue
+        if name == "staging-lfg-acl-readback.yml":
+            contract = Path(__file__).parent / "fixtures/staging_lfg_acl_readback_workflow.json"
+            if workflow != json.loads(contract.read_text()):
+                errors.append(f"{name}: expected the reviewed staging-only readback")
             continue
         if name == "staging-automod-preview.yml":
             contract = Path(__file__).parent / "fixtures/staging_automod_preview_workflow.json"
