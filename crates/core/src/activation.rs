@@ -146,10 +146,8 @@ mod tests {
                     } else if guild == Some(STAGING_GUILD) && app == Some(STAGING_APP) {
                         Ok(ActivationEnvironment::Staging)
                     } else if guild == Some(LIVE_GUILD) && app == Some(LIVE_APP) {
-                        if matches!(
-                            capability,
-                            LiveCapability::SelfRoles | LiveCapability::ModPreflight
-                        ) {
+                        use LiveCapability::{ModPreflight, SelfRoles};
+                        if matches!(capability, SelfRoles | ModPreflight) {
                             Ok(ActivationEnvironment::Live)
                         } else {
                             Err(ActivationRefusal::NotClearedForLive)
@@ -169,10 +167,8 @@ mod tests {
 
     #[test]
     fn activation_shipped_clearance_excludes_moderation_writes() {
-        assert_eq!(
-            LIVE_CLEARED_CAPABILITIES,
-            &[LiveCapability::SelfRoles, LiveCapability::ModPreflight]
-        );
+        use LiveCapability::{ModPreflight, SelfRoles};
+        assert_eq!(LIVE_CLEARED_CAPABILITIES, &[SelfRoles, ModPreflight]);
     }
 
     #[test]
