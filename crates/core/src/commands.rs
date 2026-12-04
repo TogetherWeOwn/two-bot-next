@@ -336,6 +336,18 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
             sub("stop", "Stop playback and leave the channel"),
+            sub("remove-favorite", "Remove one song from your favorites").sub_options(vec![
+                CommandOption::new(
+                    "song",
+                    "Choose a song by title or enter its MusicBrainz recording ID",
+                    CommandOptionType::String,
+                )
+                .required()
+                .min_length(1)
+                .max_length(MUSIC_QUERY_MAX)
+                .autocomplete(),
+            ]),
+            sub("clear-favorites", "Remove every song from your favorites"),
             sub(
                 "autoplay",
                 "Staff: play members' favorites when the queue ends",

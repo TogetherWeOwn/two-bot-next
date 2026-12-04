@@ -10182,7 +10182,7 @@ for (const optIn of ["false", "true"]) {
     def test_pr_size_gate_rechecks_on_grants_and_revocations(self):
         triggers = self.workflows["pr-size.yml"]["on"]
         self.assertCountEqual(triggers["pull_request"]["types"], [
-            "opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled",
+            "opened", "synchronize", "reopened", "labeled", "unlabeled",
         ])
         self.assertCountEqual(triggers["pull_request_review"]["types"], ["submitted", "dismissed"])
 

@@ -52,11 +52,11 @@ green.
 ## Selection and `ci-ok` (selector is authoritative)
 
 The `supply` output of `scripts/job-inputs.py` (the `job-inputs` job in
-`check.yml`) decides whether the `supply-chain` job runs on a draft or behind
-pull request. A ready, up-to-date PR head (the full suite), push to `main`,
-the daily schedule, manual dispatch, any undecidable diff
-(missing SHAs, classifier error) and any non-PR event fail closed to full
-jobs, so release-candidate and staging validation always get the scan.
+`check.yml`) decides whether the `supply-chain` job runs on a draft, a
+behind pull request or a ready Markdown change eligible for affected checks.
+The full suite includes the scan for other ready, up-to-date PR heads,
+main pushes without verified tree reuse, the daily schedule, and manual
+dispatch. An undecidable diff selects the scan.
 On PRs the scan is selected by Rust sources (`crates/`, `src/`), `sql/`,
 `.cargo/`, `tests/`, and `scripts/`. Each of those selects `rust`, except
 `tests/voice_templates/` coverage and validator-test assets (`coverage.json`,
