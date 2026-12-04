@@ -210,7 +210,7 @@ fn governed_transport(origin: String, lane: Arc<dyn SendAdmission>) -> HyperTran
 #[tokio::test]
 async fn failed_header_timeout_release_warns_with_its_site() {
     let _serial = log_serial().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mark = log_mark();
     let mock = MockRest::start(
         vec![],
@@ -258,7 +258,7 @@ async fn failed_header_timeout_release_warns_with_its_site() {
 #[tokio::test]
 async fn failed_body_timeout_release_warns_with_its_site() {
     let _serial = log_serial().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mark = log_mark();
     let mock = MockRest::start(
         vec![],
@@ -309,7 +309,7 @@ async fn failed_body_timeout_release_warns_with_its_site() {
 #[tokio::test]
 async fn failed_body_error_release_warns_with_its_site() {
     let _serial = log_serial().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mark = log_mark();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -378,7 +378,7 @@ async fn failed_body_error_release_warns_with_its_site() {
 #[tokio::test]
 async fn successful_header_timeout_release_stays_silent() {
     let _serial = log_serial().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mark = log_mark();
     let mock = MockRest::start(
         vec![],
