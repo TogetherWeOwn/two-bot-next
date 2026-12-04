@@ -176,6 +176,7 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |
 | `http_listening` | Listener bound; `addr` (bind address only) |
+| `startup_phase_finished` | Boot step finished; `startup_phase` and monotonic `duration_ms` |
 | `settings_applied` | Hot-setting refresh report logged; `revision`, `hot_keys` |
 | `settings_reloaded` | Preserved legacy refresh event; revisions and row counts |
 | `setting_changed` | Preserved hot-key event; `key`, `guild_id`, `from`, `to` |
