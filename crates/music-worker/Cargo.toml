@@ -13,6 +13,8 @@ workspace = true
 axum.workspace = true
 chacha20poly1305 = "=0.10.1"
 futures-util = { workspace = true, features = ["sink"] }
+music-core = { version = "0.4.0", path = "../music-core" }
+music-nntune = { version = "0.4.0", path = "../music-nntune" }
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave" }
 rustls.workspace = true
 serde.workspace = true
@@ -28,6 +30,8 @@ two-bot-music-audio = { version = "0.4.0", path = "../music-audio" }
 two-bot-voice-probe = { version = "0.4.0", path = "../voice-probe" }
 
 [dev-dependencies]
+music-nntune = { version = "0.4.0", path = "../music-nntune", features = ["fixture"] }
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave", features = ["fixture"] }
+reqwest = { version = "0.12.28", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

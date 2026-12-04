@@ -10,7 +10,11 @@ use twilight_model::id::{
 };
 use two_bot_core::Secret;
 
-use crate::{voice, voice::Join, voice_state, Failure, Stats};
+use crate::{
+    voice,
+    voice::{Frame, Join},
+    voice_state, Failure, Stats,
+};
 
 /// Ready, and the credentials for each join, must arrive within this time.
 const JOIN_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -24,7 +28,7 @@ const EVENTS: EventTypeFlags = EventTypeFlags::RESUMED
 
 /// The shard settings: voice-state events only, on Discord's gateway.
 /// Only unit tests route a shard elsewhere, through `play_with`.
-pub(crate) fn config(token: &Secret<String>) -> ConfigBuilder {
+pub fn config(token: &Secret<String>) -> ConfigBuilder {
     ConfigBuilder::new(token.expose().clone(), Intents::GUILD_VOICE_STATES)
 }
 
@@ -84,11 +88,23 @@ pub(crate) async fn play_with(
     opus: &[Vec<u8>],
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
-    let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
     if opus.is_empty() {
         return Err(Failure::Config);
     }
+    let next = |sent: usize| opus.get(sent).cloned().map_or(Frame::End, Frame::Audio);
+    run(config, guild, channel, next, stats, true).await
+}
+
+pub async fn run(
+    config: Config,
+    guild: u64,
+    channel: u64,
+    mut next: impl FnMut(usize) -> Frame,
+    stats: &mut Stats,
+    replayable: bool,
+) -> Result<usize, Failure> {
+    let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
+    let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut link = Link {
         shard: Shard::with_config(ShardId::ONE, config),
@@ -118,7 +134,8 @@ pub(crate) async fn play_with(
         let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
                 Ok(Ok(join)) => {
-                    let (result, confirmed) = session(&mut link, &target, &join, opus, stats).await;
+                    let (result, confirmed) =
+                        session(&mut link, &target, &join, &mut next, stats).await;
                     (result, confirmed, true)
                 }
                 Ok(Err(failure)) => (Err(failure), false, false),
@@ -132,7 +149,7 @@ pub(crate) async fn play_with(
             result,
             Err(Failure::Socket | Failure::Dave | Failure::Timeout)
         );
-        if retryable && paired && confirmed && !retried {
+        if retryable && paired && confirmed && !retried && replayable {
             retried = true;
             continue;
         }
@@ -180,13 +197,13 @@ async fn session(
     link: &mut Link,
     target: &Target,
     join: &Join,
-    opus: &[Vec<u8>],
+    next: &mut impl FnMut(usize) -> Frame,
     stats: &mut Stats,
 ) -> (Result<usize, Failure>, bool) {
     let sender = link.shard.sender();
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
-    let mut play = Box::pin(voice::play(join, opus, stats, departure, |rejoin| {
+    let mut play = Box::pin(voice::play(join, next, stats, departure, |rejoin| {
         leaving.set(!rejoin);
         let channel = rejoin.then_some(target.channel);
         sender
