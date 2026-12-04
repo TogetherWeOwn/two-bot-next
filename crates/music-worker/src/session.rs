@@ -14,7 +14,7 @@ use axum::{
 };
 use futures_util::FutureExt;
 use music_core::card::Status;
-use music_core::queue::{Limits, Queue, Track};
+use music_core::queue::{Limits, LoopMode, Queue, Track};
 use music_nntune::Client;
 use music_worker::{gateway, stream, voice::Frame, Failure, Stats};
 use serde::{Deserialize, Serialize};
@@ -65,11 +65,24 @@ enum Control {
         recording_mbid: String,
         duration_ms: u64,
         requester: String,
+        #[serde(default)]
+        play_next: bool,
     },
     Pause,
     Resume,
     Skip,
     Stop,
+    Remove {
+        from: u8,
+    },
+    Move {
+        from: u8,
+        to: u8,
+    },
+    Shuffle,
+    Loop {
+        mode: LoopMode,
+    },
     Status,
 }
 
@@ -164,11 +177,18 @@ impl Session {
     }
 
     fn apply(&mut self, command: Control) -> Result<(), StatusCode> {
+        let index = |position: u8| {
+            position
+                .checked_sub(1)
+                .map(usize::from)
+                .ok_or(StatusCode::BAD_REQUEST)
+        };
         match command {
             Control::Enqueue {
                 recording_mbid,
                 duration_ms,
                 requester,
+                play_next,
             } => {
                 let requester = requester
                     .parse::<NonZeroU64>()
@@ -182,7 +202,7 @@ impl Session {
                     return Err(StatusCode::CONFLICT);
                 }
                 self.queue
-                    .add(requester.get(), track, false)
+                    .add(requester.get(), track, play_next)
                     .map_err(|_| StatusCode::CONFLICT)?;
                 if self.queue.start_next().is_some() {
                     self.play += 1;
@@ -199,6 +219,18 @@ impl Session {
                 self.play += 1;
             }
             Control::Stop => self.stop(),
+            Control::Remove { from } => {
+                self.queue
+                    .remove(index(from)?)
+                    .ok_or(StatusCode::CONFLICT)?;
+            }
+            Control::Move { from, to } => {
+                self.queue
+                    .move_track(index(from)?, index(to)?)
+                    .ok_or(StatusCode::CONFLICT)?;
+            }
+            Control::Shuffle => self.queue.shuffle(&mut rand::rng()),
+            Control::Loop { mode } => self.queue.set_loop(mode),
             Control::Status => return Ok(()),
             Control::ReserveAutoplay { .. } => return Err(StatusCode::BAD_REQUEST),
         }
@@ -264,6 +296,61 @@ impl Session {
         }
         Frame::Idle
     }
+}
+
+#[test]
+fn queue_controls_edit_upcoming_tracks_and_share_the_member_cap() {
+    let mut session = Session::new();
+    let id = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");
+    let enqueue = |n, requester: &str, play_next| Control::Enqueue {
+        recording_mbid: id(n),
+        duration_ms: 1000,
+        requester: requester.to_owned(),
+        play_next,
+    };
+    for n in 0..10 {
+        session.apply(enqueue(n, "1", false)).unwrap();
+    }
+    for next in [false, true] {
+        assert_eq!(
+            session.apply(enqueue(10, "1", next)),
+            Err(StatusCode::CONFLICT)
+        );
+    }
+    session.apply(enqueue(11, "2", true)).unwrap();
+    let nth = |session: &Session, n| session.queue.upcoming().nth(n).cloned().unwrap();
+    assert_eq!(nth(&session, 0).recording_mbid, id(11));
+    session.apply(Control::Move { from: 1, to: 2 }).unwrap();
+    assert_eq!(nth(&session, 1).recording_mbid, id(11));
+    assert_eq!(
+        session.apply(Control::Remove { from: 0 }),
+        Err(StatusCode::BAD_REQUEST)
+    );
+    assert_eq!(
+        session.apply(Control::Remove { from: 100 }),
+        Err(StatusCode::CONFLICT)
+    );
+    session.apply(Control::Remove { from: 2 }).unwrap();
+    session.apply(Control::Shuffle).unwrap();
+    let mut upcoming: Vec<_> = session
+        .queue
+        .upcoming()
+        .map(|track| track.recording_mbid.clone())
+        .collect();
+    upcoming.sort();
+    assert_eq!(upcoming, (1..10).map(id).collect::<Vec<_>>());
+    session
+        .apply(Control::Loop {
+            mode: LoopMode::Track,
+        })
+        .unwrap();
+    assert_eq!(session.queue.finish().unwrap().recording_mbid, id(0));
+    session
+        .apply(Control::Loop {
+            mode: LoopMode::Off,
+        })
+        .unwrap();
+    assert_ne!(session.queue.finish().unwrap().recording_mbid, id(0));
 }
 
 #[derive(Clone, Serialize)]

@@ -395,7 +395,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     };
     assert_eq!(
         said("queue", paged, Some(page)).await,
-        format!("Queue, page 2 of 3\n- {loud}")
+        format!("Queue, page 2 of 3\n6. {loud}")
     );
     let empty = Reply::Queue {
         page: 1,
@@ -441,7 +441,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         songs: (0..25).map(long).collect(),
     };
     let listed = said("queue", Json::Null, Some(full)).await;
-    assert!(listed.contains("\n- 24🎵") && listed.encode_utf16().count() <= 2000);
+    assert!(listed.contains("\n25. 24🎵") && listed.encode_utf16().count() <= 2000);
     let playing = said("np", Json::Null, Some(Reply::NowPlaying(Some(long(0))))).await;
     assert!(playing.ends_with('…') && playing.encode_utf16().count() <= 2000);
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
@@ -449,6 +449,53 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         said("play", unmatched, None).await,
         "No song matches that search."
     );
+}
+
+#[tokio::test]
+async fn queue_controls_sign_the_discord_options() {
+    let position = |name, value| json!({"name":name,"type":4,"value":value});
+    let text_option = |name, value| json!({"name":name,"type":3,"value":value});
+    for (name, options, expected) in [
+        (
+            "remove",
+            vec![position("from", 6)],
+            json!({"action":"remove","from":6}),
+        ),
+        (
+            "move",
+            vec![position("to", 1), position("from", 6)],
+            json!({"action":"move","from":6,"to":1}),
+        ),
+        (
+            "loop",
+            vec![text_option("mode", "queue")],
+            json!({"action":"loop","mode":"queue"}),
+        ),
+        ("shuffle", vec![], json!({"action":"shuffle"})),
+        (
+            "play-next",
+            vec![text_option("song", MBID)],
+            json!({"recording_mbid":MBID,"play_next":true}),
+        ),
+    ] {
+        let (music, served) = serve("204 No Content", String::new()).await;
+        let sub = json!({"name": name, "type": 1, "options": options});
+        answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let wire = served.await.unwrap();
+        let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
+        let route = if name == "play-next" {
+            "play"
+        } else {
+            "control"
+        };
+        assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
+        assert!(headers.contains("x-music-signature:"));
+        let mut body: Json = serde_json::from_str(body).unwrap();
+        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
+            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        }
+        assert_eq!(body, expected);
+    }
 }
 
 #[tokio::test]
