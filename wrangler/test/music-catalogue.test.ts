@@ -103,12 +103,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const arrivals: number[] = []; // when each control call reached the Worker, before its Durable Object
   let gateEnteredAt = 0; // when the Durable Object last reached a held gate
   let pages = [fixtures.first, fixtures.last];
+  const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
+  let access: Record<string, string> = pair;
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
     durableObjects: { CATALOGUE: { className: "FixtureCatalogue", useSQLite: true } },
     bindings: {
       MUSIC_CONTROL_HMAC: key.toString("hex"),
-      NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only",
+      NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only", ...access,
     },
     outboundService: async (request: Request) => {
       if (new URL(request.url).hostname === "gate.fixture") {
@@ -118,10 +120,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         await gate.release.promise;
         return new Response(null);
       }
+      calls.push(request.url); // recorded before any assertion, so a refused call still counts
       assert.equal(request.method, "GET");
-      assert.deepEqual([...request.headers].filter(([name]) => name === "authorization"), [["authorization", "Bearer ntk_fixture_only"]]);
+      // Bearer key plus, when set, NNTune's Cloudflare Access service token pair.
+      const sent = [...request.headers].filter(([name]) => name === "authorization" || name.startsWith("cf-access-"));
+      const expected = [["authorization", "Bearer ntk_fixture_only"],
+        ...Object.entries(access).map(([name, value]) => [name === "NNTUNE_ACCESS_CLIENT_ID" ? "cf-access-client-id" : "cf-access-client-secret", value])];
+      assert.deepEqual(sent.sort(), expected.sort());
       assert.equal(await request.text(), "");
-      calls.push(request.url);
       if (redirect) return Response.redirect("https://musicbrainz.org/", 302);
       await holdPage?.();
       const page = pages.shift();
@@ -251,4 +257,21 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   }
   assert.equal(await refresh, 6 * 60 * 60 * 1000);
   assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
+  // A half-set Access pair is a configuration error: no NNTune call is made.
+  access = { NNTUNE_ACCESS_CLIENT_ID: pair.NNTUNE_ACCESS_CLIENT_ID };
+  await mf.setOptions(options("\n// reload with half an Access pair"));
+  const halfSet = calls.length;
+  assert.equal(await step(), 60_000);
+  assert.deepEqual(calls.slice(halfSet), []);
+  // A whitespace-only Access secret is just as broken: no NNTune call.
+  access = { ...pair, NNTUNE_ACCESS_CLIENT_SECRET: "   " };
+  await mf.setOptions(options("\n// reload with a blank Access secret"));
+  assert.equal(await step(), 60_000);
+  assert.deepEqual(calls.slice(halfSet), []);
+  // With no Access pair, only the bearer key is sent.
+  access = {};
+  pages = [fixtures.last];
+  await mf.setOptions(options("\n// reload without an Access pair"));
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.deepEqual(calls.slice(halfSet), [`${origin}/v1/tracks`]);
 });

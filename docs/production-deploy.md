@@ -1436,9 +1436,46 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
 `check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
-`NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
+`NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `NNTUNE_ACCESS_CLIENT_ID`,
+`NNTUNE_ACCESS_CLIENT_SECRET`, `NNTUNE_STREAM_ORIGIN`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
 replaces any dashboard-set plain var.
+
+**Worker secret slots.** An operator sets these with
+`WRANGLER_LOG_SANITIZE=true CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put <NAME> --name two-music-staging`
+(or `--name two-music-production`), piping each value from its operator secure
+store, never from a log, thread or PR. `<account>` is the Cloudflare account
+the protected workflow deploys to (its `CLOUDFLARE_ACCOUNT_ID`), so a cached
+login to another account cannot receive the secret. The explicit
+`WRANGLER_LOG_SANITIZE=true` keeps the value out of Wrangler's on-disk debug
+log even if the shell inherited `false`. Always pass `--name`: run from
+`wrangler/` without it, Wrangler reads the two-bot config and writes the secret
+to two-bot. Each `secret put` immediately deploys a new, unstamped version of
+the code already served, outside the SHA-tagged workflow, and the promotion and
+drain checks refuse it. So write every slot while that Worker serves pool 0
+and before its qualifying upload. After the last write, dispatch
+`deploy-music-production.yml` (`staging` for staging, `production` for
+production) for the SHA that should be served, and confirm it verifies that
+SHA at 100% before any promotion or drain. If the Worker must stay drained,
+that SHA must commit `MUSIC_POOL_SIZE = "0"`: `production` serves the
+committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
+
+| Secret | Value |
+|---|---|
+| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. `deploy-music-staging.yml` overwrites the staging tokens: its armed upload sets them from the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN`, and its disarm upload sets both to `disarmed`. Put the real tokens back before a later staging phase. |
+| `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
+| `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
+| `NNTUNE_API_BASE` | `https://nntune.com` |
+| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
+| `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
+| `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
+
+NNTune delivers its values (key, Access pair, API base and stream origin) to
+the operator secure store; copy them into these slots unchanged. A playback
+container receives the NNTune variables only when the whole set is present
+and valid, otherwise none of them, so fixture playback never runs with a
+partial credential. NNTune's default plan allows three concurrent streams and
+no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
 **First rollout order** (each step through its own protected path):
 
