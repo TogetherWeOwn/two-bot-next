@@ -49,7 +49,7 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   try {
     // A failed launch retires itself; one refused because the epoch is already
     // launched belongs to another request, whose container this one must not stop.
-    await bot.launch({ guild, channel, ...grant });
+    await bot.launch({ guild, channel, ...grant, qualification: true });
   } catch (error) {
     clearInterval(renewal);
     throw error;
