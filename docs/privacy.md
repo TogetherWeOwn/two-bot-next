@@ -21,13 +21,12 @@ are outside this implementation's scope.
   cutoff, and no deletion request. Privacy-suppressed members can also remove
   favorites saved before they opted out. `/music remove-favorite` and
   `/music clear-favorites` work outside voice and acknowledge privately.
-- Private playlists (`music_playlists`) hold guild and owner IDs, a playlist ID,
-  a name of up to 100 characters and creation/update timestamps. Items
-  (`music_playlist_items`) hold the playlist ID, position and recording ID.
-  The repository scopes access to the owner in that guild and redacts names
-  in diagnostics. `/privacy delete`, operator erasure and leaving the server
-  remove both tables' rows. Writes reuse the member erasure cutoff. Members
-  who opt out can still delete their saved playlists.
+- Private playlists (`music_playlists`) hold guild, owner and playlist IDs,
+  a name (100 characters max) and timestamps. `music_playlist_items` holds
+  playlist IDs, positions and recording IDs. Access is guild- and owner-scoped,
+  names are redacted in diagnostics, and writes respect the member erasure cutoff.
+  `/privacy delete`, operator erasure and server departure clear both tables for
+  the member. Members who opt out can still delete their saved playlists.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
