@@ -15,6 +15,7 @@ pub(super) fn enqueue_body() -> String {
         "recording_mbid": RECORDING,
         "duration_ms": 1000,
         "requester": REQUESTER,
+        "requested_at_ms": 1420070400000_u64,
     })
     .to_string()
 }
@@ -37,6 +38,14 @@ pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Opt
         ),
         (RECORDING, 1, played_ms)
     );
+    if played_ms.is_none() {
+        let history = listen.history.unwrap();
+        assert_eq!(history.source, "queue");
+        assert_eq!(history.requester_user_id.as_deref(), Some(REQUESTER));
+        assert_eq!(history.requested_at_ms, Some(1420070400000));
+    } else {
+        assert!(listen.history.is_none());
+    }
 }
 
 fn shared(session: Session, endpoint: String) -> Shared {
@@ -770,6 +779,7 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
             recording_mbid: track.recording_mbid.clone(),
             duration_ms: u64::try_from(track.duration.as_millis()).unwrap(),
             requester: REQUESTER.into(),
+            requested_at_ms: None,
             play_next: false,
         })
         .unwrap();

@@ -646,6 +646,7 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
         channel_id: 20,
         member_id: 30,
         roles: vec![40],
+        requested_at_ms: Some(DISCORD_EPOCH_MS),
     };
     for (status, expected) in [
         ("204 No Content", Ok(Reply::Done)),
@@ -673,6 +674,7 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
             serde_json::json!({
                 "guild_id": at.guild_id.to_string(), "channel_id": at.channel_id.to_string(),
                 "member_id": at.member_id.to_string(), "recording_mbid": "abcdef00-0000-4000-8000-000000000001",
+                "requested_at_ms": DISCORD_EPOCH_MS,
             })
         );
     }
@@ -685,6 +687,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         channel_id: 2,
         member_id: 3,
         roles: Vec::new(),
+        requested_at_ms: None,
     };
     for (control, action, code, body, expected) in [
         (
