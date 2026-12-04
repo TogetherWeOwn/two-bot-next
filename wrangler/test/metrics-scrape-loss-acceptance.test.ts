@@ -318,7 +318,7 @@ const FAILURE_MODES: Record<string, MetricsFixture> = {
   "transport rejection": async () => { throw new Error(BODY_MARKER); },
   "invalid exposition": async () => new Response(`${metricsBody()}${BODY_MARKER}\n`),
   "partial exposition": async () => new Response('two_bot_job_consecutive_failures{job="rank"} 0\n'),
-  "oversized body": async () => new Response(paddedMetrics(64 * 1024 + 1024)),
+  "oversized body": async () => new Response(paddedMetrics(96 * 1024 + 1024)),
   "interrupted stream": async () => new Response(new ReadableStream<Uint8Array>({
     pull(controller) { controller.error(new Error(BODY_MARKER)); },
   }, { highWaterMark: 0 })),

@@ -1,0 +1,38 @@
+{
+  "data": {
+    "igdb_url": "https://www.igdb.com/games/portal-2",
+    "summary": [
+      {
+        "region": "us",
+        "currency": "USD",
+        "exponent": 2,
+        "lowest": {
+          "store": "steam",
+          "productId": "620",
+          "finalMinor": 999
+        },
+        "historicalLow": {
+          "store": "gog",
+          "productId": "portal2",
+          "finalMinor": 195
+        }
+      }
+    ],
+    "offers": [
+      {
+        "region": "us",
+        "store": "steam",
+        "productId": "620",
+        "storeName": "Steam",
+        "storeUrl": "https://store.steampowered.com/app/620/"
+      },
+      {
+        "region": "us",
+        "store": "gog",
+        "productId": "portal2",
+        "storeName": "GOG",
+        "storeUrl": "https://www.gog.com/en/game/portal_2"
+      }
+    ]
+  }
+}

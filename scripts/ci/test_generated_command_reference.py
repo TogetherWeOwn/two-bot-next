@@ -174,6 +174,21 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
                 self.assertEqual("scripts/cargo_cache.py" in " ".join(cargo), controller)
                 self.assertEqual(cargo == ["cargo"], not controller)
 
+    def test_build_failure_prints_verdict_before_diagnostics(self):
+        generator = load_script("generate_command_reference")
+        stream = mock.Mock()
+        receipt = '{"finding":"refused","reason":"no lease"}\n'
+        result = subprocess.CompletedProcess(["cargo"], 75, receipt, "compiler detail\n")
+        with mock.patch.object(generator.subprocess, "run", return_value=result) as run, \
+                mock.patch.object(generator.sys, "stdout", stream), \
+                mock.patch.object(generator.sys, "stderr", stream):
+            self.assertEqual(generator.build_executable(["cargo"], ["build"], "generator", "example"), (None, 75))
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertIn('"code": "cargo_build_failed"', stream.mock_calls[0].args[0])
+        self.assertIn('"retryable": true', stream.mock_calls[0].args[0])
+        stream.write.assert_any_call("compiler detail\n")
+        stream.write.assert_any_call(receipt.rstrip())
+
     def test_unreadable_pool_policy_fails_closed(self):
         generator = load_script("generate_command_reference")
         clean = {key: value for key, value in os.environ.items()

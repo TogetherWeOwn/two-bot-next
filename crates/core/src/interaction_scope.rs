@@ -29,6 +29,7 @@ use tracing::Instrument;
 
 use crate::{
     message_safety::{text_len, truncate, CONTENT_LIMIT},
+    metrics::{InteractionCommandKind, Metrics},
     reference::Reference,
 };
 
@@ -100,12 +101,53 @@ pub struct InteractionSummary<'a> {
     pub duration: Duration,
 }
 
+/// Attach callback outcome observations to the current flow.
+pub fn observe_ack(metrics: &'static Metrics) {
+    let _ = SCOPE.try_with(|state| state.ack_metrics.set(metrics));
+}
+
+/// Record the runtime's first confirmed initial callback.
+pub fn confirm_ack(interaction_id: u64, elapsed: Duration) {
+    let _ = SCOPE.try_with(|state| {
+        if state.meta.source_id == interaction_id {
+            let _ = state.confirmed.set(elapsed);
+        }
+    });
+}
+
+/// Record a flow whose owner could not admit a callback task.
+pub fn record_unanswered(metrics: &Metrics, meta: &FlowMeta) {
+    record_ack_outcome(metrics, meta, false, None);
+}
+
+fn record_ack_outcome(
+    metrics: &Metrics,
+    meta: &FlowMeta,
+    succeeded: bool,
+    confirmed: Option<Duration>,
+) {
+    let kind = match meta.kind {
+        FlowKind::Slash => InteractionCommandKind::Slash,
+        FlowKind::Component => InteractionCommandKind::Component,
+        FlowKind::Modal | FlowKind::Message => return,
+    };
+    let missed = confirmed.is_none_or(|latency| latency > Duration::from_secs(3));
+    metrics.record_interaction_outcome(
+        kind,
+        meta.command_static.unwrap_or("other"),
+        succeeded && !missed,
+        missed,
+    );
+}
+
 struct State {
     meta: FlowMeta,
     /// First recorded failure class; set once, never poisoned.
     failure: OnceLock<&'static str>,
     /// Set only when this flow's own work panicked (not a sibling's unwind).
     panicked: AtomicBool,
+    ack_metrics: OnceLock<&'static Metrics>,
+    confirmed: OnceLock<Duration>,
 }
 
 tokio::task_local! {
@@ -127,6 +169,8 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         meta,
         failure: OnceLock::new(),
         panicked: AtomicBool::new(false),
+        ack_metrics: OnceLock::new(),
+        confirmed: OnceLock::new(),
     });
     let mut guard = Completion {
         state: Arc::clone(&state),
@@ -279,6 +323,14 @@ impl Drop for Completion {
         let duration = self.started.elapsed();
         let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let meta = &self.state.meta;
+        if let Some(metrics) = self.state.ack_metrics.get() {
+            record_ack_outcome(
+                metrics,
+                meta,
+                outcome == Outcome::Ok,
+                self.state.confirmed.get().copied(),
+            );
+        }
         let _entered = self.span.enter();
         // Every guild message is a flow; only failed ones log (volume tracks commands).
         let quiet = meta.kind == FlowKind::Message && outcome == Outcome::Ok;
@@ -319,8 +371,13 @@ fn notify(hook: fn(&InteractionSummary<'_>), summary: &InteractionSummary<'_>) {
 /// metric dimension can never carry a custom (admin-chosen) command name.
 #[must_use]
 pub fn builtin_command(name: &str) -> Option<&'static str> {
+    let names = builtin_commands();
+    names.binary_search(&name).ok().map(|index| names[index])
+}
+
+pub(crate) fn builtin_commands() -> &'static [&'static str] {
     static BUILTINS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    let names = BUILTINS.get_or_init(|| {
+    BUILTINS.get_or_init(|| {
         let mut names: Vec<String> = [
             crate::commands::core_commands(),
             crate::commands::lobby_beacon_commands(),
@@ -342,8 +399,7 @@ pub fn builtin_command(name: &str) -> Option<&'static str> {
             .into_iter()
             .map(|name| &*Box::leak(name.into_boxed_str()))
             .collect()
-    });
-    names.binary_search(&name).ok().map(|index| names[index])
+    })
 }
 
 #[cfg(test)]
@@ -358,6 +414,59 @@ mod tests {
             command: "rank".into(),
             command_static: Some("rank"),
         }
+    }
+
+    #[tokio::test]
+    async fn interaction_outcome_counts_errors_and_deadline_misses_once() {
+        static METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::default);
+        let timely = Duration::from_millis(150);
+        let late = Duration::from_secs(4);
+        run(meta(1), async {
+            observe_ack(&METRICS);
+            confirm_ack(2, late);
+            confirm_ack(1, timely);
+            confirm_ack(1, late);
+        })
+        .await;
+        run(meta(2), async {
+            observe_ack(&METRICS);
+            confirm_ack(2, timely);
+            record_failure("handler_error");
+        })
+        .await;
+        run(meta(3), async {
+            observe_ack(&METRICS);
+            confirm_ack(3, late);
+        })
+        .await;
+        let mut cancelled = Box::pin(run(meta(4), async {
+            observe_ack(&METRICS);
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        record_unanswered(
+            &METRICS,
+            &FlowMeta {
+                command: "untrusted custom command name".into(),
+                command_static: None,
+                ..meta(5)
+            },
+        );
+
+        let text = METRICS.render(None);
+        for (command, outcome, count) in [
+            ("rank", "handled", 1),
+            ("rank", "errored", 3),
+            ("rank", "missed_3s_deadline", 2),
+            ("other", "errored", 1),
+            ("other", "missed_3s_deadline", 1),
+        ] {
+            assert!(text.contains(&format!(
+                "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"{command}\",outcome=\"{outcome}\"}} {count}\n"
+            )));
+        }
+        assert!(!text.contains("untrusted custom command name"));
     }
 
     /// Outcomes per command label, via the one recording hook core tests install.

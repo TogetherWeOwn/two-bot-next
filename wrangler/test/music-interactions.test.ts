@@ -5,10 +5,13 @@ import { test, type TestContext } from "node:test";
 import { MusicBot } from "../src/music/bot.ts";
 import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, UNAVAILABLE } from "../src/music/guild.ts";
 import { control, followUp, interaction, type Press } from "../src/music/interactions.ts";
+import worker from "../src/music/index.ts";
+import { REQUEST_ID_HEADER } from "../src/request-id.ts";
 
 const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["100000000000000001", "200000000000000001", "200000000000000002",
   "300000000000000001", "400000000000000001", "500000000000000001", "600000000000000001", "700000000000000001"];
 const ID = "twm:k3v9q2m7x4c8b1n5z6w0:41:pause";
+const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
 const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
 const PRESS: Press = { id: PRESS_ID, until: LIVE, identity: 1, guild: GUILD, channel: CHANNEL, message: MESSAGE, user: USER, roles: [ROLE], permissions: "8", customId: ID };
@@ -33,9 +36,11 @@ async function endpoint(t: TestContext, outcome: () => Promise<string | null> = 
     const body = typeof payload === "string" ? payload : JSON.stringify(payload);
     const timestamp = String(Math.floor(time / 1000));
     const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, new TextEncoder().encode(timestamp + body));
-    const response = await interaction(new Request(`https://music.example${path}`, { method: "POST", body: tamper ? `${body} ` : body,
-      headers: { "x-signature-ed25519": hex(signature), "x-signature-timestamp": timestamp } }), env, { waitUntil: (p) => pending.push(p) });
+    const response = await worker.fetch(new Request(`https://music.example${path}`, { method: "POST", body: tamper ? `${body} ` : body,
+      headers: { "x-signature-ed25519": hex(signature), "x-signature-timestamp": timestamp, [REQUEST_ID_HEADER]: REQUEST_ID } }),
+      env, { waitUntil: (p) => pending.push(p) } as ExecutionContext);
     if (settle) await Promise.all(pending.splice(0));
+    assert.equal(response.headers.get(REQUEST_ID_HEADER), REQUEST_ID);
     return { status: response.status, json: response.status === 200 ? await response.json() : null };
   };
   return { send, presses, posts, pending, env };
@@ -83,6 +88,7 @@ test("a follow-up Discord rejects before it has seen the ACK is retried", async 
 });
 
 test("a press is ACKed with a deferred update first and only refusals follow up", async (t) => {
+  const log = t.mock.method(console, "warn", () => {});
   let resolve: (value: string | null) => void = () => {};
   const { send, presses, posts, pending } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
   assert.deepEqual(await send(click(), { settle: false }), { status: 200, json: { type: 6 } });
@@ -95,15 +101,17 @@ test("a press is ACKed with a deferred update first and only refusals follow up"
   const refused = await endpoint(t, async () => NOT_LISTENING);
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
   assert.deepEqual(refused.posts, [{ url: `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}`,
-    body: { content: NOT_LISTENING, flags: 64, allowed_mentions: { parse: [] } } }]);
+    body: { content: `${NOT_LISTENING}\n-# Ref: ${REQUEST_ID}`, flags: 64, allowed_mentions: { parse: [] } } }]);
   const failed = await endpoint(t, async () => { throw Error("DO reset"); });
   await failed.send(click());
-  assert.equal((failed.posts[0]?.body as { content: string }).content, UNAVAILABLE);
+  assert.equal((failed.posts[0]?.body as { content: string }).content, `${UNAVAILABLE}\n-# Ref: ${REQUEST_ID}`);
+  const logged = [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID })];
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged]);
 });
 
 test("a foreign or malformed press is refused at once without reaching the session", async (t) => {
   const { send, presses } = await endpoint(t);
-  const refusal = { status: 200, json: { type: 4, data: { content: ENDED, flags: 64, allowed_mentions: { parse: [] } } } };
+  const refusal = { status: 200, json: { type: 4, data: { content: `${ENDED}\n-# Ref: ${REQUEST_ID}`, flags: 64, allowed_mentions: { parse: [] } } } };
   const member = (user: object, roles: string[], permissions: string) => ({ member: { user: { id: USER, ...user }, roles, permissions } });
   for (const payload of [{ guild_id: "100000000000000002" }, { data: { component_type: 2, custom_id: ID.replace("pause", "Pause") } },
     { data: { component_type: 3, custom_id: ID } }, { type: 2 }, member({ bot: true }, [], "0"), member({}, ["1 OR 1"], "0"),

@@ -11,7 +11,7 @@
  * shape but never each other: inbound intake collects at most 64 KiB under a
  * six-second deadline before JSON parsing (measured on bytes read, never on
  * Content-Length), while every outbound container read keeps its own 6 s
- * timeout + 64 KiB cap (same as the metrics scrape in `index.ts`):
+ * timeout + 64 KiB cap:
  * - `get_status` → `GET http://c/health` (single container read)
  * - `get_gateway` → `GET http://c/readyz`, gateway excerpt only
  * - `get_backfill_progress` → `GET http://c/readyz` jobs excerpt, with an

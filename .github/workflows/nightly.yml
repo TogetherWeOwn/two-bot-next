@@ -2,8 +2,8 @@ name: nightly
 
 on:
   schedule:
-    # Off the hour to avoid the busiest scheduled-run window (UTC).
-    - cron: '17 3 * * *'
+    # Tuesday at 03:17 UTC. Use workflow_dispatch when the sweep is needed sooner.
+    - cron: '17 3 * * 2'
   workflow_dispatch:
 
 permissions: {}

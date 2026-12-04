@@ -17,6 +17,7 @@ pub mod event_voice_category;
 // Pure result projection; not wired into capture or internal actions.
 pub mod event_attendance;
 pub mod event_capture;
+pub mod game_price;
 pub mod music_commands;
 
 // Worker-path runtimes: the staging-soak acceptance pins
