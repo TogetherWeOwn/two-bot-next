@@ -47,7 +47,7 @@ impl Failure {
 type Answer = Result<String, Failure>;
 type Http = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
-trait Gda: Send + Sync {
+trait Gda: std::fmt::Debug + Send + Sync {
     fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, Failure>>;
 }
 
@@ -72,8 +72,8 @@ impl Gda for LiveGda {
                     .await
                     .map(|body| body.to_bytes())
                     .map_err(|_| Failure::Unavailable),
-                StatusCode::NOT_FOUND => Err(Failure::NotFound),
                 StatusCode::TOO_MANY_REQUESTS => Err(Failure::Limited),
+                // Search returns a successful empty list for an unmatched title.
                 _ => Err(Failure::Unavailable),
             }
         })

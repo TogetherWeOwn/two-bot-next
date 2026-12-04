@@ -7,6 +7,7 @@ use std::sync::{
 const GAME: &str = include_str!("../../tests/fixtures/game_price/search.json");
 const PRICES: &str = include_str!("../../tests/fixtures/game_price/prices.json");
 
+#[derive(Debug)]
 struct FakeGda {
     calls: Arc<AtomicUsize>,
     search: Answer,
@@ -114,11 +115,13 @@ fn malformed_attribution_cannot_inject_links() {
 #[test]
 fn flag_and_key_are_required() {
     const KEY: &str = "synthetic-gda-bearer";
-    assert!(PriceLookup::from_settings(Some("1"), Some(KEY.into())).is_some());
+    let lookup = PriceLookup::from_settings(Some("1"), Some(KEY.into())).expect("live client");
     assert!(PriceLookup::from_settings(Some("1"), None).is_none());
     for flag in [None, Some("0"), Some("true")] {
         assert!(PriceLookup::from_settings(flag, Some(KEY.into())).is_none());
     }
     assert!(PriceLookup::from_settings(Some("1"), Some(" ".into())).is_none());
-    assert!(!format!("{:#?}", Secret::new(HeaderValue::from_static(KEY))).contains(KEY));
+    for debug in [format!("{:?}", lookup.gda), format!("{:#?}", lookup.gda)] {
+        assert!(debug.contains("LiveGda") && !debug.contains(KEY));
+    }
 }
