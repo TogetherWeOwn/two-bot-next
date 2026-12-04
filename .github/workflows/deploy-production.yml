@@ -2260,6 +2260,10 @@ jobs:
           set -euo pipefail
           test -n "${OWNERSHIP_EXPECTED_DEPLOYMENT:?takeover needs the recorded new Worker version}"
           node ../tooling/wrangler/scripts/production-ownership-control.mjs status | tee "$RUNNER_TEMP/production-ownership-status.json"
+      - name: Record the start of the production ownership cut
+        id: watch_cut
+        if: env.TAKEOVER == 'true' && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true'
+        run: date '+cut_start=%s' >> "$GITHUB_OUTPUT"
       # Deploy mode only: the rollback step above already fenced, restored
       # and handed ownership to the target version through the same client.
       - name: Take over production ownership at the read epoch
@@ -2595,15 +2599,15 @@ jobs:
           compression-level: 0
       # Post-deploy watch (docs/production-deploy.md, "Post-deploy watch"):
       # the gates above judge minutes; these steps keep judging /health,
-      # /readyz (200, gateway ready, the promoted revision) and the REST 5xx
-      # promotion gate for 30 minutes after an ordinary takeover promotion.
+      # /readyz (200, gateway ready, the promoted revision), the REST 5xx
+      # gate and the first scheduled-events mirror outcome after takeover.
       # They run inside this job, so the deploy-production lane stays held
       # from the deploy to the end of the watch: no newer deploy lands
       # mid-watch. A breach re-reads the serving version and restores the pre-deploy
       # snapshot (Worker version AND container image) only if the promoted
       # version still serves; the run then fails red. Cancel the run to free
       # the lane for an urgent operator dispatch.
-      - name: Watch production for 30 minutes after the promotion
+      - name: Watch production health and the first scheduled-events outcome
         id: watch
         if: success() && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && env.TAKEOVER == 'true'
         env:
@@ -2611,11 +2615,15 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          CUT_START: ${{ steps.watch_cut.outputs.cut_start }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/post-deploy-watch"
+          build_deploy_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt"]["build"]["deploy_id"])' \
+            "$RUNNER_TEMP/production-promotion-evidence.json")
           python3 ../tooling/scripts/post_deploy_watch.py --worker-url "$PRODUCTION_WORKER_URL" \
-            --sha "$SHA" --version "$NEW_VERSION" --evidence "$RUNNER_TEMP/post-deploy-watch/watch.json"
+            --sha "$SHA" --version "$NEW_VERSION" --deploy-id "$build_deploy_id" \
+            --cut-start "$CUT_START" --evidence "$RUNNER_TEMP/post-deploy-watch/watch.json"
       - name: Auto-roll back Worker version and container image after a watch breach
         id: watch_rollback
         if: failure() && steps.watch.outputs.verdict == 'breach' && inputs.release_plan_run_id == ''

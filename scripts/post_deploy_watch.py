@@ -6,25 +6,26 @@ job certified the new build. The in-run gates judge a few minutes of
 readiness and one REST 5xx window; this watch keeps judging the same signals
 for the rest of the window and reports one verdict:
 
-  clean       30 minutes with no breach.
+  clean       30 minutes with no breach and a post-cut scheduled_events success.
   superseded  the promoted Worker version no longer serves 100% (a newer
               deploy, an operator rollback, or an operator traffic split
               moved traffic): the watch stops without touching anything.
               Without a metrics token the error-rate gate records one `skip`
               window and stops starting new ones: the token is fixed for the
               run, so respawning a window every poll only wastes processes.
-  breach      either
+  breach      any of
                 - readiness: MISS_LIMIT consecutive polls (~3 min) where
                   /health is not 200, or /readyz is not 200 with gateway
                   ready and the promoted build revision; or
                 - rest_5xx: a promotion error-rate gate window
                   (wrangler/scripts/promotion-error-gate.mjs, the same
                   evaluatePromotionGate() verdict as the deploy gate) fails,
-                  or two windows in a row cannot scrape.
+                  or two windows in a row cannot scrape; or
+                - scheduled_events failed before its first confirmed success.
               The workflow then restores the pre-deploy snapshot (Worker
               version AND container image) with the reviewed rollback script.
-  error       the watch itself could not read Cloudflare: no rollback, the
-              job fails red for a human.
+  error       Cloudflare serving state or a fresh scheduled_events success
+              could not be verified before closing the watch.
 
 The verdict goes to GITHUB_OUTPUT (`verdict`, `reason`) and the evidence file.
 Evidence carries counts, fixed reason codes and IDs only: never remote
@@ -33,6 +34,7 @@ breach, 3 for a watch error.
 """
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -41,15 +43,17 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Same E402-safe convention as the other scripts/ tools.
 import staging_rollout as base
 import worker_container_rollback as wcr
+from build_identity import is_deploy_id_shape
 from production_deploy import MAX_READYZ_BYTES, _gateway_ready
 
-from script_intake import decode_legacy_json, read_with_overflow
+from script_intake import decode_legacy_json, no_redirect_opener, read_with_overflow
 
 GateError = base.GateError
 WORKER = wcr.WORKERS["production"]
@@ -63,7 +67,14 @@ SCRAPE_SLACK_SECONDS = 45  # scrape retries and node start-up per window
 MIN_FINAL_SAMPLE_SECONDS = 30  # the shortest window: the last one may end past the deadline
 FINAL_GRACE_SECONDS = 120  # how long past the deadline the last window may finish
 GATE_ERROR_LIMIT = 2
+MAX_METRICS_BYTES = 96 * 1024  # Worker /ops/metrics cap
 SHA = re.compile(r"[0-9a-f]{40}")
+U64 = re.compile(rb"[0-9]{1,20}")
+EVENT_METRICS = (
+    b'two_bot_job_runs_total{job="scheduled_events",outcome="success"}',
+    b'two_bot_job_runs_total{job="scheduled_events",outcome="failure"}',
+    b'two_bot_job_last_success_timestamp_seconds{job="scheduled_events"}',
+)
 
 
 def fetch(url):
@@ -100,6 +111,46 @@ def ready(url, sha, fetch_fn=fetch):
     if report.get("build_revision") != sha:
         return False, "revision_mismatch"
     return True, "ready"
+
+
+def scrape(url):
+    """Fetch one bounded, uncached production scrape without forwarding the bearer."""
+    token = os.environ.get("METRICS_SCRAPE_TOKEN")
+    if not token:
+        return None
+    try:
+        request = urllib.request.Request(url + "/ops/metrics", headers={
+            "Authorization": f"Bearer {token}", "User-Agent": USER_AGENT, "Cache-Control": "no-cache",
+        })
+        with no_redirect_opener().open(request, timeout=10) as response:
+            if response.status == 200:
+                body = read_with_overflow(response, MAX_METRICS_BYTES)
+                if response.length in (None, 0) and len(body) <= MAX_METRICS_BYTES:
+                    return body
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return None
+
+
+def scheduled_events(body, deploy_id):
+    """Read the fixed Rust exposition rows, bound to the exact admitted build."""
+    if not body or not body.endswith(b"\n"):
+        return None
+    expected_build = f'two_bot_build_info{{deploy_id="{deploy_id}"}} 1'.encode()
+    builds, values = [], {}
+    for line in body.splitlines():
+        if line.startswith(b"two_bot_build_info{"):
+            builds.append(line)
+        name, _, value = line.partition(b" ")
+        if name in EVENT_METRICS:
+            if name in values or not U64.fullmatch(value) or int(value) >= 2**64:
+                return None
+            values[name] = int(value)
+    if builds == [expected_build] and len(values) == len(EVENT_METRICS):
+        return tuple(values[name] for name in EVENT_METRICS)
+    return None
 
 
 class Gate:
@@ -147,12 +198,15 @@ class Gate:
             self.child.wait()
 
 
-def watch(*, url, sha, version, client, gate, now=time.monotonic, sleep=time.sleep,
-          fetch_fn=fetch, duration=DURATION_SECONDS):
+def watch(*, url, sha, version, deploy_id, cut_start, client, gate, now=time.monotonic,
+          sleep=time.sleep, wall_time=time.time, fetch_fn=fetch, scrape_fn=scrape,
+          duration=DURATION_SECONDS):
     """The watch verdict and its evidence."""
     started = now()
     evidence = {"sha": sha, "version": version, "polls": 0, "misses": 0, "max_miss_streak": 0,
-                "gate_windows": [], "verdict": "clean", "reason": "no_breach"}
+                "gate_windows": [], "verdict": "clean", "reason": "no_breach",
+                "scheduled_events_deploy_id": deploy_id, "scheduled_events_cut_start": cut_start,
+                "scheduled_events_success_at": None, "scheduled_events_failures": None}
     streak, last_version_check, running = 0, None, False
     error_rate_exhausted = False
 
@@ -161,26 +215,20 @@ def watch(*, url, sha, version, client, gate, now=time.monotonic, sleep=time.sle
         evidence.update(verdict=verdict, reason=reason, watched_seconds=int(now() - started))
         return evidence
 
-    def serving():
-        # (version, readable): split traffic is a valid Cloudflare answer
-        # whose version entry is None, distinct from an unreadable one.
+    def serving_changed():
         try:
-            return wcr.deployments(client, WORKER)[0], True
+            current = wcr.deployments(client, WORKER)[0]
         except GateError:
-            return None, False
-
-    def moved_reason(current):
-        return "split_traffic" if current is None else "version_no_longer_serving"
+            return finish("error", "cloudflare_unreadable")
+        if current != version:
+            reason = "split_traffic" if current is None else "version_no_longer_serving"
+            return finish("superseded", reason)
+        return None
 
     def breach(reason):
         # Re-read immediately before reporting: a breach rolls back, so it
         # must still be the promoted version that is serving.
-        current, readable = serving()
-        if not readable:
-            return finish("error", "cloudflare_unreadable")
-        if current != version:
-            return finish("superseded", moved_reason(current))
-        return finish("breach", reason)
+        return serving_changed() or finish("breach", reason)
 
     # The last error-rate window may start late with a shorter sample, and
     # the watch waits up to FINAL_GRACE_SECONDS past the deadline for it, so
@@ -189,15 +237,23 @@ def watch(*, url, sha, version, client, gate, now=time.monotonic, sleep=time.sle
         moment = now()
         if last_version_check is None or moment - last_version_check >= VERSION_EVERY_SECONDS:
             last_version_check = moment
-            current, readable = serving()
-            if not readable:
-                return finish("error", "cloudflare_unreadable")
-            if current != version:
-                return finish("superseded", moved_reason(current))
+            if result := serving_changed():
+                return result
         passed, reason = ready(url, sha, fetch_fn)
         evidence["polls"] += 1
         if passed:
             streak = 0
+            if evidence["scheduled_events_success_at"] is None:
+                sample = scheduled_events(scrape_fn(url), deploy_id)
+                if sample is not None:
+                    successes, failures, last_success = sample
+                    evidence["scheduled_events_failures"] = failures
+                    # Check the cumulative count first. A retry between
+                    # scrapes can reset the failure streak after a failure.
+                    if failures:
+                        return breach("scheduled_events_failure")
+                    if successes and cut_start < last_success <= wall_time():
+                        evidence["scheduled_events_success_at"] = last_success
         else:
             streak += 1
             evidence["misses"] += 1
@@ -223,14 +279,19 @@ def watch(*, url, sha, version, client, gate, now=time.monotonic, sleep=time.sle
             if gate.errors >= GATE_ERROR_LIMIT:
                 return breach("rest_5xx_unreadable")
         sleep(POLL_SECONDS)
+    reason = "no_breach"
     if running:
         # The final window overran its grace: it counts as an unscrapeable
         # window, so it breaches only after another unscrapeable one.
         evidence["gate_windows"].append("unfinished")
         if gate.errors + 1 >= GATE_ERROR_LIMIT:
             return breach("rest_5xx_unreadable")
-        return finish("clean", "no_breach_final_window_unfinished")
-    return finish("clean", "no_breach")
+        reason = "no_breach_final_window_unfinished"
+    if result := serving_changed():
+        return result
+    if evidence["scheduled_events_success_at"] is None:
+        return finish("error", "scheduled_events_unverified")
+    return finish("clean", reason)
 
 
 def write_github(name, text):
@@ -245,14 +306,23 @@ def main(argv=None, *, client_factory=wcr.RollbackClient, gate_factory=Gate, **w
     parser.add_argument("--worker-url", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--version", required=True, help="promoted Worker version ID")
+    parser.add_argument("--deploy-id", required=True, help="admitted binary's stamped deploy ID")
+    parser.add_argument("--cut-start", type=int, required=True, help="takeover start in Unix seconds")
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--tooling", default=str(Path(__file__).resolve().parents[1]))
     args = parser.parse_args(argv)
     url = args.worker_url.strip().rstrip("/")
-    if not url.startswith("https://") or not SHA.fullmatch(args.sha) \
-            or not wcr.VERSION_ID.fullmatch(args.version):
-        print("::error::post-deploy watch needs the production https origin, the guarded SHA "
-              "and the promoted Worker version")
+    try:
+        origin = urllib.parse.urlsplit(url)
+        https_origin = (origin.scheme == "https" and origin.hostname and origin.username is None
+                        and not (origin.path or origin.query or origin.fragment))
+    except ValueError:
+        https_origin = False
+    if not (https_origin and SHA.fullmatch(args.sha) and wcr.VERSION_ID.fullmatch(args.version)
+            and is_deploy_id_shape(args.deploy_id) and args.deploy_id.endswith("+" + args.sha[:7])
+            and 0 < args.cut_start <= watch_kwargs.get("wall_time", time.time)()):
+        print("::error::post-deploy watch needs the production https origin, guarded SHA, "
+              "promoted Worker version, admitted deploy ID and takeover start time")
         return 3
     try:
         client = client_factory(os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN"))
@@ -260,20 +330,22 @@ def main(argv=None, *, client_factory=wcr.RollbackClient, gate_factory=Gate, **w
         evidence = {"sha": args.sha, "version": args.version, "verdict": "error", "reason": str(error)}
     else:
         gate = gate_factory(url, args.sha, Path(args.evidence).parent, args.tooling)
-        evidence = watch(url=url, sha=args.sha, version=args.version, client=client, gate=gate,
-                         **watch_kwargs)
+        evidence = watch(url=url, sha=args.sha, version=args.version, deploy_id=args.deploy_id,
+                         cut_start=args.cut_start, client=client, gate=gate, **watch_kwargs)
     Path(args.evidence).write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     print("post-deploy watch: " + json.dumps(evidence, sort_keys=True))
     write_github("GITHUB_OUTPUT", f"verdict={evidence['verdict']}\nreason={evidence['reason']}\n")
     write_github("GITHUB_STEP_SUMMARY",
                  f"- Post-deploy watch: `{evidence['verdict']}` ({evidence['reason']}); "
                  f"{evidence.get('polls', 0)} polls, max miss streak {evidence.get('max_miss_streak', 0)}, "
-                 f"error-rate windows {', '.join(evidence.get('gate_windows', [])) or 'none'}\n")
+                 f"error-rate windows {', '.join(evidence.get('gate_windows', [])) or 'none'}, "
+                 f"scheduled events latest confirmed success (Unix seconds) "
+                 f"{evidence.get('scheduled_events_success_at') or 'unverified'}\n")
     if evidence["verdict"] == "breach":
         print(f"::error::post-deploy watch breach ({evidence['reason']}): rolling back")
         return 1
     if evidence["verdict"] == "error":
-        print(f"::error::post-deploy watch could not judge ({evidence['reason']}); no rollback, check production")
+        print(f"::error::post-deploy watch could not judge ({evidence['reason']}). Check the production workflow.")
         return 3
     return 0
 

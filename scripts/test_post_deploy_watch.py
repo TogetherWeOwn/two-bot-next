@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +25,22 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 URL = "https://two-bot-next-production.example.workers.dev"
+DEPLOY_ID = "2026.12.04.1+0123456"
+CUT_START = 1796342400
+
+
+def metrics(*, success=1, failure=0, last_success=CUT_START + 1, deploy_id=DEPLOY_ID):
+    return (
+        f'two_bot_build_info{{deploy_id="{deploy_id}"}} 1\n'
+        f'two_bot_job_runs_total{{job="scheduled_events",outcome="success"}} {success}\n'
+        f'two_bot_job_runs_total{{job="scheduled_events",outcome="failure"}} {failure}\n'
+        f'two_bot_job_last_success_timestamp_seconds{{job="scheduled_events"}} {last_success}\n'
+    ).encode()
+
+
+def watch_inputs(clock, scrape_fn=lambda _: metrics()):
+    return {"deploy_id": DEPLOY_ID, "cut_start": CUT_START, "scrape_fn": scrape_fn,
+            "wall_time": lambda: CUT_START + 180 + clock.t}
 
 
 class Clock:
@@ -96,13 +113,15 @@ class StubGate:
         self.stopped += 1
 
 
-def run(answers=None, versions=(VERSION,), gate=None, duration=watcher.DURATION_SECONDS):
+def run(answers=None, versions=(VERSION,), gate=None, duration=watcher.DURATION_SECONDS,
+        scrape_fn=lambda _: metrics()):
     clock = Clock()
     gate = gate or StubGate()
     gate.clock = clock
     evidence = watcher.watch(url=URL, sha=SHA, version=VERSION, client=FakeClient(serving(versions)),
                              gate=gate, now=clock.now, sleep=clock.sleep,
-                             fetch_fn=fetcher(answers or HEALTHY), duration=duration)
+                             fetch_fn=fetcher(answers or HEALTHY), duration=duration,
+                             **watch_inputs(clock, scrape_fn))
     return evidence, gate, clock
 
 
@@ -125,7 +144,68 @@ class ReadyTests(unittest.TestCase):
                 self.assertEqual(watcher.ready(URL, SHA, fetcher(answers)), expected)
 
 
+class ScrapeTests(unittest.TestCase):
+    def test_scheduled_events_scrape_uses_the_bounded_no_redirect_bearer_path(self):
+        response = mock.MagicMock(status=200, length=0)
+        response.__enter__.return_value = response
+        response.read.return_value = metrics()
+        with mock.patch.dict(os.environ, {"METRICS_SCRAPE_TOKEN": "synthetic-token"}, clear=True), \
+                mock.patch.object(watcher, "no_redirect_opener") as make_opener:
+            opener = make_opener.return_value
+            opener.open.return_value = response
+            self.assertEqual(watcher.scrape(URL), metrics())
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.full_url, URL + "/ops/metrics")
+            self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-token")
+            response.read.assert_called_once_with(watcher.MAX_METRICS_BYTES + 1)
+            for body, unread in ((metrics(), 1), (b" " * (watcher.MAX_METRICS_BYTES + 1), 0)):
+                response.read.return_value, response.length = body, unread
+                self.assertIsNone(watcher.scrape(URL))
+            opener.open.side_effect = urllib.error.HTTPError(request.full_url, 302, "moved", {}, io.BytesIO())
+            self.assertIsNone(watcher.scrape(URL))
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(watcher, "no_redirect_opener") as opener:
+            self.assertIsNone(watcher.scrape(URL))
+            opener.assert_not_called()
+
+
 class WatchTests(unittest.TestCase):
+    def test_scheduled_events_stale_success_leaves_the_watch_unverified(self):
+        for timestamp in (CUT_START - 1, CUT_START, CUT_START + 10_000):
+            with self.subTest(timestamp=timestamp):
+                evidence, _, _ = run(scrape_fn=lambda _: metrics(last_success=timestamp), duration=60)
+                self.assertEqual((evidence["verdict"], evidence["reason"]),
+                                 ("error", "scheduled_events_unverified"))
+                self.assertIsNone(evidence["scheduled_events_success_at"])
+
+    def test_scheduled_events_fresh_success_allows_clean_after_the_health_window(self):
+        samples = iter((metrics(last_success=CUT_START - 1), metrics()))
+        evidence, _, clock = run(scrape_fn=lambda _: next(samples))
+        self.assertEqual(evidence["verdict"], "clean")
+        self.assertEqual(evidence["scheduled_events_success_at"], CUT_START + 1)
+        self.assertGreaterEqual(clock.t, watcher.DURATION_SECONDS)
+
+    def test_scheduled_events_first_failure_breaches_without_waiting(self):
+        for sample in (metrics(success=0, failure=1, last_success=0), metrics(failure=1)):
+            with self.subTest(sample=sample):
+                evidence, _, clock = run(scrape_fn=lambda _: sample)
+                self.assertEqual((evidence["verdict"], evidence["reason"]),
+                                 ("breach", "scheduled_events_failure"))
+                self.assertLess(clock.t, watcher.DURATION_SECONDS)
+
+    def test_scheduled_events_failure_rechecks_supersession_before_rollback(self):
+        evidence, _, _ = run(versions=(VERSION, OTHER),
+                             scrape_fn=lambda _: metrics(success=0, failure=1, last_success=0))
+        self.assertEqual((evidence["verdict"], evidence["reason"]),
+                         ("superseded", "version_no_longer_serving"))
+
+    def test_scheduled_events_rejects_missing_ambiguous_or_wrong_build_evidence(self):
+        cases = (None, b"", metrics(success=0), metrics(deploy_id="2026.12.04.2+0123456"),
+                 metrics() + metrics(), metrics().replace(b"} 1\n", b"} NaN\n"))
+        for sample in cases:
+            with self.subTest(sample=sample):
+                evidence, _, _ = run(scrape_fn=lambda _: sample, duration=60)
+                self.assertEqual(evidence["verdict"], "error")
+
     def test_a_healthy_window_is_clean_after_30_minutes(self):
         evidence, gate, clock = run()
         self.assertEqual((evidence["verdict"], evidence["reason"]), ("clean", "no_breach"))
@@ -196,7 +276,8 @@ class WatchTests(unittest.TestCase):
         gate.clock = clock
         routes = {("GET", f"/workers/scripts/{watcher.WORKER}/deployments"): moved}
         evidence = watcher.watch(url=URL, sha=SHA, version=VERSION, client=FakeClient(routes), gate=gate,
-                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY))
+                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY),
+                                 **watch_inputs(clock))
         self.assertEqual((evidence["verdict"], evidence["reason"]), ("superseded", "version_no_longer_serving"))
 
     def test_a_moved_version_stops_the_watch_without_a_breach(self):
@@ -229,7 +310,8 @@ class WatchTests(unittest.TestCase):
         gate.clock = clock
         routes = {("GET", f"/workers/scripts/{watcher.WORKER}/deployments"): split}
         evidence = watcher.watch(url=URL, sha=SHA, version=VERSION, client=FakeClient(routes), gate=gate,
-                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY))
+                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY),
+                                 **watch_inputs(clock))
         self.assertEqual((evidence["verdict"], evidence["reason"]), ("superseded", "split_traffic"))
 
     def test_a_breach_recheck_on_split_traffic_supersedes(self):
@@ -250,12 +332,14 @@ class WatchTests(unittest.TestCase):
         gate.clock = clock
         routes = {("GET", f"/workers/scripts/{watcher.WORKER}/deployments"): route}
         evidence = watcher.watch(url=URL, sha=SHA, version=VERSION, client=FakeClient(routes), gate=gate,
-                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY))
+                                 now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(HEALTHY),
+                                 **watch_inputs(clock))
         self.assertEqual((evidence["verdict"], evidence["reason"]), ("superseded", "split_traffic"))
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, *, versions=(VERSION,), answers=None, gate=None, argv=None):
+    def run_main(self, *, versions=(VERSION,), answers=None, gate=None, argv=None,
+                 scrape_fn=lambda _: metrics()):
         clock = Clock()
         gate = gate or StubGate()
         gate.clock = clock
@@ -268,12 +352,23 @@ class MainTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout):
                 code = watcher.main(
                     argv or ["--worker-url", URL, "--sha", SHA, "--version", VERSION,
+                             "--deploy-id", DEPLOY_ID, "--cut-start", str(CUT_START),
                              "--evidence", str(evidence)],
                     client_factory=lambda account, token: FakeClient(serving(versions)),
                     gate_factory=lambda *args: gate,
-                    now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(answers or HEALTHY))
+                    now=clock.now, sleep=clock.sleep, fetch_fn=fetcher(answers or HEALTHY),
+                    wall_time=lambda: CUT_START + 180 + clock.t, scrape_fn=scrape_fn)
             outputs = dict(line.split("=", 1) for line in out.read_text().splitlines()) if out.exists() else {}
             return code, outputs, stdout.getvalue(), json.loads(evidence.read_text()) if evidence.exists() else None
+
+    def test_scheduled_events_verdict_reaches_the_workflow(self):
+        code, outputs, _, evidence = self.run_main(scrape_fn=lambda _: metrics(failure=1))
+        self.assertEqual((code, outputs["verdict"], outputs["reason"]),
+                         (1, "breach", "scheduled_events_failure"))
+        self.assertEqual(evidence["scheduled_events_failures"], 1)
+        code, outputs, _, _ = self.run_main(scrape_fn=lambda _: None)
+        self.assertEqual((code, outputs["verdict"], outputs["reason"]),
+                         (3, "error", "scheduled_events_unverified"))
 
     def test_clean_breach_superseded_and_error_exit_codes(self):
         code, outputs, _, evidence = self.run_main()
@@ -288,11 +383,14 @@ class MainTests(unittest.TestCase):
         self.assertEqual((code, outputs["verdict"]), (3, "error"))
 
     def test_bad_inputs_refuse_before_watching(self):
-        for argv in (["--worker-url", "http://x", "--sha", SHA, "--version", VERSION, "--evidence", "e"],
-                     ["--worker-url", URL, "--sha", "abc", "--version", VERSION, "--evidence", "e"],
-                     ["--worker-url", URL, "--sha", SHA, "--version", "v1", "--evidence", "e"]):
-            with self.subTest(argv=argv):
-                code, outputs, _, _ = self.run_main(argv=argv)
+        cases = ({"worker-url": "http://x"}, {"worker-url": URL + "/path"}, {"sha": "abc"},
+                 {"version": "v1"}, {"deploy-id": "2026.12.04.1+fffffff"}, {"cut-start": "0"})
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                args = {"worker-url": URL, "sha": SHA, "version": VERSION, "deploy-id": DEPLOY_ID,
+                        "cut-start": str(CUT_START), "evidence": "e", **overrides}
+                code, outputs, _, _ = self.run_main(argv=[item for key, value in args.items()
+                                                          for item in ("--" + key, value)])
                 self.assertEqual((code, outputs), (3, {}))
 
     def test_evidence_carries_no_remote_body(self):
