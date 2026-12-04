@@ -77,7 +77,6 @@ JOB_INVENTORY = {
                               "release-reconcile"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
-    "deploy-staging-row.yml": {"prepare", "deploy", "cleanup", "sweep"},
     "deploy-staging.yml": {"deploy", "schema-gate", "roles-gate", "soak-hold", "voice-synthetic", "help-embed-synthetic",
                            "user-flow-synthetic", "pinned-history-guard", "certify-promotion",
                            "staging-use-release"},
@@ -261,7 +260,6 @@ MUSIC_GRAPHS = {
     "deploy-music-staging.yml": "501d0e21e2ae027b10547d9c4deed10b416db969383578b0e710851f811b9f0d",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
-ROW_STAGING_GRAPH = "6f834a6a6fa26b13d9083053c8b3a9d69bc866a7e9ed923dd3486b12abe29006"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
 PRODUCTION_RECOVERY_CALL_JOBS = ("release-recover", "release-reconcile")
 PRODUCTION_RECOVERY_SECRET_BINDINGS = {
@@ -951,8 +949,7 @@ def staging_pinned_sha_errors(workflows):
     """
     errors = []
     for name, workflow in workflows.items():
-        if name in ("deploy-staging.yml", "deploy-production.yml", "deploy-music-production.yml",
-                    "deploy-staging-row.yml"):
+        if name in ("deploy-staging.yml", "deploy-production.yml", "deploy-music-production.yml"):
             continue
         if name == "staging-rollback-drill.yml":
             steps = ((workflow.get("jobs") or {}).get("proof") or {}).get("steps") or []
@@ -5373,10 +5370,6 @@ def workflow_policy_errors(workflows):
         if name in MUSIC_GRAPHS:
             if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_GRAPHS[name]:
                 errors.append(f"{name}: reviewed music deploy graph changed")
-            continue
-        if name == "deploy-staging-row.yml":
-            if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != ROW_STAGING_GRAPH:
-                errors.append(f"{name}: protected row staging graph changed")
             continue
         if name in ("deploy-production-recovery.yml", "deploy-production-interrupted.yml"):
             expected = (PRODUCTION_RECOVERY_GRAPH if name == "deploy-production-recovery.yml"
@@ -9879,19 +9872,6 @@ for (const optIn of ["false", "true"]) {
                     label,
                 )
                 self.assertTrue(workflow_policy_errors(changed), label)
-
-    def test_row_staging_has_isolated_locks_and_credentials(self):
-        workflow = self.workflows["deploy-staging-row.yml"]
-        jobs = workflow["jobs"]
-        self.assertEqual(workflow["concurrency"]["group"], "deploy-staging-${{ inputs.lane || 'sweep' }}")
-        self.assertEqual(jobs["sweep"]["concurrency"]["group"], "deploy-staging-${{ matrix.lane }}")
-        self.assertEqual(jobs["deploy"]["environment"], "row-staging-${{ inputs.lane }}")
-        self.assertNotIn("ROW_DB_CONTROL_URL", str(jobs["deploy"]))
-        self.assertNotIn("DISCORD_TOKEN", str(workflow))
-        for job in ("prepare", "cleanup", "sweep"):
-            self.assertEqual(jobs[job]["environment"], "row-staging-control")
-            self.assertIn("github.ref_protected", jobs[job]["if"])
-        self.assertTrue(jobs["cleanup"]["if"].startswith("always()"))
 
     def test_staging_trigger_is_dispatch_only(self):
         staging = self.workflows["deploy-staging.yml"]
