@@ -13,6 +13,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
+use music_core::card::Status;
 use music_core::queue::{Limits, Queue, Track};
 use music_nntune::Client;
 use music_worker::{gateway, stream, voice::Frame, Failure, Stats};
@@ -25,6 +26,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 use two_bot_core::Secret;
+
+use crate::now_playing::{self, CardConfig, Delivery, View};
 
 const IDLE: Duration = Duration::from_secs(300);
 const SESSION: &str = "x-music-session";
@@ -55,6 +58,7 @@ struct Session {
     stopped: bool,
     activity: Instant,
     job: Option<Job>,
+    play: u64,
 }
 
 impl Session {
@@ -69,6 +73,7 @@ impl Session {
             stopped: false,
             activity: Instant::now(),
             job: None,
+            play: 0,
         }
     }
 
@@ -93,7 +98,9 @@ impl Session {
                 self.queue
                     .add(requester.get(), track, false)
                     .map_err(|_| StatusCode::CONFLICT)?;
-                self.queue.start_next();
+                if self.queue.start_next().is_some() {
+                    self.play += 1;
+                }
             }
             Control::Pause => self.paused = true,
             Control::Resume => self.paused = false,
@@ -102,6 +109,7 @@ impl Session {
                     job.frames = None;
                 }
                 self.queue.skip();
+                self.play += 1;
             }
             Control::Stop => self.stop(),
             Control::Status => return Ok(()),
@@ -147,6 +155,7 @@ impl Session {
             }
             if job.frames.is_some() {
                 self.queue.finish();
+                self.play += 1;
             }
             self.job = None;
         }
@@ -262,6 +271,7 @@ pub async fn serve(
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| Failure::Config)?;
+    let cards = CardConfig::from_env(&env);
     let run = async move {
         let beats = async {
             loop {
@@ -270,10 +280,17 @@ pub async fn serve(
                     .post("http://music.internal/heartbeat")
                     .header("x-music-epoch", epoch.clone())
                     .header(SESSION, shared.key.expose().clone())
+                    .header("x-music-card", if cards.is_some() { "1" } else { "0" })
                     .send()
                     .await;
-                if !result.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT) {
+                let Ok(response) = result else { return };
+                if response.status() != StatusCode::NO_CONTENT {
                     return;
+                }
+                if let (Some(cards), Some(accent)) =
+                    (&cards, response.headers().get("x-music-card-accent"))
+                {
+                    cards.refresh_accent(accent);
                 }
             }
         };
@@ -292,6 +309,62 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        let mut publisher = cards.clone().map(|config| {
+            let shared = shared.clone();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(SESSION, shared.key.expose().clone());
+            headers.insert("x-music-epoch", epoch.clone());
+            let http = http.clone();
+            tokio::spawn(now_playing::publish(
+                config,
+                client.clone(),
+                move || {
+                    let s = shared.session.lock().ok()?;
+                    let track = s.queue.current().cloned();
+                    let status = if s.stopped || track.is_none() {
+                        Status::Stopped
+                    } else if s.paused {
+                        Status::Paused
+                    } else {
+                        Status::Playing
+                    };
+                    Some(View {
+                        status,
+                        track,
+                        terminal: s.stopped,
+                        position: s.queue.position().unwrap_or_default(),
+                        play: s.play,
+                    })
+                },
+                move |body| {
+                    let request = http
+                        .post("http://music.internal/card")
+                        .headers(headers.clone())
+                        .timeout(Duration::from_secs(15))
+                        .json(&body);
+                    async move {
+                        let Ok(response) = request.send().await else {
+                            return Delivery::Backoff(Duration::from_secs(5));
+                        };
+                        let retry = match response.status() {
+                            StatusCode::NO_CONTENT => return Delivery::Delivered,
+                            StatusCode::BAD_REQUEST
+                            | StatusCode::NOT_FOUND
+                            | StatusCode::CONFLICT => {
+                                return Delivery::End;
+                            }
+                            StatusCode::TOO_MANY_REQUESTS => response.headers().get("retry-after"),
+                            _ => None,
+                        };
+                        let seconds = retry
+                            .and_then(|value| value.to_str().ok()?.parse::<f64>().ok())
+                            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                            .unwrap_or(5.0);
+                        Delivery::Backoff(Duration::from_secs_f64(seconds.clamp(1.0, 3600.0)))
+                    }
+                },
+            ))
+        });
         let runner = tokio::runtime::Handle::current();
         let mut voice = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -322,6 +395,12 @@ pub async fn serve(
             s.stop();
             s.job.take()
         });
+        if let Some(task) = &mut publisher {
+            if timeout(Duration::from_secs(6), &mut *task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
         if let Some(job) = job {
             if !matches!(job.done.await, Ok(Ok(()))) {
                 tracing::warn!("music stream cleanup failed");

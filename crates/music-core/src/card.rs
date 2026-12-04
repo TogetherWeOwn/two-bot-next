@@ -113,7 +113,7 @@ pub fn render(card: &Card) -> Rendered {
                 Art::Absent => parts.push(section(details, &card.placeholder.0)),
                 Art::Returned(url) if https(url) => {
                     parts.push(section(details, url));
-                    if card.accent == Accent::Cover {
+                    if card.accent == Accent::Cover && url != card.placeholder.0 {
                         accent = track
                             .cover_dominant_color
                             .and_then(cover_accent)

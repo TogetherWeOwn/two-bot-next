@@ -7,6 +7,7 @@ use music_worker::{
     Failure, LOG_FILTER,
 };
 
+mod now_playing;
 mod session;
 
 #[tokio::main]
