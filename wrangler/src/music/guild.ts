@@ -17,6 +17,7 @@ export interface MusicEnv extends NntuneEnv {
   MUSIC_GUILD_ID?: string;
   /** two-bot's control key; its signed `/internal/settings` changes land here. */
   MUSIC_CONTROL_HMAC?: string;
+  TWO_BOT?: Fetcher;
   MUSIC_PLACEHOLDER_IMAGE_URL?: string;
   MUSIC_APPLICATION_EMOJIS?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
@@ -26,6 +27,9 @@ export interface MusicEnv extends NntuneEnv {
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
+type AutoplayTurn = { identity: number; epoch: number; attempt: string; expires: number };
+export const AUTOPLAY_TURN_MS = 5_000;
+const RESERVE = "/internal/autoplay/reserve";
 type Card = {
   marker: string; identity: number; epoch: number; channel: string; started: number; begun: number | null; state: "unresolved" | "created" | "failed";
   message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; proofs: number;
@@ -142,6 +146,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
   readonly #scrobbler: Scrobbler;
+  #switchWriters = 0;
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
     super(ctx, env);
@@ -159,8 +164,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
         failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0, proofs INTEGER NOT NULL DEFAULT 0)`,
       "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
-      "INSERT OR IGNORE INTO settings VALUES (1, 0, 'state')",
+      "INSERT OR IGNORE INTO settings (id, autoplay, accent) VALUES (1, 0, 'state')",
+      "CREATE TABLE IF NOT EXISTS autoplay_turn (id INTEGER PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL)",
     ]) this.sql.exec(ddl);
+    if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
+      this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    }
     // Card tables from earlier revisions gain later columns in place.
     for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
@@ -273,6 +282,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   /** Trusted MusicBot callback: the identity's container exit is already confirmed. */
   async release(identity: number, epoch: number): Promise<void> {
+    const turn = this.#autoplayTurn();
+    if (turn?.identity === identity && turn.epoch === epoch) await this.#waitForTurn(turn);
     this.#ended(identity, epoch);
     await this.#arm();
   }
@@ -401,9 +412,20 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/internal/settings" || request.url.includes("?")) return new Response(null, { status: 404 });
+    if (request.method !== "POST" || !["/internal/settings", RESERVE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
     if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
+    if (url.pathname === RESERVE) {
+      const body = new TextDecoder().decode(signed.body);
+      let candidate;
+      try { candidate = JSON.parse(body); } catch { return new Response(null, { status: 400 }); }
+      const turn = this.#autoplayTurn();
+      if (!turn || candidate?.attempt_id !== turn.attempt || candidate.guild_id !== this.env.MUSIC_GUILD_ID) {
+        return new Response(null, { status: 409 });
+      }
+      const accepted = await this.#bot(turn.identity).reserveAutoplay(turn.epoch, body, turn.expires);
+      return accepted ? Response.json(turn.attempt, { headers: { "cache-control": "no-store" } }) : new Response(null, { status: 409 });
+    }
     const change = settingsChange(signed.body);
     if (!change) return new Response(null, { status: 400 });
     try {
@@ -420,14 +442,44 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return { autoplay: row.autoplay === 1, accent: row.accent };
   }
 
+  autoplayRevision(): number | null {
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = 1")[0]?.revision ?? null;
+  }
+
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
+    this.#bind(guild);
+    if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
+      || this.autoplayRevision() !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+    const expires = Date.now() + AUTOPLAY_TURN_MS;
+    if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
+      identity, epoch, expires, poolSize(this.env)).length) return null;
+    this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
+    return expires;
+  }
+
+  #autoplayTurn(): AutoplayTurn | undefined {
+    return this.#rows<AutoplayTurn>("SELECT identity, epoch, attempt, expires FROM autoplay_turn WHERE expires > ?", Date.now())[0];
+  }
+
+  async #waitForTurn(turn: AutoplayTurn) {
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, turn.expires - Date.now())));
+  }
+
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
     this.#bind(guild);
     const { autoplay, accent } = change;
     if (autoplay !== undefined && typeof autoplay !== "boolean") throw RangeError("invalid autoplay");
     if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
-    this.sql.exec("UPDATE settings SET autoplay = coalesce(?, autoplay), accent = coalesce(?, accent)",
-      autoplay === undefined ? null : Number(autoplay), accent ?? null);
+    const turn = autoplay === undefined ? undefined : this.#autoplayTurn();
+    if (turn) {
+      this.#switchWriters++;
+      try { await this.#waitForTurn(turn); } finally { this.#switchWriters--; }
+    }
+    if (autoplay !== undefined && this.#autoplayTurn()) throw RangeError("another autoplay turn");
+    const enabled = autoplay === undefined ? null : Number(autoplay);
+    this.sql.exec("UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)), autoplay = coalesce(?, autoplay), accent = coalesce(?, accent)",
+      enabled, enabled, accent ?? null);
     return this.settings();
   }
 

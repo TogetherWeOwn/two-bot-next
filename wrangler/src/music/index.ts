@@ -30,6 +30,7 @@ function route({ url, method }: Request) {
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
   if (target.pathname === "/internal/settings") return "settings";
+  if (target.pathname === "/internal/autoplay/reserve") return "reserve";
 }
 
 // Internal control routes are reachable only through the MusicControl
@@ -46,7 +47,7 @@ export class MusicControl extends WorkerEntrypoint<Env> {
   override fetch(request: Request) {
     const action = route(request);
     if (!action) return new Response(null, { status: 404 });
-    if (action !== "settings") return this.env.CATALOGUE.getByName("nntune").fetch(request);
+    if (action === "search" || action === "sync") return this.env.CATALOGUE.getByName("nntune").fetch(request);
     // One deployment serves one guild, so its settings live in that guild's object.
     const guild = this.env.MUSIC_GUILD_ID ?? "";
     if (!SNOWFLAKE.test(guild)) return new Response(null, { status: 503 });

@@ -35,6 +35,27 @@ function clock(t: TestContext) {
   return time;
 }
 
+test("autoplay keeps the live epoch and switch revision fenced across an object reset", async (t) => {
+  const time = clock(t);
+  const { music, db } = guild(t, "1");
+  await music.lease(GUILD, A);
+  const attempt = "ab".repeat(16);
+  await music.updateSettings(GUILD, { autoplay: true });
+  const revision = music.autoplayRevision()!;
+  assert.equal(music.admitAutoplay(GUILD, 1, 2, revision, attempt), null);
+  assert.equal(music.admitAutoplay(GUILD, 1, 1, revision, attempt), time.now + 5000);
+  const restarted = guild(t, "1", undefined, db).music;
+  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, "cd".repeat(16)), null);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const disable = restarted.updateSettings(GUILD, { autoplay: false });
+  assert.equal(restarted.autoplayRevision(), revision);
+  time.now += 5000;
+  t.mock.timers.tick(5000);
+  assert.equal((await disable).autoplay, false);
+  await restarted.updateSettings(GUILD, { autoplay: true });
+  assert.equal(restarted.admitAutoplay(GUILD, 1, 1, revision, attempt), null);
+});
+
 test("leases pick the channel's identity, then a free one, and name busy channels", async (t) => {
   assert.deepEqual(await guild(t, "0").music.lease(GUILD, A), { busy: [] });
   assert.deepEqual(await guild(t, "9").music.lease(GUILD, A), { busy: [] });

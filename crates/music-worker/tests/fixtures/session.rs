@@ -39,12 +39,24 @@ pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Opt
     );
 }
 
-pub(super) fn router() -> Router {
-    app(Arc::new(Shared {
-        session: Mutex::new(Session::new()),
+fn shared(session: Session, endpoint: String) -> Shared {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    Shared {
+        session: Mutex::new(session),
         ready: Notify::new(),
         key: Secret::new(HeaderValue::from_static(KEY)),
-    }))
+        autoplay: (
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            HeaderValue::from_static("7"),
+            100,
+            endpoint,
+        ),
+        settled: Notify::new(),
+    }
+}
+
+pub(super) fn router() -> Router {
+    app(Arc::new(shared(Session::new(), String::new())))
 }
 
 pub(super) fn post(
@@ -94,6 +106,97 @@ pub(super) async fn stop_listener() -> (StatusCode, Result<(), Failure>) {
 }
 
 #[tokio::test]
+async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
+    let (observed, mut requests) = mpsc::unbounded_channel();
+    let callback = Router::new().route(
+        "/autoplay",
+        axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let observed = observed.clone();
+            async move {
+                let (send, receive) = tokio::sync::oneshot::channel::<serde_json::Value>();
+                observed.send((body["confirmation"].clone(), send)).unwrap();
+                Json(receive.await.unwrap())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+    for (order, show_name) in [
+        ("before", true),
+        ("aborted", true),
+        ("expired", true),
+        ("stopped", true),
+        ("reserved", false),
+        ("reserved", true),
+    ] {
+        let shared = Arc::new(shared(Session::new(), endpoint.clone()));
+        let router = app(shared.clone());
+        let command = json!({
+            "action": "autoplay_pick",
+            "recording_mbid": RECORDING,
+            "user_id": REQUESTER,
+            "candidate_version": "cd".repeat(32),
+            "duration_ms": 1000,
+            "display_name": "canary",
+            "queue_revision": 0,
+            "switch_revision": 1,
+        });
+        let result = tokio::spawn(post(&router, KEY, &command.to_string()));
+        let (confirmation, finish) = requests.recv().await.unwrap();
+        let reserve =
+            json!({"action": "reserve_autoplay", "confirmation": confirmation}).to_string();
+        if order == "before" {
+            assert_eq!(
+                post(&router, KEY, &enqueue_body()).await.unwrap().status(),
+                204
+            );
+            assert_eq!(post(&router, KEY, &reserve).await.unwrap().status(), 409);
+        } else {
+            assert_eq!(post(&router, KEY, &reserve).await.unwrap().status(), 204);
+            assert_eq!(post(&router, KEY, &reserve).await.unwrap().status(), 409);
+            assert!(shared.lock().unwrap().queue.current().is_none());
+            assert!(shared.ready.notified().now_or_never().is_none());
+        }
+        let mut enqueue = Box::pin(post(&router, KEY, &enqueue_body()));
+        if order != "before" {
+            assert!(futures_util::poll!(&mut enqueue).is_pending());
+        }
+        if order == "expired" {
+            shared.lock().unwrap().pick.as_mut().unwrap().expires = TurnDeadline::now();
+        }
+        if order == "stopped" {
+            assert_eq!(
+                post(&router, KEY, r#"{"action":"stop"}"#)
+                    .await
+                    .unwrap()
+                    .status(),
+                204
+            );
+            assert_eq!(enqueue.as_mut().await.unwrap().status(), 410);
+        }
+        let attempt = if order == "aborted" {
+            "wrong".into()
+        } else {
+            confirmation["attempt_id"].clone()
+        };
+        finish
+            .send(json!({"attempt_id": attempt, "show_name": show_name}))
+            .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap().status(),
+            if order == "reserved" { 204 } else { 409 }
+        );
+        let expected = (order == "reserved").then(|| show_name.then(|| "canary".to_owned()));
+        assert_eq!(shared.lock().unwrap().attribution, expected);
+        if order != "stopped" {
+            assert_eq!(enqueue.await.unwrap().status(), 204);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let (capture, mut captured) = mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -126,11 +229,7 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
     });
-    let shared = Shared {
-        session: Mutex::new(session),
-        ready: Notify::new(),
-        key: Secret::new(HeaderValue::from_static(KEY)),
-    };
+    let shared = shared(session, String::new());
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
     let runner = tokio::runtime::Handle::current();
