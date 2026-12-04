@@ -447,6 +447,69 @@ async fn counter_tick_publishes_same_reading_to_both_tables() {
             .await
             .expect("live_counts fresh");
     assert_eq!((live.0, live.1.as_deref()), (Some(7), Some(fresh.as_str())));
+    let audit: (Option<i32>, Option<String>) = sqlx::query_as(
+        "SELECT human_member_count, human_member_count_at FROM counter_snapshots WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .fetch_one(&pool)
+    .await
+    .expect("fresh audit row");
+    assert_eq!(audit, live);
+    let meta: (String, String) = sqlx::query_as(
+        "SELECT guild_id, contract_version FROM web_contract_meta WHERE singleton = TRUE",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("metadata pin");
+    assert_eq!(meta.0, GUILD);
+    assert_eq!(meta.1, WEB_CONTRACT_VERSION);
+
+    fixture.close().await.expect("drop test database");
+}
+
+#[tokio::test]
+async fn counter_tick_rolls_back_both_upserts_when_metadata_pin_fails() {
+    let fixture = connect().await;
+    let pool = fixture.pool();
+    let rejected_guild = "rejected-guild";
+    write_counter(pool, rejected_guild, OBSERVED_AT, 4)
+        .await
+        .expect("seed both counter rows");
+    write_counter(pool, GUILD, OBSERVED_AT, 2)
+        .await
+        .expect("pin metadata to another guild");
+    sqlx::query(
+        "ALTER TABLE web_contract_meta ADD CONSTRAINT test_counter_pin
+         CHECK (guild_id <> 'rejected-guild')",
+    )
+    .execute(pool)
+    .await
+    .expect("reject the next metadata pin");
+
+    let error = write_counter(pool, rejected_guild, "2026-08-25T20:01:00.000Z", 9)
+        .await
+        .expect_err("failed metadata pin rejects the whole write");
+    assert_eq!(
+        error.as_database_error().and_then(|err| err.constraint()),
+        Some("test_counter_pin"),
+    );
+
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT human_member_count, human_member_count_at FROM counter_snapshots WHERE guild_id = $1
+         UNION ALL
+         SELECT human_member_count, human_member_count_at FROM guild_counters WHERE guild_id = $1",
+    )
+    .bind(rejected_guild)
+    .fetch_all(pool)
+    .await
+    .expect("read both counter rows after failure");
+    assert_eq!(rows, vec![(4, OBSERVED_AT.to_owned()); 2]);
+    let pinned_guild: String =
+        sqlx::query_scalar("SELECT guild_id FROM web_contract_meta WHERE singleton = TRUE")
+            .fetch_one(pool)
+            .await
+            .expect("read metadata pin after failure");
+    assert_eq!(pinned_guild, GUILD);
 
     fixture.close().await.expect("drop test database");
 }

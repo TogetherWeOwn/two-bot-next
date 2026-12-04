@@ -17,7 +17,9 @@ use hyper_util::{
 };
 use music_core::card::Accent;
 use music_core::control::{Direction, Envelope};
+use music_core::queue::LoopMode;
 use rand::{rngs::SysRng, TryRng};
+use sqlx::PgPool;
 use tokio::time::Instant;
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_gateway::Event;
@@ -30,9 +32,10 @@ use twilight_model::guild::Permissions;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
-use two_bot_core::commands::{MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES};
+use two_bot_core::commands::{MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES, MUSIC_QUEUE_POSITIONS};
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
+use two_bot_cutover::music_member::{self, MusicWrite};
 use two_bot_discord::voice_rooms::RoomHttp;
 
 use crate::voice_rooms::InteractionReplies;
@@ -41,6 +44,7 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> +
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
+const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
@@ -67,12 +71,17 @@ pub struct Invocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
     Play(String),
+    PlayNext(String),
     Queue(u32),
     NowPlaying,
     Pause,
     Resume,
     Skip,
     Stop,
+    Remove(u8),
+    Move { from: u8, to: u8 },
+    Shuffle,
+    Loop(LoopMode),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +99,11 @@ pub enum Reply {
 pub enum Setting {
     Autoplay(bool),
     Accent(Accent),
+}
+
+pub enum FavoriteRemoval {
+    One(String),
+    All,
 }
 
 /// The guild's music settings as the music Worker holds them after a change.
@@ -117,6 +131,15 @@ pub trait MusicControl: Send + Sync {
     fn configure(&self, _guild_id: u64, _setting: Setting) -> Pending<'_, Settings> {
         Box::pin(async { Err(ControlError::Unavailable) })
     }
+    fn remove_favorites(
+        &self,
+        _guild: u64,
+        _member: u64,
+        _interaction: u64,
+        _removal: FavoriteRemoval,
+    ) -> Pending<'_, ()> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
 }
 
 /// Signed HTTP to the music Worker through the two-bot Worker's outbound route.
@@ -124,6 +147,7 @@ pub struct SignedMusic {
     origin: String,
     key: Secret<[u8; 32]>,
     client: Client<HttpConnector, Full<Bytes>>,
+    member_store: Option<PgPool>,
 }
 
 impl SignedMusic {
@@ -145,6 +169,7 @@ impl SignedMusic {
             client: Client::builder(TokioExecutor::new())
                 .retry_canceled_requests(false)
                 .build_http(),
+            member_store: None,
         })
     }
 
@@ -252,6 +277,34 @@ enum SessionReadback {
 }
 
 impl MusicControl for SignedMusic {
+    fn remove_favorites(
+        &self,
+        guild: u64,
+        member: u64,
+        interaction: u64,
+        removal: FavoriteRemoval,
+    ) -> Pending<'_, ()> {
+        Box::pin(async move {
+            let pool = self
+                .member_store
+                .as_ref()
+                .ok_or(ControlError::Unavailable)?;
+            let change = match &removal {
+                FavoriteRemoval::One(mbid) => MusicWrite::RemoveFavorite(mbid),
+                FavoriteRemoval::All => MusicWrite::ClearFavorites,
+            };
+            let guild = guild.to_string();
+            let member = member.to_string();
+            let write = music_member::write(pool, &guild, &member, interaction, change);
+            tokio::time::timeout(TIMEOUT, write)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(Result::ok)
+                .ok_or(ControlError::Unavailable)
+        })
+    }
+
     fn search<'a>(&'a self, query: &'a str, deadline: Instant) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
             if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
@@ -307,7 +360,7 @@ impl MusicControl for SignedMusic {
 
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
         Box::pin(async move {
-            let (path, budget) = if matches!(control, Control::Play(_)) {
+            let (path, budget) = if matches!(control, Control::Play(_) | Control::PlayNext(_)) {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
                 ("/internal/session/control", SESSION_TIMEOUT)
@@ -324,8 +377,11 @@ impl MusicControl for SignedMusic {
                 "expires_at_ms": expires,
             });
             match &control {
-                Control::Play(recording) => {
-                    body["recording_mbid"] = recording.to_ascii_lowercase().into()
+                Control::Play(recording) | Control::PlayNext(recording) => {
+                    body["recording_mbid"] = recording.to_ascii_lowercase().into();
+                    if matches!(control, Control::PlayNext(_)) {
+                        body["play_next"] = true.into();
+                    }
                 }
                 Control::Queue(page) => {
                     body["action"] = "queue".into();
@@ -336,6 +392,20 @@ impl MusicControl for SignedMusic {
                 Control::Resume => body["action"] = "resume".into(),
                 Control::Skip => body["action"] = "skip".into(),
                 Control::Stop => body["action"] = "stop".into(),
+                Control::Remove(from) => {
+                    body["action"] = "remove".into();
+                    body["from"] = (*from).into();
+                }
+                Control::Move { from, to } => {
+                    body["action"] = "move".into();
+                    body["from"] = (*from).into();
+                    body["to"] = (*to).into();
+                }
+                Control::Shuffle => body["action"] = "shuffle".into(),
+                Control::Loop(mode) => {
+                    body["action"] = "loop".into();
+                    body["mode"] = serde_json::json!(mode);
+                }
             }
             let body = serde_json::to_vec(&body).map_err(|_| ControlError::Unavailable)?;
             tokio::time::timeout(budget + TIMEOUT, async {
@@ -359,7 +429,7 @@ impl MusicControl for SignedMusic {
                             },
                         ) if (1..=20).contains(&pages)
                             && page == requested.min(pages)
-                            && songs.len() <= 5 =>
+                            && songs.len() <= QUEUE_PAGE_SIZE =>
                         {
                             Ok(Reply::Queue { page, pages, songs })
                         }
@@ -385,6 +455,7 @@ enum Job {
     Run(Option<Invocation>, Control),
     /// A staff change, or `None` when the member lacks Manage Server.
     Configure(Option<Setting>),
+    RemoveFavorites(u64, u64, FavoriteRemoval),
 }
 
 /// Owns `/music` and its autocomplete for the configured guild.
@@ -430,7 +501,9 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let jobs = Arc::clone(&self.jobs);
         // Autocomplete takes two slots at once and keeps one, so a command can still answer.
         let permit = match job {
-            Job::Run(..) | Job::Configure(_) => jobs.try_acquire_owned().ok(),
+            Job::Run(..) | Job::Configure(_) | Job::RemoveFavorites(..) => {
+                jobs.try_acquire_owned().ok()
+            }
             Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
                 drop(two.split(1));
                 two
@@ -463,13 +536,16 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             return None;
         };
         let known: &[&str] = match sub.name.as_str() {
-            "play" => &["song"],
+            "play" | "play-next" | "remove-favorite" => &["song"],
             "queue" => &["page"],
+            "remove" => &["from"],
+            "move" => &["from", "to"],
+            "loop" => &["mode"],
             "autoplay" => &["enabled"],
             "accent" => &["style"],
             _ => &[],
         };
-        if options.len() > 1
+        if options.len() > known.len()
             || options
                 .iter()
                 .any(|option| !known.contains(&option.name.as_str()))
@@ -483,11 +559,31 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             .is_some_and(|id| cache.voice_state(id, guild).is_some());
         if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
             return match value("song") {
-                Some(Value::Focused(text, CommandOptionType::String)) if sub.name == "play" => {
+                Some(Value::Focused(text, CommandOptionType::String))
+                    if matches!(sub.name.as_str(), "play" | "play-next") =>
+                {
                     Some(Job::Suggest(in_voice.then(|| text.clone())))
+                }
+                Some(Value::Focused(text, CommandOptionType::String))
+                    if sub.name == "remove-favorite" =>
+                {
+                    interaction.member.as_ref()?.user.as_ref()?;
+                    Some(Job::Suggest(Some(text.clone())))
                 }
                 _ => None,
             };
+        }
+        let removal = match (sub.name.as_str(), value("song")) {
+            ("remove-favorite", Some(Value::String(song))) => {
+                Some(FavoriteRemoval::One(song.clone()))
+            }
+            ("clear-favorites", None) => Some(FavoriteRemoval::All),
+            ("remove-favorite", _) => return None,
+            _ => None,
+        };
+        if let Some(removal) = removal {
+            let member = interaction.member.as_ref()?.user.as_ref()?;
+            return Some(Job::RemoveFavorites(guild.get(), member.id.get(), removal));
         }
         let setting = match (sub.name.as_str(), value("enabled"), value("style")) {
             ("autoplay", Some(&Value::Boolean(on)), _) => Some(Setting::Autoplay(on)),
@@ -510,8 +606,15 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
                 });
             return Some(Job::Configure(staff.then_some(setting)));
         }
+        let position = |name| match value(name) {
+            Some(&Value::Integer(pos)) if (1..=MUSIC_QUEUE_POSITIONS).contains(&pos) => {
+                u8::try_from(pos).ok()
+            }
+            _ => None,
+        };
         let control = match (sub.name.as_str(), value("song"), value("page")) {
-            ("play", Some(Value::String(song)), None) => Control::Play(song.clone()),
+            ("play", Some(Value::String(song)), _) => Control::Play(song.clone()),
+            ("play-next", Some(Value::String(song)), _) => Control::PlayNext(song.clone()),
             ("queue", None, Some(&Value::Integer(page))) => {
                 Control::Queue(u32::try_from(page).unwrap_or(0))
             }
@@ -522,6 +625,18 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             ("resume", ..) => Control::Resume,
             ("skip", ..) => Control::Skip,
             ("stop", ..) => Control::Stop,
+            ("remove", ..) => Control::Remove(position("from")?),
+            ("move", ..) => Control::Move {
+                from: position("from")?,
+                to: position("to")?,
+            },
+            ("shuffle", ..) => Control::Shuffle,
+            ("loop", ..) => Control::Loop(match value("mode")? {
+                Value::String(mode) if mode == "off" => LoopMode::Off,
+                Value::String(mode) if mode == "track" => LoopMode::Track,
+                Value::String(mode) if mode == "queue" => LoopMode::Queue,
+                _ => return None,
+            }),
             _ => return None,
         };
         let member = interaction.member.as_ref()?;
@@ -588,6 +703,11 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             }
             Job::Run(None, _) => "Join a voice channel first.".to_owned(),
             Job::Run(Some(at), control) => execute(music.as_ref(), at, control).await,
+            Job::RemoveFavorites(guild, member, removal) => {
+                remove_favorites(music.as_ref(), guild, member, interaction.id.get(), removal)
+                    .await
+                    .to_owned()
+            }
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -620,6 +740,29 @@ fn is_mbid(value: &str) -> bool {
         })
 }
 
+async fn remove_favorites(
+    music: &dyn MusicControl,
+    guild: u64,
+    member: u64,
+    interaction: u64,
+    removal: FavoriteRemoval,
+) -> &'static str {
+    let done = match &removal {
+        FavoriteRemoval::One(mbid) if !is_mbid(mbid) => {
+            return "Choose a song from the suggestions or enter its MusicBrainz recording ID.";
+        }
+        FavoriteRemoval::One(_) => "That song is no longer in your favorites.",
+        FavoriteRemoval::All => "Your favorites list is empty.",
+    };
+    match music
+        .remove_favorites(guild, member, interaction, removal)
+        .await
+    {
+        Ok(()) => done,
+        Err(ControlError::Unavailable) => "Couldn't confirm that your favorites were updated.",
+    }
+}
+
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
     let Ok(Settings { autoplay, accent }) = music.configure(guild_id, setting).await else {
         // A late answer may still save it; repeating the change is harmless.
@@ -634,35 +777,44 @@ async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) ->
     format!("Saved: favorites autoplay {autoplay}, card accent {accent}.")
 }
 
-async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {
-    let control = match control {
-        Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)) => {
-            return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
+async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control) -> String {
+    if matches!(control, Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)))
+    {
+        return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
+    }
+    if let Control::Play(song) | Control::PlayNext(song) = &mut control {
+        if song.trim().is_empty() {
+            return "Name a song to play.".to_owned();
         }
-        Control::Play(song) if song.trim().is_empty() => return "Name a song to play.".to_owned(),
-        Control::Play(song) if !is_mbid(&song) => {
-            match music.search(&song, Instant::now() + TIMEOUT).await {
+        if !is_mbid(song) {
+            match music.search(song, Instant::now() + TIMEOUT).await {
                 Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
-                    Some(song) => Control::Play(song.mbid),
+                    Some(found) => *song = found.mbid,
                     None => return "No song matches that search.".to_owned(),
                 },
                 Err(ControlError::Unavailable) => return UNAVAILABLE.to_owned(),
             }
         }
-        control => control,
-    };
+    }
     let done = match control {
         Control::Play(_) => "Added to the queue.",
+        Control::PlayNext(_) => "Queued to play next.",
         Control::Pause => "Paused.",
         Control::Resume => "Resumed.",
         Control::Skip => "Skipped.",
         Control::Stop => "Stopping playback and leaving the channel.",
+        Control::Remove(_) => "Removed from the queue.",
+        Control::Move { .. } => "Moved in the queue.",
+        Control::Shuffle => "Shuffled the queue.",
+        Control::Loop(_) => "Repeat mode updated.",
         Control::Queue(_) | Control::NowPlaying => "",
     };
-    let failure = if matches!(control, Control::Skip) {
-        "Couldn't confirm the skip. Check what's playing before trying again."
-    } else {
-        UNAVAILABLE
+    let failure = match control {
+        Control::Skip => "Couldn't confirm the skip. Check what's playing before trying again.",
+        Control::PlayNext(_) | Control::Remove(_) | Control::Move { .. } | Control::Shuffle => {
+            "Couldn't confirm the queue change. Check the queue before trying again."
+        }
+        _ => UNAVAILABLE,
     };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
@@ -671,10 +823,12 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
         Ok(Reply::Queue { page, pages, songs }) => {
             let shown = &songs[..songs.len().min(MAX_ROWS)];
-            let units = BUDGET / shown.len() - 3;
+            let units = BUDGET / shown.len() - 6;
+            let offset = page.saturating_sub(1) as usize * QUEUE_PAGE_SIZE;
             let rows: String = shown
                 .iter()
-                .map(|song| format!("\n- {}", line(song, units)))
+                .enumerate()
+                .map(|(index, song)| format!("\n{}. {}", offset + index + 1, line(song, units)))
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
@@ -738,29 +892,31 @@ pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
 /// `/music` handling, only with `TWO_MUSIC_ENABLED=1` and a valid control key.
 #[must_use]
-pub fn from_env(guild_id: u64, token: String, owns: Owns) -> Option<Observer> {
+pub fn from_env(guild_id: u64, token: String, owns: Owns, pool: PgPool) -> Option<Observer> {
     let vars: HashMap<String, String> = std::env::vars().collect();
     let vars = vars
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    from_vars(guild_id, token, owns, &vars)
+    from_vars(guild_id, token, owns, Some(pool), &vars)
 }
 
 fn from_vars(
     guild_id: u64,
     token: String,
     owns: Owns,
+    pool: Option<PgPool>,
     vars: &HashMap<&str, &str>,
 ) -> Option<Observer> {
     if vars.get("TWO_MUSIC_ENABLED") != Some(&"1") {
         return None;
     }
     let music = SignedMusic::new(vars.get("MUSIC_CONTROL_HMAC").unwrap_or(&""));
-    let (Some(music), Ok(replies)) = (music, RoomHttp::new(token)) else {
+    let (Some(mut music), Ok(replies)) = (music, RoomHttp::new(token)) else {
         tracing::warn!("music commands not wired: control key missing or invalid");
         return None;
     };
+    music.member_store = pool;
     let (music, replies) = (Arc::new(music), Arc::new(replies));
     let commands = MusicCommands {
         guild_id,

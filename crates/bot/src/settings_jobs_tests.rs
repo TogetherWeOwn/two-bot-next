@@ -251,6 +251,151 @@ fn unchanged_report_logs_nothing() {
     );
 }
 
+#[tokio::test]
+async fn guild_poll_counts_on_changes_restore_and_recovery() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var("GITHUB_ACTIONS").is_err(),
+            "CI must supply the guarded test database"
+        );
+        return;
+    };
+    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("create migrated agent-testdb fixture");
+    let pool = fixture.pool();
+    let store = SettingsStore::new(pool);
+    let (writer, reader) = live_channel();
+    let mut poll = GuildPoll {
+        writer,
+        last_count: None,
+    };
+    let now = Instant::now();
+    let key = "TWO_RAID_JOIN_THRESHOLD";
+    let (capture, _guard) = captured();
+    let counts = || capture.contents().matches("settings_count_poll").count();
+
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(
+        counts(),
+        1,
+        "startup checks the count even at revision zero"
+    );
+    let initial = reader.snapshot();
+    for tick in 1..40 {
+        poll.tick(&store, now + Duration::from_secs(tick * POLL_SECONDS))
+            .await
+            .unwrap();
+    }
+    assert_eq!(counts(), 1, "unchanged ticks never count settings rows");
+    assert!(Arc::ptr_eq(&initial, &reader.snapshot()));
+    let now = now + COUNT_INTERVAL;
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(counts(), 2, "reconcile at the periodic deadline");
+
+    sqlx::query("INSERT INTO guild_settings (guild_id, key, value, updated_by) VALUES ('g1', $1, '5', 'test')")
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(reader.get("g1", key), Some(json!(5)));
+    assert_eq!(counts(), 3, "direct committed write is checked next tick");
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE guild_settings SET value = '7'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(reader.get("g1", key), Some(json!(5)));
+    assert_eq!(counts(), 3, "rollback preserves the committed revision row");
+
+    sqlx::query("DELETE FROM guild_settings")
+        .execute(pool)
+        .await
+        .unwrap();
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(reader.get("g1", key), None);
+    assert_eq!(counts(), 4, "direct deletion reloads next tick");
+
+    // Archive restore truncates both tables and replays the archived revision
+    // with the settings trigger disabled. Exercise equal and lower revisions.
+    let revision = reader.revision();
+    for (restored, value) in [(revision, 9), (0, 11)] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "ALTER TABLE guild_settings DISABLE TRIGGER trg_guild_settings_revision;
+             TRUNCATE guild_settings, guild_settings_revision;",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO guild_settings (guild_id, key, value, updated_by) VALUES ('g1', $1, $2, 'restore')")
+            .bind(key)
+            .bind(json!(value))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO guild_settings_revision (singleton, revision) VALUES (TRUE, $1)")
+            .bind(restored)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE guild_settings ENABLE TRIGGER trg_guild_settings_revision")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        poll.tick(&store, now).await.unwrap();
+        assert_eq!(reader.revision(), restored);
+        assert_eq!(reader.get("g1", key), Some(json!(value)));
+    }
+    assert_eq!(counts(), 6);
+
+    // A settings-table error must surface even when the singleton is readable
+    // and unchanged. Preserve the last good settings and count on recovery.
+    let before = reader.snapshot();
+    sqlx::query("ALTER TABLE guild_settings RENAME TO settings_unavailable")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(poll.tick(&store, now).await, Err(ErrorClass::Database));
+    assert!(Arc::ptr_eq(&before, &reader.snapshot()));
+    sqlx::query("ALTER TABLE settings_unavailable RENAME TO guild_settings")
+        .execute(pool)
+        .await
+        .unwrap();
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(
+        counts(),
+        7,
+        "recovery reconciles even with an unchanged mark"
+    );
+
+    // A count change with the identical revision row still reconciles on the
+    // deadline, even when a write bypasses the trigger and leaves no new mark.
+    sqlx::raw_sql(
+        "ALTER TABLE guild_settings DISABLE TRIGGER trg_guild_settings_revision;
+         DELETE FROM guild_settings;
+         ALTER TABLE guild_settings ENABLE TRIGGER trg_guild_settings_revision;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    poll.tick(&store, now).await.unwrap();
+    assert_eq!(counts(), 7);
+    assert_eq!(reader.get("g1", key), Some(json!(11)));
+    poll.tick(&store, now + COUNT_INTERVAL).await.unwrap();
+    assert_eq!(counts(), 8);
+    assert_eq!(reader.get("g1", key), None);
+    fixture
+        .close()
+        .await
+        .expect("drop disposable test database");
+}
+
 /// The real acceptance path: a supervised poll against a migrated
 /// agent-testdb fixture, driven by `SettingsStore::set` exactly like the
 /// admin writer, plus one hand-inserted malformed row to prove the previous

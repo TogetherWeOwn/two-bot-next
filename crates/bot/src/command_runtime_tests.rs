@@ -2592,6 +2592,44 @@ async fn help_answers_immediately_from_the_live_publish_set() {
 }
 
 #[tokio::test]
+async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
+    use std::collections::HashMap;
+
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse {
+            body: Some(r#"{"id":"1111"}"#.to_owned()),
+            ..RestResponse::status(200)
+        },
+        RestResponse {
+            body: Some(r#"{"id":"2222","name":"Test guild"}"#.to_owned()),
+            ..RestResponse::status(200)
+        },
+    ])
+    .await;
+    let runtime = runtime_without_db(gates(true, true), true, origin);
+    runtime
+        .initialize_custom_commands(
+            crate::gateway_commands::GatewayCommandConfig::from_map_for_activation(
+                GUILD,
+                &HashMap::new(),
+                true,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    runtime.set_identity(0, 0);
+    assert_eq!(runtime.bootstrap_application_id().await, Ok(1111));
+    runtime.set_identity(7777, 7777);
+    assert_eq!(
+        runtime.bootstrap_application_id().await,
+        Err(RegistrySyncError::ApplicationLookup)
+    );
+    assert_eq!(mock.requests().len(), 2);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
 async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     use crate::command_runtime::help_ingress::{HELP_LIMIT, LANE_HELP, LANE_HELP_REFUSAL};
     use crate::command_runtime::{DISPATCH_LIMITS, LANE_BUSY, LANE_INTERACTIONS};
@@ -2729,6 +2767,11 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     let metrics = ACKS.render(None);
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
+    for (outcome, count) in [("handled", 1), ("errored", 1), ("missed_3s_deadline", 1)] {
+        assert!(metrics.contains(&format!(
+            "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
+        )));
+    }
     mock.shutdown().await;
 }
 
@@ -3434,10 +3477,14 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
 
 #[tokio::test]
 async fn unknown_command_replies_ephemerally_without_other_effects() {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
-    runtime
-        .on_interaction(&slash("not-a-command", Some(CHANNEL), Vec::new()))
+    let interaction = slash("not-a-command", Some(CHANNEL), Vec::new());
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    two_bot_discord::flow::in_interaction_flow(&interaction, runtime.on_interaction(&interaction))
         .await;
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 1);
@@ -3446,7 +3493,10 @@ async fn unknown_command_replies_ephemerally_without_other_effects() {
     assert_eq!(reply["data"]["flags"], 64);
     assert_eq!(
         reply["data"]["content"],
-        two_bot_core::router::replies::UNKNOWN_COMMAND_REPLY
+        format!(
+            "{}\n-# Ref: {reference}",
+            two_bot_core::router::replies::UNKNOWN_COMMAND_REPLY
+        )
     );
     assert_eq!(
         reply["data"]["allowed_mentions"]["parse"],
@@ -3457,6 +3507,13 @@ async fn unknown_command_replies_ephemerally_without_other_effects() {
         1,
         "only the unknown-command callback"
     );
+    let completed = capture
+        .lines()
+        .into_iter()
+        .find(|line| line["msg"] == "interaction_completed")
+        .expect("completion log");
+    assert_eq!(completed["ref"], reference.to_string());
+    assert_eq!(completed["outcome"], "ok");
     mock.shutdown().await;
 }
 
@@ -3681,6 +3738,9 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
     assert!(ACKS
         .render(None)
         .contains("two_bot_interaction_ack_seconds_bucket{kind=\"slash\",le=\"1\"} 0\n"));
+    assert!(ACKS.render(None).contains(
+        "two_bot_interaction_outcomes_total{kind=\"slash\",command=\"sticky\",outcome=\"missed_3s_deadline\"} 1\n"
+    ));
     mock.shutdown().await;
 }
 
@@ -3701,8 +3761,10 @@ async fn dispatch_remaining_keeps_rsvp_replies_and_registry_with_the_ordered_own
             }
         }
         // Unowned sticky refusals must still use detached shared dispatch.
+        let sticky = slash("sticky-remove", Some(CHANNEL), Vec::new());
+        let reference = two_bot_core::reference::Reference::from_snowflake(sticky.id.get());
         runtime.dispatch_remaining(&Event::InteractionCreate(Box::new(InteractionCreate(
-            slash("sticky-remove", Some(CHANNEL), Vec::new()),
+            sticky,
         ))));
         wait_for(|| !mock.requests().is_empty(), "remaining sticky refusal").await;
         let requests = mock.requests();
@@ -3714,7 +3776,10 @@ async fn dispatch_remaining_keeps_rsvp_replies_and_registry_with_the_ordered_own
         let reply: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(reply["type"], 4);
         assert_eq!(reply["data"]["flags"], 64);
-        assert_eq!(reply["data"]["content"], AUTOMATIONS_DISABLED_REPLY);
+        assert_eq!(
+            reply["data"]["content"],
+            format!("{AUTOMATIONS_DISABLED_REPLY}\n-# Ref: {reference}")
+        );
         mock.shutdown().await;
     }
 }
@@ -3906,7 +3971,11 @@ async fn saturated_interaction_lane_still_answers_a_moderator_command() {
     assert_eq!(reply["type"], 4);
     assert_eq!(
         reply["data"]["content"],
-        RouterRefusal::ModerationDisabled.message(),
+        format!(
+            "{}\n-# Ref: {}",
+            RouterRefusal::ModerationDisabled.message(),
+            two_bot_core::reference::Reference::from_snowflake(900)
+        ),
         "the router, not admission, answered the command"
     );
     mock.shutdown().await;
@@ -12038,6 +12107,29 @@ async fn sole_ephemeral_reply(mock: &MockRest, case: &str) -> String {
     assert_eq!(reply["data"]["flags"], 64, "{case}: ephemeral reply");
     assert_eq!(mock.requests().len(), 1, "{case}: no other REST effects");
     reply["data"]["content"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn game_price_slash_edits_its_ephemeral_defer() {
+    use two_bot_core::commands::{game_price_command, GAME_PRICE_COMMAND};
+    let (mock, origin) = MockRest::start(vec![]).await;
+    let runtime = runtime_with_failing_store(gates(false, false), false, origin);
+    let lookup =
+        two_bot::game_price::PriceLookup::from_settings(Some("1"), Some("fixture-key".into()))
+            .expect("lookup");
+    runtime.enable_game_price(lookup);
+    runtime
+        .router()
+        .confirm_game_price_publication(&[game_price_command()]);
+    let title = option("title", CommandOptionValue::String("<@fixture>".into()));
+    runtime
+        .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
+        .await;
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(
+        mock.deferred_reply()["content"],
+        "Enter a game title, without Discord mentions or IDs."
+    );
 }
 
 // The router is the only answerer of `/kick`. A passing moderation gate or the

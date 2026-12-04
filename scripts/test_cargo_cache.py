@@ -628,6 +628,17 @@ class CacheTests(unittest.TestCase):
             self.assertEqual({key: os.environ[key] for key in overrides}, overrides)
         self.assertEqual(list(external.iterdir()), [])
 
+    def test_child_cargo_defaults_to_quiet_with_override(self):
+        receipt = self.root / 'cargo-term-quiet'
+        self.fake.write_text(f'#!{sys.executable}\nimport os\nfrom pathlib import Path\n'
+                             'Path("cargo-term-quiet").write_text(os.environ["CARGO_TERM_QUIET"])\n')
+        for override, expected in (({}, 'true'), ({'CARGO_TERM_QUIET': 'false'}, 'false')):
+            with self.subTest(override=override), patch.dict(os.environ), contextlib.chdir(self.root):
+                os.environ.pop('CARGO_TERM_QUIET', None)
+                os.environ.update(override)
+                self.assertEqual(cache.run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02), 0)
+                self.assertEqual(receipt.read_text(), expected)
+
     def test_scratch_growth_is_counted_and_stopped(self):
         self.assert_growth_stopped('scratch', sampler_delay=0)
 

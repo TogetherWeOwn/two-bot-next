@@ -250,6 +250,10 @@ impl GatewayCommands {
         self.runtime.published_commands()
     }
 
+    pub(crate) fn application_id(&self) -> u64 {
+        self.application_id
+    }
+
     /// One complete registry for READY and for a cold RESUME where READY is
     /// absent. The session must name the bootstrapped application; a mismatch
     /// publishes nothing.
