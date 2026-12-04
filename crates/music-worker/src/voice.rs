@@ -196,6 +196,8 @@ async fn session(
                 };
                 if let Some(text) = message.as_text() {
                     let Control { op, seq: cursor, d } = serde_json::from_str(text).map_err(|_| Failure::Protocol)?;
+                    // Only the player's departure ends a join, so only it lets the next join (even on a reused SSRC) count.
+                    if op == 13 && player.is_some() && d["user_id"].as_str().and_then(|user| user.parse().ok()) == player { speaker = None; }
                     match op {
                         2 if udp.is_none() && !resuming => {
                             let ready: Ready = serde_json::from_value(d).map_err(|_| Failure::Protocol)?;
@@ -239,7 +241,8 @@ async fn session(
                         }
                         5 if player.is_some() && d["user_id"].as_str().and_then(|user| user.parse().ok()) == player => {
                             let ssrc = d["ssrc"].as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).ok_or(Failure::Protocol)?;
-                            if speaker.is_none_or(|(known, _)| known != ssrc) { speaker = Some((ssrc, false)); }
+                            // A new SSRC within one join moves attribution but cannot earn that join a second credit.
+                            match speaker.as_mut() { Some((known, _)) => *known = ssrc, None => speaker = Some((ssrc, false)) }
                         }
                         2 | 4 | 8 | 9 => return Err(Failure::Protocol),
                         _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
@@ -262,7 +265,8 @@ async fn session(
             } => {
                 match (media?, speaker.as_mut()) {
                     (Some(_), _) if !listening => stats.media_datagrams += 1,
-                    (Some(ssrc), Some((known, heard))) if ssrc == *known => {
+                    // Credit only once this listener is itself an MLS member of the call.
+                    (Some(ssrc), Some((known, heard))) if ssrc == *known && dave.ready() => {
                         stats.media_datagrams += 1;
                         if !*heard { *heard = true; stats.heard += 1; }
                     }

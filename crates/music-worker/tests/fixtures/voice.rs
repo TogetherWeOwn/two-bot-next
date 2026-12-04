@@ -23,6 +23,11 @@ pub fn speaking(ssrc: u32) -> Step {
     )
 }
 
+/// Op 13: `PLAYER` left the call.
+pub fn departs() -> Step {
+    Step::Send(13, json!({"user_id": PLAYER.to_string()}))
+}
+
 pub enum Step {
     /// Accept the next WebSocket connection.
     Accept,
@@ -38,6 +43,8 @@ pub enum Step {
     Media,
     /// Send one inbound RTP datagram with this SSRC.
     MediaFrom(u32),
+    /// Send a bare RTP header with this SSRC: too short to be sealed media.
+    ShortFrom(u32),
     /// Read until the worker has sent this many RTP datagrams in total.
     Frames(usize),
     /// For this many milliseconds, without reading the WebSocket, assert that no RTP arrives.
@@ -127,10 +134,16 @@ impl VoiceServer {
                     let media = [
                         &[0x80, 0x78, 0, 1, 0, 0, 0, 0][..],
                         &ssrc.to_be_bytes(),
-                        &[1, 2, 3],
+                        // Opaque stand-ins for the sealed payload, AEAD tag and nonce suffix.
+                        &[7; 24],
                     ]
                     .concat();
                     self.udp.send_to(&media, worker.unwrap()).await.unwrap();
+                }
+                Step::ShortFrom(ssrc) => {
+                    let header =
+                        [&[0x80, 0x78, 0, 1, 0, 0, 0, 0][..], &ssrc.to_be_bytes()].concat();
+                    self.udp.send_to(&header, worker.unwrap()).await.unwrap();
                 }
                 Step::Frames(total) => {
                     while seen.frames < total {

@@ -520,9 +520,10 @@ async fn voice_session_failures_end_with_their_cause() {
 
 #[tokio::test]
 async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
-    use voice_server::{keyed, speaking, Step::*};
+    use voice_server::{departs, keyed, speaking, Step::*};
     // Keyed, it neither speaks nor stalls out (the player's 1 s stall) before its stop.
-    // Only media from the player's latest announced SSRC counts; each SSRC is one join heard.
+    // Only media from the player's latest announced SSRC counts, and each join (ended
+    // only by the player's departure) is heard at most once.
     let script = |ready| {
         let gap = || Quiet(100);
         let then = [
@@ -532,11 +533,18 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
             speaking(5),
             gap(),
             MediaFrom(6),
+            // Too short to be sealed media: not attributed.
+            ShortFrom(5),
             MediaFrom(5),
         ];
         let next = [
-            MediaFrom(5),
+            // A new SSRC without a departure is the same join: counted, not heard again.
+            speaking(9),
             gap(),
+            MediaFrom(5),
+            MediaFrom(9),
+            // The next join reuses SSRC 9 and is heard once more.
+            departs(),
             speaking(9),
             gap(),
             MediaFrom(9),
