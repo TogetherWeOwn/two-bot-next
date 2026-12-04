@@ -173,7 +173,7 @@ class FixtureTests(unittest.TestCase):
         files["crates/my-crate/Cargo.toml"] += (
             'autotests = false\n'
             '[[test]]\nname = "it"\npath = "tests/it/main.rs"\n'
-            '[[test]]\nname = "db_store"\n'
+            '[[test]]\nname = "db_store"\npath = "tests/db_store.rs"\n'
         )
         files[tests + "it/main.rs"] = '#[path = "../integration_tests.rs"]\nmod suites;\n'
         files[registry] = "mod plain;\n"

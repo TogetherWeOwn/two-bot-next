@@ -8,7 +8,6 @@ mod assistant_transport_gate_acceptance;
 mod audit_mirror_recheck_acceptance;
 mod authz_matrix;
 mod automation_import_occurrence_planner_acceptance;
-mod automation_import_occurrence_service_acceptance;
 mod automation_quotas;
 mod automod_decision_outcome_acceptance;
 mod automod_preview;

@@ -365,7 +365,7 @@ def consolidated_layout(tests, targets):
         if target == harness:
             continue
         name = target.get("name", "")
-        if target != {"name": name} or name in standalone:
+        if target != {"name": name, "path": f"tests/{name}.rs"} or name in standalone:
             raise ValueError(f"invalid or duplicate standalone integration target: {name}")
         standalone.add(name)
     if modules & standalone or "integration_tests" in modules | standalone:
@@ -399,8 +399,11 @@ def check(root=ROOT):
     manifests = {}
     modules = {}
     for tests in sorted(root.glob("crates/*/tests")):
+        manifest = tests.parent / "Cargo.toml"
+        if not manifest.is_file():
+            continue
         try:
-            cargo = tomllib.loads((tests.parent / "Cargo.toml").read_text())
+            cargo = tomllib.loads(manifest.read_text())
             manifests[tests] = cargo
             if cargo.get("package", {}).get("autotests") is False:
                 modules[tests] = consolidated_layout(tests, cargo.get("test", []))
