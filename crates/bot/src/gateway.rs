@@ -2630,8 +2630,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             },
         )
     });
-    // Carry the serving subscriber and span across the blocking worker so
-    // lifecycle logs can still be joined by run_id (docs/logging.md).
+    // Keep run_id on lifecycle logs from the blocking writer (docs/logging.md).
     let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
     let dispatch = crate::dispatch::dispatch_bounded(
@@ -2645,7 +2644,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
         }),
         crate::dispatch::DISPATCH_BACKLOG,
         move |work, worker| {
-            let _subscriber_guard = tracing::dispatcher::set_default(&dispatch_subscriber);
             let _dispatch_guard = dispatch_span.enter();
             // Already-running work may finish; queued funnel effects are not
             // admitted after a fatal worker error. A cooperative shutdown still
@@ -2771,7 +2769,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     if let (Ok(()), Some(replay), Some(cursor)) =
                         (&result, restart_replay, replay_cursor)
                     {
-                        replay.committed(&cursor, rebuild_snapshot);
+                        tracing::dispatcher::with_default(&dispatch_subscriber, || {
+                            replay.committed(&cursor, rebuild_snapshot);
+                        });
                     }
                     result
                 }

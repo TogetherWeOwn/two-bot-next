@@ -136,8 +136,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cold_replay_logs_dispatches_and_sequence_gaps_once() {
+    #[tokio::test]
+    async fn cold_replay_logs_dispatches_and_sequence_gaps_once() {
         let captured = crate::logging::Capture::default();
         tracing::subscriber::with_default(
             crate::logging::capture_subscriber(captured.clone()),
@@ -182,8 +182,8 @@ mod tests {
         assert_eq!(lines.len(), 3);
     }
 
-    #[test]
-    fn fresh_identify_cancels_replay_and_interruption_clears_active_socket() {
+    #[tokio::test]
+    async fn fresh_identify_cancels_replay_and_interruption_clears_active_socket() {
         let captured = crate::logging::Capture::default();
         tracing::subscriber::with_default(
             crate::logging::capture_subscriber(captured.clone()),
