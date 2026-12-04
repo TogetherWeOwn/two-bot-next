@@ -134,7 +134,8 @@ impl DeparturePurge {
                 .then_some(Self::Fenced));
         }
 
-        sqlx::query("LOCK TABLE public.members IN ROW EXCLUSIVE MODE")
+        // Use the checkpoint's membership table, resolved by its search path.
+        sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
         let mut present = [false; 2];
