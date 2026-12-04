@@ -5370,7 +5370,7 @@ def workflow_policy_errors(workflows):
             continue
         if name == "test-site-sweep.yml":
             graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
-            if graph != "bafb2ed1ed6c9bcf5bd8a48a56ee365bab07f671f1704e4f2e4df76f73739d5e":
+            if graph != "2b255e4069485d79dd403dadabdf98eb06187d7bc228c002b58c17a93b7de4fb":
                 errors.append(f"{name}: protected test-site sweep graph changed")
             continue
         if name in MUSIC_GRAPHS:

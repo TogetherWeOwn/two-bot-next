@@ -3,8 +3,7 @@ name: test-site-sweep
 # Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
 # deleted automatically. Deletes every `ts-two-bot-next-<key>` Worker with its D1, R2,
 # queues, KV and Hyperdrive once its PR is merged/closed, it is idle 24 h, or it
-# is 72 h old. Deterministic, no AI. Canonical copy:
-# test-site-sweep template shared across TogetherWeOwn projects.
+# is 72 h old. Uses the shared TogetherWeOwn sweep without AI.
 
 on:
   schedule:
@@ -41,7 +40,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Unit tests
-        run: python3 -m unittest discover -s .github/scripts/tests -p 'test_test_site_sweep.py'
+        run: PYTHONPATH=.github/scripts python3 -m unittest discover -s .github/scripts/tests -p 'test_test_site_sweep.py'
       - name: Live self-test
         if: inputs.selftest
         env:

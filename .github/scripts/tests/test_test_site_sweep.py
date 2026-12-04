@@ -23,82 +23,87 @@ class FakeCF:
 def run(cf, *args, prs=None):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        rc = S.main(["--project", "sonari", *args], cf=cf, now=NOW, pr_lookup=lambda n: (prs or {}).get(n, "open"))
+        rc = S.main(["--project", "two-bot-next", *args], cf=cf, now=NOW, pr_lookup=lambda n: (prs or {}).get(n, "open"))
     return rc, out.getvalue()
 
 class T(unittest.TestCase):
     def test_merged_pr_site_deleted_with_all_resources(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr42-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    d1=[{"name": "ts-sonari-pr42-db", "uuid": "u1", "created_at": iso(1)}],
-                    r2=[{"name": "ts-sonari-pr42-files", "creation_date": iso(1)}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr42-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    d1=[{"name": "ts-two-bot-next-pr42-db", "uuid": "u1", "created_at": iso(1)}],
+                    r2=[{"name": "ts-two-bot-next-pr42-files", "creation_date": iso(1)}])
         rc, out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-two-bot-next-pr42-files"])
     def test_merged_pr_deletes_every_resource_type_in_order(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    d1=[{"name": "ts-sonari-pr6-db", "uuid": "u6", "created_at": iso(1)}],
-                    r2=[{"name": "ts-sonari-pr6-files", "creation_date": iso(1)}],
-                    queues=[{"queue_name": "ts-sonari-pr6-jobs", "queue_id": "q6", "created_on": iso(1), "modified_on": iso(1)},
-                            {"queue_name": "sonari-jobs", "queue_id": "qreal", "created_on": iso(900)}],
-                    kv=[{"title": "ts-sonari-pr6-kv", "id": "k6"}],
-                    hyperdrive=[{"name": "ts-sonari-pr6-pg", "id": "h6", "created_on": iso(1)},
-                                {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    d1=[{"name": "ts-two-bot-next-pr6-db", "uuid": "u6", "created_at": iso(1)}],
+                    r2=[{"name": "ts-two-bot-next-pr6-files", "creation_date": iso(1)}],
+                    queues=[{"queue_name": "ts-two-bot-next-pr6-jobs", "queue_id": "q6", "created_on": iso(1), "modified_on": iso(1)},
+                            {"queue_name": "two-bot-next-jobs", "queue_id": "qreal", "created_on": iso(900)}],
+                    kv=[{"title": "ts-two-bot-next-pr6-kv", "id": "k6"}],
+                    hyperdrive=[{"name": "ts-two-bot-next-pr6-pg", "id": "h6", "created_on": iso(1)},
+                                {"name": "two-bot-next-pg", "id": "hreal", "created_on": iso(900)}])
         rc, out = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
-                                      "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-sonari-pr6-files"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
+                                      "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-two-bot-next-pr6-files"])
     def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
-        cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
-                    hyperdrive=[{"name": "ts-sonari-load-pg", "id": "h1", "created_on": iso(80)}])
+        cf = FakeCF(queues=[{"queue_name": "ts-two-bot-next-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
+                    hyperdrive=[{"name": "ts-two-bot-next-load-pg", "id": "h1", "created_on": iso(80)}])
         run(cf, "--apply")
         self.assertEqual(cf.deleted, ["queues/q1", "hyperdrive/configs/h1"])
     def test_open_recent_pr_kept(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
         rc, out = run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("keep", out)
     def test_idle_and_too_old_deleted(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-invite-api", "created_on": iso(30), "modified_on": iso(25)},
-                             {"id": "ts-sonari-pr9-api", "created_on": iso(80), "modified_on": iso(1)}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-invite-api", "created_on": iso(30), "modified_on": iso(25)},
+                             {"id": "ts-two-bot-next-pr9-api", "created_on": iso(80), "modified_on": iso(1)}])
         run(cf, "--apply")
-        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-sonari-invite-api?force=true", "workers/scripts/ts-sonari-pr9-api?force=true"])
+        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-two-bot-next-invite-api?force=true", "workers/scripts/ts-two-bot-next-pr9-api?force=true"])
     def test_dry_run_deletes_nothing(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr1-api", "created_on": iso(1), "modified_on": iso(1)}])
         rc, out = run(cf, prs={1: "closed"})
-        self.assertEqual(cf.deleted, []); self.assertIn("would delete worker ts-sonari-pr1-api", out)
+        self.assertEqual(cf.deleted, []); self.assertIn("would delete worker ts-two-bot-next-pr1-api", out)
     def test_other_projects_and_real_staging_untouched(self):
-        cf = FakeCF(scripts=[{"id": "sonari-api-staging", "created_on": iso(500), "modified_on": iso(500)},
+        cf = FakeCF(scripts=[{"id": "two-bot-next-staging", "created_on": iso(500), "modified_on": iso(500)},
                              {"id": "ts-nntune-pr1-api", "created_on": iso(500), "modified_on": iso(500)}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, [])
     def test_custom_domain_on_test_site_is_red(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr3-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    domains=[{"id": "d1", "service": "ts-sonari-pr3-api", "hostname": "x.pyr8zdl.com"}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr3-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    domains=[{"id": "d1", "service": "ts-two-bot-next-pr3-api", "hostname": "x.pyr8zdl.com"}])
         rc, out = run(cf, "--apply")
         self.assertEqual(rc, 2); self.assertIn("workers/domains/d1", cf.deleted)
+    def test_domain_inventory_failure_stops_before_deletion(self):
+        calls = []
+        cf = S.Cloudflare("t", "a", http=lambda method, *_: (calls.append(method) or 403, {}))
+        with self.assertRaises(RuntimeError): run(cf, "--apply")
+        self.assertEqual(calls, ["GET"])
     def test_full_bucket_is_pending_not_failure(self):
-        cf = FakeCF(r2=[{"name": "ts-sonari-pr5-files", "creation_date": iso(1)}], r2_full={"ts-sonari-pr5-files"})
+        cf = FakeCF(r2=[{"name": "ts-two-bot-next-pr5-files", "creation_date": iso(1)}], r2_full={"ts-two-bot-next-pr5-files"})
         rc, out = run(cf, "--apply", prs={5: "merged"})
         self.assertEqual(rc, 0); self.assertIn("pending r2", out)
     def test_only_limits_scope(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
-                             {"id": "ts-sonari-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
-        run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
+                             {"id": "ts-two-bot-next-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
+        run(cf, "--apply", "--only", "ts-two-bot-next-pr1", prs={1: "closed", 2: "closed"})
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr1-api?force=true"])
 
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
-        cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])
+        cf = FakeCF(kv=[{"title": "ts-two-bot-next-cache-kv", "id": "k1"}])
         rc, out = run(cf, "--apply")  # first sight: marker written, kept
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")
         self.assertEqual(cf.deleted, ["storage/kv/namespaces/k1"])
     def test_kv_of_merged_pr_deleted_with_worker(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr4-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    kv=[{"title": "ts-sonari-pr4-kv", "id": "k4"}])
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr4-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    kv=[{"title": "ts-two-bot-next-pr4-kv", "id": "k4"}])
         run(cf, "--apply", prs={4: "merged"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api?force=true", "storage/kv/namespaces/k4"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr4-api?force=true", "storage/kv/namespaces/k4"])
     def test_kv_of_other_project_untouched(self):
-        cf = FakeCF(kv=[{"title": "sonari-credentials", "id": "k9"}, {"title": "ts-nntunev2-pr1-kv", "id": "k8"}])
+        cf = FakeCF(kv=[{"title": "two-bot-next-credentials", "id": "k9"}, {"title": "ts-nntunev2-pr1-kv", "id": "k8"}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, []); self.assertEqual(cf.kv_marks, {})
     def test_real_kv_marker_roundtrip(self):
         store = {}
@@ -137,15 +142,15 @@ class P(unittest.TestCase):
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
         self.assertEqual(len(cf.get_all("workers/scripts")), 100)
     def test_keys_never_merge(self):
-        p = "ts-sonari-"
-        self.assertEqual(S.site_key("ts-sonari-pr1abc-api", p), "ts-sonari-pr1abc")
-        self.assertNotEqual(S.site_key("ts-sonari-loginflow-api", p), S.site_key("ts-sonari-loginv2-api", p))
+        p = "ts-two-bot-next-"
+        self.assertEqual(S.site_key("ts-two-bot-next-pr1abc-api", p), "ts-two-bot-next-pr1abc")
+        self.assertNotEqual(S.site_key("ts-two-bot-next-loginflow-api", p), S.site_key("ts-two-bot-next-loginv2-api", p))
     def test_naive_timestamp_is_utc(self):
         self.assertIsNotNone(S.ts("2026-12-04T10:00:00").tzinfo)
     def test_only_ignores_unrelated_domain_breach(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    domains=[{"id": "d9", "service": "ts-sonari-pr8-api", "hostname": "x.example.com"}])
-        rc, out = run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed"})
+        cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    domains=[{"id": "d9", "service": "ts-two-bot-next-pr8-api", "hostname": "x.example.com"}])
+        rc, out = run(cf, "--apply", "--only", "ts-two-bot-next-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
 
 if __name__ == "__main__":
