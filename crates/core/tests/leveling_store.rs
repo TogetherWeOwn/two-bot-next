@@ -12,7 +12,8 @@
 //! cooldown, tie-breaks, ceiling behaviour, reward replacement, rank text).
 
 use two_bot_core::leveling::{
-    leaderboard_reply, rank_reply, total_xp_for_level, LevelRoleReward, MAX_STORED_XP,
+    leaderboard_reply, rank_reply, total_xp_for_level, LevelRoleReward, VoiceSeedingRank,
+    MAX_STORED_XP,
 };
 use two_bot_core::leveling_store as store;
 use two_bot_testsupport::TestDatabase;
@@ -208,6 +209,113 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
             .map(|e| (e.member_id.as_str(), e.rank))
             .collect::<Vec<_>>(),
         vec![(higher, 1), (A, 2), (B, 3)]
+    );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_rank_counts_only_visible_guild_levels_and_respects_seeding_privacy(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let hidden = "100000000000000003";
+    let unranked = "100000000000000004";
+    let now = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").expect("fixture time");
+    assert_eq!(
+        store::visible_rank(pool, GUILD, unranked, now).await?,
+        Some((0, None, 0, VoiceSeedingRank::default()))
+    );
+
+    sqlx::query(
+        "INSERT INTO member_levels (guild_id, member_id, xp, imported_xp, updated_at)
+         VALUES ($1, $2, 0, 0, now()), ($1, $3, 0, 0, now()),
+                ($1, $4, 100, 100, now()), ('other-guild', $5, 200, 200, now())",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .bind(B)
+    .bind(hidden)
+    .bind(unranked)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO member_voice_seeding_stats
+           (guild_id, member_id, rooms_sparked_lifetime, current_streak_days,
+            best_streak_days, last_qualified_day)
+         VALUES ($1, $2, 3, 2, 2, '2026-11-30'), ($1, $3, 3, 2, 2, '2026-11-30')",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .bind(B)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)
+         VALUES ($1, $2, 'founding_regular', '2026-Q4'), ($1, $3, 'founding_regular', '2026-Q4')",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .bind(B)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO member_exclusions (guild_id, member_id, reason, updated_at)
+         VALUES ($1, $2, 'raid', now()::text)",
+    )
+    .bind(GUILD)
+    .bind(B)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id)
+         VALUES ($1, $2), ('other-guild', $3)",
+    )
+    .bind(GUILD)
+    .bind(hidden)
+    .bind(A)
+    .execute(pool)
+    .await?;
+
+    for (member, rank) in [(A, Some(1)), (B, Some(2)), (unranked, None)] {
+        assert_eq!(
+            store::visible_rank(pool, GUILD, member, now).await?,
+            Some((0, rank, 2, VoiceSeedingRank::default()))
+        );
+    }
+    assert_eq!(store::visible_rank(pool, GUILD, hidden, now).await?, None);
+
+    sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await?;
+    let progress = VoiceSeedingRank {
+        rooms_sparked: 3,
+        streak_days: 2,
+        founding_regular: true,
+    };
+    assert_eq!(
+        store::visible_rank(pool, GUILD, A, now).await?,
+        Some((0, Some(1), 2, progress))
+    );
+    sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+        .bind(GUILD)
+        .bind(hidden)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        store::visible_rank(pool, GUILD, hidden, now).await?,
+        Some((100, Some(1), 3, VoiceSeedingRank::default()))
+    );
+    assert_eq!(
+        store::visible_rank(pool, GUILD, B, now).await?,
+        Some((0, Some(3), 3, VoiceSeedingRank::default()))
     );
     fixture.close().await.expect("drop test database");
     Ok(())
