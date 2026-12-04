@@ -722,6 +722,7 @@ async fn run(cli_args: &[String]) {
         let url = url.to_owned();
         let failure_slot = state.failure.clone();
         let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
+        let statbot_capture_active = Arc::clone(&state.statbot_capture_active);
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
@@ -1087,6 +1088,16 @@ async fn run(cli_args: &[String]) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
+                    statbot_capture_active.store(
+                        shard_state.capture.is_some()
+                            && shard_state.capture_guild.is_some()
+                            && shard_state.channel_activity.is_some()
+                            && intents.contains(
+                                twilight_model::gateway::Intents::GUILD_PRESENCES
+                                    | twilight_model::gateway::Intents::GUILD_SCHEDULED_EVENTS,
+                            ),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     // Voice-room game names need GUILD_PRESENCES; record
                     // whether this boot requested it so a missing game
                     // rename is diagnosable from logs alone (the flag may
