@@ -173,6 +173,14 @@ impl SignedMusic {
         let body = Limited::new(response.into_body(), MAX_RESPONSE);
         Some(body.collect().await.ok()?.to_bytes())
     }
+
+    /// Ask the actor to reserve its live attempt without starting playback.
+    pub async fn reserve_autoplay(&self, body: &[u8], attempt: &str) -> bool {
+        self.post("/internal/autoplay/reserve", body.to_vec())
+            .await
+            .and_then(|body| serde_json::from_slice::<String>(&body).ok())
+            .is_some_and(|accepted| accepted == attempt)
+    }
 }
 
 /// The Worker's search answer. Decoding stops at the 26th row, which breaks the contract.

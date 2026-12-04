@@ -149,8 +149,11 @@ pub(crate) fn router_with_guard(
         state.event_permission_readback.clone(),
         Arc::clone(&state.gateway),
     );
-    let music =
-        crate::music_callback::router(state.music_callback.clone(), Arc::clone(&state.gateway));
+    let music = crate::music_callback::router(
+        state.music_callback.clone(),
+        Arc::clone(&state.gateway),
+        state.database.clone(),
+    );
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(health))

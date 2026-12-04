@@ -249,8 +249,17 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   `POST /internal/music/channel-members` for the configured guild. It returns
   only non-bot IDs from a complete, connected voice cache and marks the response
   `no-store`. Autoplay must verify each member's current voice state before
-  looking up favorites. The music flag and the shared control key gate the
-  transport.
+  calling `POST /internal/music/favorites-for` with the guild and `user_ids`.
+  The response carries up to 350 `favorites` with user ID, recording MBID and
+  `candidate_version`. Split oversized batches and skip any member whose list
+  still overflows. The music flag and shared control key gate the relay.
+- `POST /internal/music/confirm` takes the guild, user, recording, candidate
+  version and an `attempt_id` equal to the signing nonce. Under the music
+  member-write and erasure locks it sends the same body in a signed
+  `POST /internal/autoplay/reserve`. The session actor must validate the live
+  attempt and echo its ID as a JSON string after reserving the queue turn.
+  Confirmation returns the attempt ID and current `show_name` after commit.
+  Picks are refused until Phase 9b.2 wires the actor route and guild admission.
 - Member-typed search text travels only in the signed body of
   `POST /internal/search` (`{"q": "...", "expires_at_ms": ...}`, at most 160
   characters). No control

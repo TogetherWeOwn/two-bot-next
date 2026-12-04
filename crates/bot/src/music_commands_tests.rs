@@ -451,6 +451,15 @@ async fn serve(status: &str, body: String) -> (SignedMusic, tokio::task::JoinHan
     serve_raw(reply, Duration::ZERO).await
 }
 
+#[tokio::test]
+async fn reservation_requires_matching_attempt_echo() {
+    for attempt in ["live", "other"] {
+        let (music, _) = serve("200 OK", r#""live""#.to_owned()).await;
+        let reserved = music.reserve_autoplay(b"{}", attempt).await;
+        assert_eq!(reserved, attempt == "live");
+    }
+}
+
 /// Write `reply`, then hold the connection open for `hold` before closing it.
 async fn serve_raw(
     reply: String,
