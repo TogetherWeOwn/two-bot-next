@@ -40,20 +40,11 @@ bound. Invalid Select IDs produce no store, audit or channel operation.
 
 ## Find a game as a TWO member
 
-In the configured TWO text channel, `/lfg-find` lists open games privately.
-Open a jump link and pick a role on the original post. Each page uses one
-bounded lookup with the same eligibility and rendering as `/lfg-list`.
-Continue with `/lfg-find cursor:<token>`. Discord must report View Channel
-and Read Message History in that channel before the lookup.
-
-`TWO_LFG_PILOT_CHANNEL_ID` enables the pilot for the TWO guild and bot pair
-or the paired staging bot. In pilot-only mode, `/lfg`, `/lfg-close` and
-`/lfg-list` require Manage Events in that channel. Close and signup target
-posts in that channel, and signup checks the saved message ID.
-
-Verify member discovery and signup, denied access from another channel,
-and organizer close. To disable the pilot, remove its binding and verify
-the guild registry after the protected restart.
+`/lfg-find` lists open games privately in `TWO_LFG_PILOT_CHANNEL_ID` for the TWO or staging bot and guild pair.
+Each page uses one bounded lookup after checking View Channel and Read Message History.
+Open a jump link to sign up on the original post or continue with `/lfg-find cursor:<token>`.
+Pilot organizer commands still require Manage Events. Close and signup check the saved channel, and signup checks the message ID.
+Remove the binding and verify the guild registry after the protected restart to disable the pilot.
 
 ## Edit an existing game post
 
