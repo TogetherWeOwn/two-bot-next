@@ -132,7 +132,7 @@ pub async fn read_raid_windows(
 
 /// Counter tick write (legacy `writeCommunitySnapshot` → `writeCounterTables`):
 /// the same reading lands in `guild_counters` (what `web_v1.live_counts`
-/// serves) and `counter_snapshots` (the audit trail) in one transaction, and
+/// serves) and `counter_snapshots` (the audit trail) in one statement, and
 /// the contract pins to this guild.
 pub async fn write_counter(
     pool: &Pool<Postgres>,
@@ -140,9 +140,32 @@ pub async fn write_counter(
     observed_at: &str,
     human_member_count: i32,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    write_counter_tables(&mut tx, guild_id, observed_at, human_member_count).await?;
-    tx.commit().await
+    // The RETURNING dependencies keep the same write order as the rank transaction.
+    sqlx::query(
+        "WITH snapshot_write AS (
+           INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (guild_id) DO UPDATE SET
+             human_member_count = excluded.human_member_count,
+             human_member_count_at = excluded.human_member_count_at
+           RETURNING 1
+         ), counter_write AS (
+           INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
+           SELECT $1, $2, $3 FROM snapshot_write
+           ON CONFLICT (guild_id) DO UPDATE SET
+             human_member_count = excluded.human_member_count,
+             human_member_count_at = excluded.human_member_count_at
+           RETURNING 1
+         )
+         UPDATE web_contract_meta SET guild_id = $1
+         WHERE singleton = TRUE AND EXISTS (SELECT 1 FROM counter_write)",
+    )
+    .bind(guild_id)
+    .bind(human_member_count)
+    .bind(observed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn write_counter_tables(
