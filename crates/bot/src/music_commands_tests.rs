@@ -570,6 +570,10 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             assert_eq!(body["page"], page);
         }
     }
+    assert_eq!(
+        execute(&Stalled, at, Control::Skip).await,
+        "Couldn't confirm the skip. Check what's playing before trying again."
+    );
 }
 
 /// Write `reply`, then hold the connection open for `hold` before closing it.

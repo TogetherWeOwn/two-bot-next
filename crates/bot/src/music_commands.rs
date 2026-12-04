@@ -45,6 +45,8 @@ const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
+// Matches the Worker ceiling and leaves two seconds for clock skew.
+const _: () = assert!(SESSION_TIMEOUT.as_secs() + 2 <= 10);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
@@ -657,6 +659,11 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
         Control::Stop => "Stopping playback and leaving the channel.",
         Control::Queue(_) | Control::NowPlaying => "",
     };
+    let failure = if matches!(control, Control::Skip) {
+        "Couldn't confirm the skip. Check what's playing before trying again."
+    } else {
+        UNAVAILABLE
+    };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
@@ -671,7 +678,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
-        Err(ControlError::Unavailable) => UNAVAILABLE.to_owned(),
+        Err(ControlError::Unavailable) => failure.to_owned(),
     }
 }
 

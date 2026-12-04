@@ -136,6 +136,8 @@ test("signed playback controls stay on one existing channel and return only boun
   assert.deepEqual(await (await music.fetch(request("np"))).json(), { kind: "now_playing", song: null });
   assert.equal((await music.fetch(request("pause"))).status, 404);
   assert.equal((await music.fetch(request("enqueue"))).status, 400);
+  for (const page of [0, 101]) assert.equal((await music.fetch(request("queue", { page }))).status, 400);
+  assert.equal((await music.fetch(request("pause", { expires_at_ms: expires_at_ms + 2_001 }))).status, 400);
   assert.deepEqual(calls, [], "controls never allocate a lease");
   await music.lease(GUILD, channel_id);
   const pause = request("pause");
@@ -144,7 +146,7 @@ test("signed playback controls stay on one existing channel and return only boun
   assert.equal((await music.fetch(replay)).status, 401);
   const now = await (await music.fetch(request("np"))).json();
   assert.deepEqual(now, { kind: "now_playing", song: { mbid: available[0], title: "First", artist: "Artist" } });
-  const page = await (await music.fetch(request("queue", { page: 2 }))).json();
+  const page = await (await music.fetch(request("queue", { page: 3 }))).json();
   assert.deepEqual(page, { kind: "queue", page: 2, pages: 2, songs: [{ mbid: available[5], title: "First", artist: "Artist" }] });
   assert.deepEqual(lookups, [available[0], available[5]]);
   const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
