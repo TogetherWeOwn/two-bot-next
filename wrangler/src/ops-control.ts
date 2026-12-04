@@ -77,6 +77,8 @@ const ALLOWED_FLAGS: ReadonlySet<string> = new Set(FORWARDED_FLAGS);
  * serves, and the Rust runtime drops reach keys read-side.
  */
 const PUT_REFUSED_FLAGS: ReadonlySet<string> = new Set([
+  "TWO_MULTI_GUILD",
+  "TWO_MULTI_GUILD_IDS",
   "TWO_MODERATION",
   "TWO_MODERATION_PROTECTED_ROLE_IDS",
   "TWO_OWEN_USER_ID",

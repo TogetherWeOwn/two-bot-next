@@ -1,6 +1,3 @@
-//! Additional guilds share the transport and REST executor. Their command
-//! catalogs, template context and in-flight work are owned per guild.
-
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use sqlx::PgPool;
@@ -10,7 +7,7 @@ use twilight_model::{
     application::interaction::InteractionType,
     id::{marker::GuildMarker, Id},
 };
-use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
+use two_bot_core::activation::isolated_staging_automations_permitted;
 use two_bot_discord::{
     command_identity::CommandIdentities, custom_commands::CustomCommandRuntime, ActionExecutor,
 };
@@ -20,9 +17,9 @@ type GuildId = Id<GuildMarker>;
 const FLAG: &str = "TWO_MULTI_GUILD";
 const GUILDS: &str = "TWO_MULTI_GUILD_IDS";
 const MAX_GUILDS: usize = 10;
-const MAX_GUILD_TASKS: usize = 16;
+const MAX_TASKS: usize = 3;
+const DATABASE: &str = "ts-two-bot-next-multiguild-db";
 
-#[derive(Debug)]
 pub(crate) struct MultiGuildConfig {
     home: GuildId,
     application: u64,
@@ -34,14 +31,7 @@ fn invalid_config() -> sqlx::Error {
 }
 
 impl MultiGuildConfig {
-    pub(crate) fn from_env(
-        home: Option<u64>,
-        token_application: Option<u64>,
-    ) -> Result<Option<Self>, sqlx::Error> {
-        Self::parse(home, token_application, |key| std::env::var(key).ok())
-    }
-
-    fn parse(
+    pub(crate) fn parse(
         home: Option<u64>,
         token_application: Option<u64>,
         value: impl Fn(&str) -> Option<String>,
@@ -53,11 +43,16 @@ impl MultiGuildConfig {
         let application = token_application
             .filter(|id| *id != 0)
             .ok_or_else(invalid_config)?;
-        let app_binding = value("DISCORD_APPLICATION_ID").and_then(|id| id.parse().ok());
-        if value("TWO_DEPLOY_ENV").as_deref() != Some("staging")
-            || home.to_string() == LIVE_GUILD_ID
-            || application.to_string() == LIVE_BOT_APPLICATION_ID
-            || app_binding != Some(application)
+        let staging = value("TWO_DEPLOY_ENV").as_deref() == Some("staging")
+            && value("TWO_AUTOMATIONS").as_deref() == Some("1");
+        let app = application.to_string();
+        let allowed =
+            |id: GuildId| isolated_staging_automations_permitted(staging, &id.to_string(), &app);
+        let database = value("DATABASE_URL")
+            .and_then(|url| two_bot_core::database_url::connect_options(&url).ok());
+        if !allowed(home)
+            || value("DISCORD_APPLICATION_ID").as_deref() != Some(app.as_str())
+            || database.as_ref().and_then(|db| db.get_database()) != Some(DATABASE)
         {
             return Err(invalid_config());
         }
@@ -69,9 +64,7 @@ impl MultiGuildConfig {
         if guilds.is_empty()
             || guilds.len() > MAX_GUILDS
             || guilds.windows(2).any(|pair| pair[0] == pair[1])
-            || guilds
-                .iter()
-                .any(|id| *id == home || id.to_string() == LIVE_GUILD_ID)
+            || guilds.iter().any(|id| *id == home || !allowed(*id))
         {
             return Err(invalid_config());
         }
@@ -88,21 +81,24 @@ pub(crate) struct MultiGuild {
     application: u64,
     identities: CommandIdentities,
     guilds: BTreeMap<GuildId, GuildCommands>,
+    tasks: JoinSet<()>,
 }
 
 struct GuildCommands {
     name: String,
     runtime: CustomCommandRuntime,
-    tasks: JoinSet<()>,
 }
 
 impl MultiGuild {
     pub(crate) async fn bootstrap(
-        config: MultiGuildConfig,
-        pool: PgPool,
-        executor: Option<ActionExecutor>,
-    ) -> Result<Self, sqlx::Error> {
-        let executor = executor.ok_or_else(invalid_config)?;
+        config: Option<MultiGuildConfig>,
+        pool: &PgPool,
+        executor: impl FnOnce() -> Option<ActionExecutor>,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        let executor = executor().ok_or_else(invalid_config)?;
         tokio::time::timeout(Duration::from_secs(60), async {
             if executor.current_application_id().await.ok() != Some(config.application) {
                 return Err(invalid_config());
@@ -115,25 +111,26 @@ impl MultiGuild {
                     .map_err(|_| invalid_config())?;
                 guilds.insert(
                     id,
-                    GuildCommands::new(name, &pool, &executor, config.application, id),
+                    GuildCommands::new(name, pool, &executor, config.application, id),
                 );
             }
             for guild in guilds.values() {
-                guild.runtime.sync_registry().await.map_err(|_| {
-                    sqlx::Error::InvalidArgument(
-                        "additional guild registry publication failed".into(),
-                    )
-                })?;
+                guild
+                    .runtime
+                    .sync_registry()
+                    .await
+                    .map_err(|_| invalid_config())?;
             }
-            Ok(Self {
+            Ok(Some(Self {
                 home: config.home,
                 application: config.application,
                 identities: executor.command_identities(),
                 guilds,
-            })
+                tasks: JoinSet::new(),
+            }))
         })
         .await
-        .map_err(|_| sqlx::Error::InvalidArgument("multi-guild bootstrap timed out".into()))?
+        .map_err(|_| invalid_config())?
     }
 
     /// Return true when the home pipeline must skip this dispatch. Its
@@ -149,37 +146,45 @@ impl MultiGuild {
         let Some(id) = event.guild_id().filter(|id| *id != self.home) else {
             return false;
         };
-        if let Some(guild) = self.guilds.get_mut(&id) {
-            guild.observe(event, &self.identities);
+        let interaction = match event {
+            Event::InteractionCreate(event)
+                if event.0.kind == InteractionType::ApplicationCommand
+                    && self.identities.confirmed_name(&event.0).is_some() =>
+            {
+                self.identities.resolve_interaction(&event.0)
+            }
+            _ => None,
+        };
+        if let (Some(guild), Some(interaction)) = (self.guilds.get(&id), interaction) {
+            let interaction = interaction.into_owned();
+            let runtime = guild.runtime.clone();
+            let name = guild.name.clone();
+            self.spawn(async move {
+                if runtime
+                    .handle_interaction(&interaction, Some(&name))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("additional guild command failed");
+                }
+            });
         }
         true
     }
 
     fn sync_pending(&mut self) {
-        for guild in self.guilds.values_mut() {
-            let runtime = guild.runtime.clone();
-            guild.spawn(async move {
+        let runtimes: Vec<_> = self
+            .guilds
+            .values()
+            .map(|guild| guild.runtime.clone())
+            .collect();
+        self.spawn(async move {
+            for runtime in runtimes {
                 if runtime.sync_registry_if_pending().await.is_err() {
                     tracing::warn!("additional guild registry resync failed");
                 }
-            });
-        }
-    }
-}
-
-impl GuildCommands {
-    fn new(name: String, pool: &PgPool, executor: &ActionExecutor, app: u64, id: GuildId) -> Self {
-        Self {
-            name,
-            runtime: CustomCommandRuntime::for_guild_automations(
-                pool.clone(),
-                executor.clone(),
-                app,
-                id,
-                false,
-            ),
-            tasks: JoinSet::new(),
-        }
+            }
+        });
     }
 
     fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
@@ -188,46 +193,24 @@ impl GuildCommands {
                 tracing::warn!("additional guild command task failed");
             }
         }
-        if self.tasks.len() < MAX_GUILD_TASKS {
+        if self.tasks.len() < MAX_TASKS {
             self.tasks.spawn(work);
         } else {
             tracing::debug!("additional guild command capacity reached");
         }
     }
+}
 
-    fn observe(&mut self, event: &Event, identities: &CommandIdentities) {
-        use twilight_model::gateway::payload::incoming::GuildCreate;
-        match event {
-            Event::GuildCreate(created) => {
-                if let GuildCreate::Available(guild) = created.as_ref() {
-                    self.name.clone_from(&guild.name);
-                }
-            }
-            Event::GuildUpdate(update) => self.name.clone_from(&update.0.name),
-            Event::InteractionCreate(event) => {
-                if event.0.kind != InteractionType::ApplicationCommand
-                    || identities.confirmed_name(&event.0).is_none()
-                {
-                    return;
-                }
-                let Some(interaction) = identities.resolve_interaction(&event.0) else {
-                    return;
-                };
-                let interaction = interaction.into_owned();
-                let runtime = self.runtime.clone();
-                let name = self.name.clone();
-                self.spawn(async move {
-                    if runtime
-                        .handle_interaction(&interaction, Some(&name))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("additional guild command failed");
-                    }
-                });
-            }
-            _ => {}
-        }
+impl GuildCommands {
+    fn new(name: String, pool: &PgPool, executor: &ActionExecutor, app: u64, id: GuildId) -> Self {
+        let runtime = CustomCommandRuntime::for_guild_automations(
+            pool.clone(),
+            executor.clone(),
+            app,
+            id,
+            false,
+        );
+        Self { name, runtime }
     }
 }
 
@@ -236,45 +219,62 @@ mod tests {
     use super::*;
     use twilight_model::application::interaction::{Interaction, InteractionData};
     use twilight_model::gateway::payload::incoming::InteractionCreate;
+    use two_bot_core::backup::guild_config::{
+        FORMER_STAGING_BOT_APPLICATION_ID, LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID,
+        STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+    };
 
     fn parse(
-        flag: &str,
-        deployment: &str,
+        home: u64,
         app: u64,
-        ids: &str,
+        overrides: &[(&str, &str)],
     ) -> Result<Option<MultiGuildConfig>, sqlx::Error> {
-        MultiGuildConfig::parse(Some(9999), Some(app), |key| match key {
-            FLAG => Some(flag.into()),
-            GUILDS => Some(ids.into()),
-            "TWO_DEPLOY_ENV" => Some(deployment.into()),
-            "DISCORD_APPLICATION_ID" => Some("1111".into()),
-            _ => None,
+        let app_binding = app.to_string();
+        let url = format!("postgres://unused@127.0.0.1/{DATABASE}");
+        let mut env = BTreeMap::from([
+            (FLAG, "1"),
+            ("TWO_AUTOMATIONS", "1"),
+            (GUILDS, r#"["2222","7777"]"#),
+            ("TWO_DEPLOY_ENV", "staging"),
+            ("DISCORD_APPLICATION_ID", app_binding.as_str()),
+            ("DATABASE_URL", url.as_str()),
+        ]);
+        env.extend(overrides.iter().copied());
+        MultiGuildConfig::parse(Some(home), Some(app), |key| {
+            env.get(key).map(|value| (*value).into())
         })
     }
 
     #[test]
     fn flag_off_ignores_invalid_inputs_and_opt_in_requires_staging_scope() {
-        for flag in ["", "0", "true"] {
-            assert!(parse(flag, "production", 0, "invalid").unwrap().is_none());
+        assert!(parse(0, 0, &[(FLAG, "0")]).unwrap().is_none());
+        for (key, value) in [
+            ("TWO_DEPLOY_ENV", "production"),
+            ("TWO_AUTOMATIONS", "0"),
+            ("DISCORD_APPLICATION_ID", "1234"),
+            ("DATABASE_URL", "postgres://fixture@localhost/two_bot"),
+        ] {
+            assert!(parse(9999, 1111, &[(key, value)]).is_err(), "{key}");
         }
-        assert!(parse("1", "production", 1111, r#"["2222"]"#).is_err());
-        assert!(parse("1", "staging", 1234, r#"["2222"]"#).is_err());
+        for app in [
+            LIVE_BOT_APPLICATION_ID,
+            STAGING_BOT_APPLICATION_ID,
+            FORMER_STAGING_BOT_APPLICATION_ID,
+        ] {
+            assert!(parse(9999, app.parse().unwrap(), &[]).is_err());
+        }
+        for guild in [LIVE_GUILD_ID, TWO_STAGING_GUILD_ID] {
+            assert!(parse(guild.parse().unwrap(), 1111, &[]).is_err());
+            assert!(parse(9999, 1111, &[(GUILDS, &format!(r#"["{guild}"]"#))]).is_err());
+        }
         for ids in [r#"["2222","2222"]"#, r#"["9999"]"#, r#"["0"]"#, "[]"] {
-            assert!(parse("1", "staging", 1111, ids).is_err(), "{ids}");
+            assert!(parse(9999, 1111, &[(GUILDS, ids)]).is_err(), "{ids}");
         }
-        let live = format!(r#"["{LIVE_GUILD_ID}"]"#);
-        assert!(parse("1", "staging", 1111, &live).is_err());
-        let config = parse("1", "staging", 1111, r#"["7777","2222"]"#)
-            .unwrap()
-            .unwrap();
-        assert_eq!(config.guilds, [Id::new(2222), Id::new(7777)]);
     }
 
     #[tokio::test]
     async fn dispatch_selects_only_the_invocation_guild_and_its_confirmed_registration() {
-        let config = parse("1", "staging", 1111, r#"["2222","7777"]"#)
-            .unwrap()
-            .unwrap();
+        let config = parse(9999, 1111, &[]).unwrap().unwrap();
         let proxy = Some("http://127.0.0.1:9".into());
         let executor = ActionExecutor::with_proxy("multi-guild-fixture".into(), proxy).unwrap();
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -300,6 +300,7 @@ mod tests {
             application: config.application,
             identities,
             guilds,
+            tasks: JoinSet::new(),
         };
         let interaction = |invocation, registration, command| {
             let mut interaction: Interaction =
@@ -316,10 +317,10 @@ mod tests {
         assert!(router.route(&interaction(3333, 3333, 3334)));
         assert!(router.route(&interaction(7777, 2222, 2223)));
         assert!(router.route(&interaction(7777, 7777, 2223)));
-        assert!(router.guilds.values().all(|guild| guild.tasks.is_empty()));
+        assert!(router.tasks.is_empty());
         for id in [2222, 7777] {
             assert!(router.route(&interaction(id, id, id + 1)));
-            assert_eq!(router.guilds[&Id::new(id)].tasks.len(), 1);
         }
+        assert_eq!(router.tasks.len(), 2);
     }
 }

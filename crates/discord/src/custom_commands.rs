@@ -204,18 +204,13 @@ impl CustomCommandRuntime {
     /// Reconnect recovery for a guild without a separate command runtime.
     pub async fn sync_registry_if_pending(&self) -> Result<(), CustomCommandError> {
         let _guard = self.registry.lock().await;
-        let guild = self
-            .router
-            .gates()
-            .configured_guild
-            .ok_or(CustomCommandError::Context)?;
-        if store::is_registry_resync_pending(&self.pool, &guild.to_string())
-            .await
-            .map_err(|_| CustomCommandError::Storage)?
-        {
-            self.publish_locked().await?;
+        let gates = self.router.gates();
+        let guild = gates.configured_guild.ok_or(CustomCommandError::Context)?;
+        match store::is_registry_resync_pending(&self.pool, &guild.to_string()).await {
+            Ok(true) => self.publish_locked().await,
+            Ok(false) => Ok(()),
+            Err(_) => Err(CustomCommandError::Storage),
         }
-        Ok(())
     }
 
     /// Runs under the registry lock held by every caller. A failed

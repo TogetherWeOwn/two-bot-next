@@ -361,15 +361,17 @@ async fn run(cli_args: &[String], row_staging: bool) {
     // Refusals narrow the command surface, not liveness or analytics jobs.
     let activation = activation::BootActivation::from_config(&config);
     activation.log_refusals();
-    let multi_guild_config =
-        match multi_guild::MultiGuildConfig::from_env(config.guild_id, activation.application_id())
-        {
-            Ok(multi) if multi.is_none() || gateway_prerequisites(&config).is_ok() => multi,
-            _ => {
-                tracing::error!("multi-guild configuration or gateway prerequisites invalid");
-                std::process::exit(1);
-            }
-        };
+    let multi_guild_config = match multi_guild::MultiGuildConfig::parse(
+        config.guild_id,
+        activation.application_id(),
+        |key| std::env::var(key).ok(),
+    ) {
+        Ok(multi) if multi.is_none() || gateway_prerequisites(&config).is_ok() => multi,
+        _ => {
+            tracing::error!("multi-guild configuration or gateway prerequisites invalid");
+            std::process::exit(1);
+        }
+    };
     if receiver_config.as_ref().is_some_and(|receiver| {
         internal_receiver_prerequisites(&config, receiver.web_jobs_guild()).is_err()
     }) {
@@ -827,21 +829,17 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         &activation,
                         voice.is_some(),
                     );
-                    let multi_guild = if let Some(config) = multi_guild_config {
-                        let executor = runtime.as_ref().map(|runtime| runtime.executor());
-                        let additional =
-                            multi_guild::MultiGuild::bootstrap(config, pool.clone(), executor)
-                                .await;
-                        Some(additional.map_err(|error| {
-                            step_failure(
-                                FailureClass::CustomCommandsInitFailed,
-                                "multi_guild_init",
-                                error,
-                            )
-                        })?)
-                    } else {
-                        None
-                    };
+                    let executor = || runtime.as_ref().map(|runtime| runtime.executor());
+                    let multi_guild =
+                        multi_guild::MultiGuild::bootstrap(multi_guild_config, &pool, executor)
+                            .await
+                            .map_err(|error| {
+                                step_failure(
+                                    FailureClass::CustomCommandsInitFailed,
+                                    "multi_guild_init",
+                                    error,
+                                )
+                            })?;
                     if voice
                         .as_ref()
                         .is_some_and(|sink| sink.lobby_beacon_enabled())

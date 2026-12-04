@@ -5,7 +5,8 @@
 //! application id from the token used by their Discord client, never config.
 
 use crate::backup::guild_config::{
-    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+    FORMER_STAGING_BOT_APPLICATION_ID, LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID,
+    STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,23 @@ pub enum ActivationRefusal {
 pub enum ActivationDecision {
     Permitted(ActivationEnvironment),
     Refused(ActivationRefusal),
+}
+
+/// Separate clearance for the custom-command-only test site runtime.
+#[must_use]
+pub fn isolated_staging_automations_permitted(
+    staging_enabled: bool,
+    guild: &str,
+    app: &str,
+) -> bool {
+    staging_enabled
+        && !matches!(guild, LIVE_GUILD_ID | TWO_STAGING_GUILD_ID)
+        && !matches!(
+            app,
+            LIVE_BOT_APPLICATION_ID
+                | STAGING_BOT_APPLICATION_ID
+                | FORMER_STAGING_BOT_APPLICATION_ID
+        )
 }
 
 /// Pure decision: no environment reads, client calls, or caller-supplied clearance.
