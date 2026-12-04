@@ -111,7 +111,7 @@ def main():
                 and parse_deploy_id(args.deploy_id)[2] == args.sha[:7], "invalid deploy identity")
         require(_command(["git", "rev-parse", "HEAD"], cap=128).decode().strip() == args.sha,
                 "deploy checkout mismatch")
-        if not _command(["git", "ls-tree", "--name-only", "HEAD", "--", PRODUCER], cap=256):
+        if not _command(["git", "ls-tree", "--full-tree", "--name-only", "HEAD", "--", PRODUCER], cap=256):
             print("Source predates the main CI runtime archive")
             return 0
         load_archive(
