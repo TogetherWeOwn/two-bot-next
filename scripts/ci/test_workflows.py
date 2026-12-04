@@ -65,7 +65,7 @@ JOB_INVENTORY = {
                   # selects the legs, the shard matrix runs them, and
                   # `patch-coverage` merges and gates, so the unit-test signal
                   # and the coverage verdict fail independently.
-                  "rust-tests", "coverage-plan", "coverage-shard",
+                  "rust-tests", "coverage-plan", "coverage-build", "coverage-shard",
                   "patch-coverage", "ignored-db-stores", "ignored-db-runtime",
                   # Compile-only libFuzzer build, gated by ci-ok like the Rust lanes.
                   "fuzz-compile",

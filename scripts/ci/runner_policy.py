@@ -54,7 +54,7 @@ BENCHMARK_RUNNER = (
     "&& inputs.blacksmith_probe " + HEAVY_BLACKSMITH_SUFFIX
 )
 CHECK_PR_GATES = {
-    "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
+    "check", "coverage-plan", "coverage-build", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
     "container-inputs", "community-db", "feeds-db",
     "worker", "ci-ok",
