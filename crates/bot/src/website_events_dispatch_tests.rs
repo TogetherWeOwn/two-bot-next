@@ -10,7 +10,6 @@
 
 use super::*;
 use serde_json::json;
-use two_bot_core::JobGate;
 
 use crate::discord_test_common::{MockRest, ScriptedResponse};
 
