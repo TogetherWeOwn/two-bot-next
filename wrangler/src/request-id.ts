@@ -57,24 +57,25 @@ export function ensureRequestId(inbound: string | null): string {
   return inbound !== null && isRequestId(inbound) ? inbound : newRequestId();
 }
 
-/** Use the Ray ID as the fallback so native invocation logs can find edge requests. */
+/** Use the Ray ID as the fallback for edge requests. Ray-derived IDs sort by Ray ID. */
 export async function withRequestId(
   request: Request,
-  handle: (request: Request) => Response | Promise<Response>,
+  handle: (request: Request, requestId: string) => Response | Promise<Response>,
 ): Promise<Response> {
   const inbound = request.headers.get(REQUEST_ID_HEADER);
   const ray = /^([a-f0-9]{16})(?:-[A-Z]{3})?$/.exec(request.headers.get("cf-ray") ?? "")?.[1];
   const id = inbound !== null && isRequestId(inbound)
     ? inbound
     : ray ? `RAY0000000${ray.toUpperCase()}` : newRequestId();
-  const forwarded = new Request(request);
-  forwarded.headers.set(REQUEST_ID_HEADER, id);
   let response: Response;
   try {
-    response = await handle(forwarded);
-  } catch {
+    // Keep the original body and signal. Copying a Request can pull its
+    // stream before the handler authenticates the request.
+    response = await handle(request, id);
+  } catch (error) {
     // Error objects can contain upstream credentials, URLs or member input.
-    console.error(JSON.stringify({ event: "worker_request_failed", request_id: id }));
+    const errorClass = error instanceof TypeError ? "type_error" : "unexpected_exception";
+    console.error(JSON.stringify({ event: "worker_request_failed", request_id: id, error_class: errorClass }));
     response = new Response("internal server error\n", {
       status: 500,
       headers: withSecurityHeaders({ "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" }),

@@ -67,7 +67,10 @@ export async function followUp(application: string, token: string, content: stri
 }
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
-export async function interaction(request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">): Promise<Response> {
+export async function interaction(
+  request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
+): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
   const identity = Number(route?.[1]);
   if (request.method !== "POST" || !route || identity > poolSize(env)) return new Response(null, { status: 404 });
@@ -89,7 +92,6 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
   const token: unknown = payload.token;
   if (typeof token !== "string" || !TOKEN.test(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
-  const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
   const refusalContent = (content: string) => {
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId }));
     return `${content}\n-# Ref: ${requestId}`;

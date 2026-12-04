@@ -2855,6 +2855,7 @@ const worker = {
     request: Request,
     env: Env,
     ctx: ExecutionContext,
+    requestId: string,
   ): Promise<Response> {
     const url = new URL(request.url);
 
@@ -2915,6 +2916,7 @@ const worker = {
         env.CONTAINER_RELEASE,
         liveSnapshotScope(env)?.keyId,
         webJobsSigning(env)?.keyId,
+        requestId,
       );
     }
 
@@ -2931,6 +2933,7 @@ const worker = {
           return env.TWO_BOT.getByName(SINGLETON_NAME).fetch(sanitized);
         },
         env.CONTAINER_RELEASE,
+        requestId,
       );
     }
 
@@ -3036,12 +3039,11 @@ const worker = {
       try {
         deployment = deploymentId(env.CF_VERSION_METADATA?.id);
       } catch (error) { return refused(error); }
-      const probeId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
       let response: Response;
       try {
         const sanitized = new Request(clean.toString(), {
           method: request.method,
-          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: probeId },
+          headers: { [DEPLOYMENT_HEADER]: deployment, [REQUEST_ID_HEADER]: requestId },
         });
         if (preview) {
           sanitized.headers.set(PREVIEW_HEADER, request.headers.get(PREVIEW_HEADER)!);
@@ -3283,6 +3285,6 @@ const worker = {
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return withRequestId(request, (forwarded) => worker.fetch(forwarded, env, ctx));
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId));
   },
 };

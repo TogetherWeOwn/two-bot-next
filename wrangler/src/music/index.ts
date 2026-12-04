@@ -41,7 +41,8 @@ function route({ url, method }: Request) {
 // qualification run holds its key, the keyed /smoke join (staging.ts).
 export default {
   fetch: (request: Request, env: SmokeEnv, ctx: ExecutionContext) =>
-    withRequestId(request, (forwarded) => isSmoke(forwarded) ? smoke(forwarded, env) : interaction(forwarded, env, ctx)),
+    withRequestId(request, (incoming, requestId) => isSmoke(incoming)
+      ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId)),
 } satisfies ExportedHandler<SmokeEnv>;
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */

@@ -3431,6 +3431,9 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
 
 #[tokio::test]
 async fn unknown_command_replies_ephemerally_without_other_effects() {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
     let interaction = slash("not-a-command", Some(CHANNEL), Vec::new());
@@ -3458,6 +3461,13 @@ async fn unknown_command_replies_ephemerally_without_other_effects() {
         1,
         "only the unknown-command callback"
     );
+    let completed = capture
+        .lines()
+        .into_iter()
+        .find(|line| line["msg"] == "interaction_completed")
+        .expect("completion log");
+    assert_eq!(completed["ref"], reference.to_string());
+    assert_eq!(completed["outcome"], "ok");
     mock.shutdown().await;
 }
 

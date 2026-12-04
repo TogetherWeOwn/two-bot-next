@@ -57,18 +57,21 @@ test("only generated shapes are honored", () => {
   }
 });
 
-test("the Worker boundary stamps an immutable redirect with the same id it forwards", async () => {
+test("the Worker boundary stamps an immutable redirect without pulling or replacing the request body", async () => {
+  let pulls = 0;
   const request = new Request("https://worker.invalid", {
     method: "POST",
+    duplex: "half",
     headers: { "cf-ray": "a64b7cd79d36947c-LHR", [REQUEST_ID_HEADER]: "untrusted value" },
-    body: "signed bytes",
-  });
+    body: new ReadableStream({ pull() { pulls++; } }, { highWaterMark: 0 }),
+  } as RequestInit);
   const id = "RAY0000000A64B7CD79D36947C";
-  const response = await withRequestId(request, async (forwarded) => {
-    assert.equal(forwarded.headers.get(REQUEST_ID_HEADER), id);
-    assert.equal(await forwarded.text(), "signed bytes");
+  const response = await withRequestId(request, (incoming, requestId) => {
+    assert.equal(incoming, request);
+    assert.equal(requestId, id);
     return Response.redirect("https://worker.invalid/destination", 302);
   });
+  assert.equal(pulls, 0);
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), "https://worker.invalid/destination");
   assert.equal(response.headers.get(REQUEST_ID_HEADER), id);
@@ -78,12 +81,12 @@ test("the Worker boundary stamps an immutable redirect with the same id it forwa
 test("unexpected Worker failures expose the request id and keep exception details out of logs", async (t) => {
   const logs = t.mock.method(console, "error", () => {});
   const request = new Request("https://worker.invalid", { headers: { [REQUEST_ID_HEADER]: FIXTURE } });
-  const response = await withRequestId(request, () => { throw Error("sensitive detail"); });
+  const response = await withRequestId(request, () => { throw new TypeError("sensitive detail"); });
   assert.equal(response.status, 500);
   assert.equal(response.headers.get(REQUEST_ID_HEADER), FIXTURE);
   assert.equal(await response.text(), "internal server error\n");
   assert.deepEqual(logs.mock.calls.map((call) => call.arguments), [
-    [JSON.stringify({ event: "worker_request_failed", request_id: FIXTURE })],
+    [JSON.stringify({ event: "worker_request_failed", request_id: FIXTURE, error_class: "type_error" })],
   ]);
 });
 

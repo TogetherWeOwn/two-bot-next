@@ -1376,9 +1376,11 @@ impl CommandRuntime {
             // removed option): one expired-control reply, zero mutation.
             // Malformed input stays silent.
             if service.stale_component(interaction) {
-                two_bot_core::interaction_scope::record_failure("expired_component");
-                self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-                    .await;
+                self.answer(
+                    interaction,
+                    with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+                )
+                .await;
             }
             return;
         };
@@ -1420,9 +1422,11 @@ impl CommandRuntime {
         if author_is_bot(interaction) {
             return;
         }
-        two_bot_core::interaction_scope::record_failure("expired_component");
-        self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
-            .await;
+        self.answer(
+            interaction,
+            with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+        )
+        .await;
     }
 
     async fn ready_tickets_after_resume(&self) {
@@ -1762,7 +1766,7 @@ impl CommandRuntime {
             response_for_slash(&outcome)
         };
         if let Some(response) = response {
-            two_bot_core::interaction_scope::record_failure("command_refused");
+            let response = with_refusal_reference(response);
             if name == "automod-preview" {
                 self.answer_preview(
                     interaction.id.get(),
@@ -3700,6 +3704,19 @@ fn preview_attempt_response(
 
 fn preview_response(text: impl Into<String>) -> InteractionResponse {
     text_response(InteractionReply::new(text, true))
+}
+
+/// A routed refusal can carry its reference without counting as a failed command.
+fn with_refusal_reference(mut response: InteractionResponse) -> InteractionResponse {
+    use two_bot_core::interaction_scope::{current_reference, with_reference};
+
+    if let (Some(reference), Some(data)) = (current_reference(), response.data.as_mut()) {
+        data.content = Some(with_reference(
+            data.content.as_deref().unwrap_or_default(),
+            reference,
+        ));
+    }
+    response
 }
 
 /// Ephemeral channel-message reply (same shape the router's refusal builder
