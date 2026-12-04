@@ -2590,6 +2590,41 @@ async fn help_answers_immediately_from_the_live_publish_set() {
 }
 
 #[tokio::test]
+async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse {
+            body: Some(r#"{"id":"1111"}"#.to_owned()),
+            ..RestResponse::status(200)
+        },
+        RestResponse {
+            body: Some(r#"{"id":"2222","name":"Test guild"}"#.to_owned()),
+            ..RestResponse::status(200)
+        },
+    ])
+    .await;
+    let runtime = runtime_without_db(gates(true, true), true, origin);
+    runtime
+        .initialize_custom_commands(
+            crate::gateway_commands::GatewayCommandConfig::from_map_for_activation(
+                GUILD,
+                &HashMap::new(),
+                true,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    runtime.set_identity(0, 0);
+    assert_eq!(runtime.bootstrap_application_id().await, Ok(1111));
+    runtime.set_identity(7777, 7777);
+    assert_eq!(
+        runtime.bootstrap_application_id().await,
+        Err(RegistrySyncError::ApplicationLookup)
+    );
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     use crate::command_runtime::help_ingress::{HELP_LIMIT, LANE_HELP, LANE_HELP_REFUSAL};
     use crate::command_runtime::{DISPATCH_LIMITS, LANE_BUSY, LANE_INTERACTIONS};

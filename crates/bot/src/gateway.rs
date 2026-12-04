@@ -1995,12 +1995,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // Counts current-generation checkpoint failures so an overlapping success
     // cannot restore readiness after a failure (see `checkpoint_io`).
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
-    let saved = checkpoint_io(
-        &state,
-        &generation,
-        &checkpoint_failures,
-        CHECKPOINT_IO_MAX,
-        store.load(),
+    let saved = crate::logging::time_startup(
+        "checkpoint_runner_state",
+        checkpoint_io(
+            &state,
+            &generation,
+            &checkpoint_failures,
+            CHECKPOINT_IO_MAX,
+            store.load(),
+        ),
     )
     .await?;
     if let Some(voice) = &voice {
@@ -2026,25 +2029,27 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // stays publication-free unless a pending resync marker says the picker
     // is stale, so this boot sync is otherwise the single writer.
     // Without the command runtime, keep the ordered builtins-only sync.
-    match (interactions.as_ref(), runtime.as_ref()) {
-        (Some(ordered), Some(commands)) => {
-            let application_id = commands.bootstrap_application_id().await.map_err(|_| {
-                sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-            })?;
-            ordered.set_application_id(application_id);
-            commands
-                .publish_registry_checked(Some(application_id))
-                .await
-                .map_err(|_| {
+    if let Some(ordered) = &interactions {
+        crate::logging::time_startup("command_registry", async {
+            let registry_error =
+                |_| sqlx::Error::InvalidArgument("interaction registry boot sync failed".into());
+            if let Some(commands) = &runtime {
+                let application_id = commands
+                    .bootstrap_application_id()
+                    .await
+                    .map_err(registry_error)?;
+                ordered.set_application_id(application_id);
+                commands
+                    .publish_registry_checked(Some(application_id))
+                    .await
+                    .map_err(registry_error)
+            } else {
+                ordered.publish_current().await.map_err(|_| {
                     sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-                })?;
-        }
-        (Some(ordered), None) => {
-            ordered.publish_current().await.map_err(|_| {
-                sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
-            })?;
-        }
-        _ => {}
+                })
+            }
+        })
+        .await?;
     }
     let (rsvp_sender, rsvp_drain, rsvp_acks) = match interactions.as_ref() {
         Some(runtime) => {
@@ -2076,6 +2081,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     // accepted the opening frame, so a fast member-read error cannot drop the
     // socket before that write lands.
     let (opening_tx, opening_rx) = tokio::sync::watch::channel(false);
+    let opening_started = std::time::Instant::now();
     let receive_generation = Arc::clone(&generation);
     let receive_generation_wake = Arc::clone(&generation_wake);
     let automod_enabled = automod.is_some();
@@ -2302,7 +2308,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let checkpoint = GatewaySession { session_id: session.id().to_owned(), sequence, resume_url: resume_url.to_owned(), updated_at_ms: two_bot_core::funnel::now_millis_for_test() };
                         // A dispatch with a valid session proves Discord accepted
                         // the opening frame, even when it is a duplicate replay.
-                        let _ = opening_tx.send(true);
+                        if opening_tx.send_if_modified(|opened| !std::mem::replace(opened, true)) {
+                            crate::logging::startup_phase("gateway_opening", opening_started);
+                        }
                         liveness.confirmed.store(true, Ordering::Release);
                         if dispatch_action(received.as_ref(), &checkpoint.session_id, sequence) == DispatchAction::Duplicate { continue; }
                         // Sequence jumps inside one session are dispatches
@@ -3286,14 +3294,17 @@ pub async fn build_persistent_pipeline(
 /// with a warn; the gateway and /readyz keep working. Secrets never appear
 /// in the logs.
 ///
-/// The returned handle is the game-activity flush loop. The caller latches
-/// `drained` once the gateway task has joined, so no producer is left, and
-/// then joins the handle so the trailing flush finishes before exit.
-pub async fn build_voice_runtime(
+pub(crate) struct VoiceBoot<'a> {
+    token: &'a str,
+    guild_id: Option<Snowflake>,
+    pool: sqlx::PgPool,
+}
+
+/// Open the voice pool before constructing any voice services.
+pub(crate) async fn connect_voice_runtime(
     config: &Config,
     voice_enabled: bool,
-    drained: tokio::sync::watch::Receiver<bool>,
-) -> Option<(Arc<dyn VoiceEventSink>, tokio::task::JoinHandle<()>)> {
+) -> Option<VoiceBoot<'_>> {
     if !voice_enabled {
         return None;
     }
@@ -3323,25 +3334,50 @@ pub async fn build_voice_runtime(
     };
     // Migrations belong to the operator's migrator role, never the DML-only
     // runtime credential. Voice consumes the already-migrated schema.
-    let db = match connect_voice(database_url, DB_POOL_MAX_DEFAULT, true).await {
+    let db = match crate::logging::time_startup(
+        "voice_pool",
+        connect_voice(database_url, DB_POOL_MAX_DEFAULT, true),
+    )
+    .await
+    {
         Ok(db) => db,
         Err(_) => {
             warn!("voice database unavailable; voice rooms disabled");
             return None;
         }
     };
+    Some(VoiceBoot {
+        token,
+        guild_id: config.guild_id,
+        pool: db.pool().clone(),
+    })
+}
+
+/// The returned handle flushes buffered game activity when the caller latches
+/// `drained` after the gateway and its last producer have joined.
+pub(crate) async fn build_voice_runtime(
+    boot: Option<VoiceBoot<'_>>,
+    drained: tokio::sync::watch::Receiver<bool>,
+) -> Option<(Arc<dyn VoiceEventSink>, tokio::task::JoinHandle<()>)> {
+    let VoiceBoot {
+        token,
+        guild_id,
+        pool,
+    } = boot?;
     // Name restrictions are independent of chat counts, sanctions and gates:
     // a malformed unrelated setting must not discard the configured word list.
     let name_policy = AutomodPolicy::name_policy_from_map(&std::env::vars().collect());
-    match build_production_runtime(token, db.pool().clone(), name_policy, || {
+    match build_production_runtime(token, pool.clone(), name_policy, || {
         crate::settings_jobs::live()
     }) {
         Ok(runtime) => {
-            let runtime = match config.guild_id {
+            let runtime = match guild_id {
                 Some(guild) => {
-                    runtime
-                        .with_lobby_beacon(db.pool().clone(), guild, token)
-                        .await
+                    crate::logging::time_startup(
+                        "voice_lobby_state",
+                        runtime.with_lobby_beacon(pool.clone(), guild, token),
+                    )
+                    .await
                 }
                 None => runtime,
             };
@@ -3352,7 +3388,7 @@ pub async fn build_voice_runtime(
             // trailing flush of the buffered partial interval, never
             // double-counting.
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
-                db.pool().clone(),
+                pool,
                 runtime.runtime().game_activity_collector().clone(),
                 drained,
             ));
@@ -4376,31 +4412,19 @@ mod tests {
     #[tokio::test]
     async fn voice_runtime_off_without_gate() {
         let config = voice_config(Some("token"), Some("postgres://localhost/unused"));
-        assert!(
-            build_voice_runtime(&config, false, tokio::sync::watch::channel(false).1)
-                .await
-                .is_none()
-        );
+        assert!(connect_voice_runtime(&config, false).await.is_none());
     }
 
     #[tokio::test]
     async fn voice_runtime_off_without_token() {
         let config = voice_config(None, Some("postgres://localhost/unused"));
-        assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
-                .await
-                .is_none()
-        );
+        assert!(connect_voice_runtime(&config, true).await.is_none());
     }
 
     #[tokio::test]
     async fn voice_runtime_off_without_database() {
         let config = voice_config(Some("token"), None);
-        assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
-                .await
-                .is_none()
-        );
+        assert!(connect_voice_runtime(&config, true).await.is_none());
     }
 
     #[tokio::test]
@@ -4431,11 +4455,7 @@ mod tests {
         // remain useful without exposing the rejected credential-bearing value.
         let url = "fixture-invalid-scheme://fixture-user:fixture-db-password@agent-testdb/db";
         let config = voice_config(Some("fixture-discord-token"), Some(url));
-        assert!(
-            build_voice_runtime(&config, true, tokio::sync::watch::channel(false).1)
-                .await
-                .is_none()
-        );
+        assert!(connect_voice_runtime(&config, true).await.is_none());
         let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(output.contains("voice database unavailable; voice rooms disabled"));
         for secret in [
