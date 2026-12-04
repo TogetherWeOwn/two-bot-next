@@ -119,12 +119,14 @@ test("signed v2 settings preserve an existing radio preference and reject invali
   const change = (setting: object) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, ...setting }), { target: SETTINGS_ROUTE }));
   assert.deepEqual(await (await change({ stay_247: true })).json(), { ...defaults, stay_247: true });
   for (const invalid of [{ stay_247: "on" }, { autoplay_mode: "yes" }, { pause_when_empty: null },
-    { autoplay_mode: "off", stay_247: false }, { autoplay: false }]) {
+    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }]) {
     assert.equal((await change(invalid)).status, 400);
   }
   assert.deepEqual(await (await change({ autoplay_mode: "similar" })).json(), { ...defaults, stay_247: true, autoplay_mode: "similar" });
   assert.deepEqual(await (await change({ pause_when_empty: false })).json(),
     { ...defaults, stay_247: true, autoplay_mode: "similar", pause_when_empty: false });
+  assert.equal((await music.fetch(signed(JSON.stringify({ guild_id: GUILD, autoplay: true })))).status, 200);
+  assert.equal((await music.settings()).autoplay_mode, "radio");
 });
 
 test("signed playback controls stay on one existing channel and return only bounded song details", async (t) => {
@@ -190,10 +192,11 @@ test("the control entrypoint routes settings to the deployment guild's object on
   const control = new MusicControl({} as ExecutionContext, env as never);
   const post = (path: string) => new Request(`https://two-music.internal${path}`, { method: "POST" });
   assert.equal((await control.fetch(post(TARGET))).status, 200);
+  assert.equal((await control.fetch(post(SETTINGS_ROUTE))).status, 200);
   assert.equal((await control.fetch(post(PLAY_ROUTE))).status, 200);
   assert.equal((await control.fetch(post("/internal/search"))).status, 200);
   assert.equal((await control.fetch(new Request(`https://two-music.internal${TARGET}`))).status, 404);
-  assert.deepEqual(seen, [`guild:${GUILD}`, `guild:${GUILD}`, "catalogue:nntune"]);
+  assert.deepEqual(seen, [`guild:${GUILD}`, `guild:${GUILD}`, `guild:${GUILD}`, "catalogue:nntune"]);
   const dark = new MusicControl({} as ExecutionContext, { ...env, MUSIC_GUILD_ID: undefined } as never);
   assert.equal((await dark.fetch(post(TARGET))).status, 503);
 });

@@ -43,6 +43,8 @@ function fail(reason: string): never {
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
 type AutoplayMode = "off" | "similar" | "radio";
+// Preserve the two legacy switch values. Older Workers also read 2 as disabled.
+const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
   stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "state" | "cover";
 };
@@ -88,12 +90,13 @@ function settingsChange(body: Uint8Array, legacy: boolean): ({ guild_id: string 
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
     const { guild_id, ...change } = parsed as Record<string, unknown>;
-    const [key, extra] = Object.keys(change);
-    if (typeof guild_id !== "string" || !key || extra || JSON.stringify({ guild_id, ...change }) !== text) return;
+    const keys = Object.keys(change);
+    const key = keys[0];
+    if (typeof guild_id !== "string" || keys.length !== 1 || JSON.stringify({ guild_id, ...change }) !== text) return;
     if (legacy && key === "autoplay" && typeof change.autoplay === "boolean") {
       return { guild_id, autoplay_mode: change.autoplay ? "radio" : "off" };
     }
-    if (key === "accent" || (!legacy && ["autoplay_mode", "stay_247", "pause_when_empty"].includes(key))) {
+    if (key === "accent" || (!legacy && (key === "autoplay_mode" || key === "stay_247" || key === "pause_when_empty"))) {
       return { guild_id, ...change };
     }
   } catch { /* malformed */ }
@@ -183,9 +186,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     }
-    for (const [column, type] of [["stay_247", "INTEGER NOT NULL DEFAULT 0"], ["pause_when_empty", "INTEGER NOT NULL DEFAULT 1"], ["autoplay_mode", "TEXT"]] as const) {
+    for (const [column, value] of [["stay_247", 0], ["pause_when_empty", 1]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = ?", column).length) {
-        this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} ${type}`);
+        this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${value}`);
       }
     }
     // Card tables from earlier revisions gain later columns in place.
@@ -536,10 +539,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async settings(): Promise<MusicSettings> {
-    const row = this.sql.exec<{ stay_247: number; pause_when_empty: number; autoplay: number; autoplay_mode: AutoplayMode | null; accent: MusicSettings["accent"] }>(
-      "SELECT stay_247, pause_when_empty, autoplay, autoplay_mode, accent FROM settings").one();
+    const row = this.sql.exec<{ stay_247: number; pause_when_empty: number; autoplay: number; accent: MusicSettings["accent"] }>(
+      "SELECT stay_247, pause_when_empty, autoplay, accent FROM settings").one();
+    const autoplay_mode = row.autoplay === AUTOPLAY_SETTING.radio ? "radio" : row.autoplay === AUTOPLAY_SETTING.similar ? "similar" : "off";
     return { stay_247: row.stay_247 === 1, pause_when_empty: row.pause_when_empty === 1,
-      autoplay_mode: row.autoplay_mode ?? (row.autoplay === 1 ? "radio" : "off"), accent: row.accent };
+      autoplay_mode, accent: row.accent };
   }
 
   autoplayRevision(identity: number, epoch: number): number | null {
@@ -550,7 +554,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
     // Similar has no candidates until the local catalogue picker is wired.
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = 1")[0]?.revision ?? null;
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING.radio)[0]?.revision ?? null;
   }
 
   admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
@@ -589,13 +593,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       try { await this.#waitForTurn(turn); } finally { this.#switchWriters--; }
     }
     if (autoplay_mode !== undefined && this.#autoplayTurn()) throw RangeError("another autoplay turn");
-    const mode = autoplay_mode ?? null;
-    const enabled = mode === null ? null : Number(mode === "radio");
-    this.sql.exec(`UPDATE settings SET revision = revision + (coalesce(autoplay_mode, CASE autoplay WHEN 1 THEN 'radio' ELSE 'off' END)
-      IS NOT coalesce(?, autoplay_mode, CASE autoplay WHEN 1 THEN 'radio' ELSE 'off' END)),
-      autoplay_mode = coalesce(?, autoplay_mode), autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
+    const mode = autoplay_mode === undefined ? null : AUTOPLAY_SETTING[autoplay_mode];
+    this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)),
+      autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
       pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent)`,
-      mode, mode, enabled, stay_247 === undefined ? null : Number(stay_247),
+      mode, mode, stay_247 === undefined ? null : Number(stay_247),
       pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null);
     return this.settings();
   }
