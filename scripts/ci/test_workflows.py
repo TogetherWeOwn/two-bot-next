@@ -12426,12 +12426,13 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        self.assertTrue(runner_allowed("container", self.workflows["check.yml"]["jobs"]["container"]["runs-on"]))
-        for runs_on in (LEGACY_ROUTED_RUNNER.format(job="worker"),
+        job_id = "audio-receive"
+        self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
+        for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
                         "${{ vars.CI_OVERFLOW_RUNNER }}", "${{ matrix.runner }}"):
             with self.subTest(runs_on=runs_on):
-                self.assertFalse(runner_allowed("worker", runs_on))
+                self.assertFalse(runner_allowed(job_id, runs_on))
 
     def test_rust_tests_boat_is_scoped_to_rust_tests(self):
         weakened_fork_guard = RUST_TESTS_RUNNER.replace(
