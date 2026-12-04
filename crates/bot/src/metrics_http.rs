@@ -111,12 +111,14 @@ async fn scrape(
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
 ) -> ([(header::HeaderName, &'static str); 2], String) {
     let sample = pool_sample();
+    let mut body = metrics::global().render_with_rest_guard(sample, guard.snapshot().into());
+    crate::event_store_metrics::append(&mut body);
     (
         [
             (header::CONTENT_TYPE, metrics::CONTENT_TYPE),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        metrics::global().render_with_rest_guard(sample, guard.snapshot().into()),
+        body,
     )
 }
 
@@ -155,6 +157,21 @@ mod tests {
                 .to_vec(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scrape_exposes_statbot_zeros_without_capture() {
+        let body = scrape_text(&router()).await;
+        let samples: Vec<_> = body
+            .lines()
+            .filter(|line| {
+                line.starts_with("two_bot_event_store_")
+                    && !line.starts_with("two_bot_event_store_consumer_lag_")
+            })
+            .collect();
+        assert!(samples.iter().all(|line| line.ends_with(" 0")));
+        assert!(samples.contains(&"two_bot_event_store_rows_estimate{kind=\"MESSAGE_CREATE\"} 0"));
+        assert!(samples.contains(&"two_bot_event_store_rollup_cpu_seconds 0"));
     }
 
     #[tokio::test(start_paused = true)]
