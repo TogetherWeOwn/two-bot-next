@@ -163,8 +163,12 @@ export class MusicBot extends Container<MusicEnv> {
     if (!update) return new Response(null, { status: 400 });
     const session = await current();
     if (session?.cardMarker !== update.marker) return new Response(null, { status: 409 });
-    const { status, after } = await this.env.GUILD_MUSIC.getByName(session.guild).publishCard(session.identity, epoch, update);
-    return new Response(null, { status, headers: after ? { "retry-after": after } : {} });
+    try {
+      const { status, after } = await this.env.GUILD_MUSIC.getByName(session.guild).publishCard(session.identity, epoch, update);
+      return new Response(null, { status, headers: after ? { "retry-after": after } : {} });
+    } catch {
+      return new Response(null, { status: 502 });
+    }
   }
 
   /**

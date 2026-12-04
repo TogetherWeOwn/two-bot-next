@@ -293,6 +293,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async publishCard(identity: number, epoch: number, update: CardUpdate): Promise<CardResult> {
     const { marker, body, fallback } = update;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
+    // These Discord bot accounts share their user ID with the owning application.
     const bot = this.env[`MUSIC_BOT_APP_${identity}`];
     const lease = () => this.#rows<{ channel: string; message: string | null; started: number | null }>(
       `SELECT slots.channel, cards.message, cards.started FROM slots LEFT JOIN cards

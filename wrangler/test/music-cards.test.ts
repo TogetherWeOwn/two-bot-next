@@ -137,6 +137,38 @@ test("an ambiguous create stays eligible for cleanup even after a retry finds it
   assert.deepEqual(calls.map(({ method }) => method), ["POST", "POST", "PATCH"]);
 });
 
+test("the nonce window closes on an ambiguous create even while the lease renews", async (t) => {
+  const { music, time, calls } = setup(t, () => new Response(null, { status: 503 }));
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: null };
+  assert.equal((await music.publishCard(1, 1, update)).status, 503);
+  time.now += MINUTE;
+  assert.equal(await music.renew(1, 1), true);
+  time.now += MINUTE;
+  assert.equal((await music.publishCard(1, 1, update)).status, 409);
+  assert.equal(calls.length, 1);
+});
+
+test("an in-flight create blocks another writer and suppresses fallback after release", async (t) => {
+  let firstWrite!: () => void;
+  const started = new Promise<void>((resolve) => { firstWrite = resolve; });
+  let rejected!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { rejected = resolve; });
+  const { music, calls, cards } = setup(t, () => { firstWrite(); return pending; });
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: body };
+  const first = music.publishCard(1, 1, update);
+  await started;
+  assert.deepEqual(await music.publishCard(1, 1, update), { status: 429, after: "1" });
+  await music.release(1, 1);
+  rejected(new Response(null, { status: 400 }));
+  assert.equal((await first).status, 409);
+  assert.equal(calls.length, 1);
+  assert.equal(cards()[0]?.state, "unresolved");
+});
+
 test("a card is recorded before its create, deleted by its verified ID when the lease ends, and a duplicate found by marker", async (t) => {
   const dup = [card(sf(9), BOT, MARKER)];
   const { music, calls, state, fire, cards, time, drain } = setup(t, discord((call) => {

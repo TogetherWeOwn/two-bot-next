@@ -12,11 +12,16 @@ export function cardEnv(env: MusicEnv, identity: number, accent: MusicSettings["
   const placeholder = env.MUSIC_PLACEHOLDER_IMAGE_URL;
   const app = env[`MUSIC_BOT_APP_${identity}`];
   if (!placeholder || placeholder.length > 2048 || !app || !SNOWFLAKE.test(app)) return;
+  const url = URL.parse(placeholder);
+  if (url?.protocol !== "https:" || url.username || url.password) return;
   const marker = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => b.toString(16).padStart(2, "0")).join("");
   const mapping = env.MUSIC_APPLICATION_EMOJIS ?? "";
   let emojis = "{}";
   if (mapping.length <= 8192) {
-    try { emojis = JSON.stringify(JSON.parse(mapping)?.[app] ?? {}); } catch { /* use labels */ }
+    try {
+      const inventory = JSON.parse(mapping)?.[app];
+      if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) emojis = JSON.stringify(inventory);
+    } catch { /* use labels */ }
   }
   return { MUSIC_CARD_MARKER: marker, MUSIC_CARD_EMOJIS: emojis, MUSIC_CARD_ACCENT: accent,
     MUSIC_PLACEHOLDER_IMAGE_URL: placeholder };
