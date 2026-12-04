@@ -7901,6 +7901,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_coverage_shard_matrix_comes_from_the_plan(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        build = self.workflows["check.yml"]["jobs"]["coverage-build"]
+        self.assertEqual((build["container"], build["runs-on"]), (job["container"], job["runs-on"]))
         self.assertEqual(job.get("name"), "coverage shard")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
