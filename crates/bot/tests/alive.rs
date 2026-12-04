@@ -865,24 +865,29 @@ async fn lifecycle(
         // before gateway connect. The second boot may also see the first
         // boot's READY-time publication at the start of this slice.
         let fresh = &requests[consumed..];
-        let sync = match fresh {
-            [prior, sync @ ..]
-                if boot == 1 && prior.method == "PUT" && prior.path == COMMANDS_PATH =>
-            {
-                sync
-            }
-            _ => fresh,
+        let sync = if boot == 1 && fresh.len() == 3 {
+            let prior = &fresh[0];
+            assert_eq!(prior.method, "PUT", "READY-time publication method");
+            assert_eq!(prior.path, COMMANDS_PATH, "READY-time publication route");
+            &fresh[1..]
+        } else {
+            fresh
         };
-        let [identity, publish] = sync else {
-            panic!("boot {boot} must perform one identity lookup and one registry publication");
-        };
+        assert_eq!(
+            sync.len(),
+            2,
+            "boot {boot} must perform one identity lookup and one registry publication"
+        );
         assert!(
-            sync.iter()
+            fresh
+                .iter()
                 .all(|request| request.header("authorization") == Some(authorization.as_str())),
             "registry sync must use the fixture's synthetic identity on both boots"
         );
+        let identity = &sync[0];
         assert_eq!(identity.method, "GET");
         assert_eq!(identity.path, "/api/v10/applications/@me");
+        let publish = &sync[1];
         assert_eq!(publish.method, "PUT");
         assert_eq!(publish.path, COMMANDS_PATH);
         let commands: Vec<Value> = serde_json::from_slice(&publish.body).unwrap();
