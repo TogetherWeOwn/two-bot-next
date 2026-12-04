@@ -414,6 +414,21 @@ const JOIN_QUEUE_DROP_REASONS: [(&str, JoinQueueDropReason); 2] = [
     ("queue_full", JoinQueueDropReason::QueueFull),
     ("queue_closed", JoinQueueDropReason::QueueClosed),
 ];
+
+/// Fixed reasons channel-activity capture discarded projected rows.
+#[derive(Clone, Copy)]
+pub enum ChannelActivityDropReason {
+    QueueFull,
+    QueueClosed,
+    WriteFailed,
+}
+
+const CHANNEL_ACTIVITY_DROP_REASONS: [(&str, ChannelActivityDropReason); 3] = [
+    ("queue_full", ChannelActivityDropReason::QueueFull),
+    ("queue_closed", ChannelActivityDropReason::QueueClosed),
+    ("write_failed", ChannelActivityDropReason::WriteFailed),
+];
+
 /// Drop-guard names for `two_bot_drop_poison_total{guard}`: the seven guards
 /// whose `Drop` bodies recover a poisoned lock instead of panicking (which
 /// would abort the process when the drop runs during unwinding).
@@ -883,6 +898,7 @@ struct Values {
     checkpoint_failures: [u64; CHECKPOINT_FAILURE_STAGES.len()],
     gateway_drain_skips: u64,
     presence_capture: [u64; PRESENCE_CAPTURE_OUTCOMES.len()],
+    channel_activity_drops: [u64; CHANNEL_ACTIVITY_DROP_REASONS.len()],
     feed_fetch: [u64; FEED_FETCH_OUTCOMES.len()],
     feed_fetch_errors: [u64; FEED_FETCH_ERROR_CLASSES.len()],
     automod_decisions: [u64; AUTOMOD_DECISION_OUTCOMES.len()],
@@ -1065,6 +1081,17 @@ impl Metrics {
         let counter =
             &mut values.presence_capture[bounded_index(outcome, PRESENCE_CAPTURE_OUTCOMES)];
         *counter = counter.saturating_add(1);
+    }
+
+    /// Count projected rows discarded together on queue rejection or when a
+    /// batch write ends without a confirmed commit.
+    pub fn channel_activity_drop(&self, reason: ChannelActivityDropReason, rows: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter = &mut values.channel_activity_drops[reason as usize];
+        *counter = counter.saturating_add(rows);
     }
 
     /// One feed-fetch attempt (TOG-28423): `success` for a 2xx fetch,
@@ -2127,6 +2154,20 @@ impl Metrics {
             writeln!(
                 out,
                 "two_bot_presence_capture_total{{outcome=\"{outcome}\"}} {count}"
+            )
+            .unwrap();
+        }
+        header(
+            &mut out,
+            "two_bot_channel_activity_dropped_rows_total",
+            "counter",
+            "Channel activity rows discarded by the capture writer.",
+        );
+        for (reason, index) in CHANNEL_ACTIVITY_DROP_REASONS {
+            let count = values.channel_activity_drops[index as usize];
+            writeln!(
+                out,
+                "two_bot_channel_activity_dropped_rows_total{{reason=\"{reason}\"}} {count}"
             )
             .unwrap();
         }
@@ -3205,6 +3246,14 @@ mod tests {
         assert!(text.contains(
             "two_bot_job_last_error_class{job=\"invite_snapshot\",class=\"configuration\"} 0\n"
         ));
+        assert!(text.contains("# TYPE two_bot_channel_activity_dropped_rows_total counter\n"));
+        assert!(
+            text.contains("two_bot_channel_activity_dropped_rows_total{reason=\"queue_full\"} 0\n")
+        );
+        assert!(text
+            .contains("two_bot_channel_activity_dropped_rows_total{reason=\"queue_closed\"} 0\n"));
+        assert!(text
+            .contains("two_bot_channel_activity_dropped_rows_total{reason=\"write_failed\"} 0\n"));
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();

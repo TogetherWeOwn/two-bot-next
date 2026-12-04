@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgPool};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use twilight_model::{
     id::{marker::GenericMarker, Id},
     util::Timestamp,
 };
+use two_bot_core::metrics::{self, ChannelActivityDropReason};
 use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
 
 type Snowflake = Id<GenericMarker>;
@@ -125,12 +126,20 @@ impl Capture {
         let Some(rows) = project(self.guild, kind, text, session, sequence, at_ms) else {
             return false;
         };
-        if let Ok(permits) = self.sender.try_reserve_many(rows.len()) {
-            for (row, permit) in rows.zip(permits) {
-                permit.send(row);
+        match self.sender.try_reserve_many(rows.len()) {
+            Ok(permits) => {
+                for (row, permit) in rows.zip(permits) {
+                    permit.send(row);
+                }
             }
-        } else {
-            two_bot_core::metrics::global().db_error("other");
+            Err(error) => {
+                let reason = match error {
+                    TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
+                    TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
+                };
+                metrics::global().channel_activity_drop(reason, rows.len() as u64);
+                metrics::global().db_error("other");
+            }
         }
         kind == Kind::MessageUpdate
     }
@@ -213,7 +222,9 @@ async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if !matches!(result, Ok(Ok(()))) {
-            two_bot_core::metrics::global().db_error("other");
+            metrics::global()
+                .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
+            metrics::global().db_error("other");
         }
         rows.clear();
     }
@@ -306,8 +317,8 @@ mod tests {
         json!({"d": data}).to_string()
     }
 
-    fn queue() -> (Capture, mpsc::Receiver<Row>) {
-        let (sender, receiver) = mpsc::channel(QUEUE);
+    fn queue(capacity: usize) -> (Capture, mpsc::Receiver<Row>) {
+        let (sender, receiver) = mpsc::channel(capacity);
         let guild = GUILD.parse().unwrap();
         (Capture { guild, sender }, receiver)
     }
@@ -321,7 +332,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn partial_batch_lingers_from_the_first_row() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -342,7 +353,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn full_batch_flushes_at_the_row_limit() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -359,7 +370,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_flushes_a_partial_batch_without_waiting() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -374,6 +385,54 @@ mod tests {
         assert_eq!(rows.len(), 2);
         rows.clear();
         assert!(!receive_batch(&mut receiver, &mut rows).await);
+    }
+
+    #[tokio::test]
+    async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
+        let (capture, receiver) = queue(2);
+        enqueue(&capture, 0..1);
+        let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
+            {"id": "5", "owner_id": USER},
+            {"id": "6", "owner_id": USER}
+        ]}});
+        capture.observe(
+            Kind::ThreadListSync,
+            &thread_sync.to_string(),
+            "session",
+            1,
+            0,
+        );
+        assert_eq!(receiver.len(), 1);
+        drop(receiver);
+        enqueue(&capture, 2..3);
+
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        // A healthy Postgres connection with no capture tables rejects the batch.
+        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .unwrap();
+        let (capture, writer) =
+            Capture::start(db.pool().clone(), GUILD.parse().unwrap(), Some("1")).unwrap();
+        enqueue(&capture, 0..3);
+        drop(capture);
+        let result = writer.await;
+        db.close().await.unwrap();
+        result.unwrap();
+
+        let text = metrics::global().render(None);
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("two_bot_channel_activity_dropped_rows_total"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_full\"} 2",
+                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_closed\"} 1",
+                "two_bot_channel_activity_dropped_rows_total{reason=\"write_failed\"} 3",
+            ]
+        );
     }
 
     #[tokio::test]

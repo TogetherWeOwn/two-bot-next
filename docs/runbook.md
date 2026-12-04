@@ -2392,6 +2392,15 @@ missed events](#alert-gateway-missed-events): scrape the authorized
 `/ops/metrics` path, compare the disconnect and recovery counters, correlate
 recent deploys, and do not restart the container to clear the counter.
 
+For channel activity, compare `two_bot_channel_activity_dropped_rows_total`
+on authenticated `/ops/metrics` scrapes before and after the controlled
+capture smoke. The process starts each series at zero. `queue_full` counts
+rows rejected when the whole dispatch cannot fit, `queue_closed` counts rows
+rejected after the writer exits, and `write_failed` counts rows in batches
+that return an error or time out without a confirmed commit. The only label
+is the fixed `reason`. All three series should stay at zero during the launch
+smoke.
+
 Capture lag has a ticket: [event-store consumer
 lag](#alert-event-store-consumer-lag) watches the label-free
 `two_bot_event_store_consumer_lag_seconds` gauge. Until the periodic
