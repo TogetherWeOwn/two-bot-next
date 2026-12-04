@@ -76,6 +76,7 @@ def error(code, next_action, retryable=False):
 
 
 def build_executable(cargo, arguments, name, kind):
+    # Buffer Cargo diagnostics so the verdict comes first when the build ends.
     try:
         build = subprocess.run(cargo + arguments + ["--locked", "--message-format=json"],
                                cwd=ROOT, capture_output=True, text=True, check=False)

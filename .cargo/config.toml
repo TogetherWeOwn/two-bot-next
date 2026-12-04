@@ -1,3 +1,0 @@
-[term]
-# Keep compiler diagnostics and libtest summaries, and omit routine Cargo status lines.
-quiet = true

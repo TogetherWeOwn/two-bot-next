@@ -175,9 +175,8 @@ def main(argv=None):
         print(f"all {len(tests)} tests passed", flush=True)
     for index, code, count, log in results:
         if code or args.verbose:
-            output = log if args.verbose else log[-6000:]
             print(f"::group::worker {index}: {count} tests, exit {code}", flush=True)
-            print(output.rstrip("\n"), flush=True)
+            print(log.rstrip("\n"), flush=True)
             print("::endgroup::", flush=True)
     return int(bool(failed))
 

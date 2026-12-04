@@ -100,8 +100,8 @@ For cleanup use `rm -r -- "$dir"` or `rm -- "$file"` without force flags.
   targets and `cargo clippy --workspace --all-targets`. Use `--controller` only
   for an allowed focused controller reproduction. Use only disposable test
   services for [database tests](CONTRIBUTING.md#database-tests).
-- Cargo and nextest normally emit compact results. Set `CARGO_TERM_QUIET=false`
-  or pass nextest `--status-level pass` for more detail in a permitted reproduction.
+- The controller Cargo wrapper and nextest default to compact results. Set
+  `CARGO_TERM_QUIET=false` for named Cargo test output, or pass nextest `--status-level pass`.
 
 ## Production and browser work
 
