@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>\n-# Community Radio · from <@123456789012345678>'s favorites"
+          "content": "<a:nt_playing:9001> **Playing** in <#481516234000000001>\n-# 4:05\n-# Community Radio · from <@123456789012345678>'s favorites"
         },
         {
           "type": 9,
@@ -21,7 +21,7 @@
             },
             {
               "type": 10,
-              "content": "Long Roads · 2024 · 4:05"
+              "content": "Long Roads · 2024"
             },
             {
               "type": 10,

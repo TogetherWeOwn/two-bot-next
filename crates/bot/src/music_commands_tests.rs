@@ -897,6 +897,29 @@ async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
 }
 
 #[tokio::test]
+async fn timestamp_reports_ten_cells_and_handles_idle_playback() {
+    for (position_ms, bar, start) in [
+        (0, "----------", "0:00"),
+        (174_000, "====------", "2:54"),
+        (354_000, "========--", "5:54"),
+        (429_000, "==========", "7:09"),
+    ] {
+        let reply = Reply::Timestamp(Some(PlaybackTime {
+            position_ms,
+            duration_ms: 429_000,
+        }));
+        assert_eq!(
+            said("timestamp", Json::Null, Some(reply)).await,
+            format!("{start} {bar} 7:09"),
+        );
+    }
+    assert_eq!(
+        said("timestamp", Json::Null, Some(Reply::Timestamp(None))).await,
+        "Nothing is playing.",
+    );
+}
+
+#[tokio::test]
 async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     let loud = "\\*\\*Loud\\*\\* \\_x\\_ — Artist";
     let songs = vec![song(MBID, "**Loud** _x_")];
@@ -1373,6 +1396,23 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             "200 OK",
             r#"{"kind":"now_playing","song":null}"#,
             Ok(Reply::NowPlaying(None)),
+        ),
+        (
+            Control::Timestamp,
+            "timestamp",
+            "200 OK",
+            r#"{"kind":"timestamp","time":{"position_ms":354000,"duration_ms":429000}}"#,
+            Ok(Reply::Timestamp(Some(PlaybackTime {
+                position_ms: 354_000,
+                duration_ms: 429_000,
+            }))),
+        ),
+        (
+            Control::Timestamp,
+            "timestamp",
+            "200 OK",
+            r#"{"kind":"timestamp","time":{"position_ms":2,"duration_ms":1}}"#,
+            Err(ControlError::Unavailable),
         ),
         (
             Control::Queue(3),
