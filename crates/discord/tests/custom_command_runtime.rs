@@ -175,6 +175,149 @@ fn registry_receipt(count: usize, first_id: u64) -> ScriptedResponse {
     )
 }
 
+#[tokio::test]
+#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
+async fn additional_guild_automation_registries_and_runs_are_isolated() {
+    let pool = test_pool().await;
+    for (guild, name, template) in [
+        ("2222", "faq", "First guild"),
+        ("2222", "exclusive", "First guild only"),
+        ("7777", "faq", "Second guild"),
+    ] {
+        two_bot_core::custom_command_service::put(
+            &pool,
+            true,
+            guild,
+            "3333",
+            &two_bot_core::custom_commands::PutCommandInput {
+                name: name.to_owned(),
+                description: template.to_owned(),
+                template: template.to_owned(),
+                text_trigger: None,
+            },
+            "seed",
+            &two_bot_core::now_iso(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let base = two_bot_core::feature_commands::automation_commands().len();
+    let response = || ScriptedResponse::json(200, json!({"id": "9001"}));
+    let mock = MockRest::start(
+        vec![
+            registry_receipt(base + 2, 7100),
+            registry_receipt(base + 1, 7200),
+            ScriptedResponse::status(204),
+            response(),
+            ScriptedResponse::status(204),
+            response(),
+            ScriptedResponse::status(204),
+            registry_receipt(base, 7300),
+            response(),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let executor =
+        ActionExecutor::with_proxy("custom-command-fixture".to_owned(), Some(mock.origin()))
+            .unwrap();
+    let first = CustomCommandRuntime::for_guild_automations(
+        pool.clone(),
+        executor.clone(),
+        1111,
+        Id::new(2222),
+        false,
+    );
+    let second = CustomCommandRuntime::for_guild_automations(
+        pool.clone(),
+        executor,
+        1111,
+        Id::new(7777),
+        false,
+    );
+    first.sync_registry().await.unwrap();
+    second.sync_registry().await.unwrap();
+
+    let in_second = |id, name, options: &[(&str, &str)]| {
+        let mut interaction = slash(id, name, 32, options);
+        interaction.guild_id = Some(Id::new(7777));
+        interaction
+    };
+    let first_faq = slash(401, "faq", 0, &[]);
+    let second_faq = in_second(402, "faq", &[]);
+    assert!(!first.handle_interaction(&second_faq, None).await.unwrap());
+    assert!(!second.handle_interaction(&first_faq, None).await.unwrap());
+    assert!(!second
+        .handle_interaction(&in_second(403, "exclusive", &[]), None)
+        .await
+        .unwrap());
+    assert!(first
+        .handle_interaction(&first_faq, Some("First"))
+        .await
+        .unwrap());
+    assert!(second
+        .handle_interaction(&second_faq, Some("Second"))
+        .await
+        .unwrap());
+    assert!(second
+        .handle_interaction(&in_second(404, "command-remove", &[("name", "faq")]), None)
+        .await
+        .unwrap());
+    assert!(store::get_command(&pool, "2222", "faq")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store::get_command(&pool, "7777", "faq")
+        .await
+        .unwrap()
+        .is_none());
+    let replies = patch_contents(&mock);
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["content"], "First guild");
+    assert_eq!(replies[1]["content"], "Second guild");
+    assert_eq!(replies[2]["content"], "Removed /faq.");
+
+    let writes: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|req| req.method == "PUT")
+        .collect();
+    assert_eq!(writes.len(), 3);
+    assert!(writes[0]
+        .path
+        .ends_with("/applications/1111/guilds/2222/commands"));
+    assert!(writes[1..].iter().all(|req| req
+        .path
+        .ends_with("/applications/1111/guilds/7777/commands")));
+    for (write, expected) in writes.iter().zip([
+        vec![("exclusive", "First guild only"), ("faq", "First guild")],
+        vec![("faq", "Second guild")],
+        vec![],
+    ]) {
+        let wire: Vec<Value> = serde_json::from_slice(&write.body).unwrap();
+        let mut names: Vec<_> = wire
+            .iter()
+            .map(|def| def["name"].as_str().unwrap())
+            .collect();
+        let mut expected_names: Vec<_> = two_bot_core::feature_commands::automation_commands()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        for (name, description) in expected {
+            expected_names.push(name.to_owned());
+            assert!(wire
+                .iter()
+                .any(|def| def["name"] == name && def["description"] == description));
+        }
+        names.sort_unstable();
+        expected_names.sort_unstable();
+        assert_eq!(names, expected_names);
+    }
+    mock.shutdown().await;
+    pool.close().await;
+}
+
 /// Serializes the two tests that touch the process-global refused series.
 /// Exact delta asserts are only race-free while the sibling test (which also
 /// drives refused prefix candidates through `handle_message`) cannot run.

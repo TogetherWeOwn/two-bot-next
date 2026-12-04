@@ -63,8 +63,8 @@ use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
 use super::command_permissions::command_permission;
 use super::commands::{
-    core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
+    core_commands, merge_registry, merge_registry_from, CommandDefinition, CustomCommand,
+    MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -213,9 +213,9 @@ pub trait InteractionHandler: Send + Sync + std::fmt::Debug {
 /// component-surface flags from legacy `src/index.ts` registration
 /// conditions (tickets need all three Discord ids; self-roles need a
 /// non-empty panel catalogue; pickers need landing channels / session mode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouterGates {
-    /// Single configured guild (`DISCORD_GUILD_ID`); `None` fences everything.
+    /// Guild this router serves. `None` fences everything.
     pub configured_guild: Option<u64>,
     /// `TWO_COMMUNITY_SCORECARD=1` — scorecard `attendance` (#12).
     pub scorecard: bool,
@@ -1163,6 +1163,26 @@ impl InteractionRouter {
         custom: &[CustomCommand],
     ) -> Result<Vec<CommandDefinition>, RegistryError> {
         self.build_publish_set(custom, None)
+    }
+
+    /// Publish the automation surface for a guild served by the custom-command
+    /// runtime alone. Its builtin names still reserve the same dispatch space.
+    pub fn publish_automation_set(
+        &self,
+        custom: &[CustomCommand],
+    ) -> Result<Vec<CommandDefinition>, RegistryError> {
+        if !self.gates.automations {
+            return Ok(Vec::new());
+        }
+        let reserved = self.reserved_names();
+        let visible = custom
+            .iter()
+            .filter(|command| !reserved.contains(&command.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let merged = merge_registry_from(&automation_commands(), &visible)?;
+        Self::log_withheld(self.gates.configured_guild, &merged.withheld);
+        Ok(merged.commands)
     }
 
     /// [`Self::publish_set`] plus the historical-catalog transition: when the

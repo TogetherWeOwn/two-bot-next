@@ -19,6 +19,7 @@ use twilight_model::{
         Message,
     },
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{marker::GuildMarker, Id},
 };
 use two_bot_core::{
     custom_command_service as service, custom_command_store as store,
@@ -35,7 +36,7 @@ use two_bot_core::{
         MAX_INSPECT_ARGUMENT_UNITS,
     },
     router::{replies::InteractionReply, InteractionHandler},
-    HandlerId, InteractionRouter, SlashOutcome,
+    HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
 
 use crate::{
@@ -114,6 +115,7 @@ pub struct CustomCommandRuntime {
     router: Arc<InteractionRouter>,
     executor: ActionExecutor,
     application_id: u64,
+    automation_registry: bool,
     // All clones serialize mutation + read + publish, not just the HTTP PUT.
     // Otherwise an older full-set snapshot can overwrite a newer addition.
     registry: Arc<Mutex<()>>,
@@ -144,10 +146,32 @@ impl CustomCommandRuntime {
             router,
             executor,
             application_id,
+            automation_registry: false,
             registry: Arc::new(Mutex::new(())),
             text_cooldowns: Arc::new(Mutex::new(ActorCooldowns::default())),
             published_commands: Arc::new(RwLock::new(None)),
             text_commands: None,
+        }
+    }
+
+    /// A guild-scoped runtime serving only automation commands.
+    pub fn for_guild_automations(
+        pool: PgPool,
+        executor: ActionExecutor,
+        application_id: u64,
+        guild_id: Id<GuildMarker>,
+        text_commands: bool,
+    ) -> Self {
+        let mut router = InteractionRouter::new(RouterGates {
+            configured_guild: Some(guild_id.get()),
+            automations: true,
+            ..RouterGates::default()
+        });
+        Self::register(&mut router);
+        Self {
+            automation_registry: true,
+            ..Self::new(pool, Arc::new(router), executor, application_id)
+                .with_text_commands(text_commands)
         }
     }
 
@@ -232,10 +256,14 @@ impl CustomCommandRuntime {
             .iter()
             .map(StoredCommand::registry_entry)
             .collect::<Vec<_>>();
-        let (defs, withheld) = self
-            .router
-            .publish_set_capacity_deferred(&custom)
-            .map_err(|_| CustomCommandError::Publication)?;
+        let (defs, withheld) = if self.automation_registry {
+            self.router
+                .publish_automation_set(&custom)
+                .map(|defs| (defs, None))
+        } else {
+            self.router.publish_set_capacity_deferred(&custom)
+        }
+        .map_err(|_| CustomCommandError::Publication)?;
         if let Some(builtin) = withheld {
             // Bounded, non-member-specific administrative notice: the guild's
             // stored catalog still fits without the optional new builtin, so

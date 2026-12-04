@@ -624,13 +624,22 @@ pub fn merge_registry(
     additional_builtins: &[Vec<CommandDefinition>],
     custom: &[CustomCommand],
 ) -> Result<MergedRegistry, RegistryError> {
+    merge_registry_from(
+        core_commands()
+            .iter()
+            .chain(additional_builtins.iter().flatten()),
+        custom,
+    )
+}
+
+pub(crate) fn merge_registry_from<'a>(
+    builtins: impl IntoIterator<Item = &'a CommandDefinition>,
+    custom: &[CustomCommand],
+) -> Result<MergedRegistry, RegistryError> {
     let mut merged: Vec<CommandDefinition> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for def in core_commands()
-        .iter()
-        .chain(additional_builtins.iter().flatten())
-    {
+    for def in builtins {
         if seen.insert(def.name.clone()) {
             merged.push(def.clone());
         }
