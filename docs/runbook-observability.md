@@ -46,13 +46,12 @@ No Gatus or third-party monitor is used.
 | Worker | Wrangler configuration | Logs and traces | HTML |
 | --- | --- | --- | --- |
 | `two-bot-next-production` | [`wrangler.toml`](../wrangler/wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction | `GET /ops/dashboard` serves the Web Analytics beacon when the production site tag is set and Global Privacy Control is off. Other routes return data, plain text, or redirects. |
-| `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Dormant configuration with `MUSIC_POOL_SIZE=0`, Workers.dev off, and no explicit production observability block | RUM is N/A. Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
+| `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction. The committed pool is 0 and Workers.dev is off. | Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
+| `two-music-followups-production` | [`music-followups.wrangler.toml`](../wrangler/music-followups.wrangler.toml) | Telemetry disabled across the private service. | Service binding only. |
 
-Before enabling Music traces, move its Discord follow-up out of the traced
-Worker fetch path. Cloudflare spans store outbound URL paths, and Discord
-requires the interaction credential in the follow-up URL path. Query-string
-redaction cannot protect that credential.
-[Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
+The private `DiscordFollowups` RPC entrypoint sends the webhook URL. Fetch spans
+would capture its credential even with query redaction. Delivery failures emit
+`music_followup_failed` with the request ID. [Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
 
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
@@ -67,6 +66,17 @@ After promotion, use Cloudflare's Worker script settings API to read
 `observability` for each deployed bot script. Check the serving SHA and the
 `x-request-id` header on `/readyz`, then check the beacon on `/ops/dashboard`
 at the production origin.
+
+For Music, confirm both serving SHAs and telemetry settings. With the production
+interaction route and pool active, click an expired card through Discord and
+verify the ephemeral refusal with `Ref:`. Find `music_interaction_refused` by
+reference and its sampled trace by Ray ID. Repeat as needed at 10% sampling.
+
+On an isolated site with full sampling, sign a card press with a test key and a
+unique synthetic token. Verify relay delivery was attempted and Discord's
+rejection appears as a bounded failure under the request ID. Require a positive
+correlation in Logs and Traces and zero sentinel matches in both sinks, including
+outbound URL span fields. Record the serving SHA, run, time window and counts.
 
 ## Command counts
 
