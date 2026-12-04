@@ -383,8 +383,9 @@ def crate_targets(directory):
     roots = [directory / "src/main.rs"] + sorted(directory.glob("src/bin/*.rs"))
     roots += [directory / b["path"] for b in manifest.get("bin", []) if "path" in b]
     targets["bin"] = {root.stem: root for root in roots if root.is_file()}
-    for root in sorted(directory.glob("tests/*.rs")) + sorted(directory.glob("tests/*/main.rs")):
-        targets["test"][root.stem if root.name != "main.rs" else root.parent.name] = root
+    if manifest["package"].get("autotests", True):
+        for root in sorted(directory.glob("tests/*.rs")) + sorted(directory.glob("tests/*/main.rs")):
+            targets["test"][root.stem if root.name != "main.rs" else root.parent.name] = root
     for test in manifest.get("test", []):
         targets["test"][test["name"]] = directory / test.get("path", f"tests/{test['name']}.rs")
     return targets
