@@ -656,11 +656,10 @@ async function deadlineFetch(work: Promise<Response>, signal: AbortSignal): Prom
   return abortable(request, signal);
 }
 
-/** Read at most `limit` bytes; cancel oversize/failed bodies without buffering. */
-async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
-  fatal = false): Promise<string | null> {
+/** Read at most `limit` bytes; cancel oversize/failed bodies. */
+async function readBoundedBytes(response: Response, limit: number, signal?: AbortSignal): Promise<ArrayBuffer | null> {
   const reader = response.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new ArrayBuffer(0);
   const chunks: Uint8Array[] = [];
   let size = 0;
   let complete = false;
@@ -676,12 +675,18 @@ async function readBoundedText(response: Response, limit: number, signal?: Abort
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    return new TextDecoder("utf-8", { fatal, ignoreBOM: false }).decode(bytes);
+    return bytes.buffer;
   } finally {
     // A hostile cancel hook can itself stall or reject. Do not await it.
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
+  fatal = false): Promise<string | null> {
+  const bytes = await readBoundedBytes(response, limit, signal);
+  return bytes === null ? null : new TextDecoder("utf-8", { fatal, ignoreBOM: false }).decode(bytes);
 }
 
 export interface ProbeDetail {
@@ -1518,44 +1523,44 @@ export class TwoBotContainer extends Container<Env> {
           return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", signed);
         }
         // Bound the entire probe, including auto-start, below the 30s DO gate.
-        // The deadline covers the fetch AND rejected-body consumption: a
-        // sub-cap stall cannot extend caller settlement, and late or
-        // abort-shaped bodies are released best-effort without replacing
-        // the fixed refusal.
+        // Read the entire bounded response before replying so a body deadline
+        // can still produce the fixed refusal.
         const probeSignal = AbortSignal.timeout(6000);
         const probe = new Request(request, { signal: probeSignal, redirect: preview ? "manual" : request.redirect });
         if (preview) admitted = await this.previewUse(request);
         for (const name of [PREVIEW_HEADER, "authorization"]) probe.headers.delete(name);
-        let probeResponse: Response;
         try {
-          probeResponse = await deadlineFetch(this.containerFetch(probe), probeSignal);
-        } catch {
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-        }
-        if (probeSignal.aborted) {
-          releaseBody(probeResponse);
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-        }
-        try {
-          // SDK startup failures arrive as responses rather than rejections.
-          // Bound the discard like the keepalive read: small error text drains
-          // so the SDK proxy pipe settles, oversize cancels via the reader.
-          if (!isBotProbeResponse(probeResponse)) {
-            await readBoundedText(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal).catch(() => null);
-            return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
-          }
-          if (probeSignal.aborted) {
+          const probeResponse = await deadlineFetch(this.fetchPublicProbe(probe), probeSignal);
+          if (probeSignal.aborted || !isBotProbeResponse(probeResponse)) {
             releaseBody(probeResponse);
             return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
           }
+          const body = await readBoundedBytes(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal);
+          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
           await this.armKeepalive();
-          return probeResponse;
+          return new Response(probeResponse.body ? body : null, probeResponse);
         } catch {
           return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
         }
       });
       return admitted && response.status === 200 ? await this.stagingPreview(request, admitted, response) : response;
     } catch (error) { return refused(error); }
+  }
+
+  private async fetchPublicProbe(request: Request): Promise<Response> {
+    const container = this.ctx.container!;
+    const state = await this.getState();
+    request.signal.throwIfAborted();
+    if (!container.running || state.status !== "healthy") {
+      await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
+    }
+    request.signal.throwIfAborted();
+    this.renewActivityTimeout();
+    // The SDK proxy leaves rejected pipeTo promises unhandled. These bounded
+    // reads cancel the upstream body directly while still using fenced startup.
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    return container.getTcpPort(this.defaultPort).fetch(new Request(url, request));
   }
 
   private async previewUse(request: Request): Promise<StagingUse> {
@@ -3052,10 +3057,8 @@ const worker = {
           sanitized.headers.set("authorization", request.headers.get("authorization")!);
         }
         const upstream = await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(sanitized);
-        // SDK startup failures arrive as responses rather than rejections.
-        // Cancel without reading: a huge non-bot body must not bypass the
-        // probe cap by being drained here. Best-effort: a stalling cancel
-        // hook must not hold the fixed refusal.
+        // Release an unrecognized DO response without reading its body.
+        // A stalling cancel hook must not hold the fixed refusal.
         if (!isBotProbeResponse(upstream)) {
           releaseBody(upstream);
           response = containerUnavailable(env.CF_VERSION_METADATA?.id);
