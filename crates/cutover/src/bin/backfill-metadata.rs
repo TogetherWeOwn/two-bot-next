@@ -1,8 +1,9 @@
-use std::{fs::OpenOptions, io::Write};
+use std::{fs::OpenOptions, io::Write, path::Path};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
-    backfill_metadata::{HistoryChannel, HistoryError, PAGE_SIZE},
+    backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError, PAGE_SIZE},
     backfill_metadata_restore::{self, PageChange, PageReceipt},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
@@ -144,21 +145,39 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         ));
     }
     let copy = isolated_copy().await?;
-    let receipt = backfill_metadata_restore::rehearse_and_apply(
+    let summary =
+        std::env::var_os("GITHUB_STEP_SUMMARY").ok_or_else(|| HistoryError::Invalid.to_string())?;
+    let report = apply_history_page(
         live.pool(),
         copy.pool(),
         scope,
         cursor,
         &page,
-        record_pending_receipt,
+        Path::new(&summary),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
+    write_history_summary(format_args!("{report}"))
+}
+
+async fn apply_history_page(
+    live: &sqlx::PgPool,
+    copy: &sqlx::PgPool,
+    scope: HistoryChannel,
+    cursor: Option<Id<MessageMarker>>,
+    page: &[HistoricalMessage],
+    summary: &Path,
+) -> Result<String, String> {
+    let receipt =
+        backfill_metadata_restore::rehearse_and_apply(live, copy, scope, cursor, page, |receipt| {
+            record_pending_receipt(summary, receipt)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     let instant = receipt
         .at
         .format(&Rfc3339)
         .map_err(|_| "Cannot format receipt.")?;
-    write_history_summary(format_args!(
+    Ok(format!(
         "Scoped restore rehearsed. Committed {} source rows. Restore receipt: {} {} {} {}",
         page.len(),
         instant,
@@ -169,13 +188,11 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
 }
 
 fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
-    use std::io::Write;
     writeln!(std::io::stdout().lock(), "{summary}")
         .map_err(|_| "Cannot write history summary.".into())
 }
 
-fn record_pending_receipt(receipt: &PageReceipt) -> Result<(), HistoryError> {
-    let path = std::env::var_os("GITHUB_STEP_SUMMARY").ok_or(HistoryError::Invalid)?;
+fn record_pending_receipt(path: &Path, receipt: &PageReceipt) -> Result<(), HistoryError> {
     let mut file = OpenOptions::new()
         .append(true)
         .open(path)
@@ -230,5 +247,77 @@ fn parse_receipt(input: &str) -> Result<PageReceipt, &'static str> {
             change: PageChange { raw, days },
         }),
         _ => Err("Invalid scoped restore receipt."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use two_bot_cutover::staging_migrate::MIGRATOR;
+    use two_bot_testsupport::TestDatabase;
+
+    #[tokio::test]
+    async fn apply_requires_a_durable_receipt_and_reports_the_committed_page() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
+        let live = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+        let copy = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+        let scope = HistoryChannel {
+            guild: Id::new(10),
+            channel: Id::new(20),
+        };
+        let yesterday = OffsetDateTime::now_utc() - time::Duration::days(1);
+        let millis = (yesterday.unix_timestamp_nanos() / 1_000_000)
+            .try_into()
+            .unwrap();
+        let id = two_bot_cutover::date_to_snowflake(millis).parse().unwrap();
+        let page = [HistoricalMessage {
+            id,
+            author: Some(Id::new(40)),
+        }];
+        let summary = std::env::temp_dir().join(format!(
+            "{}-statbot-summary",
+            live.pool().connect_options().get_database().unwrap()
+        ));
+
+        assert!(
+            apply_history_page(live.pool(), copy.pool(), scope, None, &page, &summary)
+                .await
+                .is_err()
+        );
+        assert_eq!(scope.cursor(live.pool()).await.unwrap(), None);
+        drop(std::fs::File::create_new(&summary).unwrap());
+        let result =
+            apply_history_page(live.pool(), copy.pool(), scope, None, &page, &summary).await;
+        let pending = std::fs::read_to_string(&summary);
+        std::fs::remove_file(&summary).unwrap();
+
+        let report = result.unwrap();
+        let (status, receipt) = report.split_once("Restore receipt: ").unwrap();
+        assert_eq!(
+            status,
+            "Scoped restore rehearsed. Committed 1 source rows. "
+        );
+        assert!(pending.unwrap().ends_with(&format!("`{receipt}`\n")));
+        let receipt = parse_receipt(receipt).unwrap();
+        assert_eq!((receipt.change.raw, receipt.change.days), (1, 0));
+        assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(id));
+        assert_eq!(scope.cursor(copy.pool()).await.unwrap(), None);
+        live.close().await.unwrap();
+        copy.close().await.unwrap();
+    }
+
+    #[test]
+    fn scoped_restore_receipt_rejects_malformed_and_unbounded_fields() {
+        let at = "2026-12-04T17:00:00Z";
+        let hash = "a".repeat(64);
+        for invalid in [
+            format!("yesterday {hash} 1 0"),
+            format!("{at} short 1 0"),
+            format!("{at} {hash} -1 0"),
+            format!("{at} {hash} 1 {}", PAGE_SIZE + 1),
+            format!("{at} {hash} 1 0 extra"),
+        ] {
+            assert!(parse_receipt(&invalid).is_err());
+        }
     }
 }
