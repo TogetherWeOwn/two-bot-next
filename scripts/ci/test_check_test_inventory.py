@@ -166,6 +166,37 @@ class FixtureTests(unittest.TestCase):
             tmp.cleanup()
         self.assertTrue(any("plain" in error for error in errors), errors)
 
+    def test_consolidated_inventory_requires_every_module_to_be_registered(self):
+        files = base_files()
+        tests = "crates/my-crate/tests/"
+        registry = tests + "integration_tests.rs"
+        files["crates/my-crate/Cargo.toml"] += (
+            'autotests = false\n'
+            '[[test]]\nname = "it"\npath = "tests/it/main.rs"\n'
+            '[[test]]\nname = "db_store"\npath = "tests/db_store.rs"\n'
+        )
+        files[tests + "it/main.rs"] = '#[path = "../integration_tests.rs"]\nmod suites;\n'
+        files[registry] = "mod plain;\n"
+        for declarations, extra_file, expected in (
+            ("mod plain;\n", None, []),
+            ("", None, ["unregistered=['plain']"]),
+            ("mod plain;\nmod missing;\n", None, ["missing=['missing']"]),
+            ("mod plain;\nmod db_store;\n", None, ["must be disjoint"]),
+            ("mod plain;\n", "extra/main.rs", ["unregistered folder-style integration target"]),
+        ):
+            with self.subTest(declarations=declarations, extra_file=extra_file):
+                files[registry] = declarations
+                if extra_file:
+                    files[tests + extra_file] = "#[test]\nfn it() {}\n"
+                tmp, root = make_root(files)
+                try:
+                    errors = gate.check(root)
+                    self.assertEqual(len(errors), len(expected), errors)
+                    for message in expected:
+                        self.assertIn(message, errors[0])
+                finally:
+                    tmp.cleanup()
+
     def test_missing_fuzz_source_is_an_orphan(self):
         files = base_files()
         del files["fuzz/fuzz_targets/wiggle.rs"]

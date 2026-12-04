@@ -62,6 +62,14 @@ fn rows_and_footers_match_every_position() {
             format!("Together We Own · Help · Page {current} of {count}")
         };
         assert_eq!(embed["footer"]["text"], footer);
+        let safe = interaction_response(&response).expect("safe callback");
+        let actual = discovery_footer(&safe).expect("discovery footer");
+        let kind = if current == 1 {
+            DiscoveryCallbackKind::Slash
+        } else {
+            DiscoveryCallbackKind::Component
+        };
+        assert!(approved_footer_text(&actual.text, kind));
         assert_eq!(embed["title"], HELP_TITLE);
         assert_eq!(embed["color"], EmbedKind::Default.color());
         assert!(embed["timestamp"].is_null());
@@ -87,6 +95,35 @@ fn rows_and_footers_match_every_position() {
             );
         }
     }
+}
+
+#[test]
+fn discovery_receipts_require_the_exact_footer_shape() {
+    use DiscoveryCallbackKind::{Component, Slash};
+
+    for text in [
+        "Together We Own",
+        "Together We Own · Events",
+        "Together We Own · Help · Page 1 of 1",
+        "Together We Own · Help · Page 0 of 2",
+        "Together We Own · Help · Page 02 of 3",
+        "Together We Own · Help · Page +2 of 3",
+        "Together We Own · Help · Page 3 of 2",
+        "Together We Own · Help · Page 1 of 129",
+        "Together We Own · Help · Page 1 of 2 extra",
+    ] {
+        assert!(!approved_footer_text(text, Slash), "{text}");
+        assert!(!approved_footer_text(text, Component), "{text}");
+    }
+    assert!(!approved_footer_text("Together We Own · Help", Component));
+    assert!(!approved_footer_text(
+        "Together We Own · Help · Page 2 of 3",
+        Slash
+    ));
+    assert!(approved_footer_text(
+        "Together We Own · Help · Page 1 of 3",
+        Component
+    ));
 }
 
 #[test]
@@ -151,6 +188,48 @@ fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
         .map(|def| format!("/{}", neutralize_mentions(&def.name)))
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn published_tasks_are_visible_on_the_first_private_page() {
+    let mut defs: Vec<_> = ["rank", "help", "privacy", "reopen", "rsvp", "name"]
+        .into_iter()
+        .map(|name| CommandDefinition::new(name, "Test command"))
+        .collect();
+    defs.push(
+        CommandDefinition::new("textchannels", "Voice room administration")
+            .permissions(two_bot_core::commands::PERM_MANAGE_CHANNELS),
+    );
+    let plan = DiscoveryPlan::new(&defs, 1, 2).expect("bounded plan");
+    let first = wire(&plan.first(ACTOR, EXPIRY).expect("first page"));
+    let description = &first["data"]["embeds"][0]["description"];
+    let instructions = description.as_str().expect("description");
+    assert!(instructions.contains("**Check your progress** · Run `/rank`"));
+    assert!(
+        instructions.contains("**Rename your voice room** · In your temporary room, run `/name`")
+    );
+    let buttons = first["data"]["components"][0]["components"]
+        .as_array()
+        .expect("buttons");
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0]["label"], "Go to page 2");
+    let next = Cursor::parse(buttons[0]["custom_id"].as_str().expect("next id")).expect("next");
+    let second = wire(&plan.navigate(next, ACTOR, NOW).expect("second page"));
+    let next_description = second["data"]["embeds"][0]["description"]
+        .as_str()
+        .expect("description");
+    assert!(!next_description.contains("`/rank`"));
+    assert!(!next_description.contains("`/name`"));
+    let back = second["data"]["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .and_then(Cursor::parse)
+        .expect("back");
+    let returned = wire(
+        &plan
+            .navigate(back, ACTOR, NOW)
+            .expect("returned to page one"),
+    );
+    assert_eq!(&returned["data"]["embeds"][0]["description"], description);
 }
 
 fn click_fixture() -> Value {

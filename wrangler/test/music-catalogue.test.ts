@@ -122,6 +122,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       }
       calls.push(request.url); // recorded before any assertion, so a refused call still counts
       assert.equal(request.method, "GET");
+      assert.equal(new URL(request.url).searchParams.get("limit"), "100");
       // Bearer key plus, when set, NNTune's Cloudflare Access service token pair.
       const sent = [...request.headers].filter(([name]) => name === "authorization" || name.startsWith("cf-access-"));
       const expected = [["authorization", "Bearer ntk_fixture_only"],
@@ -227,7 +228,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
-  assert.deepEqual(calls, [`${origin}/v1/tracks`, `${origin}/v1/tracks?cursor=next%2Fone%2Btwo%3D`]);
+  assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=${fixtures.first.next_cursor}`]);
   pages = [fixtures.first, fixtures.first];
   await step();
   assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
@@ -237,7 +238,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   redirect = true;
   const before = calls.length;
   await step();
-  assert.deepEqual(calls.slice(before), [`${origin}/v1/tracks`]);
+  assert.deepEqual(calls.slice(before), [`${origin}/v1/tracks?limit=100`]);
   assert.deepEqual(await (await search("night rain")).json(), initial);
   redirect = false;
   pages = [fixtures.last];
@@ -273,5 +274,5 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   pages = [fixtures.last];
   await mf.setOptions(options("\n// reload without an Access pair"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
-  assert.deepEqual(calls.slice(halfSet), [`${origin}/v1/tracks`]);
+  assert.deepEqual(calls.slice(halfSet), [`${origin}/v1/tracks?limit=100`]);
 });
