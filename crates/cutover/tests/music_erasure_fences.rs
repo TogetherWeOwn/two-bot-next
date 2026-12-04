@@ -96,8 +96,12 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query(
-        "INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
-         VALUES ($1, sha256(convert_to($1 || ':' || $2, 'UTF8')), now())",
+        "WITH existing_code AS (
+            INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
+            VALUES ($1, sha256(convert_to($1 || ':' || $2, 'UTF8')), now())
+         )
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, received_at, dedup_key)
+         VALUES ('PRESENCE_UPDATE', $1, $2, now() - interval '900 days', now(), 'old-music-guild')",
     )
     .bind(GUILD)
     .bind(A)
@@ -118,12 +122,6 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
     sqlx::query("INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('req-z', $1, $2)")
         .bind(GUILD).bind(B).execute(pool).await.unwrap();
     assert!(handle_guild_delete(pool, GUILD, None).await.unwrap());
-    sqlx::query(
-        "INSERT INTO event_store (event_type, guild_id, user_id, event_time, received_at, dedup_key)
-         VALUES ('PRESENCE_UPDATE', $1, $2, now() - interval '900 days', now(), 'old-music-guild')",
-    )
-    .bind(GUILD).bind(A).execute(pool).await.unwrap();
-
     for (completed, deferred, purged, expired) in [(25, 1, 0, 1), (1, 0, 2, 0)] {
         for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
             let report = run_retention(pool, mode).await.unwrap();

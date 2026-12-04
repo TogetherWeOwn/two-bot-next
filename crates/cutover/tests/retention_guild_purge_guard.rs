@@ -124,10 +124,7 @@ async fn guild_purge_removes_omitted_instance_fences_and_references_together() {
     let live = run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
-    assert_eq!(
-        dry.guild_rows_purged, 7,
-        "six event rows and the departed guild's music deletion code"
-    );
+    assert_eq!(dry.guild_rows_purged, 7, "includes the music deletion code");
     assert_eq!(live.guild_rows_purged, dry.guild_rows_purged);
     assert_eq!(
         session_members(db.pool()).await,

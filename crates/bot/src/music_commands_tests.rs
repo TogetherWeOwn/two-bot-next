@@ -191,20 +191,20 @@ async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
             .unwrap();
     let pool = db.pool();
     let other_song = "a83810ff-10a9-4c62-9c2c-c89c4c0e0aba";
-    sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute')")
-        .execute(pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute');
+         INSERT INTO music_member_settings VALUES ('10', '7', true)",
+    )
+    .execute(pool).await.unwrap();
     sqlx::query(
         "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
          VALUES ('10', '7', $1::uuid), ('10', '7', $2::uuid), ('10', '8', $1::uuid), ('11', '7', $1::uuid)",
     )
     .bind(MBID).bind(other_song).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO music_member_settings VALUES ('10', '7', true)")
-        .execute(pool)
-        .await
-        .unwrap();
     let favorites = || async {
-        sqlx::query_as::<_, (String, String, String)>(
-            "SELECT guild_id, member_user_id, recording_mbid::text FROM music_favorites ORDER BY 1, 2, 3",
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat_ws(':', guild_id, member_user_id, recording_mbid)
+             FROM music_favorites ORDER BY guild_id, member_user_id, recording_mbid",
         )
         .fetch_all(pool)
         .await
@@ -220,13 +220,10 @@ async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
         text(&reply.0.lock().unwrap()[0]),
         "That song is no longer in your favorites."
     );
-    let row = |guild: &str, member: &str, song: &str| {
-        (guild.to_owned(), member.to_owned(), song.to_owned())
-    };
-    let others = [row("10", "8", MBID), row("11", "7", MBID)];
+    let others = [format!("10:8:{MBID}"), format!("11:7:{MBID}")];
     assert_eq!(
         favorites().await,
-        [vec![row("10", "7", other_song)], others.to_vec()].concat()
+        [vec![format!("10:7:{other_song}")], others.to_vec()].concat()
     );
 
     // Opt-out removes the membership projection while preserving saved music.

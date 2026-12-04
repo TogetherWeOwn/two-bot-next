@@ -172,13 +172,12 @@ pub struct RetentionReport {
     /// return means a departed guild's rows survived a storage or
     /// constraint error (see the warn log for the guild id).
     pub guild_purges_failed: u64,
-    /// Queued guild purges deferred by an unresolved replay guard or an
-    /// undrained member deletion request in this run, in both modes.
-    /// Deferred guilds stay queued; the independent raw
+    /// Queued guild purges deferred by replay guards or pending deletions in this
+    /// run, in both modes. Deferred guilds stay queued and the purge itself
+    /// waits for guards to settle and deletions to complete. The independent raw
     /// event-store age policy can still remove eligible captures. Unlike
-    /// `guild_purges_failed` this waits for guard settlement or receipt
-    /// completion (see `purge_guild`). Dry run applies the same checks to
-    /// the projected receipt drain.
+    /// `guild_purges_failed` this needs no incident response, only guard
+    /// settlement or deletion completion. The dry run projects both.
     pub guild_purges_deferred: u64,
     /// Age of the longest-waiting deferred guild purge, in seconds since
     /// `retention_guild_purge_queue.enqueued_at`. Zero when nothing was
@@ -810,6 +809,9 @@ async fn run_retention_core(
                             sqlx::query("RELEASE SAVEPOINT retention_guild")
                                 .execute(&mut *tx)
                                 .await?;
+                            // Gaps are pre-gated above, so a deferrable
+                            // refusal means a replay guard or pending deletion:
+                            // keep the guild queued as deferred, not failed.
                             let pending = matches!(&err, sqlx::Error::InvalidArgument(reason)
                                 if reason == GUILD_PENDING_DELETIONS);
                             if pending || is_deferrable_refusal(&err) {

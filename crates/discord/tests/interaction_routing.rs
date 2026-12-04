@@ -862,11 +862,8 @@ async fn slow_dispatch_sends_defer_then_original_edit_on_the_wire() {
         dispatch_interaction, ActionExecutor, DispatchOptions, InteractionReplyTransport,
     };
     for ephemeral in [true, false] {
-        let (mock, defer) = MockRest::start_gated(
-            vec![ScriptedResponse::status(204)],
-            ScriptedResponse::status(204),
-        )
-        .await;
+        let response = ScriptedResponse::status(204);
+        let (mock, defer) = MockRest::start_gated(vec![response.clone()], response).await;
         let executor =
             ActionExecutor::with_proxy("reply-test-token".into(), Some(mock.origin())).unwrap();
         let interaction = slash("rank", Some(0));
