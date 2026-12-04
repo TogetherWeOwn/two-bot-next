@@ -233,6 +233,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::from_secs(10))
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
     assert!(shared.ready.notified().now_or_never().is_some());
 
     assert_eq!(
@@ -242,6 +243,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
             .status(),
         204
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_none());
     assert!(shared.ready.notified().now_or_never().is_none());
     assert_eq!(
         post(&router, KEY, r#"{"action":"previous"}"#)
@@ -255,6 +257,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::ZERO)
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
 }
 
 #[tokio::test]
@@ -695,13 +698,14 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     release.send(()).unwrap();
     assert!(matches!(
         next_frame(&mut session, &client).await,
-        Frame::Audio(_)
+        Frame::FirstAudio(..)
     ));
 
     timeout(Duration::from_secs(3), async {
         while session.job.is_some() {
             match session.frame(&client, &runtime) {
                 Frame::Audio(_) => {}
+                Frame::FirstAudio(..) => panic!("a play has only one first frame"),
                 Frame::Idle => sleep(Duration::from_millis(5)).await,
                 Frame::End => panic!("the second track should finish without stopping the session"),
             }

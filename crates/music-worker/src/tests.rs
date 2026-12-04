@@ -751,6 +751,7 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
         _ => Some("token".into()),
     };
+    let accepted = std::time::Instant::now();
     let played =
         playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
             let config = gateway::config(token).proxy_url(url).build();
@@ -761,6 +762,12 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
     assert_eq!(voice.await.unwrap().frames, 60);
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
+    let first_audio = stats.first_audio_sent_at.unwrap();
+    assert!(first_audio >= accepted);
+    assert!(
+        first_audio.elapsed() >= Duration::from_secs(1),
+        "time the first of 55 frames"
+    );
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
 }
 
@@ -798,6 +805,7 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
     assert!(matches!(heard.0, Ok(0)), "{heard:?}");
     let stats = heard.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
+    assert_eq!(stats.first_audio_sent_at, None);
     assert_eq!(stats.heard_ssrcs, [5]);
     assert_eq!(voice.await.unwrap().frames, 0);
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);

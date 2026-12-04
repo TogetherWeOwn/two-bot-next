@@ -1,4 +1,7 @@
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 /// Setup, DAVE readiness and a resume must each let a frame out within this time.
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -15,7 +18,7 @@ use two_bot_core::Secret;
 use crate::{
     e2ee::Dave,
     endpoint::{public, voice_url},
-    json_message,
+    json_message, start_to_audio_ms,
     udp::{VoiceUdp, MODE},
     Failure, Stats,
 };
@@ -84,9 +87,81 @@ fn timer(period: Duration) -> time::Interval {
 
 pub enum Frame {
     Audio(Vec<u8>),
+    FirstAudio(Vec<u8>, StartToAudio),
     Idle,
     /// Begin the terminal silence and leave sequence.
     End,
+}
+
+/// One accepted live play. The first frame carries its timer into the send.
+pub struct StartToAudio(Option<Instant>);
+
+impl StartToAudio {
+    pub fn accepted(at: Instant) -> Self {
+        Self(Some(at))
+    }
+
+    fn sent(mut self, at: Instant) {
+        if let Some(accepted) = self.0.take() {
+            tracing::info!(
+                event = "music_start_to_audio",
+                outcome = "sent",
+                start_to_audio_ms = start_to_audio_ms(accepted, at)
+            );
+        }
+    }
+}
+
+impl Drop for StartToAudio {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            tracing::info!(event = "music_start_to_audio", outcome = "failed");
+        }
+    }
+}
+
+#[test]
+fn live_start_emits_one_bounded_event_per_accepted_play() {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let capture = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || Capture(capture.clone()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let accepted = Instant::now();
+        StartToAudio::accepted(accepted).sent(accepted + Duration::from_millis(42));
+        drop(StartToAudio::accepted(accepted));
+    });
+    let output = output.lock().unwrap();
+    let events: Vec<_> = String::from_utf8_lossy(&output)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            json!({"event": "music_start_to_audio", "outcome": "sent", "start_to_audio_ms": 42}),
+            json!({"event": "music_start_to_audio", "outcome": "failed"}),
+        ]
+    );
 }
 
 pub async fn play(
@@ -323,12 +398,13 @@ async fn session(
             _ = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
-                let packet = match frame {
+                let (packet, start) = match frame {
                     Frame::Idle => continue,
-                    Frame::Audio(packet) => packet,
+                    Frame::Audio(packet) => (packet, None),
+                    Frame::FirstAudio(packet, start) => (packet, Some(start)),
                     Frame::End => {
                         silence += 1;
-                        vec![0xF8, 0xFF, 0xFE]
+                        (vec![0xF8, 0xFF, 0xFE], None)
                     }
                 };
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
@@ -336,6 +412,13 @@ async fn session(
                     send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?;
                 }
                 udp.send_opus(dave.active_session()?, &packet).await?;
+                if silence == 0 && (stats.first_audio_sent_at.is_none() || start.is_some()) {
+                    let now = Instant::now();
+                    stats.first_audio_sent_at.get_or_insert(now);
+                    if let Some(start) = start {
+                        start.sent(now);
+                    }
+                }
                 sent += usize::from(silence == 0);
                 stats.sent_frames = sent;
                 if silence == 5 {
