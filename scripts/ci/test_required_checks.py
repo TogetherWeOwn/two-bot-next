@@ -133,6 +133,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
         self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
                    if step.get("name") == "Install pinned cargo-fuzz"]
