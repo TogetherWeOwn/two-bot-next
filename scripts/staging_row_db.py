@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create and delete a disposable row database from the protected workflow."""
+"""Delete expired disposable row databases from the protected workflow."""
 
 import os
 import re
@@ -54,70 +54,30 @@ def psql(env, *statements):
     return result.stdout.strip()
 
 
-def control(action, database, env):
+def sweep(database, env):
     if psql(env, "SELECT current_database(), current_user") != f"{CONTROL_DB}|{CONTROL_ROLE}":
         raise ValueError("unexpected control database or role")
-    run = os.environ["GITHUB_RUN_ID"]
-    if not run.isdecimal():
-        raise ValueError("invalid workflow run ID")
-    marker = f"two-bot-row:{run}:{int(time.time())}"
     metadata = psql(env, "SELECT pg_get_userbyid(datdba), coalesce(shobj_description(oid, 'pg_database'), '')"
                          f" FROM pg_database WHERE datname = '{database}'")
-    owner, _, existing_marker = metadata.partition("|")
-    prior = re.fullmatch(r"two-bot-row:([0-9]+):([0-9]+)", existing_marker)
-    if action == "drop" and (not prior or prior[1] != run):
+    owner, _, marker = metadata.partition("|")
+    run = re.fullmatch(r"two-bot-row:[0-9]+:([0-9]+)", marker)
+    if not run or time.time() - int(run[1]) < 21600:
         return
-    if action == "sweep" and (not prior or time.time() - int(prior[2]) < 21600):
-        return
-    if owner and (owner != CONTROL_ROLE or not prior or action == "create"):
-        raise ValueError("refusing to replace an unowned database or a lane with reset disabled")
-    if owner:
-        psql(env, f'DROP DATABASE "{database}" WITH (FORCE)')
-    if action in {"drop", "sweep"}:
-        if psql(env, f"SELECT count(*) FROM pg_database WHERE datname = '{database}'") != "0":
-            raise ValueError("lane database survived cleanup")
-        print(f"Verified removal of {database}")
-        return
-
-    # Keep connections closed until the PUBLIC grant has been revoked.
-    psql(env, f'CREATE DATABASE "{database}" TEMPLATE template0 ALLOW_CONNECTIONS false',
-         f"COMMENT ON DATABASE \"{database}\" IS '{marker}'",
-         f'REVOKE ALL ON DATABASE "{database}" FROM PUBLIC',
-         f'GRANT CONNECT, CREATE, TEMP ON DATABASE "{database}" TO "{database}"',
-         f'ALTER DATABASE "{database}" ALLOW_CONNECTIONS true')
-    psql({**env, "PGDATABASE": database}, f'GRANT USAGE, CREATE ON SCHEMA public TO "{database}"')
-    oid = psql(env, f"SELECT oid FROM pg_database WHERE datname = '{database}'")
-    if not oid.isdecimal():
-        raise ValueError("lane database identity is missing")
-    print(f"Prepared {database} with PostgreSQL OID {oid}")
+    if owner != CONTROL_ROLE:
+        raise ValueError("refusing to delete a database owned by another role")
+    psql(env, f'DROP DATABASE "{database}" WITH (FORCE)')
+    if psql(env, f"SELECT count(*) FROM pg_database WHERE datname = '{database}'") != "0":
+        raise ValueError("lane database survived cleanup")
+    print(f"Verified removal of {database}")
 
 
 def main():
-    action, lane = sys.argv[1:]
-    if action not in {"create", "reset", "drop", "sweep", "verify"} or lane not in LANES:
-        raise ValueError("invalid row lane or database command")
-    database = f"ts-two-bot-next-{lane}-db"
-    target, role = (database, database) if action == "verify" else (CONTROL_DB, CONTROL_ROLE)
+    [lane] = sys.argv[1:]
+    if lane not in LANES:
+        raise ValueError("invalid row lane")
     env = connection(os.environ["ROW_DB_URL"], os.environ["ROW_DB_HOST"],
-                     os.environ["ROW_DB_BRANCH"], target, role)
-    if action == "verify":
-        if psql(env, "SELECT current_database(), current_user") != f"{database}|{database}":
-            raise ValueError("unexpected lane database or role")
-        run = os.environ["GITHUB_RUN_ID"]
-        marker = psql(env, "SELECT shobj_description(oid, 'pg_database') FROM pg_database"
-                           " WHERE datname = current_database() AND pg_get_userbyid(datdba) = 'two_bot_row_control'")
-        if not run.isdecimal() or not re.fullmatch(rf"two-bot-row:{run}:[0-9]+", marker):
-            raise ValueError("database is not owned by this workflow run")
-        if psql(env, "SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)"
-                     " AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)"
-                     " AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setrole = r.oid)"
-                     " AND NOT EXISTS (SELECT FROM pg_database WHERE datallowconn"
-                     " AND datname NOT IN (current_database(), 'template1')"
-                     " AND has_database_privilege(datname, 'CONNECT'))"
-                     " FROM pg_roles r WHERE rolname = current_user") != "t":
-            raise ValueError("lane login has elevated permissions, memberships, or access to another database")
-        return
-    control(action, database, env)
+                     os.environ["ROW_DB_BRANCH"], CONTROL_DB, CONTROL_ROLE)
+    sweep(f"ts-two-bot-next-{lane}-db", env)
 
 
 if __name__ == "__main__":

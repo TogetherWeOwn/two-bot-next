@@ -1,4 +1,6 @@
 import datetime as dt, io, contextlib, json, unittest
+from unittest.mock import patch
+import staging_row_db as DB
 import test_site_sweep as S
 
 NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
@@ -152,6 +154,22 @@ class P(unittest.TestCase):
                     domains=[{"id": "d9", "service": "ts-two-bot-next-pr8-api", "hostname": "x.example.com"}])
         rc, out = run(cf, "--apply", "--only", "ts-two-bot-next-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+
+class RunnerDB(unittest.TestCase):
+    def test_sweep_requires_expired_marker_and_control_owner(self):
+        identity = "two_bot_row_control|two_bot_row_control"
+        database = "ts-two-bot-next-s1-db"
+        with patch.object(DB.time, "time", return_value=30000), patch.object(DB, "psql") as psql:
+            psql.side_effect = [identity, "two_bot_row_control|two-bot-row:12:25000"]
+            DB.sweep(database, {})
+            self.assertEqual(psql.call_count, 2)
+            psql.side_effect = [identity, "another_role|two-bot-row:12:1"]
+            with self.assertRaises(ValueError):
+                DB.sweep(database, {})
+            self.assertEqual(psql.call_count, 4)
+            psql.side_effect = [identity, "two_bot_row_control|two-bot-row:12:1", "", "0"]
+            DB.sweep(database, {})
+            self.assertEqual(psql.call_args_list[-2].args[1], f'DROP DATABASE "{database}" WITH (FORCE)')
 
 if __name__ == "__main__":
     unittest.main()
