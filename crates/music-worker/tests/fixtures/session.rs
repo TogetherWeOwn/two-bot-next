@@ -517,10 +517,10 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
     let runner = tokio::runtime::Handle::current();
-    for (sent, packet) in [vec![1], vec![2]].into_iter().enumerate() {
-        let frame = shared.playback_frame(&client, &runner, Some(&mut reporter), sent);
-        assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
-    }
+    let first = shared.playback_frame(&client, &runner, Some(&mut reporter), 0);
+    assert!(matches!(first, Frame::FirstAudio(packet, _) if packet == [1]));
+    let second = shared.playback_frame(&client, &runner, Some(&mut reporter), 1);
+    assert!(matches!(second, Frame::Audio(packet) if packet == [2]));
     reporter.finish(2);
     reporter.finish(2);
     shared.session.lock().unwrap().stop();
