@@ -159,7 +159,7 @@ impl MultiGuild {
             let interaction = interaction.into_owned();
             let runtime = guild.runtime.clone();
             let name = guild.name.clone();
-            self.spawn(async move {
+            self.spawn(false, async move {
                 if runtime
                     .handle_interaction(&interaction, Some(&name))
                     .await
@@ -178,7 +178,7 @@ impl MultiGuild {
             .values()
             .map(|guild| guild.runtime.clone())
             .collect();
-        self.spawn(async move {
+        self.spawn(true, async move {
             for runtime in runtimes {
                 if runtime.sync_registry_if_pending().await.is_err() {
                     tracing::warn!("additional guild registry resync failed");
@@ -187,13 +187,14 @@ impl MultiGuild {
         });
     }
 
-    fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+    fn spawn(&mut self, registry_recovery: bool, work: impl Future<Output = ()> + Send + 'static) {
         while let Some(result) = self.tasks.try_join_next() {
             if result.is_err() {
                 tracing::warn!("additional guild command task failed");
             }
         }
-        if self.tasks.len() < MAX_TASKS {
+        // Keep one slot available for registry recovery even during a command burst.
+        if self.tasks.len() < MAX_TASKS - usize::from(!registry_recovery) {
             self.tasks.spawn(work);
         } else {
             tracing::debug!("additional guild command capacity reached");
