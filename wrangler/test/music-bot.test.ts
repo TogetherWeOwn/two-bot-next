@@ -149,6 +149,9 @@ test("a receipt comes only from this epoch's running process, under its own epoc
   };
   // Malformed UTF-8 is refused, not repaired into a valid-looking receipt.
   assert.equal(await answer("3", 200, new Uint8Array([...new TextEncoder().encode('{"x":"'), 0xff, 0x22, 0x7d])).instance.receipt(3), null);
+  // A leading BOM stays in the text, so the gate's strict decoder still sees and refuses it.
+  assert.deepEqual(await answer("3", 200, new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("{}")])).instance.receipt(3),
+    { status: 200, body: "\ufeff{}" });
   const live = answer("3");
   assert.deepEqual(await live.instance.receipt(3), { status: 200, body: '{"opus_frames_sent":55}' });
   assert.deepEqual(live.calls, ["http://music/receipt"]);
