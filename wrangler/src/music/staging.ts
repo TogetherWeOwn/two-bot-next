@@ -22,7 +22,7 @@ export function isSmoke(request: Request): boolean {
  * One staging qualification join through the real lease path: lease, launch,
  * the container's playback receipt, then stop-and-confirm before release.
  * Without a live MUSIC_SMOKE_AUTH it answers 404 and starts nothing.
- * Only this request's own launch is stopped; every receipt reports `stop_confirmed`.
+ * Only this request's own launch is stopped; every answer reports `stop_confirmed`.
  */
 export async function smoke(request: Request, env: SmokeEnv): Promise<Response> {
   const expected = env.MUSIC_SMOKE_AUTH ?? "";
@@ -44,7 +44,7 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   if ("busy" in grant) return new Response(null, { status: 409 });
   const bot = env.MUSIC_BOT.getByName(`${guild}:${grant.identity}`);
   const renewal = setInterval(() => void leases.renew(grant.identity, grant.epoch).catch(() => {}), RENEW_MS);
-  let body = "{}";
+  let body = "";
   let [status, stopped] = [409, false];
   try {
     // A failed launch retires itself; one refused because the epoch is already
@@ -63,7 +63,7 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
     if (stopped) await leases.release(grant.identity, grant.epoch);
     else if (status === 200) status = 502;
   }
-  let fields: object = {};
-  try { fields = JSON.parse(body); } catch { /* reported below as a receipt without counters */ }
-  return Response.json({ ...fields, stop_confirmed: stopped }, { status });
+  // The container's receipt travels as its raw text: JSON.parse would collapse duplicate
+  // keys, so only the gate's strict decoder (scripts/ci/music_gate.py) reads it.
+  return Response.json({ receipt: body, stop_confirmed: stopped }, { status });
 }

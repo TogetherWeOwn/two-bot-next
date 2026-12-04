@@ -141,12 +141,17 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
 });
 
 test("a receipt comes only from this epoch's running process, under its own epoch", async () => {
-  const answer = (epoch: string, status = 200) => {
+  const answer = (epoch: string, status = 200, body: BodyInit = '{"opus_frames_sent":55}') => {
     const live = bot(SESSION);
     Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (url: string) => (
-      live.calls.push(url), Response.json({ opus_frames_sent: 55 }, { status, headers: { "x-music-epoch": epoch } })) }) });
+      live.calls.push(url), new Response(body, { status, headers: { "x-music-epoch": epoch } })) }) });
     return live;
   };
+  // Malformed UTF-8 is refused, not repaired into a valid-looking receipt.
+  assert.equal(await answer("3", 200, new Uint8Array([...new TextEncoder().encode('{"x":"'), 0xff, 0x22, 0x7d])).instance.receipt(3), null);
+  // A leading BOM stays in the text, so the gate's strict decoder still sees and refuses it.
+  assert.deepEqual(await answer("3", 200, new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("{}")])).instance.receipt(3),
+    { status: 200, body: "\ufeff{}" });
   const live = answer("3");
   assert.deepEqual(await live.instance.receipt(3), { status: 200, body: '{"opus_frames_sent":55}' });
   assert.deepEqual(live.calls, ["http://music/receipt"]);

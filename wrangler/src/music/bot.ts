@@ -177,7 +177,8 @@ export class MusicBot extends Container<MusicEnv> {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
         ? await boundedBody(response, 1024) : (await response.body?.cancel(), undefined);
-      return body ? { status: response.status, body: new TextDecoder().decode(body) } : null;
+      // Fatal and BOM-preserving: malformed or prefixed text reaches the gate as sent, never repaired.
+      return body ? { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body) } : null;
     } catch {
       return null;
     }

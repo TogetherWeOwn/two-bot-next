@@ -7,16 +7,22 @@ import unittest
 from pathlib import Path
 
 GATE = Path(__file__).with_name("music_gate.py")
-DELIVERED = {"status": "200", "self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0,
-             "stop_confirmed": True}
+DELIVERED = {"self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0}
 # Failure receipts: before connecting the counters are zero; after, they are null.
-FAILED = {**DELIVERED, "status": "503", "opus_frames_sent": 0}
+FAILED = {**DELIVERED, "opus_frames_sent": 0}
 UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
 
-def gate(receipts, joins=50):
-    lines = "".join(json.dumps(receipt) + "\n" for receipt in receipts)
-    result = subprocess.run([sys.executable, str(GATE), str(joins)], input=lines, capture_output=True, text=True, timeout=30)
+def lines(bodies, statuses=None):
+    """One workflow line per join, numbered 1..N; a body is a dict or raw text."""
+    return [{"join": n, "status": (statuses or {}).get(n, "200" if body is DELIVERED else "503"), "at": "t",
+             "body": json.dumps({"receipt": body if isinstance(body, str) else json.dumps(body), "stop_confirmed": True})}
+            for n, body in enumerate(bodies, 1)]
+
+
+def gate(rows, joins=50):
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    result = subprocess.run([sys.executable, str(GATE), str(joins)], input=text, capture_output=True, text=True, timeout=30)
     summary = json.loads(result.stdout)
     if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
@@ -25,25 +31,54 @@ def gate(receipts, joins=50):
 
 class MusicGateTests(unittest.TestCase):
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
-        self.assertTrue(gate([DELIVERED] * 50))
-        self.assertTrue(gate([DELIVERED] * 49 + [FAILED]))
-        self.assertFalse(gate([DELIVERED] * 48 + [FAILED] * 2))
-        self.assertFalse(gate([DELIVERED] * 49 + [{**FAILED, "close_4017": 1}]))
-        self.assertFalse(gate([DELIVERED] * 49 + [{**DELIVERED, "media_datagrams": 1}]))
+        self.assertTrue(gate(lines([DELIVERED] * 50)))
+        self.assertTrue(gate(lines([DELIVERED] * 49 + [FAILED])))
+        self.assertFalse(gate(lines([DELIVERED] * 48 + [FAILED] * 2)))
+        self.assertFalse(gate(lines([DELIVERED] * 49 + [{**FAILED, "close_4017": 1}])))
+        self.assertFalse(gate(lines([DELIVERED] * 49 + [{**DELIVERED, "media_datagrams": 1}])))
 
-    def test_missing_or_invalid_evidence_fails(self):
-        for evidence in [{"status": "000"}, {**FAILED, "close_4017": None}, {**FAILED, "media_datagrams": -1},
-                         {**FAILED, "media_datagrams": 0.5}, {**FAILED, "close_4017": "0"}, {**FAILED, "close_4017": False}, {**FAILED, "stop_confirmed": False}]:
-            with self.subTest(evidence=evidence):
-                self.assertFalse(gate([DELIVERED] * 49 + [evidence]))
+    def test_missing_malformed_or_partial_evidence_fails(self):
+        for body in [UNMEASURED, {**FAILED, "media_datagrams": -1}, {**FAILED, "media_datagrams": 0.5},
+                     {**FAILED, "close_4017": "0"}, {**FAILED, "close_4017": False},
+                     {"close_4017": 0, "media_datagrams": 0},  # only zero counters
+                     {**FAILED, "self_deaf": "true"}, {**FAILED, "opus_frames_sent": True}, "", "not json", "[]",
+                     '{"self_deaf":true,"opus_frames_sent":0,"close_4017":1,"close_4017":0,"media_datagrams":0}']:
+            with self.subTest(body=body):
+                self.assertFalse(gate(lines([DELIVERED] * 49 + [body])))
+        failed_transfer = lines([DELIVERED] * 49 + [""], {50: "000"})
+        failed_transfer[49]["body"] = ""
+        self.assertFalse(gate(failed_transfer))
+        unconfirmed, outer_twin = lines([DELIVERED] * 50), lines([DELIVERED] * 50)
+        unconfirmed[49]["body"] = json.dumps({"receipt": json.dumps(DELIVERED), "stop_confirmed": False})
+        outer_twin[49]["body"] = '{"receipt":%s,"stop_confirmed":false,"stop_confirmed":true}' % json.dumps(json.dumps(FAILED))
+        status_000, no_status, numeric, oversized = (lines([DELIVERED] * 49 + [FAILED]) for _ in range(4))
+        status_000[49]["status"] = "000"
+        del no_status[49]["status"]
+        numeric[49]["status"] = 503
+        oversized[49]["body"] = oversized[49]["body"][:-1] + ', "pad": "%s"}' % ("x" * 4096)
+        nested = lines([DELIVERED] * 49 + ["[" * 200 + "]" * 200])
+        bom = lines([DELIVERED] * 49 + ["\ufeff" + json.dumps(FAILED)])
+        for rows in (unconfirmed, outer_twin, status_000, no_status, numeric, oversized, nested, bom):
+            self.assertFalse(gate(rows))
 
-    def test_a_miss_without_counters_fails_because_4017_and_media_are_unknown(self):
-        self.assertFalse(gate([DELIVERED] * 49 + [UNMEASURED]))
+    def test_exactly_one_receipt_per_join(self):
+        self.assertFalse(gate(lines([DELIVERED] * 49)))
+        self.assertFalse(gate(lines([DELIVERED] * 50 + [FAILED])))
+        duplicate = lines([DELIVERED] * 50)
+        duplicate[49]["join"] = 49
+        self.assertFalse(gate(duplicate))
+        for bad in ("50", True, None):
+            rows = lines([DELIVERED] * 50)
+            rows[49]["join"] = bad
+            with self.subTest(join=bad):
+                self.assertFalse(gate(rows))
+        self.assertTrue(gate(lines([DELIVERED]), joins=1))
 
-    def test_every_attempt_must_be_recorded(self):
-        self.assertFalse(gate([DELIVERED] * 49))
-        self.assertFalse(gate([DELIVERED] * 50 + [FAILED]))
-        self.assertTrue(gate([DELIVERED], joins=1))
+    def test_the_join_count_is_bounded(self):
+        for joins in ("0", "51", "x"):
+            with self.subTest(joins=joins):
+                result = subprocess.run([sys.executable, str(GATE), joins], input="", capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
