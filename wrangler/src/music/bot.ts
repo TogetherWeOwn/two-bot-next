@@ -45,6 +45,7 @@ export class MusicBot extends Container<MusicEnv> {
   override sleepAfter = "5m";
   // Voice UDP needs internet; the worker's HTTP client enforces its own allowlist.
   override enableInternet = true;
+  override interceptHttps = true;
   // In-memory ordering between a launch in flight and a stop of its epoch.
   private launching: Promise<unknown> | undefined;
   private stopped = 0;
