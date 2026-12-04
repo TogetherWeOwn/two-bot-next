@@ -595,21 +595,20 @@ python3 scripts/check_docs_index.py --json
 
 A formatting-only check such as `cargo fmt --all -- --check` does not compile.
 For Rust diffs, the [affected package command](AGENTS.md#before-pushing-rust-changes)
-runs scoped pre-push checks and sends builds from the shared host to guarded Boat compute.
+runs scoped formatting and Clippy, with compilation on guarded Boat compute.
 Do not execute a local full suite or CI mirror, including
 `python3 scripts/local_testdb.py test`, workspace-wide Cargo test/Clippy/build
 commands, or a `bin/local-ci.sh` wrapper. This repository has no tracked
-`bin/local-ci.sh`. When four or fewer packages are affected, the command runs
-Postgres-backed tests in a disposable Boat sandbox using the testdb runner's
-`exec` mode. Actions runs tests for broader selections and fixtures requiring
-dedicated database inputs, including backup publication and game-activity reports.
+`bin/local-ci.sh`; do not copy a local-CI recipe from another repo. The legacy
+testdb harness remains implementation code, not an approved verification path.
+Do not run it to verify documentation.
 
 ### Focused failure reproduction only
 
-Outside the affected package command, local test execution is allowed only to
-reproduce **one failing test or crate**. Record the failing Actions job, narrow
-command and result. Heavy focused builds use the guarded `boat` PATH wrapper with
-its sizing, budget and security controls, `--no-env`, a source-only export of gitleaks-clean
+Local test execution is allowed only to reproduce **one failing test or crate**,
+not as routine pre-push CI. Record the failing Actions job, narrow command and
+result. Heavy focused builds use the guarded `boat` PATH wrapper with its sizing,
+budget and security controls, `--no-env`, a source-only export of gitleaks-clean
 tracked files and verified box cleanup. Never bypass the wrapper or upload
 credentials, `.env`, incidental
 untracked files or a whole unchecked working tree. Preserve the tested source

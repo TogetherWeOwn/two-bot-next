@@ -54,58 +54,61 @@ class AffectedRustTests(unittest.TestCase):
                     package("unaffected", [dependency("test-user")])]
         metadata = {"packages": packages, "workspace_members": [p["id"] for p in packages]}
         selected, unowned, size = check.select_packages(
-            root, ["crates/input/build.rs", "docs/tickets.md", "docs/build-cache.md"], metadata)
+            root, ["crates/input/build.rs", "docs/cutover-migration-ledger.md", "docs/build-cache.md"], metadata)
         self.assertEqual(selected, ["input", "library", "middle", "test-user"])
-        self.assertEqual(unowned, ["docs/tickets.md"])
+        self.assertEqual(unowned, ["docs/cutover-migration-ledger.md"])
         self.assertEqual(size, 5)
+
+    def test_plan_routes_shared_inputs_and_root_test_helpers(self):
+        root = Path("/fixture")
+        directories = {"two-bot-next": root, "two-bot": root / "crates/bot",
+                       "two-bot-core": root / "crates/core", "two-bot-store": root / "crates/store"}
+        packages = [{"id": name, "name": name, "manifest_path": str(directory / "Cargo.toml"),
+                     "targets": [], "dependencies": []} for name, directory in directories.items()]
+        metadata = {"packages": packages, "workspace_members": list(directories)}
+        cases = {
+            "tests/gateway_lifecycle/support.rs": ["two-bot-next"],
+            "docs/observability-event-catalog.md": ["two-bot"],
+            "docs/tickets.md": ["two-bot"],
+            "crates/store/migrations/example.sql": ["two-bot-core", "two-bot-store"],
+            "sql/database_roles.sql": ["two-bot-core"],
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(check.select_packages(root, [path], metadata), (expected, [], len(packages)))
 
     def test_checks_pin_each_cargo_command_to_the_selected_packages(self):
         packages = ["two-bot-core", "two-bot-store"]
-        fmt, (generate, clippy, tests), database_tests = check.commands(packages)
-        self.assertTrue(database_tests)
-        self.assertEqual(tests[:4], ["python3", "scripts/local_testdb.py", "exec", "--"])
+        fmt, (generate, clippy) = check.commands(packages)
         self.assertEqual(generate, ["python3", "scripts/generate_command_reference.py"])
-        for command in (fmt, clippy, tests):
+        for command in (fmt, clippy):
             self.assertEqual([command[i + 1] for i, flag in enumerate(command) if flag == "-p"], packages)
             self.assertNotIn("--workspace", command)
         self.assertIn("--check", fmt)
         self.assertIn("--all-targets", clippy)
-        self.assertIn("two-bot-core/db", tests)
+        self.assertIn("--all-features", clippy)
 
-        _, (_, leaf_tests), database_tests = check.commands(["music-worker"])
-        self.assertFalse(database_tests)
-        self.assertEqual(leaf_tests[:4], ["cargo", "test", "-p", "music-worker"])
+        _, (leaf_clippy,) = check.commands(["music-worker"])
+        self.assertEqual(leaf_clippy[:4], ["cargo", "clippy", "-p", "music-worker"])
 
-    def test_scoped_database_tests_leave_dedicated_fixtures_to_actions(self):
-        cases = {
-            "two-bot-core": ["cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump"],
-            "two-bot-cutover": ["seeded_aggregates_render_exactly_guild_scoped_and_read_only"],
-            "two-bot-store": [],
-        }
-        for package, expected in cases.items():
-            with self.subTest(package=package):
-                _, checks, _ = check.commands([package])
-                tests = checks[-1]
-                self.assertEqual([tests[i + 1] for i, flag in enumerate(tests) if flag == "--skip"], expected)
-
-    def test_broad_selection_keeps_clippy_and_defers_the_test_sweep(self):
-        packages = ["music-worker", "two-bot", "two-bot-core", "two-bot-cutover", "two-bot-store"]
-        _, checks, database_tests = check.commands(packages[:-1])
-        self.assertTrue(database_tests)
-        self.assertEqual(checks[-1][:4], ["python3", "scripts/local_testdb.py", "exec", "--"])
-
-        _, (generate, clippy), database_tests = check.commands(packages)
-        self.assertFalse(database_tests)
-        self.assertEqual(generate, ["python3", "scripts/generate_command_reference.py"])
-        self.assertEqual([clippy[i + 1] for i, flag in enumerate(clippy) if flag == "-p"], packages)
+    def test_missing_offloader_refuses_host_clippy(self):
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(check.subprocess, "run") as run,
+        ):
+            with mock.patch.object(check, "BOAT_OFFLOAD", Path(temporary) / "missing"):
+                with self.assertRaisesRegex(ValueError, "Use GitHub Actions"):
+                    check.run_offloaded(Path(temporary), "selected", [])
+            run.assert_not_called()
 
     def test_offload_requires_the_selected_commit_and_a_clean_worktree(self):
         for status, head in [("?? scratch.rs", "selected"), ("", "other")]:
             with (
                 self.subTest(status=status, head=head),
+                mock.patch.object(check, "BOAT_OFFLOAD", Path(__file__)),
                 mock.patch.object(check, "capture", side_effect=[status, head]),
                 mock.patch.object(check.subprocess, "run") as run,
             ):
                 with self.assertRaisesRegex(ValueError, "commit the worktree"):
-                    check.run_offloaded(Path("/fixture"), "selected", [], False)
+                    check.run_offloaded(Path("/fixture"), "selected", [])
                 run.assert_not_called()
