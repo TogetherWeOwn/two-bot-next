@@ -979,7 +979,8 @@ async fn activation_boot_resumed_uses_current_clearance_and_checks_identity() {
                     "privacy",
                     "reopen",
                     "welcome-preview",
-                    "game-mix"
+                    "game-mix",
+                    "event-tools"
                 ],
                 "unrelated core commands remain; uncleared surfaces are replaced"
             );
@@ -1103,7 +1104,8 @@ async fn activation_boot_from_env_fixture() {
                 "privacy",
                 "reopen",
                 "welcome-preview",
-                "game-mix"
+                "game-mix",
+                "event-tools"
             ]
         );
         assert!(!runtime.router().gates().moderation);
@@ -2783,6 +2785,7 @@ async fn published_unwired_commands_reply_without_defer_or_store_work() {
                         | "reopen"
                         | "welcome-preview"
                         | "game-mix"
+                        | "event-tools"
                 )
             })
             .collect();
@@ -4433,7 +4436,6 @@ async fn production_build_requires_authoritative_custom_rows_before_full_publica
                 "lfg",
                 "lfg-close",
                 "lfg-edit",
-                "event-tools",
                 "sticky",
                 "sticky-remove",
                 "feed-add",
@@ -14142,10 +14144,8 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
     let defer: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(
-        (defer["type"].as_u64(), defer["data"]["flags"].as_u64()),
-        (Some(5), Some(64))
-    );
+    assert_eq!(defer["type"], 5);
+    assert_eq!(defer["data"]["flags"], 64);
     assert_eq!(requests[1].method, "PATCH");
     assert_eq!(run("show", vec![slot()]).await.unwrap(), "Games");
     for (minutes, expected) in [(None, 15), (Some(45), 45), (None, 45)] {

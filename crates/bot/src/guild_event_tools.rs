@@ -70,7 +70,7 @@ pub(crate) async fn execute(
             _ => return Err(INVALID),
         };
         return Ok(format!(
-            "This server's reminders start {minutes} minutes before each event."
+            "Reminders start {minutes} minutes before each event."
         ));
     }
     let Some(Integer(slot)) = get("slot") else {

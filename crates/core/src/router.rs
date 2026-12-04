@@ -1396,17 +1396,13 @@ mod tests {
     fn event_tools_publication_and_routing_require_the_home_guild_and_host_permissions() {
         let mut router = InteractionRouter::new(all_on());
         let name = crate::guild_event_tools::COMMAND;
-        assert!(router
-            .publish_set(&[])
-            .unwrap()
-            .iter()
-            .all(|c| c.name != name));
+        let publishes = |router: &InteractionRouter| {
+            let commands = router.publish_set(&[]).expect("command registry");
+            commands.iter().any(|command| command.name == name)
+        };
+        assert!(!publishes(&router));
         router.register(Box::new(Stub(HandlerId::EventTools)));
-        assert!(router
-            .publish_set(&[])
-            .unwrap()
-            .iter()
-            .any(|c| c.name == name));
+        assert!(publishes(&router));
         for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
             assert_eq!(
                 router.route_slash(&ctx(name, Some(GUILD), Some(permission))),

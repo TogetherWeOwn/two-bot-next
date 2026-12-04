@@ -37,15 +37,11 @@ not yet observed by the poller is not known locally.
 
 ## Event host tools
 
-Hosts with Manage Events can `save`, `show` or `delete` any of 20 shared
-template slots with `/event-tools`. `schedule` creates a one-hour Discord event
-from a template in a voice channel where the host can create events. Enter a
-start time with a UTC offset or `Z`. The event uses the usual RSVP workflow.
+Hosts with Manage Events can `save`, `show` and `delete` 20 shared template
+slots with `/event-tools`. `schedule` creates a one-hour event from a template
+in a voice channel where the host can create events. Use a time with an offset or `Z`.
 
-`/event-tools reminder` shows the server's reminder lead time. Supply 5–120
-minutes to change it, or 15 minutes to restore the default. The scheduler checks
-the current setting before recording an attempt. A change applies to events
-that have yet to get an automatic reminder attempt.
+`/event-tools reminder` shows the current lead time. Supply 5–120 minutes to change it.
 
 ## Failure and restart behavior
 

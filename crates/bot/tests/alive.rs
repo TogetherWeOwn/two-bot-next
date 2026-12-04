@@ -906,7 +906,7 @@ async fn lifecycle(
         // The harness boots with a synthetic token no clearance recognizes,
         // so activation narrows every clearable surface while scorecard
         // stays: the single boot PUT carries exactly the seven core commands
-        // plus scorecard, each once. Uncleared
+        // plus scorecard and event tools, each once. Uncleared
         // surfaces stay unpublished (and refused at dispatch) rather than
         // advertised.
         assert_eq!(
@@ -919,7 +919,8 @@ async fn lifecycle(
                 "reopen",
                 "welcome-preview",
                 "game-mix",
-                "attendance"
+                "attendance",
+                "event-tools"
             ],
             "publish the narrowed shared registry exactly once, nothing withheld or extra"
         );
