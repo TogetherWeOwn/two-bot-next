@@ -1,9 +1,12 @@
+#![cfg(test)]
+
 use super::*;
 use crate::home_stats_command;
 use serde_json::{json, Value};
 use two_bot_core::backup::guild_config::{
     LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
 };
+use two_bot_core::InteractionRouter;
 
 fn enable(router: &InteractionRouter, application: &str, disabled_setting: Option<&str>) {
     home_stats_command::enable(router, application.parse().ok(), |name| {
@@ -102,7 +105,6 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
     set_guild(&mut foreign, None);
     runtime.on_interaction(&foreign).await;
     assert!(mock.requests().is_empty());
-
     runtime
         .on_interaction(&staff(Permissions::empty(), Vec::new()))
         .await;
