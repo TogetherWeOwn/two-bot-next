@@ -8,6 +8,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use axum::http::{HeaderValue, StatusCode};
 use music_core::{
     card::{render, Accent, Art, Card, Emoji, Placeholder, Source, Status, Track},
     card_message::retry_create,
@@ -56,7 +57,7 @@ impl CardConfig {
             .then_some(Emoji { id, animated })
     }
 
-    pub fn refresh_accent(&self, accent: &axum::http::HeaderValue) {
+    pub fn refresh_accent(&self, accent: &HeaderValue) {
         match accent.as_bytes() {
             b"cover" => self.cover.store(true, Ordering::Relaxed),
             b"state" => self.cover.store(false, Ordering::Relaxed),
@@ -129,10 +130,55 @@ fn payload(
         "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
     Delivered,
     Backoff(Duration),
     End,
+}
+
+pub fn delivery(status: StatusCode, retry_after: Option<&HeaderValue>) -> Delivery {
+    match status {
+        StatusCode::NO_CONTENT => Delivery::Delivered,
+        StatusCode::TOO_MANY_REQUESTS => {
+            let seconds = retry_after
+                .and_then(|value| value.to_str().ok()?.parse::<f64>().ok())
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .unwrap_or(5.0);
+            Delivery::Backoff(Duration::from_secs_f64(seconds.clamp(1.0, 3600.0)))
+        }
+        status if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
+            Delivery::End
+        }
+        _ => Delivery::Backoff(Duration::from_secs(5)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn delivery_stops_on_permanent_refusal_and_bounds_retry_after() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::CONFLICT,
+        StatusCode::PAYLOAD_TOO_LARGE,
+    ] {
+        assert_eq!(delivery(status, None), Delivery::End);
+    }
+    for (header, expected) in [("0.25", 1), ("3", 3), ("14400", 3600), ("NaN", 5)] {
+        assert_eq!(
+            delivery(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(&HeaderValue::from_static(header))
+            ),
+            Delivery::Backoff(Duration::from_secs(expected))
+        );
+    }
+    assert_eq!(
+        delivery(StatusCode::REQUEST_TIMEOUT, None),
+        Delivery::Backoff(Duration::from_secs(5))
+    );
+    assert_eq!(delivery(StatusCode::NO_CONTENT, None), Delivery::Delivered);
 }
 
 /// One writer per session. Skip unchanged views, cache only the current track's metadata,

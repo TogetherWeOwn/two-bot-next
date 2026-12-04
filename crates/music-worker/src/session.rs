@@ -346,21 +346,10 @@ pub async fn serve(
                         let Ok(response) = request.send().await else {
                             return Delivery::Backoff(Duration::from_secs(5));
                         };
-                        let retry = match response.status() {
-                            StatusCode::NO_CONTENT => return Delivery::Delivered,
-                            StatusCode::BAD_REQUEST
-                            | StatusCode::NOT_FOUND
-                            | StatusCode::CONFLICT => {
-                                return Delivery::End;
-                            }
-                            StatusCode::TOO_MANY_REQUESTS => response.headers().get("retry-after"),
-                            _ => None,
-                        };
-                        let seconds = retry
-                            .and_then(|value| value.to_str().ok()?.parse::<f64>().ok())
-                            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                            .unwrap_or(5.0);
-                        Delivery::Backoff(Duration::from_secs_f64(seconds.clamp(1.0, 3600.0)))
+                        now_playing::delivery(
+                            response.status(),
+                            response.headers().get("retry-after"),
+                        )
                     }
                 },
             ))
