@@ -345,10 +345,11 @@ const HOT_PATH_SOURCES: [(&str, &str); 2] = [
     ("gateway_metrics.rs", include_str!("gateway_metrics.rs")),
 ];
 
-/// The six catalog-scoped source files, read at compile time so the suite
+/// The catalog-scoped source files, read at compile time so the suite
 /// is fully offline.
-const LOG_SCOPED_SOURCES: [(&str, &str); 6] = [
+const LOG_SCOPED_SOURCES: [(&str, &str); 7] = [
     ("gateway.rs", include_str!("gateway.rs")),
+    ("gateway_restart.rs", include_str!("gateway_restart.rs")),
     ("main.rs", include_str!("main.rs")),
     ("server.rs", include_str!("server.rs")),
     ("shutdown.rs", include_str!("shutdown.rs")),
@@ -356,11 +357,14 @@ const LOG_SCOPED_SOURCES: [(&str, &str); 6] = [
     ("voice_rooms.rs", include_str!("voice_rooms.rs")),
 ];
 
-/// (file, message) for the 34 catalog session-path rows: the 32 traced
-/// messages plus the 2 drain outcomes that surface as error text. Every row
+/// (file, message) for catalog session-path rows, including drain outcomes
+/// that surface as error text. Every row
 /// is class `session` in the guard doc, so the table records presence, not
 /// a second class column. A cataloged line without a row here fails closed.
-const SESSION_LOG_CAPS: [(&str, &str); 34] = [
+const SESSION_LOG_CAPS: [(&str, &str); 37] = [
+    ("gateway_restart.rs", "gateway deploy socket opening"),
+    ("gateway_restart.rs", "gateway socket dropped"),
+    ("gateway_restart.rs", "gateway deploy replay committed"),
     ("gateway.rs", "gateway shutdown cursor flushed"),
     (
         "gateway.rs",

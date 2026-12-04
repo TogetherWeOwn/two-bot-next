@@ -106,6 +106,18 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_feed_fetch_errors_total{error_class}` | Failed feed fetches by bounded error class: `invalid_source`, `non_public_address`, `redirect_refused`, `too_large`, `invalid_encoding`, `unsupported_content_type`, `unsupported_encoding`, `resolve`, `transport`, `deadline`, `http_error` (completed non-2xx fetch) or `other`. One sample per failed fetch alongside `two_bot_feed_fetches_total`; successes record nothing here. No URL, host, header or body bytes reach a label. The `feed_fetch_failures` rule tickets on any summed increase (first sample is baseline-only, restarts re-baseline, missing family is no window) |
 | `two_bot_ticket_lifecycle_total{event,outcome}` | Terminal ticket lifecycle events by bounded `event` and `outcome` (see label allowlists below). Retire, abandon, successful claim and successful close count once each alongside their `ticket_lifecycle` log line; the purge pass counts one per deleted transcript body (not one per pass) and reports a `db_cause` outcome instead of `deleted` when its storage write fails. No member text, channel name, ticket id or error string ever becomes a label. No alert rule consumes this family yet; read it alongside the lifecycle log lines in [ticket-lifecycle-observability.md](ticket-lifecycle-observability.md) |
 
+### Gateway restart evidence per deploy
+
+The [gateway lifecycle records](observability-event-catalog.md) carry the
+deploy ID and a session digest. `deploy_restart_gap_ms` measures outgoing
+socket teardown to arrival of the incoming RESUMED marker, once committed.
+Replay counts unique dispatches from the offered durable cursor to RESUMED.
+`sequence_gaps` includes the step to RESUMED. The optloop exports that
+count as `lost_events` when consecutive deploys match the same session and
+the replay covers the outgoing cursor. Fresh IDENTIFY and missing or
+ambiguous receipts leave both metrics unknown. If `rebuild_snapshot` is
+true, a subsequent IDENTIFY starts a separate sequence space.
+
 ## Voice overload bounds
 
 The actor inbox refuses ordinary fire-and-forget sends at 256 outstanding

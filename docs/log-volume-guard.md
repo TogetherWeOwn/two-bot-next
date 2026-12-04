@@ -111,12 +111,14 @@ thresholds document for paging.
 
 ## Log-line classes (catalog traced messages)
 
-All 31 cataloged session-path messages plus the 2 drain outcomes are class
+Cataloged session-path messages and the drain outcomes are class
 `session`: at most a handful per process lifetime, one per session or
 failure. More than ~10 of any one line in 5 minutes means a flap or failure
 storm, not traffic. They are never sampled. Per-command voice receipts and
 startup diagnostics outside the catalog keep their owning docs; the guard
-test presence-checks only the catalog rows.
+test presence-checks only the catalog rows. Gateway deploy telemetry adds
+at most one opening, one committed cold replay and one active socket drop
+per gateway process. It logs no individual replay dispatches.
 
 ## What sheds or drops first
 
