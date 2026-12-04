@@ -237,19 +237,23 @@ async fn main() {
     if cli_args.first().is_some_and(|arg| arg == "commands") {
         std::process::exit(commands_cli::dispatch(&cli_args[1..]).await);
     }
-    if !cli_args.is_empty() && cli_args[0] != "--help" && cli_args[0] != "-h" {
+    let row_staging = matches!(cli_args.as_slice(), [flag] if flag == "--row-staging");
+    if !row_staging && !cli_args.is_empty() {
+        if matches!(cli_args[0].as_str(), "--help" | "-h") {
+            print_backup_help_and_exit().await;
+        }
         let code = backup_cli::dispatch(&cli_args).await;
         // 100 = not a backup subcommand: fall through to serve.
         if code != 100 {
             std::process::exit(code);
         }
-    } else if !cli_args.is_empty() {
-        print_backup_help_and_exit().await;
     }
 
     two_bot_core::metrics::global().mark_process_started();
     logging::init();
-    run(&cli_args).instrument(logging::run_span()).await;
+    run(&cli_args, row_staging)
+        .instrument(logging::run_span())
+        .await;
 }
 
 async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
@@ -285,7 +289,7 @@ async fn analytics_rollup(args: &[String]) -> Result<(), &'static str> {
         .map_err(|_| "Cannot write analytics rollup")
 }
 
-async fn run(cli_args: &[String]) {
+async fn run(cli_args: &[String], row_staging: bool) {
     command_analytics::install();
     let receiver_config = two_bot_core::internal_action_config::InternalActionConfig::from_env()
         .unwrap_or_else(|_| {
@@ -424,43 +428,52 @@ async fn run(cli_args: &[String]) {
         config.guild_id,
     );
 
-    let database_url = gateway_prerequisites(&config).ok().map(|(_, url, _)| url);
+    let gateway_database_url = gateway_prerequisites(&config).ok().map(|(_, url, _)| url);
+    let database_url = if row_staging {
+        Some(row_staging_url(&config).unwrap_or_else(|| {
+            tracing::error!("row staging requires a lane database and no Discord credentials");
+            std::process::exit(1);
+        }))
+    } else {
+        gateway_database_url
+    };
     let open_feature_pool = async {
-        match database_url {
-            Some(url) => match logging::time_startup(
-                "feature_pool",
-                tokio::time::timeout(
-                    Duration::from_secs(30),
-                    // The operator applies migrations and the web contract.
-                    two_bot_store::Store::connect(url, true),
-                ),
-            )
-            .await
-            {
-                Ok(Ok(store)) => {
-                    metrics_http::register_pool(store.pool().clone());
-                    Some(store)
+        let url = database_url?;
+        let connect = tokio::time::timeout(
+            Duration::from_secs(if row_staging { 120 } else { 30 }),
+            // Runtime is DML-only; the operator applies both store and gateway
+            // migrations and the web contract before normal startup.
+            async {
+                let store = two_bot_store::Store::connect(url, true).await?;
+                if row_staging {
+                    migrate_row_staging(&store).await?;
                 }
-                _ => {
-                    // Drain the in-flight smoke reconcile within a bounded
-                    // budget so this failed boot never abandons a channel
-                    // create or overwrite mid-flight; the supervisor restart
-                    // retries the pass on the next healthy boot.
-                    staging_help_smoke_reconcile::drain_reconcile_on_failure(smoke_reconcile).await;
-                    tracing::error!(
-                        startup_phase = "database_init",
-                        error_class = "database_connect_failed",
-                        "database initialization failed; exiting for supervisor restart"
-                    );
-                    std::process::exit(1);
-                }
+                Ok::<_, two_bot_store::ConnectError>(store)
             },
-            None => None,
+        );
+        match logging::time_startup("feature_pool", connect).await {
+            Ok(Ok(store)) => {
+                metrics_http::register_pool(store.pool().clone());
+                Some(store)
+            }
+            _ => {
+                // Drain the in-flight smoke reconcile within a bounded
+                // budget so this failed boot never abandons a channel
+                // create or overwrite mid-flight; the supervisor restart
+                // retries the pass on the next healthy boot.
+                staging_help_smoke_reconcile::drain_reconcile_on_failure(smoke_reconcile).await;
+                tracing::error!(
+                    startup_phase = "database_init",
+                    error_class = "database_connect_failed",
+                    "database initialization failed; exiting for supervisor restart"
+                );
+                std::process::exit(1);
+            }
         }
     };
     // Warm the dedicated writer connection beside the other pools. Its
     // gateway-task owner joins it, so HTTP serving can start while it connects.
-    let open_checkpoint_pool = database_url.map(|url| {
+    let open_checkpoint_pool = gateway_database_url.map(|url| {
         let url = url.to_owned();
         tokio::spawn(
             async move {
@@ -473,8 +486,8 @@ async fn run(cli_args: &[String]) {
             .in_current_span(),
         )
     });
-    // These pool opens only validate configuration and connect. Defer feature
-    // initialization and checkpoint reads until after the disable preflight.
+    // Normal runtime only opens connections here. Defer feature initialization
+    // and checkpoint reads until after the disable preflight.
     let (store, voice_boot) = tokio::join!(
         open_feature_pool,
         gateway::connect_voice_runtime(&config, VoiceGates::from_env().enabled),
@@ -1444,6 +1457,72 @@ async fn print_backup_help_and_exit() -> ! {
     backup_cli::print_server_usage();
     let code = backup_cli::dispatch(&["--help".to_owned()]).await;
     std::process::exit(code);
+}
+
+fn row_staging_url(config: &Config) -> Option<&str> {
+    if config.discord_token.is_some() || config.guild_id.is_some() {
+        return None;
+    }
+    let url = config.database_url.as_ref()?.expose();
+    let options = two_bot_core::database_url::connect_options(url).ok()?;
+    matches!(
+        options.get_database(),
+        Some("ts-two-bot-next-s1-db" | "ts-two-bot-next-s2-db" | "ts-two-bot-next-s3-db")
+    )
+    .then_some(url.as_str())
+}
+
+async fn migrate_row_staging(store: &two_bot_store::Store) -> Result<(), sqlx::Error> {
+    two_bot_cutover::db::migrate_pool(store.pool()).await?;
+    store.migrate().await?;
+    store.apply_web_contract().await
+}
+
+#[tokio::test]
+async fn row_staging_migrates_a_disposable_database() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI must supply TWO_TEST_DATABASE_URL for the row schema fixture"
+        );
+        eprintln!("SKIP: TWO_TEST_DATABASE_URL is unset");
+        return;
+    };
+    let fixture =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .expect("disposable database");
+    let store = two_bot_store::Store::from_pool(fixture.pool().clone());
+    migrate_row_staging(&store).await.expect("apply row schema");
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM members")
+        .fetch_one(store.pool())
+        .await
+        .expect("fresh member table");
+    assert_eq!(members, 0);
+    drop(store);
+    fixture.close().await.expect("drop the disposable database");
+}
+
+#[test]
+fn row_staging_refuses_shared_databases_and_discord_credentials() {
+    let url = "postgres://fixture@localhost/ts-two-bot-next-s1-db?sslmode=verify-full";
+    let mut config = Config {
+        discord_token: None,
+        database_url: Some(two_bot_core::Secret::new(url.to_owned())),
+        listen_addr: "127.0.0.1:8080".to_owned(),
+        guild_id: None,
+    };
+    assert_eq!(row_staging_url(&config), Some(url));
+    config.discord_token = Some(two_bot_core::Secret::new("synthetic".to_owned()));
+    assert_eq!(row_staging_url(&config), None);
+    config.discord_token = None;
+    config.guild_id = Some(1);
+    assert_eq!(row_staging_url(&config), None);
+    config.guild_id = None;
+    config.database_url = Some(two_bot_core::Secret::new(
+        url.replace("ts-two-bot-next-s1-db", "two_bot"),
+    ));
+    assert_eq!(row_staging_url(&config), None);
 }
 
 /// Validate before spawning: missing bindings park the gateway, whereas a

@@ -878,8 +878,8 @@ struct CheckpointLiveness {
     /// Discord accepted the current connection's IDENTIFY or RESUME.
     confirmed: std::sync::atomic::AtomicBool,
     in_flight: std::sync::atomic::AtomicBool,
-    /// Last completed refresh (the saved stamp at boot); failures leave it.
-    last_touch_ms: std::sync::atomic::AtomicI64,
+    /// Last completed refresh or durable cursor advance (the saved stamp at boot).
+    last_refresh_ms: std::sync::atomic::AtomicI64,
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
@@ -912,7 +912,7 @@ impl CheckpointLiveness {
         Arc::new(Self {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
-            last_touch_ms: std::sync::atomic::AtomicI64::new(stamped),
+            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamped),
             trailing: std::sync::atomic::AtomicBool::new(false),
             gapped: std::sync::atomic::AtomicBool::new(false),
             clock: std::time::Instant::now(),
@@ -1045,8 +1045,9 @@ impl CheckpointLiveness {
                 Err(_) => Some("deadline"),
             };
             if reason.is_none() {
-                let stamp = touched.updated_at_ms;
-                liveness.last_touch_ms.store(stamp, Ordering::Release);
+                liveness
+                    .last_refresh_ms
+                    .fetch_max(touched.updated_at_ms, Ordering::AcqRel);
             }
             if let Some(reason) = reason {
                 warn!(
@@ -2289,7 +2290,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
-                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_touch_ms.load(Ordering::Acquire), now_ms)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), now_ms)
                             }) {
                                 liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() });
                             }
@@ -2662,8 +2663,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         deadline,
                         store.advance(&cursor),
                     ));
-                    if advanced.is_err() {
-                        two_bot_core::metrics::global().checkpoint_failure("commit");
+                    match advanced {
+                        Ok(true) => {
+                            // An acknowledged advance already refreshed the
+                            // stamp. Avoid a separate touch on the next ACK.
+                            writer_liveness
+                                .last_refresh_ms
+                                .fetch_max(cursor.updated_at_ms, Ordering::AcqRel);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
+                        Ok(false) => {}
                     }
                     advanced.map(|_| ())
                 }

@@ -3,6 +3,10 @@ const utf8 = new TextEncoder();
 export const MAX_CONTROL_BODY = 64 * 1024;
 export const PLAY_ROUTE = "/internal/session/play";
 export const PLAY_WINDOW_MS = 50_000;
+export const SESSION_ROUTE = "/internal/session/control";
+export const SESSION_WINDOW_MS = 10_000;
+export const PLAYER_ACTIONS = ["pause", "resume", "skip", "stop", "status"] as const;
+export type PlayerAction = typeof PLAYER_ACTIONS[number];
 
 function hex(value: string | null, length: number): Uint8Array | undefined {
   if (value?.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) return;

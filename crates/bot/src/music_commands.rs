@@ -44,6 +44,9 @@ const MAX_ROWS: usize = 25;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
+// Matches the Worker ceiling and leaves two seconds for clock skew.
+const _: () = assert!(SESSION_TIMEOUT.as_secs() + 2 <= 10);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
@@ -241,6 +244,13 @@ impl<'de> serde::Deserialize<'de> for Row {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SessionReadback {
+    NowPlaying { song: Option<Row> },
+    Queue { page: u32, pages: u32, songs: Rows },
+}
+
 impl MusicControl for SignedMusic {
     fn search<'a>(&'a self, query: &'a str, deadline: Instant) -> Pending<'a, Vec<Song>> {
         Box::pin(async move {
@@ -297,32 +307,75 @@ impl MusicControl for SignedMusic {
 
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
         Box::pin(async move {
-            let Control::Play(recording) = control else {
-                return Err(ControlError::Unavailable);
+            let (path, budget) = if matches!(control, Control::Play(_)) {
+                ("/internal/session/play", PLAY_TIMEOUT)
+            } else {
+                ("/internal/session/control", SESSION_TIMEOUT)
             };
             let now = SystemTime::now();
             let expires = now
-                .checked_add(PLAY_TIMEOUT)
+                .checked_add(budget)
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .and_then(|epoch| u64::try_from(epoch.as_millis()).ok())
                 .ok_or(ControlError::Unavailable)?;
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "guild_id": at.guild_id.to_string(), "channel_id": at.channel_id.to_string(),
-                "member_id": at.member_id.to_string(), "recording_mbid": recording.to_ascii_lowercase(),
+                "member_id": at.member_id.to_string(),
                 "expires_at_ms": expires,
             });
+            match &control {
+                Control::Play(recording) => {
+                    body["recording_mbid"] = recording.to_ascii_lowercase().into()
+                }
+                Control::Queue(page) => {
+                    body["action"] = "queue".into();
+                    body["page"] = (*page).into();
+                }
+                Control::NowPlaying => body["action"] = "np".into(),
+                Control::Pause => body["action"] = "pause".into(),
+                Control::Resume => body["action"] = "resume".into(),
+                Control::Skip => body["action"] = "skip".into(),
+                Control::Stop => body["action"] = "stop".into(),
+            }
             let body = serde_json::to_vec(&body).map_err(|_| ControlError::Unavailable)?;
-            let response = tokio::time::timeout(
-                PLAY_TIMEOUT + TIMEOUT,
-                self.send("/internal/session/play", body),
-            )
+            tokio::time::timeout(budget + TIMEOUT, async {
+                if matches!(control, Control::NowPlaying | Control::Queue(_)) {
+                    let body = self
+                        .post(path, body)
+                        .await
+                        .ok_or(ControlError::Unavailable)?;
+                    let reply =
+                        serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)?;
+                    return match (control, reply) {
+                        (Control::NowPlaying, SessionReadback::NowPlaying { song }) => {
+                            Ok(Reply::NowPlaying(song.map(|Row(song)| song)))
+                        }
+                        (
+                            Control::Queue(requested),
+                            SessionReadback::Queue {
+                                page,
+                                pages,
+                                songs: Rows(songs),
+                            },
+                        ) if (1..=20).contains(&pages)
+                            && page == requested.min(pages)
+                            && songs.len() <= 5 =>
+                        {
+                            Ok(Reply::Queue { page, pages, songs })
+                        }
+                        _ => Err(ControlError::Unavailable),
+                    };
+                }
+                let response = self
+                    .send(path, body)
+                    .await
+                    .ok_or(ControlError::Unavailable)?;
+                (response.status() == hyper::StatusCode::NO_CONTENT)
+                    .then_some(Reply::Done)
+                    .ok_or(ControlError::Unavailable)
+            })
             .await
-            .ok()
-            .flatten()
-            .ok_or(ControlError::Unavailable)?;
-            (response.status() == hyper::StatusCode::NO_CONTENT)
-                .then_some(Reply::Done)
-                .ok_or(ControlError::Unavailable)
+            .unwrap_or(Err(ControlError::Unavailable))
         })
     }
 }
@@ -603,8 +656,13 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
         Control::Pause => "Paused.",
         Control::Resume => "Resumed.",
         Control::Skip => "Skipped.",
-        Control::Stop => "Stopped. TWO Music left the channel.",
+        Control::Stop => "Stopping playback and leaving the channel.",
         Control::Queue(_) | Control::NowPlaying => "",
+    };
+    let failure = if matches!(control, Control::Skip) {
+        "Couldn't confirm the skip. Check what's playing before trying again."
+    } else {
+        UNAVAILABLE
     };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
@@ -620,7 +678,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> 
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
-        Err(ControlError::Unavailable) => UNAVAILABLE.to_owned(),
+        Err(ControlError::Unavailable) => failure.to_owned(),
     }
 }
 
