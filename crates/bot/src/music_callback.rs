@@ -208,7 +208,9 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use serde_json::json;
+    use tower::ServiceExt;
     use twilight_model::gateway::{event::Event, payload::incoming::GuildCreate};
 
     #[test]
@@ -239,11 +241,11 @@ mod tests {
         assert!(reader.authorized(&headers, body, 1_000_001).is_none());
     }
 
-    #[test]
-    fn roster_requires_live_complete_cache_and_excludes_bots() {
+    #[tokio::test]
+    async fn roster_requires_live_complete_cache_and_excludes_bots() {
         let cache = Arc::new(SharedCache::default());
         let reader = Readback::new(100, [9; 32], Arc::clone(&cache));
-        let active = RwLock::new(GatewayState::Connected);
+        let active = Arc::new(RwLock::new(GatewayState::Connected));
         assert!(reader.read(Id::new(200), &active).is_none());
 
         let mut guild: serde_json::Value =
@@ -261,13 +263,51 @@ mod tests {
                 "deaf": false, "mute": true, "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false
             })).unwrap())));
         }
-        assert_eq!(
-            reader.read(Id::new(200), &active).unwrap().user_ids,
-            ["321"]
-        );
         assert!(reader.read(Id::new(400), &active).is_none());
         assert!(reader
             .read(Id::new(200), &RwLock::new(GatewayState::Armed))
             .is_none());
+
+        let app = router(Some(Arc::new(reader)), Arc::clone(&active));
+        let body = r#"{"guild_id":"100","channel_id":"200"}"#;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce = [3; 16];
+        let signature = Envelope {
+            method: "POST",
+            target: PATH,
+            body: body.as_bytes(),
+            timestamp,
+            nonce,
+        }
+        .sign(&[9; 32], Direction::ToBot);
+        let request = || {
+            axum::http::Request::post(PATH)
+                .header("x-music-timestamp", timestamp)
+                .header("x-music-nonce", hex::encode(nonce))
+                .header("x-music-signature", hex::encode(signature))
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 256).await.unwrap();
+        let roster: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(roster, json!({"user_ids": ["321"]}));
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router(None, active)
+                .oneshot(request())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }
