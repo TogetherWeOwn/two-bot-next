@@ -258,7 +258,7 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "4a6c35ef2af19ccd834f07630f0aa8f48a0d04bc6aba75b35fe8830f7fafbe77",
+    "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
     "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
@@ -9955,7 +9955,7 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
             deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
             self.assertEqual(len(deploys), 1)
-            self.assertIn("--config music.wrangler.toml", deploys[0])
+            self.assertIn('--config "$config"' if job_id == "staging" else "--config music.wrangler.toml", deploys[0])
             self.assertIn('--tag "$SHA"', deploys[0])
             relay = f'music-deploy.py deploy-followups --env {job_id} --sha "$SHA"'
             self.assertLess(deploys[0].index(relay), deploys[0].index("wrangler deploy"))
@@ -9977,6 +9977,24 @@ for (const optIn of ["false", "true"]) {
         changed = deepcopy(self.workflows)
         del changed[name]["jobs"]["production"]["steps"][4]
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
+
+    def test_music_staging_interactions_require_an_explicit_staging_dispatch(self):
+        workflow = self.workflows["deploy-music-production.yml"]
+        jobs = workflow["jobs"]
+        option = workflow["on"]["workflow_dispatch"]["inputs"]["staging_interactions"]
+        self.assertEqual((option["type"], option["default"]), ("boolean", "false"))
+        guard = jobs["guard"]["steps"][0]["run"]
+        self.assertIn('if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":', guard)
+        self.assertNotIn("STAGING_INTERACTIONS", str(jobs["production"]))
+        steps = {step.get("name"): step["run"] for step in jobs["staging"]["steps"] if "run" in step}
+        deploy = steps["Deploy"]
+        self.assertIn("pool=0", deploy)
+        armed = deploy[deploy.index('if [ "$STAGING_INTERACTIONS" = true ]'):deploy.index("pool=2")]
+        self.assertIn("python3 scripts/music-deploy.py qualify", armed)
+        self.assertIn('Path("music.launch.toml").write_text', armed)
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0', deploy)
+        self.assertIn('--pool "$pool"', steps["Verify the served version"])
+        self.assertIn("Previous production music dispatch", steps["Recheck that the admitted CI attempt is still current and green"])
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
