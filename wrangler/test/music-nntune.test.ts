@@ -50,10 +50,13 @@ test("a playback container gets the complete NNTune configuration or none of it"
   assert.deepEqual(nntuneContainerEnv({}), {});
 });
 
-test("the NNTune session is stable for an app and scoped to the app and service key", async () => {
-  const tag = await nntunePlaybackSession("ntk_fixture_only", "123456789012345678");
+test("the NNTune session is stable and scoped to the app, guild and service key", async () => {
+  const app = "123456789012345678";
+  const guild = "234567890123456789";
+  const tag = await nntunePlaybackSession("ntk_fixture_only", app, guild);
   assert.match(tag, /^[0-9a-f]{32}$/);
-  assert.equal(tag, await nntunePlaybackSession("ntk_fixture_only", "123456789012345678"));
-  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", "123456789012345679"));
-  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_other", "123456789012345678"));
+  assert.equal(tag, await nntunePlaybackSession("ntk_fixture_only", app, guild));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", "123456789012345679", guild));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", app, "234567890123456780"));
+  assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_other", app, guild));
 });

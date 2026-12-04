@@ -108,7 +108,7 @@ export class MusicBot extends Container<MusicEnv> {
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
-      nntune.NNTUNE_PLAYBACK_SESSION_ID = await nntunePlaybackSession(nntune.NNTUNE_API_KEY, app);
+      nntune.NNTUNE_PLAYBACK_SESSION_ID = await nntunePlaybackSession(nntune.NNTUNE_API_KEY, app, session.guild);
     }
     if ((await bot.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || bot.stopped >= session.epoch) throw RangeError("stale epoch");
     if (bot.launching || bot.ctx.container?.running) throw Error("previous container still running");
