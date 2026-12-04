@@ -95,16 +95,11 @@ impl CommandRuntime {
 
     /// Run before ordered reception. Only token-authenticated REST may fill a missing pin.
     pub(crate) async fn bootstrap_application_id(&self) -> Result<u64, RegistrySyncError> {
-        let id = match self.gateway_commands.get() {
-            // Custom commands already verified the application through this
-            // executor. Compare that REST result with the deployment pin below.
-            Some(commands) => commands.application_id(),
-            None => self
-                .executor
-                .current_application_id()
-                .await
-                .map_err(|_| RegistrySyncError::ApplicationLookup)?,
-        };
+        let id = self
+            .executor
+            .current_application_id()
+            .await
+            .map_err(|_| RegistrySyncError::ApplicationLookup)?;
         match self.application_id.load(Ordering::Relaxed) {
             0 => self.set_identity(id, id),
             pinned if pinned != id => return Err(RegistrySyncError::ApplicationLookup),

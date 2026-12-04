@@ -114,9 +114,8 @@ the JSON format (`logging.md`) arrive as one ANSI-coloured text message each.
 
 `startup_phase_finished` lines report `duration_ms` for feature, checkpoint and voice
 pool opens, voice lobby state, boot checkpoint and funnel state, custom-command
-context, onboarding identity, the runner's checkpoint read, command registry
-publication, and gateway opening through the first authenticated dispatch. Timers
-cover attempts even when they return an error. Read the failure class for the outcome.
+context, and onboarding identity. Timers cover attempts that return an error. Read
+the failure class for the outcome.
 Pool opens overlap, as do the checkpoint and funnel reads with Discord context setup.
 Use the timestamps and `run_id` to locate time on the startup path instead of adding
 all durations. For cold resume, measure from `http_listening` to `cold resume
