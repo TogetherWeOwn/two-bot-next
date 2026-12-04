@@ -23,6 +23,7 @@ MAX_SARIF = 30_000_000
 CODEQL_VERSION = "2.27.6"
 RUST_VERSION = "1.100.0"
 STATIC_FIXTURE = Path("scripts/ci/fixtures/audio_receive")
+STATIC_FIXTURE_TREE = b"4c9d5e17f9363ac36fc90b7d7e1be19170bd6bae"
 SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache")
 
 
@@ -47,6 +48,9 @@ def checkout(number, expected, root, env):
     actual = command([*git, "rev-parse", "FETCH_HEAD"], env, capture=True).decode().strip()
     if actual != expected:
         raise ValueError("the fetched PR head differs from the requested commit")
+    fixture = command([*git, "rev-parse", "--verify", f"{actual}:{STATIC_FIXTURE}"], env, capture=True)
+    if fixture.strip() != STATIC_FIXTURE_TREE:
+        raise ValueError("the excluded audio fixture differs from the reviewed tree")
     command([*git, "read-tree", actual], env)
     entries = command([*git, "ls-files", "--stage", "-z"], env, capture=True)
     if not entries or any(
@@ -106,8 +110,6 @@ def rust_environment(root, source, toolchain, cache):
     (scratch / "cargo").mkdir()
     if cache:
         shutil.copytree(cache / "registry", scratch / "cargo/registry")
-    # Rust Analyzer passes target paths to Cargo. Keep the Cargo target
-    # and caches inside the sandbox's only persistent writable directory.
     for name, path in {
         "cargo": toolchain / "bin/cargo",
         "rustc": toolchain / "bin/rustc",
@@ -239,7 +241,6 @@ def scan(args, root):
     if rustc.decode().split()[1] != RUST_VERSION:
         raise ValueError("unexpected Rust toolchain version")
     config = root / "code-scanning.yml"
-    # This fixture has a model lockfile for static guard tests.
     config.write_text(f"paths-ignore:\n  - {STATIC_FIXTURE}\n")
     result = {}
     for language, cli_language in LANGUAGES.items():
@@ -262,7 +263,6 @@ def scan(args, root):
         ], {**env, **extractor})
         if language == "rust":
             require_rust_check(root / "wrappers", source)
-        # Set the evaluator budget explicitly on the 16 GiB hosted runner.
         command([
             *isolated, engine, "database", "analyze", database, "--threads=2", "--ram=12000",
             "--format=sarifv2.1.0", f"--output={sarif}",
