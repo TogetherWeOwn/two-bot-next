@@ -12086,10 +12086,7 @@ async fn game_price_slash_edits_its_ephemeral_defer() {
     runtime
         .router()
         .confirm_game_price_publication(&[game_price_command()]);
-    let title = option(
-        "title",
-        CommandOptionValue::String("<@12345678901234567>".into()),
-    );
+    let title = option("title", CommandOptionValue::String("<@fixture>".into()));
     runtime
         .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
         .await;

@@ -2744,7 +2744,7 @@ mod tests {
             .iter()
             .find(|row| row.name == name)
             .expect("game price");
-        assert!(!row.dm_permission && row.options[0].required);
+        assert!(!row.dm_permission && row.options[0].required == Some(true));
         assert_eq!(
             router.route_slash(&slash),
             SlashOutcome::Handled {
