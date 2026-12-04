@@ -7,12 +7,16 @@ class Fixture extends BotContainerRuntime<unknown> {
   defaultPort = 8080;
   envVars = {};
   tasks: ContainerTask[] = [];
+  failTask = false;
   protected async configureContainer() {}
   protected async onStart() {}
   protected onStop() {}
   protected onError() {}
-  protected async runContainerTask(task: ContainerTask) { this.tasks.push(task); }
-  async retain() { await this.retainRunningContainer(); }
+  protected async runContainerTask(task: ContainerTask) {
+    if (this.failTask) throw new Error("scheduled callback failed");
+    this.tasks.push(task);
+  }
+  protected async recoverContainerAlarms() { await this.retainRunningContainer(); }
 }
 
 function harness(t: TestContext) {
@@ -24,10 +28,15 @@ function harness(t: TestContext) {
     running: false,
     start() {
       state.placements++;
-      if (state.placements === 1) throw new Error("there is no container instance that can be provided");
       this.running = true;
     },
-    getTcpPort: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    getTcpPort() {
+      return { fetch: async () => {
+        if (state.placements !== 1) return new Response(null, { status: 204 });
+        this.running = false;
+        throw new Error("there is no container instance that can be provided");
+      } };
+    },
     async setInactivityTimeout(ms: number) { state.timeout = ms; },
   };
   const ctx = { container, storage: {
@@ -52,7 +61,7 @@ test("native allocation retries and reuses a running container", async t => {
   assert.equal(state.timeout, 30 * 60_000);
   state.timeout = 0;
   const resumed = open();
-  await resumed.retain();
+  await resumed.alarm();
   await resumed.start();
   assert.equal(state.placements, 2);
   assert.equal(state.timeout, 30 * 60_000);
@@ -70,6 +79,13 @@ test("a failed replacement keeps the previous alarm and its task", async t => {
   const resumed = open();
   assert.deepEqual(await resumed.listSchedules("keepalive"), [previous]);
   t.mock.timers.tick(60_000);
+  resumed.failTask = true;
+  await assert.rejects(resumed.alarm(), /container alarm task failed/);
+  await resumed.alarm({ scheduledTime: Date.now(), isRetry: true, retryCount: 3 });
+  assert.equal(state.alarm, Date.now() + 15_000);
+  assert.deepEqual(await resumed.listSchedules("keepalive"), [previous]);
+  resumed.failTask = false;
+  t.mock.timers.tick(15_000);
   await resumed.alarm();
   assert.deepEqual(resumed.tasks.map(task => task.id), [previous.taskId]);
   assert.equal(state.alarm, null);

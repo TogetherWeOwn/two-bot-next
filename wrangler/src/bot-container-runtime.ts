@@ -17,6 +17,7 @@ export type ContainerTask = {
 
 const STATE_KEY = "__CF_CONTAINER_STATE";
 const INACTIVITY_MS = 30 * 60_000;
+const BACKSTOP_MS = 3 * 60_000;
 const INSTANCE_TIMEOUT_MS = 8_000;
 const PORT_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 300;
@@ -41,6 +42,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   protected abstract onStop(): void;
   protected abstract onError(error: unknown): void;
   protected abstract runContainerTask(task: ContainerTask): Promise<void>;
+  protected abstract recoverContainerAlarms(): Promise<void>;
   protected abstract configureContainer(container: NonNullable<DurableObjectState["container"]>): Promise<void>;
   private starting: Promise<void> | undefined;
 
@@ -79,32 +81,37 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
     return this.ctx.storage.put(STATE_KEY, { status, lastChange: Date.now() });
   }
 
-  private async launch(options: ContainerStartConfigOptions | undefined, signal: AbortSignal, wait: number): Promise<void> {
+  private async launch(port: number, options: ContainerStartConfigOptions | undefined, signal: AbortSignal, wait: number): Promise<void> {
     if ((await this.getState()).status !== "stopped") {
       this.onStop();
       await this.setState("stopped");
     }
     const container = this.runtime;
-    await this.configureContainer(container);
+    const config = {
+      env: options?.envVars ?? this.envVars,
+      enableInternet: options?.enableInternet ?? true,
+      ...(options?.entrypoint ? { entrypoint: options.entrypoint } : {}),
+      ...(options?.labels ? { labels: options.labels } : {}),
+    };
     for (;;) {
+      await this.configureContainer(container);
       signal.throwIfAborted();
+      let requested = false;
       try {
-        container.start({
-          env: options?.envVars ?? this.envVars,
-          enableInternet: options?.enableInternet ?? true,
-          ...(options?.entrypoint ? { entrypoint: options.entrypoint } : {}),
-          ...(options?.labels ? { labels: options.labels } : {}),
-        });
-        break;
+        container.start(config);
+        requested = true;
+        await this.waitForPort(port, "containerstarthealthcheck", signal, wait);
+        if (container.running) break;
       } catch (error) {
-        // A recently destroyed instance can take time to release its slot.
-        if (!providerMessage(error).includes(NO_INSTANCE)) throw error;
-        try { await poll(wait, signal); }
-        catch { throw error; }
+        const message = providerMessage(error);
+        if (container.running || message.includes(CAPACITY_LIMITED) || (!requested && !message.includes(NO_INSTANCE))) throw error;
       }
+      if (signal.aborted) throw new Error(NO_INSTANCE);
+      await poll(wait, signal).catch(() => { throw new Error(NO_INSTANCE); });
     }
     await this.retainRunningContainer();
     await this.setState("running");
+    await this.armNextAlarm();
   }
 
   private async waitForPort(port: number, path: string, signal: AbortSignal, wait: number): Promise<void> {
@@ -122,7 +129,9 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
         return;
       } catch (error) {
         signal.throwIfAborted();
-        if (!this.runtime.running || providerMessage(error).includes(CAPACITY_LIMITED)) throw error;
+        const message = providerMessage(error);
+        if (!this.runtime.running || message.includes(CAPACITY_LIMITED) || message.includes(NO_INSTANCE)) throw error;
+        if (path === "containerstarthealthcheck" && message.includes("the container is not listening")) return;
       }
       await poll(wait, signal);
     }
@@ -135,14 +144,16 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
     const allocateSignal = AbortSignal.any([AbortSignal.timeout(instanceTimeout), ...(signal ? [signal] : [])]);
     allocateSignal.throwIfAborted();
     try {
-      if (this.starting) await boundRead(this.starting, allocateSignal);
+      if (this.starting) {
+        await boundRead(this.starting, allocateSignal).catch(() => allocateSignal.throwIfAborted());
+      }
       if (!this.runtime.running) {
-        const launch = async () => {
-          await this.launch(options, allocateSignal, wait);
-          await this.waitForPort(ports[0] ?? this.defaultPort, "containerstarthealthcheck", allocateSignal, wait);
-        };
-        this.starting = launch().finally(() => { this.starting = undefined; });
-        await this.starting;
+        if (this.starting) await boundRead(this.starting, allocateSignal);
+        else {
+          this.starting = this.launch(ports[0] ?? this.defaultPort, options, allocateSignal, wait)
+            .finally(() => { this.starting = undefined; });
+          await this.starting;
+        }
       }
       if (portTimeout !== undefined) {
         const portSignal = AbortSignal.any([AbortSignal.timeout(portTimeout), ...(signal ? [signal] : [])]);
@@ -219,7 +230,8 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
     let payload: T | undefined;
     try { payload = JSON.parse(row.payload); }
     catch { /* A malformed legacy payload cannot authorize work. */ }
-    return { taskId: row.id, callback: row.callback, time: row.time, payload };
+    const { id: taskId, callback, time, type, delayInSeconds } = row;
+    return { taskId, callback, time, type, payload, ...(type === "delayed" ? { delayInSeconds } : {}) };
   }
 
   async schedule<T>(when: number | Date, callback: string, payload: T, replace = false) {
@@ -252,15 +264,28 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
       "SELECT MIN(time) AS next FROM container_schedules WHERE callback != ? OR id = ?",
       replacement?.callback ?? "", replacement?.id ?? "",
     )];
-    if (earliest?.next == null) await this.ctx.storage.deleteAlarm();
-    else await this.ctx.storage.setAlarm(earliest.next * 1000);
+    const scheduled = earliest?.next == null ? Infinity : earliest.next * 1000;
+    const backstop = this.ctx.container?.running ? Date.now() + BACKSTOP_MS : Infinity;
+    const next = Math.min(scheduled, backstop);
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+    else await this.ctx.storage.deleteAlarm();
   }
 
-  async alarm(): Promise<void> {
+  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    try { await this.runDueTasks(); }
+    catch (error) {
+      if ((info?.retryCount ?? 0) < 3) throw error;
+      // Preserve unfinished tasks beyond the platform's finite retry budget.
+      await this.ctx.storage.setAlarm(Date.now() + 15_000);
+    }
+  }
+
+  private async runDueTasks(): Promise<void> {
     const due = [...this.ctx.storage.sql.exec<ContainerTask>(
       "SELECT * FROM container_schedules WHERE time <= ? ORDER BY callback = 'stagingExpiry' DESC, time, id",
       Math.floor(Date.now() / 1000),
     )];
+    if (due.length === 0 && this.ctx.container?.running) await this.recoverContainerAlarms();
     for (const task of due) {
       // A prior callback can delete other rows in the same alarm snapshot.
       const current = [...this.ctx.storage.sql.exec("SELECT id FROM container_schedules WHERE id = ?", task.id)];
@@ -269,8 +294,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
         await this.runContainerTask(task);
       } catch {
         console.warn(JSON.stringify({ event: "container_alarm_task_failed" }));
-        // A callback that already persisted its successor can finish. If it
-        // failed before doing so, keep the old row and let Cloudflare retry.
+        // A callback that has replaced its row already has a successor.
         const [pending] = await this.listSchedules(task.callback);
         if (pending?.taskId === task.id) throw new Error("container alarm task failed");
       }
