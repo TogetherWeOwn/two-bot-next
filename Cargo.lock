@@ -1233,6 +1233,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tokio-websockets",
  "tower",

@@ -16,7 +16,7 @@ const FENCE = "fence";
 // A receipt covers one cold start, join, synthetic playback and leave.
 const RECEIPT_MS = 150_000;
 
-type Session = { guild: string; channel: string; identity: number; epoch: number };
+type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 
 /** The container's 30 s heartbeat: its DO by platform container ID, its launch by the per-launch key. */
@@ -87,7 +87,7 @@ export class MusicBot extends Container<MusicEnv> {
     const run = this.startAndWaitForPorts({ startOptions: { envVars: {
       MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
       MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
-      ...nntuneContainerEnv(this.env),
+      ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
     } } });
     this.launching = run.catch(() => {});
     try {

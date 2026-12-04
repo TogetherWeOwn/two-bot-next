@@ -16,9 +16,11 @@ futures-util = { workspace = true, features = ["sink"] }
 music-core = { version = "0.4.0", path = "../music-core" }
 music-nntune = { version = "0.4.0", path = "../music-nntune" }
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave" }
+reqwest = { version = "0.12.28", default-features = false }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 tokio-websockets = { workspace = true, features = ["client", "fastrand", "rustls-platform-verifier"] }
 tracing.workspace = true
@@ -32,6 +34,5 @@ two-bot-voice-probe = { version = "0.4.0", path = "../voice-probe" }
 [dev-dependencies]
 music-nntune = { version = "0.4.0", path = "../music-nntune", features = ["fixture"] }
 music-worker-dave = { version = "0.4.0", path = "../music-worker-dave", features = ["fixture"] }
-reqwest = { version = "0.12.28", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

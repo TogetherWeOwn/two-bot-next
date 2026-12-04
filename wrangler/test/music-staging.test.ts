@@ -42,7 +42,7 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
     assert.deepEqual(await response.json(), { receipt: '{"opus_frames_sent":55,"media_datagrams":0}', stop_confirmed: true });
     assert.deepEqual(live.calls, [
       `lease ${GUILD} ${GUILD} ${CHANNEL}`,
-      `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4}`,
+      `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4,"qualification":true}`,
       "receipt 4", "stop 4", "release 2 4",
     ]);
     // The receipt is forwarded as raw text, so a duplicate key reaches the strict gate intact.

@@ -7,6 +7,8 @@ use music_worker::{
     Failure, LOG_FILTER,
 };
 
+mod session;
+
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
@@ -23,6 +25,9 @@ async fn main() -> Result<(), Failure> {
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
     let epoch = valid_epoch(&epoch).ok_or(Failure::Config)?;
+    if std::env::var("MUSIC_QUALIFICATION").as_deref() != Ok("1") {
+        return session::serve(listener, epoch, |name| std::env::var(name).ok()).await;
+    }
     let playback = play_fixture(|key| std::env::var(key).ok());
     axum::serve(listener, receipt_app(epoch, playback)).await?;
     Ok(())
