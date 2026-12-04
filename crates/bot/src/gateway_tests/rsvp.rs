@@ -826,15 +826,14 @@ async fn resumed_startup_publishes_full_registry_without_ready() {
             .count(),
         1
     );
-    assert_eq!(
-        names.len(),
-        runtime(&db, &rest).router.publish_set(&[]).unwrap().len()
-    );
+    let router = crate::command_runtime::router_with_commands(gates());
+    assert_eq!(names.len(), router.publish_set(&[]).unwrap().len());
     assert_eq!(
         names.iter().filter(|name| **name == "attendance").count(),
         1
     );
     assert!(names.contains(&"rank"));
+    assert!(names.contains(&two_bot_core::guild_event_tools::COMMAND));
     runner.abort();
     let _ = runner.await;
     gateway.task.abort();

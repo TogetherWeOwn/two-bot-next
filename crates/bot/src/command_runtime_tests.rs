@@ -14123,15 +14123,9 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     .await;
     let rest = executor_at(origin);
     let command = |verb, options| {
-        from_member(
-            slash(
-                COMMAND,
-                Some(CHANNEL),
-                vec![option(verb, SubCommand(options))],
-            ),
-            4444,
-            Permissions::MANAGE_EVENTS,
-        )
+        let options = vec![option(verb, SubCommand(options))];
+        let interaction = slash(COMMAND, Some(CHANNEL), options);
+        from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
     };
     let slot = || option("slot", Integer(1));
     let run =
@@ -14194,10 +14188,8 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     assert!(receipt.ends_with("/9001"));
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(
-        requests[2].path,
-        format!("/api/v10/guilds/{GUILD}/scheduled-events")
-    );
+    let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
+    assert_eq!(requests[2].path, path);
     let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
     assert_eq!(body["name"], "Games");
     run("delete", vec![slot()]).await.unwrap();
