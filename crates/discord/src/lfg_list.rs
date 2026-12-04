@@ -5,8 +5,6 @@ use twilight_model::{
 };
 use two_bot_core::{lfg_list, lfg_list::ListCursor, lfg_store};
 
-/// Discord supplies the member's effective permissions in the invocation
-/// channel, including overwrites. A jump link needs both view and history.
 pub(crate) fn pilot_channel(expected: u64, interaction: &Interaction) -> Option<String> {
     let channel = interaction.channel.as_ref()?;
     let permissions = interaction.member.as_ref()?.permissions?;

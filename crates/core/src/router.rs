@@ -537,7 +537,6 @@ impl InteractionRouter {
         self.mod_preflight_application
     }
 
-    /// Attach the boot-authorized pilot for the same guild this router serves.
     pub fn enable_lfg_pilot(&mut self, application: u64, channel: &str) {
         let guild = self.gates.configured_guild.map(|id| id.to_string());
         if crate::lfg_list::canonical_snowflake(channel)
@@ -788,8 +787,8 @@ impl InteractionRouter {
                 SlashOutcome::Ignore
             };
         }
-        if ctx.name == crate::lfg_list::PILOT_COMMAND && self.lfg_pilot.is_some() {
-            return if self.guild_ok(ctx.guild_id) {
+        if ctx.name == crate::lfg_list::PILOT_COMMAND {
+            return if self.lfg_pilot.is_some() && self.guild_ok(ctx.guild_id) {
                 SlashOutcome::Handled {
                     handler: HandlerId::LfgList,
                 }
@@ -1243,9 +1242,7 @@ impl InteractionRouter {
     /// execute.
     fn reserved_names(&self) -> HashSet<String> {
         let mut reserved = Self::all_builtin_names();
-        if self.lfg_pilot.is_some() {
-            reserved.insert(crate::lfg_list::PILOT_COMMAND.to_owned());
-        }
+        reserved.insert(crate::lfg_list::PILOT_COMMAND.to_owned());
         if self.gates.voice {
             reserved.extend(voice_command_names().iter().cloned());
         }

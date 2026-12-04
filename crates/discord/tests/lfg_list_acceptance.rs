@@ -88,17 +88,17 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, gates: RouterGates) -> Interacti
 
 const PILOT_VIEW: Permissions = Permissions::VIEW_CHANNEL.union(Permissions::READ_MESSAGE_HISTORY);
 
-fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest) -> InteractionRuntime {
+fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest, channel: Option<&str>) -> InteractionRuntime {
     let guild = LIVE_GUILD_ID.parse().expect("live guild ID");
-    let app = LIVE_BOT_APPLICATION_ID
-        .parse()
-        .expect("live application ID");
+    let app = LIVE_BOT_APPLICATION_ID.parse().expect("live app ID");
     let mut router = InteractionRouter::new(RouterGates {
         configured_guild: Some(guild),
         announcements: false,
         ..gates()
     });
-    router.enable_lfg_pilot(app, CHANNEL);
+    if let Some(channel) = channel {
+        router.enable_lfg_pilot(app, channel);
+    }
     InteractionRuntime::with_router(
         router,
         pool,
@@ -777,7 +777,12 @@ async fn closed_pool() -> sqlx::PgPool {
 async fn regular_member_finds_and_joins_the_original_pilot_post() {
     with_database(|pool| Box::pin(async move {
         let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
-        let runtime = pilot_runtime(pool.clone(), &mock);
+        let dormant = pilot_runtime(closed_pool().await, &mock, None);
+        let event = serde_json::from_value(pilot_slash(7500, "lfg-find", CHANNEL, PILOT_VIEW)).expect("dormant interaction");
+        assert!(!dormant.router.publish_set(&[]).expect("dormant registry").iter().any(|def| def.name == "lfg-find"));
+        assert!(!dormant.handle(&event).await.expect("dormant interaction stays silent"));
+        assert!(mock.requests().is_empty());
+        let runtime = pilot_runtime(pool.clone(), &mock, Some(CHANNEL));
         let defs = runtime.router.publish_set(&[]).expect("pilot registry");
         let find = defs.iter().find(|def| def.name == "lfg-find").expect("member command");
         assert_eq!(find.default_member_permissions, None);
