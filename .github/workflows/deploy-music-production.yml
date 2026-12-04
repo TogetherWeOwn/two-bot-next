@@ -188,6 +188,9 @@ jobs:
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
           test -f scripts/music-deploy.py # a SHA that predates its own verification never uploads
+          if [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID"
+          fi
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
@@ -265,6 +268,9 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
           pool=()
           if [ "$ACTION" = drain ]; then pool=(--var MUSIC_POOL_SIZE:0); fi
+          if [ "$ACTION" = production ] && [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID"
+          fi
           npx --no-install wrangler deploy --config music.wrangler.toml --env production \
             --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
       - name: Verify the served version
