@@ -33,14 +33,16 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         channel: Id::new(21),
     };
     let now = OffsetDateTime::now_utc();
-    // Both targets have a prior checkpoint and a daily bucket written before
-    // the provider copy. The fresh raw insert should exist only on live.
     let rows = [
         message(now - Duration::days(1), 0, Some(40)),
         message(now - Duration::days(31), 0, Some(41)),
     ];
     let before = message(now - Duration::minutes(1), 0, None).id;
     for db in [&live, &copy] {
+        sqlx::query("ALTER TABLE event_store ALTER received_at SET DEFAULT 'epoch'")
+            .execute(db.pool())
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO backfill_cursors VALUES ('history-metadata:10:20', $1, $2)")
             .bind(before.to_string())
             .bind(now)
