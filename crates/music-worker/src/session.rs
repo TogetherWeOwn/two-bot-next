@@ -150,15 +150,17 @@ impl Session {
         match action {
             OccupancyAction::Hold => self.room_hold = true,
             OccupancyAction::Release => self.room_hold = false,
-            OccupancyAction::Park => {
-                if let Some(job) = &mut self.job {
-                    // Closing the reader stops range reads and ends the play lease. Frame
-                    // waits for that cleanup before it can open a new stream at this position.
-                    job.frames = None;
-                }
-            }
+            OccupancyAction::Park => self.suspend_stream(),
             OccupancyAction::End(_) => self.stop(),
             OccupancyAction::Check(_) => {}
+        }
+    }
+
+    fn suspend_stream(&mut self) {
+        // Closing the reader ends the play lease. Frame waits for cleanup
+        // before it can open a new stream at this position.
+        if let Some(job) = &mut self.job {
+            job.frames = None;
         }
     }
 
@@ -417,11 +419,15 @@ impl Session {
     }
 
     fn frame(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) -> Frame {
-        if self.stopped || (!self.stay_247 && self.activity.elapsed() >= IDLE) {
+        let idle = self.activity.elapsed() >= IDLE;
+        if self.stopped || (!self.stay_247 && idle) {
             self.stop();
             return Frame::End;
         }
         let paused = self.is_paused();
+        if paused && idle {
+            self.suspend_stream();
+        }
         if let Some(job) = &mut self.job {
             let packet = job
                 .frames
@@ -1212,6 +1218,9 @@ async fn parked_play_releases_the_slot_and_resumes_at_its_saved_position() {
         session.queue.position(),
         Some(position + Duration::from_millis(20))
     );
-    session.stop();
+    session.apply(Control::Pause).unwrap();
+    session.activity = Instant::now() - IDLE;
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
     assert_eq!(fixture::join_stream(&mut session, &ended).await, 2);
+    assert!(session.queue.current().is_some());
 }

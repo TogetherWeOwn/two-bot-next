@@ -798,6 +798,23 @@ async fn reconciliation_holds_empty_voice_and_ends_on_lost_presence() {
     assert!(shared.lock().unwrap().stopped);
 }
 
+#[tokio::test(start_paused = true)]
+async fn default_empty_room_ends_after_grace() {
+    let shared = shared(queued_session(), String::new());
+    let start = TurnDeadline::now();
+    shared
+        .reconcile_room(7, async || {
+            Some(RoomStatus {
+                stay_247: false,
+                pause_when_empty: true,
+                presence: Presence::Empty,
+            })
+        })
+        .await;
+    assert!(shared.lock().unwrap().stopped);
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+}
+
 #[tokio::test]
 async fn serve_rejects_malformed_launch_configuration() {
     for overrides in [

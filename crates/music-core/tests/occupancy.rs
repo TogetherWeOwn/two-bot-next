@@ -134,6 +134,19 @@ fn pause_mode_parks_after_grace_and_reconciles_until_a_human_returns() {
 }
 
 #[test]
+fn disabling_247_ends_an_empty_parked_session() {
+    let mut room = Occupancy::start(EPOCH, 0);
+    room.set_empty_mode(EmptyMode::Pause);
+    assert_eq!(room.signal_empty(0), check(1));
+    assert_eq!(room.answer(0, req(1), Empty), HOLD);
+    assert_eq!(room.tick(30_000), check(2));
+    assert_eq!(room.answer(30_000, req(2), Empty), Some(Action::Park));
+    room.set_empty_mode(EmptyMode::Leave);
+    assert_eq!(room.tick(60_000), check(3));
+    assert_eq!(room.answer(60_000, req(3), Empty), EMPTY);
+}
+
+#[test]
 fn an_occupied_sample_older_than_a_signal_is_checked_again() {
     run(&[
         (Signal(0), check(1)),
