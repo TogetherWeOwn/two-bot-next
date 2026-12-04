@@ -47,9 +47,14 @@ remain.
 The shipped image is the `runtime` stage only. Builder layers are cache
 scaffolding and never ship. Byte counts are measured from the CI-built
 sample image named under Measured sample image, which used the prior
-`cc-debian13` base. The `base-nossl` candidate adds `libgcc-s1`/`gcc-14-base`
-copy layers and has no layer or size measurement yet; rows R1 and the
-14-package notes describe the `cc` sample only.
+`cc-debian13` base. The current `base-nossl` runtime adds
+`libgcc-s1`/`gcc-14-base` copy layers. Row R1 and the 14-package notes describe
+the historical `cc` sample.
+
+On 2026-12-04, the production `base-nossl` image manifest for build
+`47317458846-1` totaled 15,776,717 compressed layer bytes on Linux amd64.
+The deployment receipt records the image digest and the gateway startup
+sample. [Production promotion evidence](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/47321580887/artifacts/15838610797)
 
 | # | Dockerfile step | Ships a layer? | Notes |
 |---|---|---|---|
@@ -64,11 +69,11 @@ copy layers and has no layer or size measurement yet; rows R1 and the
 Effective layer delta over the distroless base: two layers, an empty
 `WORKDIR` layer (R3, 1,024 bytes, no tar entries) and the binary (R4, one
 file layer).
-Builder-only steps (`COPY` manifests, `cargo fetch`, `COPY . .`,
-`cargo build --release --locked`) affect build cache, not the shipped layer
-count. Size gate for the whole runtime image: 112 MiB per
-`scripts/container-smoke.py`; release profile targets the 256 MiB `lite`
-ceiling from ADR 0001.
+The current builder uses `cargo rustc --release --locked --package two-bot --bin two-bot`
+and requests packed relative ELF relocations for the executable. The Debian
+13 runtime loader supports this format. The runtime image has a 112 MiB
+uncompressed size gate in `scripts/container-smoke.py`. The release profile
+targets the 256 MiB `lite` ceiling from ADR 0001.
 
 ## Measured sample image
 

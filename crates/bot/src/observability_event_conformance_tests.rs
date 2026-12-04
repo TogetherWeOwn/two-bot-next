@@ -191,7 +191,7 @@ const STARTUP_ERROR_CLASSES: [&str; 10] = [
 
 // `crates/bot/src/main.rs`: boot/startup diagnostics owned by
 // `docs/startup-diagnostics.md`.
-const MAIN_RS_ADJACENT: [&str; 14] = [
+const MAIN_RS_ADJACENT: [&str; 15] = [
     "internal-action startup refused",
     "eventsub startup refused",
     "config invalid; continuing with safe defaults",
@@ -199,6 +199,7 @@ const MAIN_RS_ADJACENT: [&str; 14] = [
     "DISCORD_GATEWAY_URL must be valid UTF-8",
     "DISCORD_GATEWAY_URL must be a loopback mock websocket address",
     "boot command registry synchronization failed",
+    "row staging requires a lane database and no Discord credentials",
     "database initialization failed; exiting for supervisor restart",
     "moderation_disable_refused: boot refused with moderation/automation disabled while releases are owed; complete or cancel them, or set TWO_ALLOW_OWED_RELEASES=1 to override",
     "moderation_disable_override: booting with moderation/automation disabled while releases are owed; members may stay banned and channels locked",
