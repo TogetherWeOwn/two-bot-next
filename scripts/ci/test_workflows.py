@@ -91,6 +91,7 @@ JOB_INVENTORY = {
     "staging-migrate.yml": {"plan", "claim", "apply"},
     "staging-migrate-reviewed.yml": {"authorize", "plan", "apply"},
     "production-migrate.yml": {"plan", "claim", "apply"},
+    "production-statbot-backfill.yml": {"guard", "backfill"},
     "deploy-production-recovery.yml": {"fence", "inverse", "restore"},
     "deploy-production-interrupted.yml": {"admit", "database", "restart"},
     # On-demand staging automatic recovery proof plus the manual Worker-only drill.
@@ -5383,6 +5384,11 @@ def workflow_policy_errors(workflows):
             # the generic environment scan below would flag its staging
             # Environment binding.
             errors.extend(staging_ownership_status_errors(workflow))
+            continue
+        if name == "production-statbot-backfill.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "dd9b304b5e3f34d19065752f478dd5d4dd07787d890f5cadfaede059d5116822":
+                errors.append(f"{name}: reviewed backfill protection graph changed")
             continue
         if name == "production-ownership-status.yml":
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
@@ -13148,6 +13154,9 @@ for (const optIn of ["false", "true"]) {
                         expected = {"contents": "read", "actions": "read", "checks": "read", "deployments": "write"}
                     elif (name, job_id) == ("deploy-production.yml", "guard"):
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif (name, job_id) == ("production-statbot-backfill.yml", "guard"):
+                        # Read the Environment and branch policies without checking out code.
+                        expected = {"actions": "read"}
                     elif (name, job_id) == ("deploy-music-production.yml", "guard"):
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}

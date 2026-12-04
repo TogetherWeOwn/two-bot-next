@@ -8,7 +8,10 @@
 //! stamped build identity, so a deploy records what it serves without
 //! judging readiness.
 
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use axum::{http::StatusCode, routing::get, Json, Router};
 use tokio::{net::TcpListener, sync::RwLock};
@@ -72,6 +75,7 @@ pub struct SharedState {
     /// the next edge. Shared by `/ops/summary` and `/ops/backfill` through
     /// the cloned state, so the two endpoints never double-log one outage.
     pub ops_snapshot_failed: Arc<AtomicBool>,
+    pub(crate) statbot_capture_active: Arc<AtomicBool>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
 }
@@ -87,6 +91,7 @@ impl SharedState {
             music_callback: None,
             gateway_fail_injected: false,
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
+            statbot_capture_active: Arc::default(),
             privileged_intent_grants: Arc::default(),
         }
     }
@@ -280,6 +285,7 @@ pub(crate) struct ReadinessReport {
     pub(crate) build_revision: &'static str,
     pub(crate) build_id: &'static str,
     pub(crate) deploy_id: &'static str,
+    pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
 }
@@ -316,6 +322,7 @@ pub(crate) async fn readiness(
             build_revision: option_env!("BOT_BUILD_REVISION").unwrap_or("unknown"),
             build_id: option_env!("BOT_BUILD_ID").unwrap_or("unknown"),
             deploy_id: option_env!("BOT_DEPLOY_ID").unwrap_or("unknown"),
+            statbot_capture_active: state.statbot_capture_active.load(Ordering::Relaxed),
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
         },
     )
@@ -793,11 +800,9 @@ mod tests {
             two_bot_discord::ratelimit_guard::RateLimitGuard::new(Default::default()).unwrap(),
         );
         guard.observe_status(401, true);
-        let app = router_with_guard(
-            state(GatewayState::Connected),
-            crate::jobs::statuses(&[], true),
-            guard,
-        );
+        let state = state(GatewayState::Connected);
+        state.statbot_capture_active.store(true, Ordering::Relaxed);
+        let app = router_with_guard(state, crate::jobs::statuses(&[], true), guard);
         let response = app
             .clone()
             .oneshot(
@@ -813,6 +818,7 @@ mod tests {
             .await
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["statbot_capture_active"], true);
         assert!(value["components"]
             .as_array()
             .unwrap()

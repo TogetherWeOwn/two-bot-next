@@ -326,6 +326,51 @@ Burst triage:
 
 ## Bounded historical message metadata
 
+### Production
+
+Use the protected `production Statbot backfill` workflow on main after the
+protected capture deploy has served `/readyz` with `statbot_capture_active: true`
+and retention Execute is verified.
+The `production-backfill` Environment requires an independent reviewer and a
+main-only branch policy. Bind the approved historically public channel ID,
+production writer and Discord admission credentials there. The database login
+needs the existing history writer and admission grants, plus scoped delete
+and update access for restore. Verify the approved grants before binding it.
+
+Dispatch `dry-run` first. The runner reads a single page through the live bot's
+Discord REST admission lane and leaves history and the cursor unchanged.
+Pin the exclusive Discord snowflake at live capture start as `before` in
+the Environment and dispatch. This keeps the first page behind live capture.
+Use `start` for the first apply and the exact stored channel checkpoint for
+later applies. Each dispatch handles at most 100 source rows and 120 seconds.
+The page and checkpoint commit together. Check the stored cursor before
+retrying a failed or cancelled run.
+If the run stops during commit, compare the cursor's `updated_at` with the
+pending receipt from the step summary. Keep that receipt and backup reference
+for recovery before dispatching another page.
+If the runner loses the summary, stop dispatches and verify the cursor's `updated_at`
+against the failed run. Use RFC 3339 UTC with full microsecond precision for the receipt.
+Recover the preimage hash from the same backup with the
+[UTC baseline and hash queries](../crates/cutover/src/backfill_metadata_restore.rs).
+Count the run's surviving raw rows and daily buckets using the
+[restore predicates](../crates/cutover/src/backfill_metadata_restore.sql).
+
+Before apply, take a fresh provider backup and restore it to a separate
+PlanetScale branch with fresh credentials. Pin the backup reference, UTC
+creation time, copy branch ID and copy credential in the protected Environment.
+Use the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
+for isolated Bot and Web readbacks and same-day cleanup. The runner rehearses
+the exact forward page and inverse on the copy, compares the daily and cursor
+preimage and the raw keys and daily projection, and refuses live commit on a
+mismatch. It reports counts and a restore receipt without message metadata.
+
+Stop new dispatches on regression. To undo the latest committed page, restore
+the same backup onto a new isolated branch, pin it in the Environment and
+dispatch `restore` with that page's receipt. The inverse deletes only raw
+rows stamped by that run, restores only its affected daily buckets and
+rewinds its cursor. It refuses to rewind over a later checkpoint. Keep the
+Worker/image rollback separate and use takeover for that protected rollback.
+
 After Privacy Policy v10 is live and raw retention is in execute mode, run
 `backfill-metadata --apply --guild <id> --channel <id>` with `TWO_ANALYTICS_BACKFILL_ENABLED=1`,
 `TWO_DATABASE_URL`, and `DISCORD_TOKEN` (or `DISCORD_BOT_TOKEN`). The live guild also needs
