@@ -91,6 +91,7 @@ JOB_INVENTORY = {
     "staging-migrate.yml": {"plan", "claim", "apply"},
     "staging-migrate-reviewed.yml": {"authorize", "plan", "apply"},
     "production-migrate.yml": {"plan", "claim", "apply"},
+    "production-statbot-backfill.yml": {"guard", "backfill"},
     "deploy-production-recovery.yml": {"fence", "inverse", "restore"},
     "deploy-production-interrupted.yml": {"admit", "database", "restart"},
     # On-demand staging automatic recovery proof plus the manual Worker-only drill.
@@ -5383,6 +5384,11 @@ def workflow_policy_errors(workflows):
             # the generic environment scan below would flag its staging
             # Environment binding.
             errors.extend(staging_ownership_status_errors(workflow))
+            continue
+        if name == "production-statbot-backfill.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "6d65bbfe9bebae8a3d5b2274b6f6999e187faff586de53ea86ff679914d66e9e":
+                errors.append(f"{name}: reviewed backfill protection graph changed")
             continue
         if name == "production-ownership-status.yml":
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
