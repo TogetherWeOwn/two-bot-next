@@ -13,7 +13,8 @@
 use sqlx::PgPool;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, RetentionMode, RetentionReport,
+    handle_guild_delete, register_external_guild, request_user_deletion, run_retention,
+    run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -45,6 +46,122 @@ async fn database() -> Option<TestDatabase> {
 
 async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn external_guild_admission_and_departure_remain_guild_scoped() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let home = OTHER_GUILD;
+    let other_external = "333333333333333335";
+    let guilds = [GONE_GUILD, home, other_external];
+    for guild in guilds {
+        sqlx::query(
+            "INSERT INTO event_store (guild_id, event_type, user_id, event_time, dedup_key)
+             SELECT $1, kind, $2, now(), $1 || kind FROM unnest(ARRAY[
+                  'VOICE_STATE_UPDATE', 'GUILD_AUDIT_LOG_ENTRY_CREATE', 'MESSAGE_POLL_VOTE_ADD'
+             ]) AS events(kind)",
+        )
+        .bind(guild)
+        .bind(MEMBER)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let captures = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT guild_id, count(*) FROM event_store GROUP BY guild_id ORDER BY guild_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let settings = || async {
+        sqlx::query_as::<_, (String, bool, bool, bool)>(
+            "SELECT guild_id, presence_enabled, activity_enabled, voice_enabled
+             FROM guild_analytics_settings ORDER BY guild_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let initial_captures = captures().await;
+    assert_eq!(initial_captures.len(), guilds.len());
+
+    register_external_guild(pool, GONE_GUILD).await.unwrap();
+    assert_eq!(
+        settings().await,
+        [(GONE_GUILD.to_owned(), false, false, false)]
+    );
+    sqlx::query("UPDATE guild_analytics_settings SET voice_enabled = TRUE WHERE guild_id = $1")
+        .bind(GONE_GUILD)
+        .execute(pool)
+        .await
+        .unwrap();
+    let configured = settings().await;
+
+    assert!(!handle_guild_delete(pool, GONE_GUILD, Some(true))
+        .await
+        .unwrap());
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        0
+    );
+    handle_guild_delete(pool, GONE_GUILD, None).await.unwrap();
+    // Force seeding to fail after cancellation would have run. The same
+    // departure remains pending until a complete rejoin can commit.
+    sqlx::query("ALTER TABLE guild_analytics_settings ADD CONSTRAINT fixture_seed_refusal CHECK (FALSE) NOT VALID")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(register_external_guild(pool, GONE_GUILD).await.is_err());
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        1
+    );
+    sqlx::query("ALTER TABLE guild_analytics_settings DROP CONSTRAINT fixture_seed_refusal")
+        .execute(pool)
+        .await
+        .unwrap();
+    register_external_guild(pool, GONE_GUILD).await.unwrap();
+    register_external_guild(pool, GONE_GUILD).await.unwrap();
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        0
+    );
+    assert_eq!(settings().await, configured);
+
+    handle_guild_delete(pool, GONE_GUILD, Some(false))
+        .await
+        .unwrap();
+    handle_guild_delete(pool, GONE_GUILD, None).await.unwrap();
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        1
+    );
+    let v12 = V12Cutover::from_setting(Some("2026-01-01T00:00:00Z"));
+    let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, v12)
+        .await
+        .unwrap();
+    assert_eq!(dry.guild_rows_purged, 3);
+    assert_eq!(captures().await, initial_captures);
+    let execute = run_retention_with_cutover(pool, RetentionMode::Execute, v12)
+        .await
+        .unwrap();
+    assert_eq!(
+        (execute.guild_rows_purged, execute.guild_purges_failed),
+        (3, 0)
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        0
+    );
+    assert_eq!(
+        captures().await,
+        [(home.to_owned(), 3), (other_external.to_owned(), 3)]
+    );
+    assert_eq!(settings().await, configured);
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

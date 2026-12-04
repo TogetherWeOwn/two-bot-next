@@ -1252,9 +1252,35 @@ pub async fn handle_guild_delete(
 /// [`handle_guild_delete`].
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
+    cancel_guild_purge_with(pool, guild_id).await
+}
+
+/// Admit an available external guild. Cancel a pending purge and seed its
+/// analytics switches together so a failed seed cannot consume the queue.
+/// A guild starts with collection off. Replayed creates and rejoins preserve
+/// any settings the guild already has. Callers must establish guild admission.
+pub async fn register_external_guild(pool: &PgPool, guild_id: &str) -> Result<(), sqlx::Error> {
+    validate_snowflake(guild_id)?;
+    let mut tx = pool.begin().await?;
+    cancel_guild_purge_with(&mut *tx, guild_id).await?;
+    sqlx::query(
+        "INSERT INTO guild_analytics_settings
+            (guild_id, presence_enabled, activity_enabled, voice_enabled)
+         VALUES ($1, FALSE, FALSE, FALSE) ON CONFLICT (guild_id) DO NOTHING",
+    )
+    .bind(guild_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+async fn cancel_guild_purge_with<'c>(
+    executor: impl sqlx::Executor<'c, Database = sqlx::Postgres>,
+    guild_id: &str,
+) -> Result<bool, sqlx::Error> {
     let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
         .bind(guild_id)
-        .execute(pool)
+        .execute(executor)
         .await?
         .rows_affected();
     Ok(removed > 0)
