@@ -511,7 +511,7 @@ test("Durable Object responses carry the decided set", async (t) => {
   assertHardened(metricsNonOk.headers, "do metrics 504 non-ok");
   await metricsNonOk.text();
 
-  t.mock.method(bot, "containerFetch", async () => new Response("m 1\n".repeat(20000)));
+  t.mock.method(bot, "containerFetch", async () => new Response("m 1\n".repeat(25000)));
   const metricsHuge = await bot.fetch(doRequest("/ops/metrics"));
   assert.equal(metricsHuge.status, 502);
   assertHardened(metricsHuge.headers, "do metrics 502");
