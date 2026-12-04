@@ -3217,7 +3217,9 @@ jobs:
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
               db-compat=false migrations=false workflow-fixtures=false nextest=false)
-          elif [[ "$EVENT_NAME" == pull_request && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          elif [[ "$EVENT_NAME" == pull_request && "$REUSE" == false &&
+                  ( "$FULL_SUITE" == true || "$FULL_SUITE" == false ) &&
+                  "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
