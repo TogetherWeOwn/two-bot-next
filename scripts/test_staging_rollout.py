@@ -1254,6 +1254,16 @@ class OrchestrationTests(OfflineTestCase):
         self.assertEqual(generated["env"]["production"]["vars"], {"PRESERVED": "production-fixture"})
         self.assertEqual(self.config.read_text(), CONFIG)
 
+    def test_prepare_uses_admitted_runtime_context_for_staging(self):
+        self.args.image_context = self.root / "runtime-image"
+        self.prepare_baseline()
+        generated = json.loads(Path(self.args.deploy_config).read_text())
+        container = generated["env"]["staging"]["containers"][0]
+        self.assertEqual(container["image"], str(self.args.image_context / "Dockerfile"))
+        self.assertEqual(container["image_build_context"], str(self.args.image_context))
+        self.assertNotIn("image_vars", container)
+        self.assertEqual(container["rollout_kind"], "full_auto")
+
     def test_prepare_with_drill_flag_injects_only_generated_staging_vars(self):
         config = CONFIG + '[env.staging.vars]\nTWO_DEPLOY_ENV = "staging"\n'
         self.config.write_text(config)
