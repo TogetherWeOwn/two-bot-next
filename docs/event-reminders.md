@@ -4,7 +4,7 @@ Going and Interested RSVPs receive one reminder in the scheduled event's channel
 on the first available scheduler tick in the final **15 minutes** before its
 start. Declined RSVPs are not included. Cancelled, completed, already-active,
 past, channel-less and attendee-less events in the event mirror are skipped.
-The lead time is fixed; there is no configuration or new RSVP command option.
+Fifteen minutes is the default when no guild reminder rule is saved.
 
 Reminders are **channel-only, never DMs**. Attendees are shown as `<@id>` mentions,
 but the closed outbound mention policy suppresses notifications. Event-controlled
@@ -59,5 +59,5 @@ per guild rather than recycling replay evidence.
 
 Do not reset fences based on a missing channel-history result or Discord's short
 nonce-deduplication window. Inspect the event channel and audit facts instead.
-Rolling back the code stops reminder scans; preserve the audit rows. No schema,
-permission, command publication or production-enable changes accompany this slice.
+Preserve the audit rows during a rollback. A previous reminder-capable build
+uses the original 15-minute window.

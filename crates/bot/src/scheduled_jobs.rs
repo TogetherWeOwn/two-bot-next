@@ -229,19 +229,21 @@ async fn remind_event_attendees(
     guild: &str,
     clock: &impl Fn() -> u64,
 ) -> Result<(), ErrorClass> {
-    use two_bot_core::event_reminder_store::{begin_event_reminder_delivery, due_event_reminders};
+    use two_bot_core::event_reminder_store::{
+        begin_event_reminder_delivery_with_clock, due_event_reminders,
+    };
 
     for event in due_event_reminders(pool, guild, clock())
         .await
         .map_err(reminder_database)?
     {
-        let now = clock();
-        if !begin_event_reminder_delivery(pool, guild, &event, now)
+        if !begin_event_reminder_delivery_with_clock(pool, guild, &event, clock)
             .await
             .map_err(reminder_database)?
         {
             continue;
         }
+        let now = clock();
         let (outcome, reason) = if let Some(content) = event_reminder_content(guild, &event) {
             match rest
                 .post_message_confirmed(&event.channel_id, &content, &random_nonce())

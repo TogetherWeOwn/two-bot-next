@@ -766,3 +766,6 @@ VALUES ('100000000000000001', decode(repeat('7b', 32), 'hex'), '2026-11-30T00:00
 INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
 VALUES ('100000000000000001', sha256('100000000000000001:100000000000000002'::bytea),
         '2026-11-30T00:00:00Z');
+
+INSERT INTO guild_event_tools (guild_id, templates, lead_minutes)
+VALUES ('100000000000000001', '{"1":{"title":"Guild games"}}', 45);
