@@ -1,14 +1,14 @@
 """Verify the bounds and database identities for a protected history page."""
 
 import datetime as dt
-import json
 import os
 import re
 import subprocess
 import time
 
 from production_schema_gate import pins_from_url, verify_binding
-from schema_gate_common import Refused, require, unique_object
+from schema_gate_common import Refused, require
+from script_intake import decode_json
 
 GUILD = "326474832151838730"
 SNOWFLAKE = r"[1-9][0-9]{15,19}"
@@ -104,7 +104,10 @@ def require_capture(origin, seconds):
     )
     body, _, code = reply.stdout.rpartition(b"\n")
     require(code == b"200" and len(body) <= 65_536, "production readiness refused")
-    report = json.loads(body, object_pairs_hook=unique_object)
+    try:
+        report = decode_json(body)
+    except (ValueError, RecursionError):
+        raise Refused("production readiness refused") from None
     require(isinstance(report, dict) and report.get("statbot_capture_active") is True,
             "capture readiness is unavailable")
 
