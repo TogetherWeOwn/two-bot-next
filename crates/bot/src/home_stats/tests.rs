@@ -1,0 +1,123 @@
+use super::*;
+use time::Duration;
+use two_bot_cutover::{db::CutoverDb, privacy};
+use two_bot_testsupport::TestDatabase;
+
+#[tokio::test]
+async fn rolls_up_retained_events_and_reflects_privacy_changes() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        return;
+    };
+    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("disposable database");
+    let pool = fixture.pool();
+    let guild = 100_000_000_000_000_001;
+    let now = OffsetDateTime::now_utc();
+
+    // Both message key shapes can exist during catch-up. Voice includes a
+    // day-boundary crossing, a mute update, a channel move and a fresh IDENTIFY.
+    sqlx::query(
+        "INSERT INTO event_store
+             (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key)
+         SELECT CASE WHEN e.key = 'foreign' THEN '100000000000000002' ELSE $1 END,
+                e.kind, $2::timestamptz - e.hours * interval '1 hour',
+                e.member, e.channel, e.message, e.key
+         FROM (VALUES
+             ('MESSAGE_CREATE', 2, '200000000000000001', '300000000000000001', '401', 'MESSAGE_CREATE:401'),
+             ('MESSAGE_CREATE', 2, '200000000000000001', '300000000000000001', '401', 'activity:message:100000000000000001:300000000000000001:401'),
+             ('MESSAGE_CREATE', 1, '200000000000000002', '300000000000000002', '402', 'MESSAGE_CREATE:402'),
+             ('MESSAGE_CREATE', 25, '200000000000000003', '300000000000000001', '403', 'MESSAGE_CREATE:403'),
+             ('MESSAGE_CREATE', 200, '200000000000000003', '300000000000000001', '404', 'MESSAGE_CREATE:404'),
+             ('MESSAGE_CREATE', 721, '200000000000000004', '300000000000000003', '405', 'expired'),
+             ('MESSAGE_CREATE', 1, '200000000000000004', '300000000000000003', '406', 'foreign'),
+             ('MESSAGE_CREATE', -1, '200000000000000004', '300000000000000003', '407', 'future'),
+             ('GUILD_MEMBER_ADD', 2, '200000000000000001', NULL, NULL, 'join'),
+             ('GUILD_MEMBER_REMOVE', 1, '200000000000000003', NULL, NULL, 'leave'),
+             ('VOICE_STATE_UPDATE', 25, '200000000000000001', '300000000000000010', NULL, 'voice-presence:100000000000000001:old:1'),
+             ('VOICE_STATE_UPDATE', 23, '200000000000000001', '300000000000000010', NULL, 'voice-presence:100000000000000001:old:2'),
+             ('VOICE_STATE_UPDATE', 22, '200000000000000001', '300000000000000011', NULL, 'voice-presence:100000000000000001:old:3'),
+             ('VOICE_STATE_UPDATE', 21, '200000000000000001', NULL, NULL, 'voice-presence:100000000000000001:old:4'),
+             ('VOICE_STATE_UPDATE', 20, '200000000000000005', '300000000000000012', NULL, 'voice-presence:100000000000000001:old:5'),
+             ('VOICE_STATE_UPDATE', 19, '200000000000000005', NULL, NULL, 'voice-presence:100000000000000001:new:1'),
+             ('VOICE_STATE_UPDATE', 5, '200000000000000006', '300000000000000010', NULL, 'voice-presence:100000000000000001:new:2'),
+             ('VOICE_STATE_UPDATE', 4, '200000000000000006', NULL, NULL, 'voice-presence:100000000000000001:new:3')
+         ) AS e(kind, hours, member, channel, message, key)",
+    )
+    .bind(guild.to_string())
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("captured event shapes");
+
+    let report = read(pool, guild, now, Range::Day).await.expect("day");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (2, 14_400, 3)
+    );
+    assert_eq!((report.joins, report.leaves), (1, 1));
+    assert_eq!(report.text_channels[0].channel_id, "300000000000000001");
+    assert_eq!(report.text_channels[0].total, 1);
+    assert_eq!(report.voice_channels[0].channel_id, "300000000000000010");
+    assert_eq!(report.voice_channels[0].total, 10_800);
+    let report = read(pool, guild, now, Range::Week).await.expect("week");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (3, 18_000, 4)
+    );
+    let report = read(pool, guild, now, Range::Month).await.expect("month");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (4, 18_000, 4)
+    );
+    assert_eq!(report.text_channels[0].total, 3);
+
+    let db = CutoverDb::from_pool(pool.clone());
+    privacy::opt_out_member(&db, &guild.to_string(), "200000000000000001", "fixture")
+        .await
+        .expect("opt out and erase");
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id)
+                 VALUES ('pending', $1, '200000000000000003')",
+    )
+    .bind(guild.to_string())
+    .execute(pool)
+    .await
+    .expect("pending erasure");
+    let report = read(pool, guild, now, Range::Month)
+        .await
+        .expect("after opt out");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (1, 3_600, 2)
+    );
+    assert_eq!((report.joins, report.leaves), (0, 0));
+    assert_eq!(report.text_channels[0].channel_id, "300000000000000002");
+
+    privacy::set_analytics_settings(&db, &guild.to_string(), true, false, true)
+        .await
+        .expect("switch off activity");
+    let report = read(pool, guild, now, Range::Day)
+        .await
+        .expect("voice only");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (0, 3_600, 1)
+    );
+    assert!(report.text_channels.is_empty());
+    sqlx::query("INSERT INTO retention_guild_purge_queue (guild_id) VALUES ($1)")
+        .bind(guild.to_string())
+        .execute(pool)
+        .await
+        .expect("queue guild purge");
+    let report = read(pool, guild, now, Range::Day)
+        .await
+        .expect("purge queued");
+    assert_eq!(
+        (report.messages, report.voice_seconds, report.active_members),
+        (0, 0, 0)
+    );
+    assert!(report.voice_channels.is_empty());
+    fixture.close().await.expect("drop disposable database");
+}

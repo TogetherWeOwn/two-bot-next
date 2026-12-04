@@ -129,6 +129,24 @@ listed thread once per delivery. Counts reflect member erasure and opt-out
 as soon as the raw deletes commit and age out with the 30-day raw window.
 The reader has a two-second deadline and does not run as a background job.
 
+## Home server overview rollup
+
+The overview reads captured activity for the past 24 hours, 7 days or 30
+days. It counts distinct message IDs, membership joins and leaves, and
+distinct accounts with a message or recorded time in voice. Voice minutes
+come from bounded spans between state updates within the same gateway
+session. The read clips spans at the reporting boundary and omits spans
+whose end was never observed. The top five text and voice channels are
+ranked separately.
+
+The query uses a read-only transaction and caps both its statement time and
+its input rows. It uses the event-store sizing query marker and fails the
+whole report if a bound is exceeded. It uses
+the shortest raw retention window for all cohorts. It stores no derived
+rows, so no additional purge or retention job is needed. Opted-out accounts
+and pending erasures are excluded. Anonymous history totals are not used
+because they cannot support distinct accounts or reflect later erasure.
+
 ## Operations
 
 ### Lag threshold
