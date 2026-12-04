@@ -47,10 +47,10 @@ HEAVY_BLACKSMITH_RUNNER = (
     "&& github.ref == 'refs/heads/main') " + HEAVY_BLACKSMITH_SUFFIX
 )
 IMAGE_SMOKE_RUNNER = HEAVY_BLACKSMITH_PREFIX + "&& " + HEAVY_BLACKSMITH_PR + HEAVY_BLACKSMITH_SUFFIX
+SBOM_IMAGE_RUNNER = HEAVY_BLACKSMITH_RUNNER.replace("${{ ", "${{ inputs.allow_blacksmith && ", 1)
 HEAVY_BLACKSMITH_JOBS = {
     ("check.yml", "fuzz-compile"),
     ("pipeline-benchmark.yml", "benchmark"),
-    ("sbom.yml", "image"),
 }
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
@@ -68,6 +68,8 @@ CHECK_RUNNERS = {
 
 
 def expected_runner(workflow, job_id):
+    if (workflow, job_id) == ("sbom.yml", "image"):
+        return SBOM_IMAGE_RUNNER
     if (workflow, job_id) in HEAVY_BLACKSMITH_JOBS:
         return HEAVY_BLACKSMITH_RUNNER
     if workflow == "check.yml":

@@ -712,11 +712,12 @@ missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation, SBOM image scanning and the pipeline benchmark can use this
-route on same-repository PRs into `main` and on `main` pushes, schedules and
-dispatches. Container smoke can use it on the same-repository PRs. Main image
-builds, the SBOM verifier and protected staging and production jobs use GitHub
-runners. Forks, stacked PRs, merge queue runs and any closed cutoff use
+Fuzz compilation, CI SBOM image scanning and the pipeline benchmark can use
+this route on same-repository PRs into `main` and on `main` pushes, schedules
+and dispatches. Only `check.yml` opts into SBOM image scan routing. SBOMs for
+release publication, main image builds, the SBOM verifier and protected staging
+and production jobs use GitHub runners. Container smoke can use Blacksmith on
+the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
 `ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
 the account-wide cutoff. Compare benchmark timings and timeouts with a hosted
 control before enabling the pilot. The committed latency baseline came from

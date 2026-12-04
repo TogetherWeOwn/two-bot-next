@@ -22,7 +22,7 @@ import yaml
 from runner_policy import (
     CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
     IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
-    RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
+    RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -12581,6 +12581,7 @@ for (const optIn of ["false", "true"]) {
             "github.ref": "refs/pull/42/merge",
             "vars.CI_BLACKSMITH_HEAVY": "true",
             "vars.CI_BLACKSMITH_2VCPU": label,
+            "inputs.allow_blacksmith": True,
         }
         cases = (
             ("same-repository PR to main", {}, label),
@@ -12604,11 +12605,23 @@ for (const optIn of ["false", "true"]) {
             with self.subTest(workflow=workflow, job=job):
                 expression = self.workflows[workflow]["jobs"][job]["runs-on"]
                 pr_only = job == "container"
-                self.assertEqual(expression, IMAGE_SMOKE_RUNNER if pr_only else HEAVY_BLACKSMITH_RUNNER)
+                expected = {"container": IMAGE_SMOKE_RUNNER, "image": SBOM_IMAGE_RUNNER}
+                self.assertEqual(expression, expected.get(job, HEAVY_BLACKSMITH_RUNNER))
                 main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
                                     PUBLIC_RUNNER if pr_only else label)
                                    for event in ("push", "schedule", "workflow_dispatch"))
                 self.assert_runner_cases(expression, defaults, cases + main_cases)
+
+        sbom = self.workflows["sbom.yml"]
+        opt_in = sbom["on"]["workflow_call"]["inputs"]["allow_blacksmith"]
+        self.assertEqual(opt_in["type"], "boolean")
+        self.assertEqual(opt_in["default"], "false")
+        self.assertEqual(self.workflows["check.yml"]["jobs"]["supply-chain"]["with"]["allow_blacksmith"], "true")
+        self.assertNotIn("allow_blacksmith", self.workflows["release.yml"]["jobs"]["release-sbom"]["with"])
+        self.assert_runner_cases(sbom["jobs"]["image"]["runs-on"], defaults, (
+            ("release dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                                  "inputs.allow_blacksmith": False}, PUBLIC_RUNNER),
+        ))
 
     def assert_runner_cases(self, expression, defaults, cases):
         expression = expression.removeprefix("${{").removesuffix("}}").strip()
@@ -12619,7 +12632,7 @@ for (const optIn of ["false", "true"]) {
                 # the spelling of the label returned from the variable.
                 text = re.sub(r"toJSON\((github\.[\w.]+)\)",
                               lambda match: repr(json.dumps(context[match[1]])), expression)
-                text = re.sub(r"\b(?:github|vars)\.[\w.]+",
+                text = re.sub(r"\b(?:github|vars|inputs)\.[\w.]+",
                               lambda match: repr(context[match[0]]), text)
                 tree = ast.parse(text.replace("&&", " and ").replace("||", " or "), mode="eval")
                 allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare,

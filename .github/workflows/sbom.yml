@@ -7,6 +7,10 @@ on:
         description: Exact source SHA or published release tag to inventory
         required: true
         type: string
+      allow_blacksmith:
+        description: Permit the CI runner pilot for this scan. Release inventories use the default.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -17,7 +21,7 @@ jobs:
       contents: read
     # Runner routing: see the note on `check` in check.yml.
     runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      ${{ inputs.allow_blacksmith && github.repository == 'TogetherWeOwn/two-bot-next'
       && vars.CI_BLACKSMITH_HEAVY == 'true'
       && (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository

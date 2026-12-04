@@ -71,6 +71,7 @@ jobs:
     uses: ./.github/workflows/sbom.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      allow_blacksmith: true
 
   audio-receive:
     name: audio receive privacy
