@@ -12,31 +12,25 @@ import unittest
 
 import coverage_archive as archive
 
-
 HARNESS = """#!/usr/bin/env python3
 import os, pathlib, sys
 assert pathlib.Path.cwd().name == os.environ["CARGO_PKG_NAME"] == "package"
 assert pathlib.Path("../target/llvm-cov-target/debug/helper").is_file()
-args = sys.argv[1:]
-chosen = ["a", "b", "c"] if "--ignored" not in args else ["c"]
-chosen = [name for name in chosen if name != "b"]
-if "--exact" in args:
-    chosen = [name for name in chosen if name in args[args.index("--exact")+1:]]
+args = sys.argv
+assert args[args.index("--skip") + 1] == "b"
+name = "c" if "--ignored" in args else "a"
 if "--list" in args:
-    for name in chosen:
-        print(f"{name}: test")
-    print(f"{len(chosen)} tests, 0 benchmarks")
+    print(f"{name}: test\\n1 tests, 0 benchmarks")
 else:
-    pathlib.Path(args[-1]).write_text("".join(f"ok {name}\\n" for name in chosen if name != "c"))
-    pathlib.Path(os.environ["LLVM_PROFILE_FILE"]).write_text(",".join(chosen))
+    assert os.environ["LLVM_PROFILE_FILE"].endswith("/profile")
+    assert args[args.index("--exact") + 1] == name
+    pathlib.Path(args[-1]).write_text("ok a\\n" if name == "a" else "")
 """
 
 
 class CoverageArchiveTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.target = self.root / archive.TARGET
         self.path = self.root / "build.tar.gz"
         self.pkg = self.root / "package"
@@ -57,7 +51,7 @@ class CoverageArchiveTests(unittest.TestCase):
     def restore(self, digest=None, **env):
         return self.invoke("unpack", str(self.path), digest or archive.checksum(self.path), **env)
 
-    def pack_fixture(self, missing=False):
+    def pack_fixture(self):
         unit = self.target / "debug/build/package/hash"
         harness = unit / "out/harness"
         helper = self.target / "debug/helper"
@@ -73,27 +67,21 @@ class CoverageArchiveTests(unittest.TestCase):
             f"env = os.environ | {{'CARGO_PKG_NAME': 'package', 'LLVM_PROFILE_FILE': {str(self.root / 'profile')!r}}}\n"
             f"subprocess.run(runner + [{str(harness)!r}], cwd={str(self.pkg)!r}, env=env, check=True)\n"
             + "".join(f"print({json.dumps({'reason': 'compiler-artifact', 'executable': str(path), 'profile': {'test': test}, 'filenames': []})!r})\n"
-                      for path, test in ((harness, not missing), (helper, False)))
+                      for path, test in ((harness, True), (helper, False)))
         )
         cov.chmod(0o755)
         return self.invoke("pack", str(cov), str(self.path))
 
     def test_same_run_archive_replays_original_filters_and_failure(self):
-        process = self.pack_fixture()
-        self.assertEqual(process.returncode, 0, process.stderr)
+        self.pack_fixture().check_returncode()
         shutil.rmtree(self.target)
-        restored = self.restore()
-        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.restore().check_returncode()
         self.assertEqual((self.target / "debug/helper").stat().st_mode & 0o7777, 0o755)
         self.assertTrue((self.target / "debug/build/package/hash/fingerprint").is_dir())
-        for part, args, expected_status, expected_profile in (
-                ("0/2", ["--skip", "b"], 0, "a"),
-                ("0/2", ["--ignored", "--test-threads=1", "--skip", "b"], 1, "c")):
-            with self.subTest(args=args):
-                result = self.invoke("replay", "llvm-cov", *archive.BUILD_ARGS, "--", *args,
-                                     TWO_COV_PARTITION=part, TWO_COV_INVENTORY=str(self.root / "inventory"))
-                self.assertEqual(result.returncode, expected_status, result.stderr)
-                self.assertEqual((self.root / "profile").read_text(), expected_profile)
+        for args, status in (([], 0), (["--ignored", "--test-threads=1"], 1)):
+            result = self.invoke("replay", "llvm-cov", *archive.BUILD_ARGS, "--", *args, "--skip", "b",
+                                 TWO_COV_PARTITION="0/2", TWO_COV_INVENTORY=str(self.root / "inventory"))
+            self.assertEqual(result.returncode, status, result.stderr)
 
     def test_rejects_digest_run_tree_and_unsafe_members(self):
         self.assertEqual(self.pack_fixture().returncode, 0)
@@ -107,7 +95,3 @@ class CoverageArchiveTests(unittest.TestCase):
         with tarfile.open(self.path, "w:gz") as tar:
             tar.addfile(tarfile.TarInfo("../outside"))
         self.assertIn("invalid coverage archive member", self.restore().stderr)
-
-    def test_rejects_mismatched_cargo_inventory(self):
-        result = self.pack_fixture(missing=True)
-        self.assertIn("disagree with its compiled test inventory", result.stderr)

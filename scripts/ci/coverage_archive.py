@@ -53,7 +53,6 @@ export CARGO="$COVERAGE_REAL_CARGO"
 exec "$CARGO" "$@"
 """)
         cargo.chmod(0o700)
-        # The Cargo runner records each invocation without executing the harness.
         runner_var = f"CARGO_TARGET_{os.uname().machine.upper()}_UNKNOWN_LINUX_GNU_RUNNER"
         env = os.environ | {runner_var: f"python3 {Path(__file__).resolve()} record",
                             "COVERAGE_INVOCATIONS": str(plan), "CARGO": str(cargo),
@@ -76,14 +75,11 @@ exec "$CARGO" "$@"
             if path.is_relative_to(target):
                 files.update(path.glob("*.so*"))
     with tarfile.open(archive, "w:gz", compresslevel=1, dereference=True) as tar:
-        for path in sorted(files):
-            tar.add(path, path.relative_to(target), recursive=False)
         # Cargo 1.100 puts harnesses in build-unit out/ directories. Without
         # this marker llvm-cov mistakes them for build-script outputs.
         markers = {path.parent.parent / "fingerprint" for path in files if path.parent.name == "out"}
-        for marker in sorted(markers):
-            if marker.is_dir():
-                tar.add(marker, marker.relative_to(target), recursive=False)
+        for path in sorted(files | {marker for marker in markers if marker.is_dir()}):
+            tar.add(path, path.relative_to(target), recursive=False)
         data = json.dumps({"binding": binding, "tests": tests}).encode()
         entry = tarfile.TarInfo(MANIFEST)
         entry.size = len(data)

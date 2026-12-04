@@ -65,7 +65,7 @@ JOB_INVENTORY = {
                   # selects the legs, the shard matrix runs them, and
                   # `patch-coverage` merges and gates, so the unit-test signal
                   # and the coverage verdict fail independently.
-                  "rust-tests", "coverage-plan", "coverage-build", "coverage-shard",
+                  "rust-tests", "coverage-plan", "coverage-build", "coverage-shard", "coverage-archive-shard",
                   "patch-coverage", "ignored-db-stores", "ignored-db-runtime",
                   # Compile-only libFuzzer build, gated by ci-ok like the Rust lanes.
                   "fuzz-compile",
@@ -7718,6 +7718,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(qualified, name)
         mutated = deepcopy(self.workflows)
         jobs = mutated["check.yml"]["jobs"]
+        jobs.pop("coverage-archive-shard")
         touched = 0
         for job in jobs.values():
             for candidate in job.get("steps", []):
@@ -7902,7 +7903,11 @@ class WorkflowTests(unittest.TestCase):
     def test_coverage_shard_matrix_comes_from_the_plan(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         build = self.workflows["check.yml"]["jobs"]["coverage-build"]
+        replay = self.workflows["check.yml"]["jobs"]["coverage-archive-shard"]
         self.assertEqual((build["container"], build["runs-on"]), (job["container"], job["runs-on"]))
+        self.assertTrue(all(replay[key] == job[key] for key in ("container", "runs-on", "env", "steps")))
+        self.assertNotIn("coverage-build", job["needs"])
+        self.assertIn("coverage-build", replay["needs"])
         self.assertEqual(job.get("name"), "coverage shard")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
@@ -7913,6 +7918,8 @@ class WorkflowTests(unittest.TestCase):
         # every shard reports its own verdict and timing.
         self.assertEqual(strategy.get("fail-fast"), "false")
         self.assertIn("needs.coverage-plan.outputs.matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.local-matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.archive-matrix", replay["strategy"]["matrix"])
         self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
         upload = next(
             step for step in job["steps"]
@@ -12192,7 +12199,7 @@ for (const optIn of ["false", "true"]) {
         }
         installers = {job: steps for job, steps in installers.items() if steps}
         self.assertEqual(set(installers), {
-            "check", "rust-tests", "coverage-plan", "coverage-shard",
+            "check", "rust-tests", "coverage-plan", "coverage-shard", "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
             "moderation-db", "community-db", "feeds-db",
             "fuzz-compile",

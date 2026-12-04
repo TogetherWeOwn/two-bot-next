@@ -30,10 +30,7 @@ on:
         description: Pin native Rust test binaries to one allowed CPU for flake validation
         type: boolean
         default: false
-      coverage_archive_baseline:
-        description: Measure the original per-shard coverage build on this revision
-        type: boolean
-        default: false
+      coverage_archive_baseline: {description: Measure the original per-shard coverage build, type: boolean, default: false}
 
 permissions: {}
 
@@ -1132,6 +1129,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      local-matrix: ${{ steps.plan.outputs.local-matrix }}
+      archive-matrix: ${{ steps.plan.outputs.archive-matrix }}
       expected-shards: ${{ steps.plan.outputs.expected-shards }}
       legs: ${{ steps.plan.outputs.legs }}
       widened: ${{ steps.plan.outputs.widened }}
@@ -1222,6 +1221,9 @@ jobs:
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
           ]
+          archive = [entry for entry in include if entry["legs"].startswith(
+              ("sweep-nonignored:1/", "sweep-nonignored:2/"))]
+          assert len(archive) == min(2, count - 1), shards
           print(f"coverage plan: {len(legs)} legs in {len(nonempty)} shards "
                 f"(widened={plan['widened']}): {plan['reason']}")
           print(f"legs: {' '.join(legs)}")
@@ -1229,6 +1231,8 @@ jobs:
               print(f"shard {entry['shard_index']}: {entry['legs']}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
+              out.write(f"local-matrix={json.dumps({'include': [entry for entry in include if entry not in archive]})}\n")
+              out.write(f"archive-matrix={json.dumps({'include': archive})}\n")
               out.write(f"expected-shards={len(nonempty)}\n")
               out.write(f"legs={' '.join(legs)}\n")
               out.write(f"widened={str(plan['widened']).lower()}\n")
@@ -1239,17 +1243,17 @@ jobs:
     name: coverage shard
     permissions:
       contents: read
-    needs: [job-inputs, coverage-plan, coverage-build]
+    needs: [job-inputs, coverage-plan]
     # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
     # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: ${{ always() && !cancelled() && needs.job-inputs.outputs.rust != 'false' && needs.coverage-plan.result == 'success' }}
+    if: needs.job-inputs.outputs.rust != 'false'
     # One shard per matrix entry from the planner; a failing shard must not
     # cancel its siblings, so every shard reports its own verdict and timing.
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.coverage-plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix || needs.coverage-plan.outputs.local-matrix) }}
     # Runner routing: see the note on `check`.
-    runs-on: >-
+    runs-on: &coverage_runner >-
       ${{ github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
@@ -1259,11 +1263,10 @@ jobs:
     # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
     # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
-    container:
+    container: &coverage_container
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
+    env: &coverage_environment
       CARGO_TERM_COLOR: always
-      COVERAGE_ARCHIVE_SELECTED: ${{ !inputs.coverage_archive_baseline && (contains(format(' {0} ', matrix.legs), ' sweep-nonignored:1/') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:2/')) }}
       TWO_CUSTOM_COMMAND_TEST_CI: "1"
       TWO_AUTOMATION_TRANSFER_TEST_CI: "1"
       # Disk hygiene for standard hosted runners: the integration
@@ -1299,7 +1302,7 @@ jobs:
       # (sccache on local disk only, Swatinem restores skipped).
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: ${{ needs.job-inputs.outputs.trusted-cache == 'true' && 'true' || 'false' }}
-    services:
+    services: &coverage_services
       agent-testdb:
         image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
         env:
@@ -1325,6 +1328,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
+      &coverage_steps
       # Build and measure the event tree with a single-commit fetch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1483,7 +1487,7 @@ jobs:
           PY
 
       - name: Start sccache
-        if: env.COVERAGE_ARCHIVE_SELECTED != 'true'
+        if: github.job != 'coverage-archive-shard'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           # The action installs the binary, but its post step starts the server
@@ -1492,7 +1496,7 @@ jobs:
 
       - name: Check compiler cache availability
         id: sccache_ready
-        if: env.COVERAGE_ARCHIVE_SELECTED != 'true'
+        if: github.job != 'coverage-archive-shard'
         shell: bash
         run: |
           set -euo pipefail
@@ -1512,7 +1516,7 @@ jobs:
       # writes it. Dedicated-leg shards keep one entry per index. The daily
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
-        if: env.COVERAGE_ARCHIVE_SELECTED != 'true' && needs.job-inputs.outputs.trusted-cache == 'true'
+        if: github.job != 'coverage-archive-shard' && needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1598,10 +1602,10 @@ jobs:
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
 
       - name: Download same-run instrumented build
-        if: env.COVERAGE_ARCHIVE_SELECTED == 'true' && needs.coverage-build.result == 'success' && needs.coverage-build.outputs.artifact-id != ''
+        if: github.job == 'coverage-archive-shard' && join(needs.*.outputs.archive-artifact-id, '') != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.coverage-build.outputs.artifact-id }}
+          artifact-ids: ${{ join(needs.*.outputs.archive-artifact-id, '') }}
           path: ${{ runner.temp }}/coverage-build
 
       # The HARD gate's measurement half: this shard runs its planner-assigned
@@ -1620,7 +1624,7 @@ jobs:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           PLANNED_LEGS: ${{ needs.coverage-plan.outputs.legs }}
-          ARCHIVE_SHA256: ${{ needs.coverage-build.outputs.sha256 }}
+          ARCHIVE_SHA256: ${{ join(needs.*.outputs.archive-sha256, '') }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -1631,8 +1635,8 @@ jobs:
           TWO_GATEWAY_HEARTBEAT_REPORT: ${{ runner.temp }}/two-bot-coverage-tests/gateway-heartbeat-replay.json
         run: |
           set -euo pipefail
-          if [[ "${COVERAGE_ARCHIVE_SELECTED:-false}" == true ]]; then
-            python3 scripts/ci/coverage_archive.py unpack "$RUNNER_TEMP/coverage-build/coverage-build.tar.gz" "${ARCHIVE_SHA256:?}"
+          if [[ "${GITHUB_JOB:-}" == coverage-archive-shard ]]; then
+            python3 scripts/ci/coverage_archive.py unpack "$RUNNER_TEMP/coverage-build/coverage-build.tar.gz" "${ARCHIVE_SHA256:?same-run coverage build unavailable}"
             unset RUSTC_WRAPPER
           fi
           # Each shard runs a leg subset on its own runner, so no earlier
@@ -1661,10 +1665,9 @@ jobs:
           # Gating runs: a failure keeps measuring; the step fails at the end.
           tests_failed=0
           test_run() {
-            if [[ "${COVERAGE_ARCHIVE_SELECTED:-false}" == true ]]; then
+            if [[ "${GITHUB_JOB:-}" == coverage-archive-shard ]]; then
               shift
-              python3 scripts/ci/coverage_archive.py replay "$@" || tests_failed=1
-              return
+              set -- python3 scripts/ci/coverage_archive.py replay "$@"
             fi
             if ! "$@"; then
               echo "::error::tests failed in a gating coverage run: $*" >&2
@@ -2066,30 +2069,18 @@ jobs:
       contents: read
     needs: [job-inputs]
     if: needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-      CARGO_PROFILE_TEST_INCREMENTAL: 'false'
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: ${{ needs.job-inputs.outputs.trusted-cache == 'true' && 'true' || 'false' }}
+    runs-on: *coverage_runner
+    timeout-minutes: 55
+    container: *coverage_container
+    env: *coverage_environment
     outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      sha256: ${{ steps.build.outputs.sha256 }}
+      archive-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      archive-sha256: ${{ steps.build.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install build prerequisites
-        run: |
+      - run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 cmake
@@ -2131,11 +2122,25 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  coverage-archive-shard:
+    name: coverage shard
+    permissions: {contents: read}
+    needs: [job-inputs, coverage-plan, coverage-build]
+    if: needs.coverage-build.result == 'success' && needs.coverage-plan.result == 'success'
+    strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
+    runs-on: *coverage_runner
+    timeout-minutes: 55
+    container: *coverage_container
+    env: *coverage_environment
+    services: *coverage_services
+    steps: *coverage_steps
+
   patch-coverage:
     name: patch coverage
     permissions:
       contents: read
-    needs: [job-inputs, coverage-plan, coverage-shard]
+    needs: [job-inputs, coverage-plan, coverage-shard, coverage-archive-shard]
     # Fail-closed merge: runs whenever Rust was selected and planning
     # succeeded, even when a shard failed, so a partial shard set can never
     # read as measured. The merge script refuses anything but exactly N-of-N
@@ -4202,7 +4207,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4236,6 +4241,7 @@ jobs:
           COVERAGE_BUILD_RESULT: ${{ needs.coverage-build.result }}
           COVERAGE_BUILD_SELECTED: ${{ needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline }}
           COVERAGE_SHARD_RESULT: ${{ needs.coverage-shard.result }}
+          COVERAGE_ARCHIVE_SHARD_RESULT: ${{ needs.coverage-archive-shard.result }}
           PATCH_COVERAGE_RESULT: ${{ needs.patch-coverage.result }}
           IGNORED_DB_STORES_RESULT: ${{ needs.ignored-db-stores.result }}
           IGNORED_DB_RUNTIME_RESULT: ${{ needs.ignored-db-runtime.result }}
@@ -4281,6 +4287,7 @@ jobs:
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
                   ("coverage-build", "COVERAGE_BUILD_RESULT", "COVERAGE_BUILD_SELECTED"),
                   ("coverage-shard", "COVERAGE_SHARD_RESULT", "RUST_SELECTED"),
+                  ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT", "COVERAGE_BUILD_SELECTED"),
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
