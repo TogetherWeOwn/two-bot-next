@@ -312,10 +312,10 @@ test("queue replies stay private and validate the player readback", async (t) =>
   Object.assign(invalid.instance, { env: {} });
   assert.equal(await invalid.instance.press(3, queue, LIVE), UNAVAILABLE);
   const recording = "10000000-0000-4000-8000-000000000001";
-  const full = bot(() => Response.json({ count: 6, upcoming: Array(5).fill(recording) }));
+  const full = bot(() => Response.json({ count: 101, upcoming: Array(5).fill(recording) }));
   Object.assign(full.instance, { env: { NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture" } });
   t.mock.method(globalThis, "fetch", async () => Response.json({ mbid: recording, title: "*A*\ntrack", artist: "Artist" }));
   const reply = await full.instance.press(3, queue, LIVE);
-  assert.deepEqual(reply, { message: ["6 queued", ...Array.from({ length: 5 }, (_, i) => `${i + 1}. \\*A\\* track`),
+  assert.deepEqual(reply, { message: ["101 queued", ...Array.from({ length: 5 }, (_, i) => `${i + 1}. \\*A\\* track`),
     "Use /music queue to see the rest."].join("\n") });
 });

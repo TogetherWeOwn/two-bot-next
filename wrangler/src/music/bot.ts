@@ -333,7 +333,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   static async #queueReply(env: MusicEnv, result: { count: number; upcoming: unknown }, signal: AbortSignal): Promise<PressResult> {
     const { count, upcoming } = result;
-    if (!Number.isInteger(count) || count < 0 || count > 100 || !Array.isArray(upcoming)
+    if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(upcoming)
       || upcoming.length !== Math.min(count, 5) || upcoming.some((id) => typeof id !== "string" || !RECORDING.test(id))) return UNAVAILABLE;
     if (!count) return { message: "The queue is empty." };
     const tracks = await Promise.all(upcoming.map(async (id: string, index) => {
