@@ -30,13 +30,13 @@ BASE = fixture_base(Path(__file__).parents[1].joinpath("wrangler.toml").read_tex
 
 
 class ReleaseBindingTests(unittest.TestCase):
-    def test_production_holds_retention_dry_run_before_capture_activation(self):
+    def test_production_executes_retention_before_capture_activation(self):
         environments = tomllib.loads(BASE)["env"]
         staging = environments["staging"]["vars"]
         production = environments["production"]["vars"]
         self.assertEqual(staging["TWO_VOICE_LOBBY_BEACON_P0"], "1")
         self.assertEqual(staging["TWO_RETENTION_MODE"], "execute")
-        self.assertEqual(production["TWO_RETENTION_MODE"], "dry-run")
+        self.assertEqual(production["TWO_RETENTION_MODE"], "execute")
         self.assertEqual(production["V12_EFFECTIVE_AT"], "2026-12-02T10:21:42Z")
         self.assertNotIn("V12_EFFECTIVE_AT", staging)
         for flag in (

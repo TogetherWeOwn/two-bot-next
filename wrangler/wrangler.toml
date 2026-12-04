@@ -235,10 +235,10 @@ BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
 WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
-# Dry-run hold: Execute ships in its own retention-only release after a full
+# Execute ships through the protected retention-only release after the
 # restore rehearsal (docs/production-deploy.md "Voice Seeding activation").
-# V12_EFFECTIVE_AT stays set so the dry-run census reports the v12 cutover.
-TWO_RETENTION_MODE = "dry-run"
+# Spark capture is enabled separately after a verified production Execute pass.
+TWO_RETENTION_MODE = "execute"
 # Privacy Policy v12 reached 100% of production traffic in the two-web-next
 # 3ea09cf0e gradual rollout (first passing 100% live smoke). Never set it
 # earlier than full publication (docs/runbook.md).
