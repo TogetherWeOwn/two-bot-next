@@ -153,6 +153,7 @@ pub enum HandlerId {
     Reopen,
     WelcomePreview,
     GameMix,
+    GamePrice,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -469,6 +470,8 @@ pub struct InteractionRouter {
     music: OnceLock<()>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
+    game_price: OnceLock<()>,
+    game_price_taken: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -493,6 +496,8 @@ impl InteractionRouter {
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
             music_taken: AtomicBool::new(false),
+            game_price: OnceLock::new(),
+            game_price_taken: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
     }
@@ -530,6 +535,19 @@ impl InteractionRouter {
     pub fn music_owns_command(&self, name: &str) -> bool {
         let taken = self.music_taken.load(Acquire);
         self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
+    }
+
+    /// Add /game-price to the optional guild registry.
+    pub fn enable_game_price(&self) {
+        let _ = self.game_price.set(());
+    }
+
+    /// The built-in yields to a saved custom command under the same name.
+    #[must_use]
+    pub fn game_price_owns_command(&self, name: &str) -> bool {
+        name == crate::commands::GAME_PRICE_COMMAND
+            && self.game_price.get().is_some()
+            && !self.game_price_taken.load(Acquire)
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -697,6 +715,15 @@ impl InteractionRouter {
     /// Route one slash command through fence → gate → permission checks.
     #[must_use]
     pub fn route_slash(&self, ctx: &SlashContext<'_>) -> SlashOutcome {
+        if self.game_price_owns_command(ctx.name) {
+            return if self.guild_ok(ctx.guild_id) {
+                SlashOutcome::Handled {
+                    handler: HandlerId::GamePrice,
+                }
+            } else {
+                SlashOutcome::Ignore
+            };
+        }
         // Built-in table first (reserved names shadow custom rows, same as
         // the publish merge).
         if let Some(outcome) = self.route_builtin(ctx.name, ctx.guild_id, ctx.actor_permissions) {
@@ -1311,6 +1338,16 @@ impl InteractionRouter {
         if self.music.get().is_some() && !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT
         {
             merged.commands.extend(crate::commands::music_commands());
+        }
+        let game_price_taken = self.gates.automations
+            && custom
+                .iter()
+                .any(|cmd| cmd.name == crate::commands::GAME_PRICE_COMMAND);
+        self.game_price_taken.store(game_price_taken, Release);
+        if self.game_price_owns_command(crate::commands::GAME_PRICE_COMMAND)
+            && merged.commands.len() < GUILD_COMMAND_LIMIT
+        {
+            merged.commands.push(crate::commands::game_price_command());
         }
         Ok(merged)
     }
@@ -2679,6 +2716,58 @@ mod tests {
             enabled.route_component("two:beacon:quiet:4", Some(GUILD)),
             ComponentOutcome::Ignore
         ));
+    }
+
+    #[test]
+    fn game_price_requires_activation_and_preserves_a_saved_custom_command() {
+        let name = crate::commands::GAME_PRICE_COMMAND;
+        let router = InteractionRouter::new(all_on());
+        let slash = ctx(name, Some(GUILD), None);
+        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
+        assert!(router
+            .publish_set(&[])
+            .expect("registry")
+            .iter()
+            .all(|row| row.name != name));
+        router.enable_game_price();
+        let published = router.publish_set(&[]).expect("registry");
+        let row = published
+            .iter()
+            .find(|row| row.name == name)
+            .expect("game price");
+        assert!(!row.dm_permission && row.options[0].required);
+        assert_eq!(
+            router.route_slash(&slash),
+            SlashOutcome::Handled {
+                handler: HandlerId::GamePrice
+            }
+        );
+        assert_eq!(
+            router.route_slash(&ctx(name, None, None)),
+            SlashOutcome::Ignore
+        );
+        let saved = CustomCommand {
+            name: name.into(),
+            description: "Saved command".into(),
+            enabled: true,
+        };
+        let published = router.publish_set(&[saved]).expect("registry");
+        let row = published
+            .iter()
+            .find(|row| row.name == name)
+            .expect("saved command");
+        assert_eq!(row.description, "Saved command");
+        assert!(!router.game_price_owns_command(name));
+        let rows: Vec<_> = (0..GUILD_COMMAND_LIMIT - published.len() + 1)
+            .map(|i| CustomCommand {
+                name: format!("custom-{i}"),
+                description: "Custom".into(),
+                enabled: true,
+            })
+            .collect();
+        let full = router.publish_set(&rows).expect("full registry");
+        assert_eq!(full.len(), GUILD_COMMAND_LIMIT);
+        assert!(full.iter().all(|row| row.name != name));
     }
 
     #[test]

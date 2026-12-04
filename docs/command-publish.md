@@ -45,6 +45,23 @@ and env-only boot sync cannot see that activation; leave the gateway as the
 registry owner on staging. Follow the [preview spec](automod-preview-spec.md)
 for GET-only acceptance evidence and the removal rule.
 
+### Game prices
+
+`/game-price title:<full game title>` replies privately with the lowest current
+US price and recorded all-time low in USD. Each figure credits the store and
+links to its product page. The reply includes a game’s IGDB link when supplied.
+The only outbound lookup inputs are the title, resolved catalog ID and US region.
+Successful and definitive no-match lookups are cached for 60 seconds. The
+Container handles at most one uncached lookup every three seconds.
+
+The command is off by default. Once the paid Game Data API is live, provision a
+dedicated metered `GAME_DATA_API_KEY` Worker secret with the internal `display`
+entitlement for title matching. Then deploy with `TWO_GAME_PRICE=1` through the
+protected rollout. The Worker forwards both settings together and the Container
+reads them at startup. The complete registry owner adds the command only when a
+slot is available and no saved custom command has that name. To withdraw it,
+restart with the flag unset or set to `0` and let the registry owner republish.
+
 **This is a complete replacement, not a per-command patch.** The CLI refuses
 `publish --apply` with exit `1` before PUT if any removal is **unrecognized**:
 its raw command type/name is absent from both the desired set and the complete

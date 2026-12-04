@@ -296,7 +296,10 @@ impl CustomCommandRuntime {
         );
         let builtin = builtin_command_names().contains(&data.name);
         // This reserved builtin is router-owned even while unpublished.
-        if data.name == "automod-preview" || (builtin && !management) {
+        if data.name == "automod-preview"
+            || self.router.game_price_owns_command(&data.name)
+            || (builtin && !management)
+        {
             return Ok(false);
         }
         let guild = interaction.guild_id.expect("fenced guild").to_string();

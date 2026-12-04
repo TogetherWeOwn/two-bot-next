@@ -42,6 +42,7 @@ fn lookup(search: Answer) -> (PriceLookup, Arc<AtomicUsize>) {
         PriceLookup {
             gda,
             cache: Mutex::default(),
+            in_flight: Mutex::default(),
         },
         calls,
     )
@@ -77,9 +78,37 @@ async fn lookup_errors_and_input_do_not_leak_data() {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         for _ in 0..2 {
             assert_eq!(lookup.reply("Portal 2").await, error.message());
+            tokio::time::advance(MISS_INTERVAL).await;
         }
         assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn miss_budget_preserves_cache_hits() {
+    let (lookup, calls) = lookup(Ok(GAME.into()));
+    let expected = lookup.reply("Portal 2").await;
+    assert_eq!(lookup.reply("Ｐｏｒｔａｌ ２").await, expected);
+    assert_eq!(
+        lookup.reply("Another game").await,
+        Failure::Limited.message()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn malformed_attribution_cannot_inject_links() {
+    let prices: Data<Prices> = serde_json::from_str(PRICES).expect("fixture");
+    let mut prices = prices.data;
+    prices.igdb_url = Some("https://evil.example/games/portal-2".into());
+    assert!(!prices.render().expect("prices").contains("IGDB"));
+    prices.offers[0].store_url = "https://store.steampowered.com/)https://evil.example".into();
+    assert_eq!(prices.render(), Err(Failure::Unavailable));
+    prices.summary.clear();
+    assert!(prices
+        .render()
+        .expect("no offers")
+        .contains("Recorded all-time low: Unavailable"));
 }
 
 #[test]

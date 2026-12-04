@@ -130,14 +130,21 @@ fn desired_definitions(
         voice_assistant: AssistantConfig::from_map(vars).is_some(),
         ..SurfaceFlags::default()
     };
-    InteractionRouter::new(RouterGates::from_slices(
+    let router = InteractionRouter::new(RouterGates::from_slices(
         Some(guild),
         &features,
         &moderation,
         surfaces,
-    ))
-    .publish_set(&[])
-    .map_err(|e| e.to_string())
+    ));
+    if two_bot::game_price::PriceLookup::from_settings(
+        vars.get("TWO_GAME_PRICE").map(String::as_str),
+        vars.get("GAME_DATA_API_KEY").cloned(),
+    )
+    .is_some()
+    {
+        router.enable_game_price();
+    }
+    router.publish_set(&[]).map_err(|e| e.to_string())
 }
 
 /// Two-stage admission mirror of `preflight::admission_transport`: live (non-
@@ -685,6 +692,23 @@ mod tests {
             with_voice.iter().any(|def| def.name == "feed-resume"),
             "feed-resume survives the voice registry"
         );
+    }
+
+    #[test]
+    fn desired_registry_requires_both_game_price_settings() {
+        let name = two_bot_core::commands::GAME_PRICE_COMMAND;
+        let published = |vars| {
+            desired_definitions(2222, vars)
+                .expect("registry")
+                .iter()
+                .any(|def| def.name == name)
+        };
+        let mut env = vars();
+        assert!(!published(&env));
+        env.insert("TWO_GAME_PRICE".into(), "1".into());
+        assert!(!published(&env));
+        env.insert("GAME_DATA_API_KEY".into(), "fixture-key".into());
+        assert!(published(&env));
     }
 
     #[test]
