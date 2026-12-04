@@ -5805,6 +5805,7 @@ fn production_router_matches_composed_production_wiring() {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::EventTools,
             HandlerId::ScorecardAttendance,
             HandlerId::AutomationAdmin,
             HandlerId::AutomationCustom,
@@ -14097,7 +14098,7 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
-    use crate::guild_event_tools::Pilot;
+    use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
     use CommandOptionValue::{Channel, Integer, String as Text, SubCommand};
 
@@ -14126,20 +14127,27 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
         )
     };
     let slot = || option("slot", Integer(1));
-    let pilot = Pilot::new(Some("1"), GUILD, |_| true).unwrap();
-    let run = async |verb, options| {
-        pilot
-            .execute(&db.pool, &rest, &command(verb, options), 0)
+    let run =
+        async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
+    assert!(execute(
+        GUILD + 1,
+        &db.pool,
+        &rest,
+        &command("show", vec![slot()]),
+        0
+    )
+    .await
+    .is_err());
+    for (minutes, expected) in [(None, 15), (Some(45), 45), (None, 45)] {
+        let options = minutes.map(|value| option("minutes", Integer(value)));
+        let reply = run("reminder", options.into_iter().collect())
             .await
-    };
-    assert!(Pilot::new(None, GUILD, |_| true).is_none());
-    let show = command("show", vec![slot()]);
-    assert!(!Pilot::new(Some("1"), GUILD, |_| false)
-        .unwrap()
-        .allows(&show));
-    assert!(!Pilot::new(Some("1"), GUILD + 1, |_| true)
-        .unwrap()
-        .allows(&show));
+            .unwrap();
+        assert!(reply.contains(&format!(" {expected} minutes")));
+    }
+    assert!(run("reminder", vec![option("minutes", Integer(121))])
+        .await
+        .is_err());
     run("save", vec![slot(), option("title", Text("Games".into()))])
         .await
         .unwrap();
@@ -14169,13 +14177,14 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     };
     let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
     let now = 1_798_761_600_000; // 2027-01-01 UTC
-    assert!(pilot
-        .execute(&db.pool, &rest, &schedule(connect), now)
+    assert!(execute(GUILD, &db.pool, &rest, &schedule(connect), now)
         .await
         .is_err());
     assert!(mock.requests().is_empty());
     let allowed = schedule(connect | Permissions::CREATE_EVENTS);
-    let receipt = pilot.execute(&db.pool, &rest, &allowed, now).await.unwrap();
+    let receipt = execute(GUILD, &db.pool, &rest, &allowed, now)
+        .await
+        .unwrap();
     assert!(receipt.ends_with("/9001"));
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);

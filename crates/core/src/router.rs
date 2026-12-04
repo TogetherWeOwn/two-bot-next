@@ -64,7 +64,7 @@ use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
+    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -153,7 +153,7 @@ pub enum HandlerId {
     Reopen,
     WelcomePreview,
     GameMix,
-    GuildEventTools,
+    EventTools,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -470,7 +470,6 @@ pub struct InteractionRouter {
     music: OnceLock<()>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
-    event_tools: OnceLock<()>,
     event_tools_selected: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
@@ -496,7 +495,6 @@ impl InteractionRouter {
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
             music_taken: AtomicBool::new(false),
-            event_tools: OnceLock::new(),
             event_tools_selected: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
@@ -529,10 +527,6 @@ impl InteractionRouter {
     /// Publish `/music` and yield it to the bot-crate music handler.
     pub fn enable_music(&self) {
         let _ = self.music.set(());
-    }
-
-    pub fn enable_event_tools(&self) {
-        let _ = self.event_tools.set(());
     }
 
     #[must_use]
@@ -624,6 +618,7 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::EventTools,
         ] {
             register(id);
         }
@@ -719,16 +714,6 @@ impl InteractionRouter {
         if self.music_owns_command(ctx.name) {
             return SlashOutcome::Ignore;
         }
-        if ctx.name == crate::guild_event_tools::COMMAND && self.event_tools_selected.load(Acquire)
-        {
-            return if self.guild_ok(ctx.guild_id) {
-                SlashOutcome::Handled {
-                    handler: HandlerId::GuildEventTools,
-                }
-            } else {
-                SlashOutcome::Ignore
-            };
-        }
         // Voice names belong to the bot-crate voice sink, which answers every
         // one exactly once. Yield silently so the shared runtime never adds an
         // unknown-command reply (or runs a same-named custom row) on top. Only
@@ -736,6 +721,20 @@ impl InteractionRouter {
         // names stay free for custom commands.
         if self.gates.voice && voice_command_names().contains(ctx.name) {
             return SlashOutcome::Ignore;
+        }
+        if ctx.name == crate::guild_event_tools::COMMAND && self.event_tools_selected.load(Acquire)
+        {
+            if !self.guild_ok(ctx.guild_id) {
+                return SlashOutcome::Ignore;
+            }
+            if ctx.actor_permissions.unwrap_or(0) & (PERM_MANAGE_EVENTS | PERM_ADMINISTRATOR) == 0 {
+                return SlashOutcome::Refuse {
+                    refusal: RouterRefusal::ManageEventsRequired,
+                };
+            }
+            return SlashOutcome::Handled {
+                handler: HandlerId::EventTools,
+            };
         }
         // The assistant has no handler yet and stays unpublished until its
         // slice lands. Keep the explicit unknown-command reply in every gate
@@ -1331,15 +1330,17 @@ impl InteractionRouter {
         {
             merged.commands.extend(crate::commands::music_commands());
         }
-        let event_tools = self.event_tools.get().is_some()
+        let event_tools_selected = self.gates.configured_guild.is_some()
+            && self.handlers.contains_key(&HandlerId::EventTools)
             && merged.commands.len() < GUILD_COMMAND_LIMIT
             && !custom
                 .iter()
                 .any(|cmd| cmd.name == crate::guild_event_tools::COMMAND);
-        if event_tools {
+        if event_tools_selected {
             merged.commands.push(crate::guild_event_tools::command());
         }
-        self.event_tools_selected.store(event_tools, Release);
+        self.event_tools_selected
+            .store(event_tools_selected, Release);
         Ok(merged)
     }
 }
@@ -1389,6 +1390,41 @@ mod tests {
         fn id(&self) -> HandlerId {
             self.0
         }
+    }
+
+    #[test]
+    fn event_tools_publication_and_routing_require_the_home_guild_and_host_permissions() {
+        let mut router = InteractionRouter::new(all_on());
+        let name = crate::guild_event_tools::COMMAND;
+        assert!(router
+            .publish_set(&[])
+            .unwrap()
+            .iter()
+            .all(|c| c.name != name));
+        router.register(Box::new(Stub(HandlerId::EventTools)));
+        assert!(router
+            .publish_set(&[])
+            .unwrap()
+            .iter()
+            .any(|c| c.name == name));
+        for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
+            assert_eq!(
+                router.route_slash(&ctx(name, Some(GUILD), Some(permission))),
+                SlashOutcome::Handled {
+                    handler: HandlerId::EventTools
+                }
+            );
+        }
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD + 1), Some(PERM_ADMINISTRATOR))),
+            SlashOutcome::Ignore
+        );
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD), None)),
+            SlashOutcome::Refuse {
+                refusal: RouterRefusal::ManageEventsRequired
+            }
+        );
     }
 
     #[test]
@@ -2051,45 +2087,6 @@ mod tests {
         assert_eq!(
             unconfigured.route_slash(&ctx("rank", Some(GUILD), Some(0))),
             SlashOutcome::Ignore
-        );
-    }
-
-    #[test]
-    fn event_tools_publication_preserves_same_name_custom_commands() {
-        let router = router();
-        let name = crate::guild_event_tools::COMMAND;
-        let publishes = || {
-            router
-                .publish_set(&[])
-                .unwrap()
-                .iter()
-                .any(|c| c.name == name)
-        };
-        assert!(!publishes());
-        router.enable_event_tools();
-        assert!(publishes());
-        let context = ctx(name, Some(GUILD), Some(PERM_MANAGE_EVENTS));
-        assert_eq!(
-            router.route_slash(&context),
-            SlashOutcome::Handled {
-                handler: HandlerId::GuildEventTools
-            }
-        );
-        router
-            .publish_set(&[CustomCommand {
-                name: name.into(),
-                description: "Existing command".into(),
-                enabled: true,
-            }])
-            .unwrap();
-        assert_eq!(
-            router.route_slash(&SlashContext {
-                custom_row: Some(true),
-                ..context
-            }),
-            SlashOutcome::Handled {
-                handler: HandlerId::AutomationCustom
-            }
         );
     }
 

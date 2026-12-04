@@ -63,6 +63,7 @@ mod game_night;
 mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
+mod guild_event_tools;
 #[cfg(test)]
 mod slow_burn_ticket_tests;
 // Supervised reconnect runner: test-only until the gateway loop adopts it,
@@ -79,7 +80,6 @@ mod gateway_metrics;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
-mod guild_event_tools;
 #[cfg(test)]
 mod hotpath_settings_test_support;
 mod interaction_admission;
@@ -674,14 +674,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
         _ => None,
     };
-    let event_tools = config.guild_id.and_then(|guild| {
-        guild_event_tools::Pilot::new(
-            std::env::var("TWO_GUILD_PLUS_EVENT_TOOLS").ok().as_deref(),
-            guild,
-            |_| false,
-        )
-        .map(Arc::new)
-    });
     // V1 voice rooms: per-guild lifecycle actors fed by the gateway sink.
     // Inert unless TWO_VOICE=1 with token + database present; any failure
     // degrades to voice-off with a warn, never a boot failure.
@@ -826,9 +818,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         &activation,
                         voice.is_some(),
                     );
-                    if let (Some(runtime), Some(pilot)) = (&runtime, event_tools) {
-                        runtime.enable_event_tools(pilot);
-                    }
                     if voice
                         .as_ref()
                         .is_some_and(|sink| sink.lobby_beacon_enabled())

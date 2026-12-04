@@ -1,10 +1,10 @@
 # Event help: attendee reminders
 
 Going and Interested RSVPs receive one reminder in the scheduled event's channel
-on the first available scheduler tick in the final **15 minutes** before its
-start. Declined RSVPs are not included. Cancelled, completed, already-active,
-past, channel-less and attendee-less events in the event mirror are skipped.
-The lead time is fixed at 15 minutes.
+on the first available scheduler tick in its reminder window. The default is
+**15 minutes** before the start. Declined RSVPs are not included. Cancelled,
+completed, already-active, past, channel-less and attendee-less events in the
+event mirror are skipped.
 
 Reminders are **channel-only, never DMs**. Attendees are shown as `<@id>` mentions,
 but the closed outbound mention policy suppresses notifications. Event-controlled
@@ -35,20 +35,17 @@ Discord lookup. A mirror update after dispatch admission cannot recall a message
 already in flight. As with other mirrored event views, a Discord cancellation
 not yet observed by the poller is not known locally.
 
-## Guild Plus pilot
+## Event host tools
 
-With `TWO_GUILD_PLUS_EVENT_TOOLS=1`, automations enabled and an active guild
-entitlement, hosts with Manage Events can `save`, `show` or `delete` any of 20
-slots with `/event-tools`. `schedule` creates a one-hour guild event in a voice
-channel where the host can create events. Use a start time with a UTC offset or
-`Z`. The usual Discord event mirror and RSVP workflow pick up the event. A
-template can contain host-written free text. Hosts can remove a template from
-active settings. Logical backups include the guild's settings, and guild purge
-removes the settings from the database.
+Hosts with Manage Events can `save`, `show` or `delete` any of 20 shared
+template slots with `/event-tools`. `schedule` creates a one-hour Discord event
+from a template in a voice channel where the host can create events. Enter a
+start time with a UTC offset or `Z`. The event uses the usual RSVP workflow.
 
-The pilot flag defaults off. The boot adapter denies access until the Discord
-subscription check is connected. Basic scheduling, moderation, RSVP and privacy
-controls are available to every guild.
+`/event-tools reminder` shows the server's reminder lead time. Supply 5–120
+minutes to change it, or 15 minutes to restore the default. The scheduler checks
+the current setting before recording an attempt. A change applies to events
+that have yet to get an automatic reminder attempt.
 
 ## Failure and restart behavior
 
@@ -74,4 +71,5 @@ per guild rather than recycling replay evidence.
 
 Do not reset fences based on a missing channel-history result or Discord's short
 nonce-deduplication window. Inspect the event channel and audit facts instead.
-Preserve the audit rows during a rollback.
+Preserve the audit rows during a rollback. A previous reminder-capable build
+uses the original 15-minute window.

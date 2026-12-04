@@ -4,7 +4,8 @@ use crate::commands::{
 
 pub const COMMAND: &str = "event-tools";
 pub const TEMPLATE_SLOTS: i64 = 20;
-pub const DEFAULT_LEAD: i16 = 15;
+pub const LEAD_MIN: i64 = 5;
+pub const LEAD_MAX: i64 = 120;
 
 #[must_use]
 pub fn command() -> CommandDefinition {
@@ -15,7 +16,7 @@ pub fn command() -> CommandDefinition {
     let sub = |name, description, options| {
         OptionDef::new(name, description, SubCommand).sub_options(options)
     };
-    CommandDefinition::new(COMMAND, "Manage Guild Plus event templates and reminders")
+    CommandDefinition::new(COMMAND, "Manage event templates and reminder timing")
         .permissions(PERM_MANAGE_EVENTS)
         .options(vec![
             sub(
@@ -42,6 +43,14 @@ pub fn command() -> CommandDefinition {
                     OptionDef::new("at", "Start time with a UTC offset or Z", String)
                         .max_length(crate::scheduled::MAX_AT_CHARS as u32)
                         .required(),
+                ],
+            ),
+            sub(
+                "reminder",
+                "Show or set this server's reminder lead time",
+                vec![
+                    OptionDef::new("minutes", "Minutes before the event starts", Integer)
+                        .int_range(LEAD_MIN, LEAD_MAX),
                 ],
             ),
         ])
