@@ -675,8 +675,8 @@ are preserved until those callers migrate.
 ## Public-hosted runner contract
 
 Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
-reusable nextest and SBOM jobs. The runner policy fixtures pin the permitted
-Boat and Blacksmith routes.
+reusable nextest and the SBOM verification job. The runner policy fixtures
+pin the permitted Boat and Blacksmith routes.
 
 The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
 so its Boat route (first attempt of a same-repository PR targeting `main`,
@@ -709,6 +709,29 @@ The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
 `pull_request` events. The size gate also uses it on same-repository
 `pull_request_review` events. These routes use `ubuntu-latest` for forks,
 missing or unapproved labels, and events outside those PR triggers.
+
+The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
+and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
+Fuzz compilation and CI SBOM image scanning can use this route on
+same-repository PRs into `main` and on `main` pushes, schedules
+and dispatches. Only `check.yml` opts into SBOM image scan routing. SBOMs for
+release publication, main image builds, the SBOM verifier and protected staging
+and production jobs use GitHub runners. Container smoke can use Blacksmith on
+the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
+`ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
+the account-wide cutoff.
+
+The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
+runs so the committed latency baseline uses the same runner class. A main-branch
+dispatch with `blacksmith_probe=true` collects timings on Blacksmith when both
+switches permit it and omits the hosted-baseline comparison. Check the actual
+runner label before using a probe result because a closed cutoff falls back to
+GitHub runners.
+
+Fuzz compilation uses sccache for Rust compiler outputs on the existing trusted
+cache scope. Each PR's writes stay on its merge ref. A failed cache startup
+probe leaves the compiler unwrapped. The SBOM image scan still builds without
+shared caches, and the benchmark keeps its existing Cargo cache.
 
 This contract is for a **public repository**. GitHub's
 [standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
