@@ -258,8 +258,13 @@ production drill record.
 
 ## Automatic promotion
 
-A green staging commit reaches production with nobody dispatching it. The
-workflow starts on every completed `deploy-staging` run and every completed
+Once Statbot capture is live, the binding gate refuses automatic and scheduled
+promotions. Promote with `enable_statbot_capture: true` and a passing capture
+budget replay for the exact release SHA. The protected rollback restores the
+pinned Worker version and container image together, including their capture bindings.
+
+While Statbot capture is off, a green staging commit can reach production
+automatically. The workflow starts on every completed `deploy-staging` and
 `check` run on `main`, and once daily as a backstop (a missed trigger, an
 expired hold, an incident pause). Staging and CI finish in either order on the
 same commit (on 10-20 staging went green ~23 minutes before CI, and 12 promotions

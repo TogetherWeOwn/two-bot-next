@@ -612,6 +612,53 @@ class StaticGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
             verify(paired, [], paired, active, activate=True)
 
+    def test_statbot_capture_binding_gate(self):
+        measured = sorted(event_social.MEASURED_CAPTURE_FLAGS)
+        unmeasured = sorted(event_social.CAPTURE_FLAGS - event_social.MEASURED_CAPTURE_FLAGS)[0]
+        change_refused = "statbot_capture_change_requires_explicit_qualified_deploy_or_rollback"
+        cases = (
+            ("ordinary deploy", [], False, False, VERSION, None, False),
+            ("retain capture", measured, True, False, VERSION, None, False),
+            ("disable capture", measured, False, False, VERSION, change_refused, False),
+            ("partial capture", measured[:1], True, True, VERSION, change_refused, False),
+            ("unmeasured capture", [*measured, unmeasured], True, True, VERSION, change_refused, False),
+            ("unarmed activation", [], True, False, VERSION, "statbot_first_identify_not_armed", False),
+            ("armed activation", [], True, True, VERSION, None, True),
+            ("stale snapshot", [], False, False, OLD_VERSION, "statbot_prior_pair_changed", False),
+            ("missing snapshot", [], False, False, None, "Production binding evidence is unavailable", False),
+        )
+        script = event_social.SCRIPT
+        for name, flags, enable, armed, snapshot, error, fresh in cases:
+            bindings = [{"name": flag, "type": "plain_text", "text": "1"} for flag in flags]
+            resources = {
+                f"{script}/deployments": {"deployments": [{"versions": [
+                    {"version_id": VERSION, "percentage": 100}
+                ]}]},
+                f"{script}/versions/{VERSION}": {"id": VERSION, "resources": {"bindings": bindings}},
+                f"{script}/versions?per_page=1": {"items": [{"id": VERSION}]},
+                f"{script}/secrets": [],
+            }
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if snapshot is not None:
+                    (root / "production-rollback-snapshot.json").write_text(json.dumps({"serving_version": snapshot}))
+                env = {
+                    "RUNNER_TEMP": tmp,
+                    "ENABLE_STATBOT_CAPTURE": str(enable).lower(),
+                    "STATBOT_IDENTIFY_ARMED": str(armed).lower(),
+                }
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(event_social, "Client") as client, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    client.return_value.api.side_effect = resources.__getitem__
+                    status = event_social.main(env)
+                if error is None:
+                    self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (0, "false\n", ""))
+                else:
+                    self.assertEqual((status, stdout.getvalue()), (1, ""))
+                    self.assertIn(error, stderr.getvalue())
+                self.assertEqual((root / "statbot-fresh-required").exists(), fresh)
+
     def test_snapshot_and_auto_rollback_share_the_reviewed_script(self):
         snapshot = inline_script(SNAPSHOT_STEP)
         self.assertIn("worker_container_rollback.py snapshot", snapshot)
