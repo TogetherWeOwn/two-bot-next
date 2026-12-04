@@ -221,7 +221,33 @@ scan and SBOM** to regenerate the handoff and run the verifier, `ci-ok` and
    it and `ci-ok` passed on the pinned head. Record the run, attempt and job
    links and follow the usual protected merge process.
 
-## Recover a failed default CodeQL upload
+## CodeQL on main and pull requests
+
+The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
+scanner inputs change and on the weekly schedule. Maintainers can dispatch it
+on main to refresh the baseline. The `Analyze (rust)` and
+`Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
+
+The protected `TogetherWeOwn/two-bot-codeql-control` repository scans ready
+PRs against main. Its scanner checks out the exact PR head and runs Rust
+build scripts and procedural macros in an isolated sandbox. A separate job
+verifies the scan artifact and uploads both CodeQL analyses. The publisher
+posts `Trusted CodeQL` on the same head through the dedicated GitHub App.
+The repository ruleset binds the check to that App. Both the App check and
+the existing GitHub code scanning rule must pass.
+
+To recover a failed PR scan, check the control workflow for the PR and full
+head SHA. Retrigger it for the current head after correcting the failure.
+Confirm the App's check and both GitHub code scanning results appear on that
+head. Resolve findings through security triage. The App check counts all
+error-level and high-or-higher security results in its reports.
+
+For rollback, record the UTC time and restore GitHub default setup. Verify
+GitHub reports `configured` and a current PR receives default CodeQL results.
+Then restore the prior ruleset configuration and disable the external
+publisher. Record the setting and ruleset readbacks in the cutover log.
+
+## Recover a failed default CodeQL upload during rollback
 
 Use this maintainer checklist when GitHub's default CodeQL run on a PR has
 completed with a runner or results-upload failure.

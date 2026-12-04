@@ -1,10 +1,7 @@
 name: CodeQL
 
 on:
-  # Merge protection expects a real result for each language on ready PRs.
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # The protected control repository scans pull requests and publishes both results.
   push:
     branches: [main]
     paths:
@@ -37,22 +34,12 @@ on:
 permissions: {}
 
 concurrency:
-  # Keep main scans, manual reruns and non-scanning PR events from replacing a PR scan.
-  group: >-
-    codeql-${{ github.event.pull_request.number || github.ref }}-${{
-    (github.event_name != 'pull_request' || github.run_attempt != '1'
-    || github.event.pull_request.draft
-    || (github.event.action == 'edited' && !github.event.changes.base.ref.from))
-    && github.run_id || 'scan' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-${{ github.sha }}
 
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    if: >-
-      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'pull_request' && !github.event.pull_request.draft
-      && (github.event.action != 'edited' || github.event.changes.base.ref.from))
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

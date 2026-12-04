@@ -5893,16 +5893,14 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflows = load_workflows()
 
-    def test_codeql_uploads_both_languages_on_ready_prs(self):
+    def test_codeql_uploads_both_languages_from_main(self):
         workflow = self.workflows["codeql.yml"]
-        pr = workflow["on"]["pull_request"]
-        self.assertEqual(pr, {
-            "branches": ["main"],
-            "types": ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
-        })
+        self.assertEqual(set(workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
         self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
                         .issubset(workflow["on"]["push"]["paths"]))
         job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
         analysis = job["steps"][-1]
