@@ -94,19 +94,27 @@ async fn ingress_counts_an_injected_media_datagram_only() {
         let reply = encode_response(29, worker);
         let media = &[0x80, 0x78, 0, 1, 0, 0, 0, 0];
         // One 24-byte report block, following the 8-byte RTCP header, with a 20-byte AEAD trailer.
-        let mut report = [0; 52];
-        report[..4].copy_from_slice(&[0x81, 201, 0, 7]);
-        let mut wrong_length = report;
-        wrong_length[3] = 8;
+        let report = |header: [u8; 4]| {
+            let mut datagram = [0; 52];
+            datagram[..4].copy_from_slice(&header);
+            datagram
+        };
+        let one_block = report([0x81, 201, 0, 7]);
+        let mut empty = [0; 28];
+        empty[..4].copy_from_slice(&[0x80, 201, 0, 1]);
         for datagram in [
             &media[..],
             &29_u32.to_be_bytes(),
             &reply[..],
             &reply[..],
             &29_u32.to_be_bytes(),
-            &report,
-            &report[..51],
-            &wrong_length,
+            &one_block,
+            &empty,
+            &one_block[..51],
+            &report([0x81, 201, 0, 8]), // wrong length
+            &report([0xa1, 201, 0, 7]), // padding set
+            &report([0x41, 201, 0, 7]), // wrong version
+            &report([0x81, 200, 0, 7]), // wrong type
             media,
             // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
@@ -122,23 +130,9 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .await
             .unwrap();
         assert_eq!(media, u64::MAX);
-        let mut kinds = Vec::new();
-        for _ in 0..8 {
-            kinds.push(udp.ingress().await.unwrap());
+        for expected in [None; 4].into_iter().chain([Some(0); 8]) {
+            assert_eq!(udp.ingress().await.unwrap(), expected);
         }
-        assert_eq!(
-            kinds,
-            [
-                None,
-                None,
-                None,
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0)
-            ]
-        );
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(server, worker)
@@ -459,6 +453,7 @@ async fn voice_session_keys_plays_resumes_and_drains() {
             hello(250),
             Expect(7),
             Send(9, Value::Null),
+            Expect(15),
             // No audio until the resume heartbeat is acknowledged.
             Quiet(100),
             Frames(6),
@@ -535,7 +530,7 @@ async fn voice_session_failures_end_with_their_cause() {
 
 #[tokio::test]
 async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
-    use voice_server::{departs, keyed, speaking, Step::*};
+    use voice_server::{departs, hello, keyed, speaking, Step::*};
     // Only RTP-shaped media from the player's announced SSRC counts; each join is heard once.
     let script = |ready| {
         let gap = || Quiet(100);
@@ -551,6 +546,13 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
             gap(),
         ];
         let next = [
+            Close(4015),
+            Accept,
+            hello(250),
+            Expect(7),
+            Send(9, Value::Null),
+            Expect(3),
+            gap(),
             // A new SSRC without a departure is the same join: counted, not heard again.
             speaking(9),
             gap(),
@@ -567,12 +569,12 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
         ];
         keyed(ready, then.into_iter().chain(next))
     };
-    let run = voice_server::listen(script, 2200).await;
+    let run = voice_server::listen(script, 2700).await;
     assert_eq!(format!("{:?}", run.result), "Ok(0)");
     assert_eq!(run.stats.media_datagrams, 3);
     assert_eq!(run.stats.heard_ssrcs, [5, 9]);
     assert!(!run.stats.unobserved);
-    assert_eq!(run.updates, [false]);
+    assert_eq!(run.updates, [true, false]);
     let seen = run.server.await.unwrap();
     assert_eq!(seen.frames, 0);
     assert!(!seen.ops.contains(&5), "a listener never sends speaking");

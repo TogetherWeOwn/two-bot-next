@@ -9,12 +9,16 @@ use crate::Failure;
 
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 
+// XChaCha20-Poly1305 tag and the four-byte nonce suffix.
+const AEAD_OVERHEAD: usize = 16 + 4;
+
 /// Room for the largest control datagram plus one byte. A longer datagram is
 /// truncated by the kernel, so at most this much of any media is ever copied.
 const CONTROL: usize = DISCOVERY_LEN + 1;
 
 /// Discord's SRTCP receiver report has a clear header and an AEAD tag and nonce
 /// after the report. Require the exact report length so a prefix is insufficient.
+/// The receive buffer can fit a complete report with at most one report block.
 fn receiver_report(datagram: &[u8]) -> bool {
     let [flags, 201, high, low, ..] = datagram else {
         return false;
@@ -22,14 +26,16 @@ fn receiver_report(datagram: &[u8]) -> bool {
     let bytes = 8 + 24 * usize::from(flags & 0x1f);
     flags & 0xe0 == 0x80
         && (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4 == bytes
-        && datagram.len() == bytes + 16 + 4
+        && datagram.len() == bytes + AEAD_OVERHEAD
 }
 
 /// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
 fn rtp_ssrc(datagram: &[u8]) -> Option<u32> {
     match datagram {
         [first, second, _, _, _, _, _, _, a, b, c, d, ..]
-            if datagram.len() > 12 + 16 + 4 && first & 0xC0 == 0x80 && second & 0x7F == 120 =>
+            if datagram.len() > 12 + AEAD_OVERHEAD
+                && first & 0xC0 == 0x80
+                && second & 0x7F == 120 =>
         {
             Some(u32::from_be_bytes([*a, *b, *c, *d]))
         }
