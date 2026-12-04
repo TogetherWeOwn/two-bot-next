@@ -3379,7 +3379,15 @@ jobs:
     permissions:
       contents: read
     needs: container-inputs
-    runs-on: ubuntu-latest
+    # Main builds may produce deploy artifacts and stay on GitHub runners.
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.base_ref == 'main'
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3668,10 +3676,15 @@ jobs:
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on `check`.
     runs-on: >-
-      ${{ github.event_name == 'pull_request'
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
+      && github.base_ref == 'main'
+      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main')
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -3710,6 +3723,29 @@ jobs:
       - name: Fetch pinned fuzz dependencies (locked)
         working-directory: fuzz
         run: cargo +nightly-2026-10-01 fetch --locked
+      - name: Start fuzz compiler cache
+        id: fuzz_cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+        with:
+          version: v0.18.0
+          disable_annotations: 'true'
+      - name: Check fuzz compiler cache availability
+        if: steps.fuzz_cache.outcome == 'success'
+        shell: bash
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          nightly_rustc=$(rustup which --toolchain nightly-2026-10-01 rustc)
+          if timeout 30s sccache "$nightly_rustc" --print cfg >/dev/null 2>&1; then
+            printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
+          else
+            echo '::warning::compiler cache unavailable; fuzz targets will compile without sccache'
+          fi
       # Builds all twenty-five libFuzzer targets. No campaign or generated corpus
       # output; the per-PR seed replay below covers the bounded eventsub_delivery,
       # helix_token, custom_command_template, fb_page_events, database_url,
@@ -3764,6 +3800,13 @@ jobs:
       - name: Seed replay for helix_subscription_listing (bounded, no campaign)
         working-directory: fuzz
         run: cargo +nightly-2026-10-01 fuzz run helix_subscription_listing -- -runs=0 -timeout=10 -rss_limit_mb=2048
+      - name: Record fuzz compiler cache statistics
+        if: env.RUSTC_WRAPPER == 'sccache'
+        shell: bash
+        run: |
+          if ! timeout 10s sccache --show-stats; then
+            echo '::warning::compiler cache statistics unavailable'
+          fi
 
   worker:
     name: worker check

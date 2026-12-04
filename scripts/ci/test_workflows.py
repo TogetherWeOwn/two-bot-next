@@ -20,8 +20,9 @@ from unittest.mock import Mock, patch
 import yaml
 
 from runner_policy import (
-    CHECK_PR_GATES, IGNORED_DB_RUNTIME_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT,
-    PUBLIC_RUNNER, RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
+    CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
+    IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
+    RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -12568,6 +12569,46 @@ for (const optIn of ["false", "true"]) {
                              "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
         ))
         self.assertNotIn("runs-on", size_jobs["pr-size-weekly"].get("with", {}))
+
+    def test_heavy_blacksmith_routes_by_scope_and_budget(self):
+        label = "blacksmith-2vcpu-ubuntu-2404"
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.repository": repository,
+            "github.event_name": "pull_request",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.base_ref": "main",
+            "github.ref": "refs/pull/42/merge",
+            "vars.CI_BLACKSMITH_HEAVY": "true",
+            "vars.CI_BLACKSMITH_2VCPU": label,
+        }
+        cases = (
+            ("same-repository PR to main", {}, label),
+            ("fork PR", {"github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("missing PR source", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
+            ("stacked PR", {"github.base_ref": "topic"}, PUBLIC_RUNNER),
+            ("other repository", {"github.repository": "fork/two-bot-next",
+                                  "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
+            ("disabled opt-in", {"vars.CI_BLACKSMITH_HEAVY": "false"}, PUBLIC_RUNNER),
+            ("unset allocation", {"vars.CI_BLACKSMITH_2VCPU": ""}, PUBLIC_RUNNER),
+            ("account cutoff", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("different size", {"vars.CI_BLACKSMITH_2VCPU": "blacksmith-4vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
+            ("off-main dispatch", {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("tag push", {"github.event_name": "push", "github.ref": "refs/tags/v1"}, PUBLIC_RUNNER),
+            ("merge queue", {"github.event_name": "merge_group", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+            ("privileged PR trigger", {"github.event_name": "pull_request_target", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+        )
+        for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image"),
+                              ("pipeline-benchmark.yml", "benchmark"), ("check.yml", "container")):
+            with self.subTest(workflow=workflow, job=job):
+                expression = self.workflows[workflow]["jobs"][job]["runs-on"]
+                pr_only = job == "container"
+                self.assertEqual(expression, IMAGE_SMOKE_RUNNER if pr_only else HEAVY_BLACKSMITH_RUNNER)
+                main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
+                                    PUBLIC_RUNNER if pr_only else label)
+                                   for event in ("push", "schedule", "workflow_dispatch"))
+                self.assert_runner_cases(expression, defaults, cases + main_cases)
 
     def assert_runner_cases(self, expression, defaults, cases):
         expression = expression.removeprefix("${{").removesuffix("}}").strip()

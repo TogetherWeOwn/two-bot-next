@@ -27,7 +27,16 @@ jobs:
     permissions:
       contents: read
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.base_ref == 'main'
+      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main')
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 20
     # Service DNS and loopback stay job-private; no shared host port is published.
     container:

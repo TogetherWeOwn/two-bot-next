@@ -675,8 +675,8 @@ are preserved until those callers migrate.
 ## Public-hosted runner contract
 
 Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
-reusable nextest and SBOM jobs. The runner policy fixtures pin the permitted
-Boat and Blacksmith routes.
+reusable nextest and the SBOM verification job. The runner policy fixtures
+pin the permitted Boat and Blacksmith routes.
 
 The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
 so its Boat route (first attempt of a same-repository PR targeting `main`,
@@ -709,6 +709,23 @@ The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
 `pull_request` events. The size gate also uses it on same-repository
 `pull_request_review` events. These routes use `ubuntu-latest` for forks,
 missing or unapproved labels, and events outside those PR triggers.
+
+The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
+and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
+Fuzz compilation, SBOM image scanning and the pipeline benchmark can use this
+route on same-repository PRs into `main` and on `main` pushes, schedules and
+dispatches. Container smoke can use it on the same-repository PRs. Main image
+builds, the SBOM verifier and protected staging and production jobs use GitHub
+runners. Forks, stacked PRs, merge queue runs and any closed cutoff use
+`ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
+the account-wide cutoff. Compare benchmark timings and timeouts with a hosted
+control before enabling the pilot. The committed latency baseline came from
+`ubuntu-latest`.
+
+Fuzz compilation uses sccache for Rust compiler outputs on the existing trusted
+cache scope. Each PR's writes stay on its merge ref. A failed cache startup
+probe leaves the compiler unwrapped. The SBOM image scan still builds without
+shared caches, and the benchmark keeps its existing Cargo cache.
 
 This contract is for a **public repository**. GitHub's
 [standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
