@@ -1,11 +1,11 @@
 //! S4 acceptance ([TOG-10076](/TOG/issues/TOG-10076)): the Discord REST action
 //! executor against the scripted REST side of the mock Discord double.
 //!
-//! Every pacing/backoff number from docs/parity.md §6 is pinned on the wire
-//! (mock-side arrival times, not client timers): 110 ms paced floor, 350 ms
-//! kick floor, 429 → `retry-after + 250 ms` (body wins over header), 5xx →,
+//! The wire checks cover the 350 ms kick floor, 429 → `retry-after + 250 ms`
+//! (body wins over header), 5xx →
 //! `500 * 2^attempt` backoff with ≤4 retries, moderation 5 s abort with no
 //! auto-retry, and `allowed_mentions: { parse: [] }` on outbound messages.
+//! The executor's paused-clock tests check the 110 ms GET admission floor.
 //! The mock records every call for assertions.
 //!
 //! Dev-only: never ships in the release binary.
@@ -424,7 +424,7 @@ async fn post_message_suppresses_mentions() {
 }
 
 #[tokio::test]
-async fn paced_gets_hold_110ms_floor() {
+async fn paced_gets_read_the_channel_route() {
     let channel_body = serde_json::json!({"id": CHANNEL});
     let mock = MockRest::start(
         vec![
@@ -441,18 +441,14 @@ async fn paced_gets_hold_110ms_floor() {
             .get_json(&format!("/channels/{CHANNEL}"))
             .await
             .expect("read succeeds");
-        assert!(result.is_some());
+        assert_eq!(result, Some(serde_json::json!({"id": CHANNEL})));
     }
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 3);
-    assert!(reqs.iter().all(|r| r.method == "GET"));
-    // Check both gaps: two calls alone miss a stale post-wait timestamp.
-    for pair in reqs.windows(2) {
-        let gap = gap_ms(pair);
-        assert!(
-            (80..=2000).contains(&gap),
-            "paced lane holds the legacy 110 ms floor, got {gap} ms"
-        );
+    let path = format!("/api/v10/channels/{CHANNEL}");
+    for request in &reqs {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, path);
     }
     mock.shutdown().await;
 }
