@@ -78,6 +78,32 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
+test("occupancy reads are scoped to the live launch and return no roster", async () => {
+  const { instance, values } = bot(SESSION);
+  instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
+  instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+  }) }) as never;
+  let calls = 0;
+  instance.env.TWO_BOT = { fetch: async (request: Request) => {
+    calls++;
+    assert.equal(new URL(request.url).pathname, "/internal/music/humans-present");
+    assert.match(request.headers.get("x-music-signature") ?? "", /^[0-9a-f]{64}$/);
+    assert.deepEqual(await request.json(), { guild_id: GUILD, channel_id: A });
+    if (calls === 2) return Response.json({ presence: "unknown" });
+    if (calls === 3) values.set("session", { ...SESSION, epoch: 4 });
+    return Response.json({ presence: "empty", user_ids: [] });
+  } } as never;
+  assert.equal((await instance.occupancy(2, KEY)).status, 409);
+  assert.equal((await instance.occupancy(3, "cd".repeat(16))).status, 409);
+  assert.equal(calls, 0);
+  const body = { stay_247: true, pause_when_empty: true, presence: "empty" };
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), body);
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), { ...body, presence: "unverifiable" });
+  assert.equal((await instance.occupancy(3, KEY)).status, 409);
+  assert.equal(calls, 3);
+});
+
 test("concurrent enqueues share a launch and require the member to still be in voice", async (t) => {
   const { instance, runtime, calls, values } = bot(undefined, false);
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };

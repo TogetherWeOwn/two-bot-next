@@ -769,6 +769,35 @@ async fn paused_track_can_idle_out_without_starting_a_producer() {
     assert!(session.queue.current().is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn reconciliation_holds_empty_voice_and_ends_on_lost_presence() {
+    let shared = shared(queued_session(), String::new());
+    let checks = std::cell::Cell::new(0);
+    let check = async || {
+        let turn = checks.get();
+        checks.set(turn + 1);
+        let presence = match turn {
+            0 | 1 => Presence::Empty,
+            2 => Presence::Occupied,
+            _ => return None,
+        };
+        Some(RoomStatus {
+            stay_247: true,
+            pause_when_empty: true,
+            presence,
+        })
+    };
+    let verify = async {
+        sleep(Duration::from_millis(1)).await;
+        assert!(shared.lock().unwrap().is_paused());
+        assert!(shared.lock().unwrap().stay_247);
+        sleep(Duration::from_secs(60)).await;
+        assert!(!shared.lock().unwrap().is_paused());
+    };
+    tokio::join!(shared.reconcile_room(7, check), verify);
+    assert!(shared.lock().unwrap().stopped);
+}
+
 #[tokio::test]
 async fn serve_rejects_malformed_launch_configuration() {
     for overrides in [
