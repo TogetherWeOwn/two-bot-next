@@ -55,20 +55,13 @@ Overlapping READY/RESUMED syncs coalesce while publication is in progress. A sco
 when the shard exits or its supervisor cancels it. Interrupted channel work
 retains durable uncertainty; cancellation never releases an ambiguous effect.
 
-## Private inspection before acting
-
-`/mod-preflight` privately shows whether the bot has View Channel, Read
-Message History, Manage Messages, and Manage Channels in the text or
-announcement channel where it runs. It takes no options. The command is
-available to the paired bot in Together We Own and its staging guild. On
-every call, Discord REST must confirm that the caller still has Moderate
-Members. The command checks channel access using live roles and overwrites.
-
-When Discord returns Missing Access, the command reports all four permissions
-as denied only if Discord's permissions for that invocation show that the
-caller could use the channel and the bot could not view it. Incomplete or
-conflicting evidence gets a private retry message. The report performs no
-moderation writes or database reads.
+`/mod-preflight` privately reports the bot's View Channel, Read Message History,
+Manage Messages, and Manage Channels permissions in the invoking text or
+announcement channel. The paired TWO home and staging bots use fresh Discord
+roles and overwrites to verify the caller's authority and evaluate permissions.
+If Discord withholds the channel, the command reports four denials only when
+the invocation confirms caller access and bot View Channel denial. Conflicting
+evidence gets a private retry message. The command performs no moderation writes.
 
 `/purge-preview count:1..100` uses the same Manage Messages gate, history page,
 canonical message IDs and pin/own-bot filtering as `/purge`. It lists up to

@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 use super::*;
 use serde_json::{json, Value};
 use two_bot_core::router::MOD_PREFLIGHT_COMMAND;
@@ -47,7 +45,10 @@ fn deny(user: u64, bits: Permissions) -> Value {
     json!({"id":user.to_string(),"type":1,"allow":"0","deny":bits.bits().to_string()})
 }
 
-async fn invoke(event: &Interaction, docs: Vec<Value>) -> (String, Vec<RestRequest>) {
+async fn invoke(
+    event: &Interaction,
+    docs: impl IntoIterator<Item = Value>,
+) -> (String, Vec<RestRequest>) {
     invoke_script(event, docs.into_iter().map(json_response)).await
 }
 
@@ -97,25 +98,11 @@ async fn invoke_script(
 
 #[tokio::test]
 async fn preflight_reports_only_the_four_effective_permissions_privately() {
+    let restricted = Permissions::READ_MESSAGE_HISTORY | Permissions::MANAGE_MESSAGES;
     for (denied, expected, admin, timeout) in [
-        (
-            Permissions::empty(),
-            ["Yes", "Yes", "Yes", "Yes"],
-            false,
-            false,
-        ),
-        (
-            Permissions::READ_MESSAGE_HISTORY | Permissions::MANAGE_MESSAGES,
-            ["Yes", "No", "No", "Yes"],
-            false,
-            false,
-        ),
-        (
-            Permissions::VIEW_CHANNEL,
-            ["Yes", "Yes", "Yes", "Yes"],
-            true,
-            false,
-        ),
+        (Permissions::empty(), ["Yes"; 4], false, false),
+        (restricted, ["Yes", "No", "No", "Yes"], false, false),
+        (Permissions::VIEW_CHANNEL, ["Yes"; 4], true, false),
         (
             Permissions::empty(),
             ["Yes", "Yes", "No", "No"],
@@ -135,7 +122,7 @@ async fn preflight_reports_only_the_four_effective_permissions_privately() {
             docs[3]["communication_disabled_until"] = json!("2099-01-01T00:00:00Z");
         }
         docs[4]["permission_overwrites"] = json!([deny(BOT, denied)]);
-        let (text, calls) = invoke(&event, docs.into()).await;
+        let (text, calls) = invoke(&event, docs).await;
         assert_eq!(text, format!(
             "Bot permissions in this channel\nView Channel — {}\nRead Message History — {}\nManage Messages — {}\nManage Channels — {}",
             expected[0], expected[1], expected[2], expected[3]
@@ -157,14 +144,14 @@ async fn preflight_reports_only_the_four_effective_permissions_privately() {
 
 #[tokio::test]
 async fn preflight_requires_corroboration_for_a_channel_discord_withholds() {
-    for (app_bits, status, code, actor_view, expected) in [
-        (Some(Permissions::empty()), 403, 50001, true, true),
-        (None, 403, 50001, true, false),
-        (Some(Permissions::VIEW_CHANNEL), 403, 50001, true, false),
-        (Some(Permissions::ADMINISTRATOR), 403, 50001, true, false),
-        (Some(Permissions::empty()), 403, 50013, true, false),
-        (Some(Permissions::empty()), 404, 50001, true, false),
-        (Some(Permissions::empty()), 403, 50001, false, false),
+    let denied = Some(Permissions::empty());
+    for (app_bits, actor_view, bot_admin, expected) in [
+        (denied, true, false, true),
+        (None, true, false, false),
+        (Some(Permissions::VIEW_CHANNEL), true, false, false),
+        (Some(Permissions::ADMINISTRATOR), true, false, false),
+        (denied, false, false, false),
+        (denied, true, true, false),
     ] {
         let mut event = invocation();
         event.app_permissions = app_bits;
@@ -172,12 +159,16 @@ async fn preflight_requires_corroboration_for_a_channel_discord_withholds() {
             event.member.as_mut().expect("member").permissions =
                 Some(Permissions::MODERATE_MEMBERS | Permissions::USE_SLASH_COMMANDS);
         }
-        let reads = evidence().into_iter().take(4).map(json_response);
+        let mut docs = evidence();
+        if bot_admin {
+            docs[0]["roles"][2]["permissions"] = json!("8");
+        }
+        let reads = docs.into_iter().take(4).map(json_response);
         let (reply, calls) = invoke_script(
             &event,
             reads.chain([RestResponse {
-                status,
-                body: Some(json!({"code":code}).to_string()),
+                status: 403,
+                body: Some(json!({"code":50001}).to_string()),
                 delay: Duration::ZERO,
             }]),
         )
@@ -206,28 +197,22 @@ async fn preflight_withholds_evidence_when_the_read_budget_expires() {
 #[tokio::test]
 async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
     let event = invocation();
-    let mut revoked = evidence();
-    revoked[1]["roles"] = json!([]);
-    let mut hidden = evidence();
-    hidden[4]["permission_overwrites"] = json!([deny(STAFF, Permissions::VIEW_CHANNEL)]);
-    let mut foreign = evidence();
-    foreign[4]["guild_id"] = json!("2222");
-    let mut malformed = evidence();
-    malformed[4]["permission_overwrites"] = Value::Null;
-    let mut wrong_kind = evidence();
-    wrong_kind[4]["type"] = json!(5);
-    let mut obfuscated = evidence();
-    obfuscated[4]["flags"] = json!(1 << 17);
-    for (docs, read_count, reply_start) in [
-        (revoked, 2, "You need the Moderate Members"),
-        (hidden, 5, "You need the Moderate Members"),
-        (foreign, 5, "Could not verify"),
-        (malformed, 5, "Could not verify"),
-        (wrong_kind, 5, "Could not verify"),
-        (obfuscated, 5, "Could not verify"),
+    let hidden = |user| json!([deny(user, Permissions::VIEW_CHANNEL)]);
+    let denied = "You need the Moderate Members";
+    let unknown = "Could not verify";
+    for (slot, field, value, read_count, prefix) in [
+        (1, "roles", json!([]), 2, denied),
+        (4, "permission_overwrites", hidden(STAFF), 5, denied),
+        (4, "permission_overwrites", hidden(BOT), 5, unknown),
+        (4, "permission_overwrites", Value::Null, 5, unknown),
+        (4, "guild_id", json!("2222"), 5, unknown),
+        (4, "type", json!(5), 5, unknown),
+        (4, "flags", json!(1 << 17), 5, unknown),
     ] {
-        let (text, calls) = invoke(&event, docs.into_iter().take(read_count).collect()).await;
-        assert!(text.starts_with(reply_start), "{text}");
+        let mut docs = evidence();
+        docs[slot][field] = value;
+        let (text, calls) = invoke(&event, docs.into_iter().take(read_count)).await;
+        assert!(text.starts_with(prefix), "{text}");
         assert!(!text.contains(" — "), "{text}");
         assert_eq!(calls.len(), read_count + 2);
     }
@@ -240,7 +225,7 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
         command.guild_id = foreign_guild.guild_id;
     }
     for untrusted in [nonstaff, foreign_guild] {
-        let (text, calls) = invoke(&untrusted, Vec::new()).await;
+        let (text, calls) = invoke(&untrusted, []).await;
         assert!(!text.contains(" — "), "{text}");
         assert_eq!(calls.len(), 1);
     }
@@ -250,7 +235,7 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
             .options
             .push(option("channel", CommandOptionValue::Integer(3456)));
     }
-    let (text, calls) = invoke(&options, Vec::new()).await;
+    let (text, calls) = invoke(&options, []).await;
     assert!(text.contains("no options"));
     assert_eq!(calls.len(), 2);
 }

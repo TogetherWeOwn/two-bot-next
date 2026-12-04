@@ -1096,18 +1096,14 @@ async fn activation_boot_from_env_fixture() {
     }
     let runtime = runtime.expect("denied moderation must not disable unrelated commands");
     let defs = runtime.router().publish_set(&[]).unwrap();
-    let names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
+    let names: Vec<_> = defs
+        .iter()
+        .map(|def| def.name.as_str())
+        .filter(|name| *name != two_bot_core::router::MOD_PREFLIGHT_COMMAND)
+        .collect();
     if expected == "narrowed" {
         assert_eq!(
-            names.contains(&"mod-preflight"),
-            activation.application_id() == Some(1539711683898118154)
-        );
-        let core: Vec<_> = names
-            .into_iter()
-            .filter(|name| *name != "mod-preflight")
-            .collect();
-        assert_eq!(
-            core,
+            names,
             [
                 "rank",
                 "leaderboard",

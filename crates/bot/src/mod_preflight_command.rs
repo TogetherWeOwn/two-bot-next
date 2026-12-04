@@ -87,6 +87,9 @@ pub(crate) async fn reply(executor: &ActionExecutor, interaction: &Interaction) 
         if !actor_can_use_channel(actor_bits) {
             return Err(Refusal::Denied);
         }
+        if !bot_bits.contains(Permissions::VIEW_CHANNEL) {
+            return Err(Refusal::Unavailable);
+        }
         Ok(bot_bits)
     })
     .await;
