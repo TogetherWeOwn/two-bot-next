@@ -350,7 +350,7 @@
     {
       "table": "music_member_erasure_fences",
       "column": "member_key",
-      "reason": "A guild-scoped member digest and cutoff prevent delayed writes and stale picks from restoring erased music data. The digest is identifiable given a member ID. Retain until permanent music decommission for the guild after replay and restore paths are retired."
+      "reason": "A guild-scoped member digest and cutoff prevent delayed writes and stale picks from restoring erased music data. The digest is identifiable given a member ID. A departed guild's purge waits for all pending member deletions to complete, then removes the fence. Permanent music decommission in an active guild requires retiring replay and restore paths before removing the fence."
     },
     {
       "table": "steam_member_erasure_fences",

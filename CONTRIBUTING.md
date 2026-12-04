@@ -322,8 +322,9 @@ the toolchain and builder-image pins together.
 
 ### Nightly test partitions
 
-`nightly.yml` runs at 03:17 UTC and on manual dispatch, with 180 minutes per
-heavy job. The benchmark runs on its watched PR paths, including root `Cargo.lock`.
+`nightly.yml` runs on Tuesdays at 03:17 UTC and on manual dispatch, with 180 minutes
+per heavy job. The daily `check.yml` run includes the workspace advisory scan.
+The benchmark also runs on its watched PR paths, including root `Cargo.lock`.
 
 - `sweep-plan`: generate the command reference, compile Cargo's default workspace
   test selection (`--no-run`, including ordinary examples), and discover each
@@ -585,8 +586,8 @@ workflow's steps and logs rather than mirroring those lanes locally.
 
 ### Pre-push checklist
 
-Inspect the diff and run only focused static checks appropriate to the changed
-files; this is **not** a local CI checklist. For documentation changes, use:
+Inspect the diff and run focused checks appropriate to the changed files.
+For documentation changes, use:
 
 ```sh
 git diff --check
@@ -594,6 +595,8 @@ python3 scripts/check_docs_index.py --json
 ```
 
 A formatting-only check such as `cargo fmt --all -- --check` does not compile.
+For Rust diffs, the [affected package command](AGENTS.md#before-pushing-rust-changes)
+runs scoped formatting and Clippy, with compilation on guarded Boat compute.
 Do not execute a local full suite or CI mirror, including
 `python3 scripts/local_testdb.py test`, workspace-wide Cargo test/Clippy/build
 commands, or a `bin/local-ci.sh` wrapper. This repository has no tracked

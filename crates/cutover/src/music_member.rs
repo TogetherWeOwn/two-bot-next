@@ -21,6 +21,8 @@ pub enum MusicWrite<'a> {
     Favorite(&'a str),
     /// Delete one favorite by MusicBrainz recording ID.
     RemoveFavorite(&'a str),
+    /// Delete all favorites in this guild for the member.
+    ClearFavorites,
     /// Whether to show the member's name when their favorite is picked.
     ShowName(bool),
 }
@@ -295,7 +297,8 @@ async fn skip_missing_table(
 }
 
 /// Apply `change` for Discord interaction `interaction_id` unless the fence,
-/// a deletion request or membership refuses it under the music locks.
+/// a deletion request or membership refuses it under the music locks. A
+/// privacy-suppressed member can still delete favorites saved before opting out.
 pub async fn write(
     pool: &PgPool,
     guild: &str,
@@ -307,6 +310,10 @@ pub async fn write(
         .map_err(|_| sqlx::Error::InvalidArgument("invalid interaction id".into()))?;
     let mut tx = pool.begin().await?;
     lock(&mut tx, false).await?;
+    let removes_favorites = matches!(
+        change,
+        MusicWrite::RemoveFavorite(_) | MusicWrite::ClearFavorites
+    );
     let (fenced, deletion, current): (bool, bool, bool) = sqlx::query_as(
         "WITH interaction AS (SELECT to_timestamp($3::double precision / 1000) AS at)
          SELECT (SELECT at NOT BETWEEN clock_timestamp() - interval '15 minutes'
@@ -318,14 +325,17 @@ pub async fn write(
            EXISTS (SELECT FROM public.retention_deletion_requests, interaction
                    WHERE guild_id = $1 AND user_id = $2
                      AND (status = 'pending' OR completed_at >= interaction.at)),
-           EXISTS (SELECT FROM public.members, interaction
+           (EXISTS (SELECT FROM public.members, interaction
                    WHERE guild_id = $1 AND member_id = $2 AND left_at IS NULL
                      AND joined_at <= interaction.at)
+             OR ($4 AND EXISTS (SELECT FROM public.privacy_opt_outs
+                                 WHERE guild_id = $1 AND member_id = $2)))
              AND NOT EXISTS (SELECT FROM public.retention_guild_purge_queue WHERE guild_id = $1)",
     )
     .bind(guild)
     .bind(member)
     .bind(interaction_ms)
+    .bind(removes_favorites)
     .fetch_one(&mut *tx)
     .await?;
     let refusal = match (fenced, deletion, current) {
@@ -347,6 +357,9 @@ pub async fn write(
             "DELETE FROM public.music_favorites
              WHERE guild_id = $1 AND member_user_id = $2 AND recording_mbid = $3::uuid"
         }
+        MusicWrite::ClearFavorites => {
+            "DELETE FROM public.music_favorites WHERE guild_id = $1 AND member_user_id = $2"
+        }
         MusicWrite::ShowName(_) => {
             "INSERT INTO public.music_member_settings (guild_id, member_user_id, show_name)
              VALUES ($1, $2, $3) ON CONFLICT (guild_id, member_user_id)
@@ -357,6 +370,7 @@ pub async fn write(
     .bind(member);
     let query = match change {
         MusicWrite::Favorite(mbid) | MusicWrite::RemoveFavorite(mbid) => query.bind(mbid),
+        MusicWrite::ClearFavorites => query,
         MusicWrite::ShowName(show) => query.bind(show),
     };
     query.execute(&mut *tx).await?;

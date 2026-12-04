@@ -50,6 +50,9 @@ class RunnerTests(unittest.TestCase):
             self.write(module, "\n".join(f" def test_{i}(self): pass" for i in range(5)))
         result = self.run_suites()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "all 10 tests passed\n")
+        result = self.run_suites("--verbose")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("all 10 tests passed", result.stdout)
         for module in ("test_a", "test_b"):
             for i in range(5):
@@ -65,11 +68,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_one_failing_test_fails_the_run(self):
-        self.write("test_a", " def test_ok(self): pass\n def test_bad(self): self.fail('boom')")
+        self.write("test_a", " def test_bad(self): self.fail('boom')")
+        self.write("test_b", " def test_ok(self): print('passing output')")
         result = self.run_suites()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("::error::unittest worker", result.stdout)
-        self.assertIn("boom", result.stdout)
+        self.assertEqual(result.stdout.splitlines()[0], "::error::unittest worker failure (1/2 workers: 0)")
+        self.assertIn("AssertionError: boom", result.stdout)
+        self.assertEqual(result.stdout.count("AssertionError: boom"), 1)
+        self.assertNotIn("passing output", result.stdout)
 
     def test_import_error_fails_closed(self):
         self.write("test_a", " def test_ok(self): pass")
@@ -116,7 +122,7 @@ class RunnerTests(unittest.TestCase):
             "  return super().run(result, debug)\n"
             "def load_tests(loader, tests, pattern):\n return Strict([Case('test_ok')])\n")
         self.write("test_a", " def test_ok(self): pass")
-        result = self.run_suites()
+        result = self.run_suites("--verbose")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("running in one worker", result.stdout)
         self.assertIn("suite check", result.stdout)

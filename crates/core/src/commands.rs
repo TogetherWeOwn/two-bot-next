@@ -300,11 +300,30 @@ pub const PERM_MANAGE_EVENTS: u64 = 8589934592;
 
 pub const LOBBY_BEACON_COMMANDS: &[&str] = &["quiet", "lobby-note"];
 
+pub const GAME_PRICE_COMMAND: &str = "game-price";
+pub const GAME_PRICE_TITLE_LIMIT: u32 = 128;
+
+pub fn game_price_command() -> CommandDefinition {
+    CommandDefinition::new(
+        GAME_PRICE_COMMAND,
+        "Look up current US prices and the recorded all-time low",
+    )
+    .options(vec![CommandOption::new(
+        "title",
+        "Full game title",
+        CommandOptionType::String,
+    )
+    .required()
+    .min_length(1)
+    .max_length(GAME_PRICE_TITLE_LIMIT)])
+}
+
 /// Published only while the bot-crate music handler is wired.
 pub const MUSIC_COMMANDS: &[&str] = &["music"];
 /// The music Worker's search refuses longer text (`wrangler/src/music`).
 pub const MUSIC_QUERY_MAX: u32 = 160;
 pub const MUSIC_QUEUE_PAGES: i64 = 100;
+pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
@@ -314,17 +333,26 @@ pub fn music_commands() -> Vec<CommandDefinition> {
         name: name.into(),
         value: value.into(),
     };
+    let song = || {
+        CommandOption::new(
+            "song",
+            "Song title, artist or album",
+            CommandOptionType::String,
+        )
+        .required()
+        .min_length(1)
+        .max_length(MUSIC_QUERY_MAX)
+        .autocomplete()
+    };
+    let position = |name, description| {
+        CommandOption::new(name, description, CommandOptionType::Integer)
+            .required()
+            .int_range(1, MUSIC_QUEUE_POSITIONS)
+    };
     vec![
         CommandDefinition::new("music", "Play music in your voice channel").options(vec![
-            sub("play", "Add a song to the queue").sub_options(vec![CommandOption::new(
-                "song",
-                "Song title, artist or album",
-                CommandOptionType::String,
-            )
-            .required()
-            .min_length(1)
-            .max_length(MUSIC_QUERY_MAX)
-            .autocomplete()]),
+            sub("play", "Add a song to the queue").sub_options(vec![song()]),
+            sub("play-next", "Put a song first in the queue").sub_options(vec![song()]),
             sub("queue", "Show the queue").sub_options(vec![CommandOption::new(
                 "page",
                 "Queue page",
@@ -336,6 +364,36 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
             sub("stop", "Stop playback and leave the channel"),
+            sub("remove", "Remove an upcoming song")
+                .sub_options(vec![position("from", "Queue position")]),
+            sub("move", "Move an upcoming song").sub_options(vec![
+                position("from", "Current queue position"),
+                position("to", "New queue position"),
+            ]),
+            sub("shuffle", "Shuffle upcoming songs"),
+            sub("loop", "Set playback repeat mode").sub_options(vec![CommandOption::new(
+                "mode",
+                "Repeat mode",
+                CommandOptionType::String,
+            )
+            .required()
+            .choices(vec![
+                choice("Off", "off"),
+                choice("Track", "track"),
+                choice("Queue", "queue"),
+            ])]),
+            sub("remove-favorite", "Remove one song from your favorites").sub_options(vec![
+                CommandOption::new(
+                    "song",
+                    "Choose a song by title or enter its MusicBrainz recording ID",
+                    CommandOptionType::String,
+                )
+                .required()
+                .min_length(1)
+                .max_length(MUSIC_QUERY_MAX)
+                .autocomplete(),
+            ]),
+            sub("clear-favorites", "Remove every song from your favorites"),
             sub(
                 "autoplay",
                 "Staff: play members' favorites when the queue ends",

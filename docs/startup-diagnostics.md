@@ -126,6 +126,11 @@ that still fails logs `gateway bootstrap read failed` with the read (`step`) and
 fixed `cause` token (`admission_blocked`, `timeout`, `rate_limited`,
 `unavailable`, `rejected`, `guard_*`).
 
+The shard runner also logs `startup_phase_finished` timings for its checkpoint read,
+command registry publication, and gateway opening through the first authenticated
+dispatch. Correlate phase lines with `gateway_started` and the cold resume commit
+using the process `run_id`.
+
 ## Worker readiness boundary
 
 The Worker returns JSON HTTP 500 on a Container/DO fetch failure:

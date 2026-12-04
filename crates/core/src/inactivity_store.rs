@@ -8,15 +8,15 @@
 //! legacy query.
 //!
 //! Behind the `db` feature so domain unit tests never need a Postgres driver.
-//! The hourly scheduler calls [`run_sweep`]; until the S4 router slice lands,
-//! the outcome type is the integration surface — no private dispatcher lives
-//! here, and nothing here messages anybody (read-only contract, see
+//! The hourly scheduler uses [`GuildSweep`] to resume bounded passes. Nothing
+//! here messages anybody (read-only contract, see
 //! [`crate::inactivity`]).
 //!
 //! Legacy table/column names are kept exactly. Timestamps bind as ISO-8601
 //! UTC with `::timestamptz` casts (repo convention from 0001/0002).
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use sqlx::{Pool, Postgres};
 
@@ -40,7 +40,7 @@ pub enum InactivityStoreError {
 const SWEEP_PAGE_ROWS: usize = 4_096;
 
 /// Page/time budget for one [`run_sweep_budgeted`] pass: at most `max_pages`
-/// keyset selects, stopping early when `deadline` passes (checked per page).
+/// keyset selects, stopping early when `deadline` passes.
 /// Large memberships complete across passes by feeding the returned
 /// [`SweepCursor`] back as `resume`.
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +51,8 @@ pub struct SweepBudget {
     /// a resume loop forever, and silently reading a page anyway would write
     /// events after the budget was exhausted.
     pub max_pages: usize,
-    /// Wall-clock budget for this pass, checked before every select.
-    pub deadline: std::time::Instant,
+    /// Wall-clock budget checked before each select and member transaction.
+    pub deadline: Instant,
 }
 
 /// Opaque resume position for a budgeted sweep: moved by value from one
@@ -72,6 +72,52 @@ pub struct SweepCursor {
     days: u64,
 }
 
+impl SweepCursor {
+    fn new(now: &str, days: u64) -> Result<Self, InactivityStoreError> {
+        let now_ms = super::funnel::parse_iso_millis(now)
+            .ok_or_else(|| InactivityStoreError::InvalidTimestamp(now.to_owned()))?;
+        Ok(Self {
+            cursor: None,
+            now_ms,
+            days,
+        })
+    }
+}
+
+/// One configured guild's sweep, owned by the scheduler across hourly passes.
+/// Drop it after completion to start a new cutoff and cursor on the next tick.
+pub struct GuildSweep {
+    guild: String,
+    progress: SweepCursor,
+}
+
+impl GuildSweep {
+    pub fn new(guild: &str, now_ms: i64, days: u64) -> Self {
+        Self {
+            guild: guild.to_owned(),
+            progress: SweepCursor {
+                cursor: None,
+                now_ms,
+                days,
+            },
+        }
+    }
+
+    pub fn days(&self) -> u64 {
+        self.progress.days
+    }
+
+    /// Returns the pass outcome and whether the sweep completed. On failure
+    /// or cancellation, `self` retains the last settled key and pinned time.
+    pub async fn run_pass(
+        &mut self,
+        pool: &Pool<Postgres>,
+        budget: SweepBudget,
+    ) -> Result<(InactivityOutcome, bool), InactivityStoreError> {
+        run_sweep_inner(pool, Some(&self.guild), &mut self.progress, Some(budget)).await
+    }
+}
+
 /// One hourly sweep (legacy `flagInactive`): select members still present,
 /// not bots, quiet since before the cutoff, and either never flagged or last
 /// flagged before the cutoff; record one `member_inactive` event each and
@@ -83,7 +129,8 @@ pub async fn run_sweep(
     now: &str,
     days: u64,
 ) -> Result<InactivityOutcome, InactivityStoreError> {
-    let (outcome, _) = run_sweep_inner(pool, now, days, None, None).await?;
+    let mut progress = SweepCursor::new(now, days)?;
+    let (outcome, _) = run_sweep_inner(pool, None, &mut progress, None).await?;
     Ok(outcome)
 }
 
@@ -92,7 +139,7 @@ pub async fn run_sweep(
 /// passes. A zero `max_pages` is rejected with
 /// [`InactivityStoreError::InvalidBudget`] before any select. Returns the
 /// pass outcome plus `Some(cursor)` iff more work may remain — an empty or
-/// short page means done and returns `None`, while an expired deadline
+/// short page fully processed means done and returns `None`, while an expired deadline
 /// before any page returns `Some` with an empty outcome. Resume passes
 /// continue strictly past the cursor and reuse the originating pass's sweep
 /// time: every member event is written exactly once and nothing is silently
@@ -106,48 +153,35 @@ pub async fn run_sweep_budgeted(
     resume: Option<SweepCursor>,
 ) -> Result<(InactivityOutcome, Option<SweepCursor>), InactivityStoreError> {
     if budget.max_pages == 0 {
-        return Err(InactivityStoreError::InvalidBudget(
-            "max_pages must be at least 1".to_owned(),
-        ));
+        return Err(zero_page_budget());
     }
-    run_sweep_inner(
-        pool,
-        now,
-        days,
-        Some((budget.max_pages, budget.deadline)),
-        resume,
-    )
-    .await
+    // Validate the supplied time even when resuming, as for a fresh pass.
+    let fresh = SweepCursor::new(now, days)?;
+    let mut progress = resume.unwrap_or(fresh);
+    let (outcome, completed) = run_sweep_inner(pool, None, &mut progress, Some(budget)).await?;
+    Ok((outcome, (!completed).then_some(progress)))
+}
+
+fn zero_page_budget() -> InactivityStoreError {
+    InactivityStoreError::InvalidBudget("max_pages must be at least 1".to_owned())
 }
 
 async fn run_sweep_inner(
     pool: &Pool<Postgres>,
-    now: &str,
-    days: u64,
-    budget: Option<(usize, std::time::Instant)>,
-    resume: Option<SweepCursor>,
-) -> Result<(InactivityOutcome, Option<SweepCursor>), InactivityStoreError> {
-    let parse = super::funnel::parse_iso_millis;
-    let format = super::funnel::format_iso_millis;
-    // Fail closed before any query or write: an unparseable sweep time must
-    // never silently flag nobody and report success.
-    let now_ms =
-        parse(now).ok_or_else(|| InactivityStoreError::InvalidTimestamp(now.to_owned()))?;
-    let mut cursor: Option<(String, String)> = None;
-    let mut resume_time: Option<(i64, u64)> = None;
-    if let Some(resume) = resume {
-        cursor = resume.cursor;
-        resume_time = Some((resume.now_ms, resume.days));
+    guild: Option<&str>,
+    progress: &mut SweepCursor,
+    budget: Option<SweepBudget>,
+) -> Result<(InactivityOutcome, bool), InactivityStoreError> {
+    if budget.is_some_and(|budget| budget.max_pages == 0) {
+        return Err(zero_page_budget());
     }
-    // Resume passes reuse the originating sweep time: re-deriving the cutoff
-    // from a newer `now` would silently skip members that went quiet between
-    // passes (they sit behind the cursor) and stamp the tail with a different
-    // `occurred_at`, so the union would equal no complete sweep.
-    let (now_ms, days) = resume_time.unwrap_or((now_ms, days));
+    // Keep cutoff and event timestamps fixed across passes.
+    let (now_ms, days) = (progress.now_ms, progress.days);
     // The cutoff is computed in Rust (legacy `Date.now() - days * 86_400_000`)
     // and binds as one ISO timestamp: no interval arithmetic in SQL, and the
     // same millisecond feeds both the query and the outcome stamp.
-    let cutoff = format(super::inactivity::inactivity_cutoff_ms(now_ms, days));
+    let cutoff_ms = super::inactivity::inactivity_cutoff_ms(now_ms, days);
+    let cutoff = super::funnel::format_iso_millis(cutoff_ms);
     /// One sweep row: guild, member, last-seen, flagged-at, bot flag.
     /// Timestamps decode as `OffsetDateTime` and format in Rust (the
     /// `rsvp_store` `iso_millis` pattern): no `to_char` quoting in SQL.
@@ -173,34 +207,18 @@ async fn run_sweep_inner(
     // because its rows were seen before.
     let mut written: Vec<(String, String)> = Vec::with_capacity(SWEEP_PAGE_ROWS);
     let mut outcome = InactivityOutcome { flagged: vec![] };
-    let cutoff_ms = super::inactivity::inactivity_cutoff_ms(now_ms, days);
-    let mut pages: usize = 0;
-    let finished = loop {
-        if let Some((max_pages, deadline)) = budget {
-            // Zero budgets never reach here: `run_sweep_budgeted` rejects
-            // them before the first select, so this check keeps the exact
-            // at-most-max_pages contract.
-            if pages >= max_pages || std::time::Instant::now() >= deadline {
-                break false;
-            }
-        }
-        // Keyset paging re-runs the bounded select with the previous page's
-        // final key instead of using OFFSET (an offset would skip members the
-        // earlier pages just flagged). `$3` is false on the first page, when
-        // `$4`/`$5` are empty and ignored; on later pages the row comparison
-        // seeks strictly past the cursor. Suppressed members are excluded
-        // here, not only at the per-write gate: they never leave the eligible
-        // set, so without the exclusion a suppressed prefix of
-        // SWEEP_PAGE_ROWS or more would fill whole pages the sweep must still
-        // walk key by key. The per-write suppression check stays as the
-        // TOCTOU gate for opt-outs that land between this select and the
-        // write.
-        let (has_cursor, cursor_guild, cursor_member) = cursor
-            .as_ref()
-            .map(|(guild_id, member_id)| (true, guild_id.as_str(), member_id.as_str()))
-            .unwrap_or((false, "", ""));
-        let rows: Vec<SweepRow> = sqlx::query_as(
-            "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at),
+    let deadline_reached = || budget.is_some_and(|budget| Instant::now() >= budget.deadline);
+    // Keyset paging seeks strictly past the last safe key instead of using
+    // OFFSET (an offset would skip members the earlier pages just flagged).
+    // `$3` is false before progress exists, when `$4`/`$5` are empty and
+    // ignored. Suppressed members are excluded here, not only at the per-write
+    // gate: they never leave the eligible set, so without the exclusion a
+    // suppressed prefix would fill whole pages. The per-write check handles
+    // opt-outs that land between the select and the write.
+    macro_rules! select_members {
+        ($guild_filter:literal) => {
+            concat!(
+                "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at),
                     inactive_flagged_at, is_bot
                FROM members
               WHERE left_at IS NULL
@@ -212,25 +230,49 @@ async fn run_sweep_inner(
                     WHERE opt.guild_id = members.guild_id
                       AND opt.member_id = members.member_id
                 )
-                AND (NOT $3::boolean OR (guild_id, member_id) > ($4, $5))
+                AND (NOT $3::boolean OR (guild_id, member_id) > ($4, $5))",
+                $guild_filter,
+                "
               ORDER BY guild_id, member_id
               LIMIT $2",
-        )
-        .bind(&cutoff)
-        .bind(SWEEP_PAGE_ROWS as i64)
-        .bind(has_cursor)
-        .bind(cursor_guild)
-        .bind(cursor_member)
-        .fetch_all(pool)
-        .await?;
+            )
+        };
+    }
+    let select = if guild.is_some() {
+        select_members!(" AND guild_id = $6")
+    } else {
+        select_members!("")
+    };
+    let mut pages = 0;
+    let completed = 'scan: loop {
+        if budget.is_some_and(|budget| pages >= budget.max_pages) || deadline_reached() {
+            break false;
+        }
+        let (has_cursor, cursor_guild, cursor_member) = progress
+            .cursor
+            .as_ref()
+            .map(|(guild_id, member_id)| (true, guild_id.as_str(), member_id.as_str()))
+            .unwrap_or((false, "", ""));
+        let query = sqlx::query_as(select)
+            .bind(&cutoff)
+            .bind(SWEEP_PAGE_ROWS as i64)
+            .bind(has_cursor)
+            .bind(cursor_guild)
+            .bind(cursor_member);
+        let query = if let Some(guild) = guild {
+            query.bind(guild)
+        } else {
+            query
+        };
+        let rows: Vec<SweepRow> = query.fetch_all(pool).await?;
         pages += 1;
         if rows.is_empty() {
             break true;
         }
         let page_len = rows.len();
-        if let Some((guild_id, member_id, _, _, _)) = rows.last() {
-            cursor = Some((guild_id.clone(), member_id.clone()));
-        }
+        let page_end = rows
+            .last()
+            .map(|(guild_id, member_id, _, _, _)| (guild_id.clone(), member_id.clone()));
         let candidates: Vec<InactivityCandidate> = rows
             .into_iter()
             .map(
@@ -245,7 +287,19 @@ async fn run_sweep_inner(
             )
             .collect();
         let page = flag_inactive(&candidates, now_ms, days);
-        for flagged in &page.flagged {
+        let page_start = outcome.flagged.len();
+        outcome.flagged.extend(page.flagged);
+        let mut previous_key = None;
+        for flagged in &outcome.flagged[page_start..] {
+            // Reaching the next candidate proves the previous transaction
+            // committed or rolled back, including every early `continue`.
+            if let Some(key) = previous_key.take() {
+                progress.cursor = Some(key);
+            }
+            if deadline_reached() {
+                break 'scan false;
+            }
+            previous_key = Some((flagged.guild_id.clone(), flagged.member_id.clone()));
             let key = super::inactivity::member_inactive_event_key(
                 &flagged.guild_id,
                 &flagged.member_id,
@@ -344,7 +398,7 @@ async fn run_sweep_inner(
             }
             tx.commit().await?;
         }
-        outcome.flagged.extend(page.flagged);
+        progress.cursor = page_end;
         if page_len < SWEEP_PAGE_ROWS {
             break true;
         }
@@ -358,16 +412,7 @@ async fn run_sweep_inner(
     outcome
         .flagged
         .retain(|f| written_set.contains(&(f.guild_id.as_str(), f.member_id.as_str())));
-    let resume = if finished {
-        None
-    } else {
-        Some(SweepCursor {
-            cursor,
-            now_ms,
-            days,
-        })
-    };
-    Ok((outcome, resume))
+    Ok((outcome, completed))
 }
 
 #[cfg(test)]
@@ -836,6 +881,70 @@ mod tests {
         assert_eq!(count.0, 5_000);
         drop_schema(&pool, &schema).await;
         drop_schema(&fresh, &fresh_schema).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_guild_pass_resumes_after_the_last_settled_member() {
+        let Some((pool, schema)) = test_pool("inactivity_cancel")
+            .await
+            .expect("test database setup")
+        else {
+            eprintln!("skipping inactivity_store test: TWO_TEST_DATABASE_URL not set");
+            return;
+        };
+        let stamp = "2026-09-07T00:00:00.000Z";
+        for member in ["first", "second", "third"] {
+            seed_member(&pool, member, "2026-07-01", None, false, None).await;
+        }
+        let mut blocker = pool.begin().await.expect("open row-lock transaction");
+        let blocker_pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM members WHERE member_id = 'second' FOR UPDATE",
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("hold second candidate's row lock");
+        let now_ms = super::super::funnel::parse_iso_millis(stamp).expect("fixed sweep time");
+        let mut sweep = GuildSweep::new("guild-a", now_ms, 14);
+        let budget = SweepBudget {
+            max_pages: 1,
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+        };
+        let wait_for_lock = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                       WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker_pid)
+                .fetch_one(&pool)
+                .await
+                .expect("observe second candidate waiting");
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = sweep.run_pass(&pool, budget) => panic!("locked member should block the pass"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_lock) => {
+                result.expect("pass reached the locked member");
+            }
+        }
+        assert_eq!(
+            sweep.progress.cursor.as_ref().map(|key| key.1.as_str()),
+            Some("first")
+        );
+        blocker.rollback().await.expect("release member lock");
+        let (outcome, completed) = sweep.run_pass(&pool, budget).await.expect("resume pass");
+        assert!(completed);
+        assert_eq!(outcome.flagged.len(), 2);
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .expect("count member flags");
+        assert_eq!(events, 3);
+        drop_schema(&pool, &schema).await;
     }
 
     #[tokio::test]

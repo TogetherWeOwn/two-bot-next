@@ -6,8 +6,13 @@
 # (scripts/ci/flake_ledger.py). fail-fast stays off on purpose: the ledger
 # is evidence, not a gate, so every test must run even after a failure —
 # otherwise junit.xml omits the cancelled tests and per-run ledger rows
-# stop being comparable. Default `cargo test` behavior elsewhere is
-# untouched: no other lane reads this file.
+# stop being comparable.
+[profile.default]
+# Show failures and retries as they happen, and output failure details once
+# after the run summary. Passing tests still count toward that summary.
+status-level = "retry"
+failure-output = "final"
+
 [profile.ci]
 retries = 1
 fail-fast = false
