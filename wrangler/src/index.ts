@@ -161,7 +161,7 @@ import {
 import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
-import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
+import { REQUEST_ID_HEADER, ensureRequestId, withRequestId } from "./request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,
@@ -2850,7 +2850,7 @@ export class MusicCallback extends WorkerEntrypoint<Env> {
   }
 }
 
-export default {
+const worker = {
   async fetch(
     request: Request,
     env: Env,
@@ -3278,5 +3278,11 @@ export default {
       status: result.status,
       headers: result.headers,
     });
+  },
+};
+
+export default {
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return withRequestId(request, (forwarded) => worker.fetch(forwarded, env, ctx));
   },
 };

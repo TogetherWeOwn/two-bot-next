@@ -1376,6 +1376,7 @@ impl CommandRuntime {
             // removed option): one expired-control reply, zero mutation.
             // Malformed input stays silent.
             if service.stale_component(interaction) {
+                two_bot_core::interaction_scope::record_failure("expired_component");
                 self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
                     .await;
             }
@@ -1419,6 +1420,7 @@ impl CommandRuntime {
         if author_is_bot(interaction) {
             return;
         }
+        two_bot_core::interaction_scope::record_failure("expired_component");
         self.answer(interaction, ephemeral(EXPIRED_COMPONENT_REPLY))
             .await;
     }
@@ -1760,6 +1762,7 @@ impl CommandRuntime {
             response_for_slash(&outcome)
         };
         if let Some(response) = response {
+            two_bot_core::interaction_scope::record_failure("command_refused");
             if name == "automod-preview" {
                 self.answer_preview(
                     interaction.id.get(),

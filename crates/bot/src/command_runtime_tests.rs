@@ -3433,8 +3433,9 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
 async fn unknown_command_replies_ephemerally_without_other_effects() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
-    runtime
-        .on_interaction(&slash("not-a-command", Some(CHANNEL), Vec::new()))
+    let interaction = slash("not-a-command", Some(CHANNEL), Vec::new());
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    two_bot_discord::flow::in_interaction_flow(&interaction, runtime.on_interaction(&interaction))
         .await;
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 1);
@@ -3443,7 +3444,10 @@ async fn unknown_command_replies_ephemerally_without_other_effects() {
     assert_eq!(reply["data"]["flags"], 64);
     assert_eq!(
         reply["data"]["content"],
-        two_bot_core::router::replies::UNKNOWN_COMMAND_REPLY
+        format!(
+            "{}\n-# Ref: {reference}",
+            two_bot_core::router::replies::UNKNOWN_COMMAND_REPLY
+        )
     );
     assert_eq!(
         reply["data"]["allowed_mentions"]["parse"],

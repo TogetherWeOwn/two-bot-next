@@ -11,6 +11,8 @@
  * the name, length and alphabet against the Rust source.
  */
 
+import { withSecurityHeaders } from "./security-headers.ts";
+
 /** Wire header carrying the correlation id. Lowercase on the wire. */
 export const REQUEST_ID_HEADER = "x-request-id";
 /** ULID-ish ids are 26 Crockford characters. */
@@ -53,4 +55,32 @@ export function newRequestId(
  */
 export function ensureRequestId(inbound: string | null): string {
   return inbound !== null && isRequestId(inbound) ? inbound : newRequestId();
+}
+
+/** Use the Ray ID as the fallback so native invocation logs can find edge requests. */
+export async function withRequestId(
+  request: Request,
+  handle: (request: Request) => Response | Promise<Response>,
+): Promise<Response> {
+  const inbound = request.headers.get(REQUEST_ID_HEADER);
+  const ray = /^([a-f0-9]{16})(?:-[A-Z]{3})?$/.exec(request.headers.get("cf-ray") ?? "")?.[1];
+  const id = inbound !== null && isRequestId(inbound)
+    ? inbound
+    : ray ? `RAY0000000${ray.toUpperCase()}` : newRequestId();
+  const forwarded = new Request(request);
+  forwarded.headers.set(REQUEST_ID_HEADER, id);
+  let response: Response;
+  try {
+    response = await handle(forwarded);
+  } catch {
+    // Error objects can contain upstream credentials, URLs or member input.
+    console.error(JSON.stringify({ event: "worker_request_failed", request_id: id }));
+    response = new Response("internal server error\n", {
+      status: 500,
+      headers: withSecurityHeaders({ "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" }),
+    });
+  }
+  const result = new Response(response.body, response);
+  result.headers.set(REQUEST_ID_HEADER, id);
+  return result;
 }
