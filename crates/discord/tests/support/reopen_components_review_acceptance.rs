@@ -200,7 +200,7 @@ impl SendAdmission for HeldUntil {
 }
 
 fn governed_executor(mock: &MockRest, hold: Duration) -> (ActionExecutor, Arc<HeldUntil>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(HeldUntil {
         key: TokenKey::for_bot_token(TOKEN).unwrap(),
         first_attempt: Mutex::new(None),

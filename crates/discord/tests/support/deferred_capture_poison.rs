@@ -204,7 +204,7 @@ impl Tripwires {
             .max_connections(1)
             .acquire_timeout(Duration::from_millis(50))
             .connect_lazy_with(options);
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let origin = format!("http://{}", discord.local_addr().expect("REST address"));
         let executor = Arc::new(
             ActionExecutor::with_proxy("mock-only-token".into(), Some(origin))

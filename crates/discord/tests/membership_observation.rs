@@ -247,7 +247,7 @@ impl SendAdmission for SingleFlightLane {
 /// bounds elapse without wall time; the mock's 600 s delay can never win.
 #[tokio::test(start_paused = true)]
 async fn governed_observed_read_with_stalled_headers_retries_each_attempt_and_releases_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(200, serde_json::json!([])).delayed(Duration::from_secs(600)),
@@ -346,7 +346,7 @@ async fn governed_observed_read_with_sleeping_admit_times_out_without_wire() {
         }
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, serde_json::json!([]))).await;
     let lane = Arc::new(SleepingLane {
         key: TokenKey::for_bot_token("fixture-token").unwrap(),
@@ -445,7 +445,7 @@ async fn paced_member_role_read_classifies_a_stalled_admit_as_timeout() {
         }
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(200, serde_json::json!({"roles":[]})),
@@ -490,7 +490,7 @@ async fn paced_member_role_read_classifies_a_stalled_admit_as_timeout() {
 /// transport in real time instead.
 #[tokio::test(start_paused = true)]
 async fn governed_observed_read_with_stalled_body_releases_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(200, serde_json::json!([])).delayed_body(Duration::from_secs(600)),
@@ -554,7 +554,7 @@ async fn governed_observed_read_with_stalled_body_releases_lane() {
 /// admit is `Blocked`, the lane stays held).
 #[tokio::test]
 async fn transport_stalled_body_times_out_and_releases_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(200, serde_json::json!([])).delayed_body(Duration::from_secs(30)),
@@ -614,7 +614,7 @@ async fn transport_stalled_body_times_out_and_releases_lane() {
 /// A stalled mutation's outcome is unknown, so its lane stays held and a
 /// follow-up send is `Blocked` until the uncertainty is resolved.
 async fn post_stall_holds_lane(response: ScriptedResponse, expected: &str) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(vec![], response).await;
     let lane = Arc::new(SingleFlightLane {
         key: TokenKey::for_bot_token("fixture-token").unwrap(),
@@ -683,7 +683,7 @@ async fn transport_post_stalled_body_keeps_lane_held() {
 /// timeout arm above — not this one.)
 #[tokio::test]
 async fn transport_truncated_body_releases_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind truncate");
@@ -767,7 +767,7 @@ async fn transport_truncated_body_releases_lane() {
 /// timeout arm — not this one.)
 #[tokio::test]
 async fn transport_post_truncated_body_keeps_lane_held() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind truncate");
@@ -846,7 +846,7 @@ async fn governed_self_role_read_with_stalled_headers_releases_lane() {
     const CHANNEL: &str = "100000000000000007";
     const MESSAGE: &str = "100000000000000008";
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(
@@ -910,7 +910,7 @@ async fn governed_self_role_read_with_stalled_headers_releases_lane() {
 /// timeouts there), so exactly one wire request, one admission, one release.
 #[tokio::test(start_paused = true)]
 async fn governed_guild_commands_with_stalled_headers_releases_lane() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(200, serde_json::json!([])).delayed(Duration::from_secs(600)),
