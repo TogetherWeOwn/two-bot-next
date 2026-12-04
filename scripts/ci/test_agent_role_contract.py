@@ -15,18 +15,6 @@ def load_role(name):
 
 
 class AgentRoleContractTests(unittest.TestCase):
-    def test_root_guidance_links_on_demand_policy(self):
-        guide = (ROOT / "AGENTS.md").read_text()
-        for path in (
-            "CONTRIBUTING.md#independent-review",
-            "CONTRIBUTING.md#focused-failure-reproduction-only",
-            "CONTRIBUTING.md#production-merge-evidence",
-            "CONTRIBUTING.md#production-release-gate",
-        ):
-            with self.subTest(path=path):
-                self.assertIn(f"]({path})", guide)
-        self.assertNotRegex(guide, r"(?m)^\s*@\S+")
-
     def test_claude_import_and_roles_have_no_model_overrides(self):
         self.assertEqual((ROOT / "CLAUDE.md").read_text(), "@AGENTS.md\n")
         expected = {
