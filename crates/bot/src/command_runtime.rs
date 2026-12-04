@@ -1883,6 +1883,7 @@ impl CommandRuntime {
         // first, so an owner-map entry could never execute.
         let owner = match name.as_str() {
             "privacy" => Some(HandlerId::Privacy),
+            "next-event" => Some(HandlerId::NextEvent),
             "game-mix" => Some(HandlerId::GameMix),
             "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
                 Some(HandlerId::AutomationAdmin)
@@ -1921,6 +1922,11 @@ impl CommandRuntime {
             return;
         }
         match name.as_str() {
+            "next-event" => {
+                let reply =
+                    crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
+                self.finish(interaction, reply).await;
+            }
             "privacy" => {
                 let voice = self
                     .voice_beacons
@@ -3638,6 +3644,9 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     // leaderboard commands stay available to every permitted identity.
     for id in [HandlerId::Rank, HandlerId::Leaderboard] {
         router.register(Box::new(SliceHandler(id)));
+    }
+    if two_bot_core::router::next_event_guild(gates.configured_guild) {
+        router.register(Box::new(SliceHandler(HandlerId::NextEvent)));
     }
     // `/help` discovery is never activation-fenced either: it renders from
     // the live publish set, so gated-off features simply do not appear.

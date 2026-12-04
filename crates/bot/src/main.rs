@@ -115,6 +115,7 @@ mod moderation_release_cli;
 mod music_callback;
 mod music_capture;
 mod n8n_webhook;
+mod next_event_command;
 #[cfg(test)]
 mod observability_event_conformance_tests;
 mod onboarding;

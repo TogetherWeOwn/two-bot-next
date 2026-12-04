@@ -95,11 +95,18 @@ use PolicyHook::{
 /// publication slice), in-place saved-response correction `/command-edit`
 /// (49), management-only `/command-clone` (50), and the Next-only private
 /// automod verdict preview `/automod-preview` (51, dark until its
-/// publication slice). Only `/game-mix` admits
+/// publication slice), and the private `/next-event` read (52). Only `/game-mix` admits
 /// Administrator alone; legacy masks are unchanged.
-pub const COMMAND_PERMISSIONS: [CommandPermission; 52] = [
+pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
     row(1, "rank", BuiltinSlash, 0, None),
     row(2, "leaderboard", BuiltinSlash, 0, None),
+    row(
+        52,
+        crate::commands::NEXT_EVENT_COMMAND,
+        BuiltinSlash,
+        0,
+        None,
+    ),
     row(31, "help", BuiltinSlash, 0, None),
     row(32, "privacy", BuiltinSlash, 0, None),
     row(34, "reopen", BuiltinSlash, 0, None),

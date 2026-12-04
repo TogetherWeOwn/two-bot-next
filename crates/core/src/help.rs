@@ -56,7 +56,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
     HelpGroup {
         title: "Discovery",
         requires: None,
-        commands: &["help"],
+        commands: &["help", "next-event"],
         anchor: None,
     },
     HelpGroup {

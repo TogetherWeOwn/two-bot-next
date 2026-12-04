@@ -605,6 +605,15 @@ pub fn core_commands() -> Vec<CommandDefinition> {
     ]
 }
 
+pub(crate) const NEXT_EVENT_COMMAND: &str = "next-event";
+
+pub(crate) fn next_event_command() -> CommandDefinition {
+    CommandDefinition::new(
+        NEXT_EVENT_COMMAND,
+        "Privately link the next event you can open.",
+    )
+}
+
 /// Discovery reply entry point, shared by the registry golden fixture.
 pub const HELP_DESCRIPTION: &str = "Show this server's live commands, grouped by who can use them.";
 

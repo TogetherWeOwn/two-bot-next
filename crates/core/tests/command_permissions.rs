@@ -10,11 +10,9 @@ use two_bot_core::{
     SlashOutcome,
 };
 
-const GUILD: u64 = 2222;
-
 fn all_on() -> RouterGates {
     RouterGates {
-        configured_guild: Some(GUILD),
+        configured_guild: Some(two_bot_core::TWO_GUILD_ID.parse().unwrap()),
         scorecard: true,
         automations: true,
         announcements: true,
@@ -106,27 +104,27 @@ fn documented_legacy_rows_equal_parity_section1() {
     // `/lockdown-preview` (48, unpublished until its publication slice),
     // in-place `/command-edit` (49), plus `/command-clone` (50), and the
     // dark private automod verdict preview `/automod-preview`
-    // (51, unpublished until its publication slice).
+    // (51, unpublished until its publication slice), plus `/next-event` (52).
     // No Next-only row appears in the legacy §1 table above;
     // the registry-equality test below covers every published builtin instead.
-    // 52 entries: 51 contiguous parity rows plus the `/lfg-edit` companion
+    // 53 entries: 52 contiguous parity rows plus the `/lfg-edit` companion
     // sharing LFG row 26.
-    assert_eq!(COMMAND_PERMISSIONS.len(), 52);
+    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.command)
             .collect::<HashSet<_>>()
             .len(),
-        52
+        53
     );
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.parity_row)
             .collect::<HashSet<_>>(),
-        (1..=51).collect::<HashSet<_>>(),
-        "parity rows are contiguous 1..=51"
+        (1..=52).collect::<HashSet<_>>(),
+        "parity rows are contiguous 1..=52"
     );
     for (name, parity_row, required_permissions) in
         [("command-inspect", 33, 1 << 5), ("lfg-list", 38, 1 << 33)]
@@ -239,6 +237,7 @@ fn next_only_read_permission_rows_do_not_become_mutation_policy_hooks() {
         ("moderation-recent", 47, 1_099_511_627_776),
         ("lockdown-preview", 48, 16),
         ("automod-preview", 51, 32),
+        ("next-event", 52, 0),
     ] {
         let row = command_permission(name).expect("read has a permission row");
         assert_eq!(row.parity_row, number);
@@ -264,7 +263,7 @@ fn permission_table_equals_the_complete_published_registry() {
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
         .collect();
-    assert_eq!(builtins.len(), 49);
+    assert_eq!(builtins.len(), 50);
     // Routed-but-unpublished commands stay dark: adjudicated by the router
     // and permission table, absent from the publish set. The publication
     // slice removes the entry here when it ships the definition.
@@ -311,7 +310,7 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
     {
         let ctx = |actor_permissions| SlashContext {
             name: row.command,
-            guild_id: Some(GUILD),
+            guild_id: all_on().configured_guild,
             actor_permissions,
             // Even a same-named enabled custom row cannot bypass a builtin.
             custom_row: Some(true),
@@ -386,7 +385,7 @@ fn every_routed_builtin_name_has_a_permission_row() {
     for name in universe {
         match router.route_slash(&SlashContext {
             name,
-            guild_id: Some(GUILD),
+            guild_id: all_on().configured_guild,
             actor_permissions: Some(u64::MAX),
             custom_row: None,
         }) {
@@ -405,7 +404,57 @@ fn every_routed_builtin_name_has_a_permission_row() {
             other => panic!("{name} is published or retained but does not route: {other:?}"),
         }
     }
-    assert_eq!(routed, 49, "every retained builtin routes");
+    assert_eq!(routed, 50, "every retained builtin routes");
+}
+
+#[test]
+fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
+    let live = all_on().configured_guild;
+    let staging = Some(
+        two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID
+            .parse()
+            .unwrap(),
+    );
+    for (configured_guild, enabled) in [
+        (live, true),
+        (staging, true),
+        (Some(2222), false),
+        (None, false),
+    ] {
+        let router = InteractionRouter::new(RouterGates {
+            configured_guild,
+            ..all_on()
+        });
+        let definitions = router
+            .publish_set(&[CustomCommand {
+                name: "next-event".into(),
+                description: "Unrelated saved response".into(),
+                enabled: true,
+            }])
+            .unwrap();
+        let command = definitions.iter().find(|def| def.name == "next-event");
+        assert_eq!(command.is_some(), enabled);
+        if let Some(command) = command {
+            assert!(!command.dm_permission && command.options.is_empty());
+            assert_ne!(command.description, "Unrelated saved response");
+        }
+        for guild_id in [live, staging, Some(2222), None] {
+            let outcome = router.route_slash(&SlashContext {
+                name: "next-event",
+                guild_id,
+                actor_permissions: None,
+                custom_row: Some(true),
+            });
+            let expected = if enabled && guild_id == configured_guild {
+                SlashOutcome::Handled {
+                    handler: HandlerId::NextEvent,
+                }
+            } else {
+                SlashOutcome::Ignore
+            };
+            assert_eq!(outcome, expected);
+        }
+    }
 }
 
 #[test]
