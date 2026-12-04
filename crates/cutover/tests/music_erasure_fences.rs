@@ -149,12 +149,13 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     let rename = || PlaylistWrite::Rename(id, PLAYLIST.into());
     assert!(!mutate(B, rename()).await.unwrap().unwrap());
     assert!(!mutate(B, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
-    let error = mutate(A, PlaylistWrite::Append(long.as_str().into(), &tracks))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, sqlx::Error::InvalidArgument(message) if message == "invalid playlist name")
-    );
+    for invalid in [long.as_str(), "\u{200b}", "name\t", "name\u{202e}"] {
+        let change = PlaylistWrite::Append(invalid.into(), &tracks);
+        assert!(matches!(
+            mutate(A, change).await,
+            Err(sqlx::Error::InvalidArgument(_))
+        ));
+    }
     assert!(mutate(A, rename()).await.unwrap().unwrap());
     assert!(save_playlist(pool, A, at).await.unwrap());
     let mut expected = tracks.to_vec();

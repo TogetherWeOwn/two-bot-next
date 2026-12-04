@@ -468,18 +468,7 @@ pub async fn write_playlist(
     interaction_id: u64,
     change: PlaylistWrite<'_>,
 ) -> Result<Result<bool, WriteRefusal>, sqlx::Error> {
-    let mut tx = match begin_write(
-        pool,
-        guild,
-        owner,
-        interaction_id,
-        matches!(change, PlaylistWrite::Delete(_)),
-    )
-    .await?
-    {
-        Ok(tx) => tx,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
+    let removes = matches!(change, PlaylistWrite::Delete(_));
     let query = sqlx::query(match change {
         PlaylistWrite::Append(..) =>
             "WITH saved AS (
@@ -517,6 +506,10 @@ pub async fn write_playlist(
         PlaylistWrite::Rename(id, name) => query.bind(id).bind(playlist_name(&name)?),
         PlaylistWrite::Delete(id) => query.bind(id),
     };
+    let mut tx = match begin_write(pool, guild, owner, interaction_id, removes).await? {
+        Ok(tx) => tx,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let changed = query
         .execute(&mut *tx)
         .await
@@ -534,8 +527,10 @@ pub async fn write_playlist(
 fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
     let value = *name.expose();
     if value.chars().take(101).count() > 100
-        || value.trim().is_empty()
-        || value.chars().any(char::is_control)
+        || !two_bot_core::message_safety::has_message_text(value)
+        || value.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
     {
         return Err(sqlx::Error::InvalidArgument("invalid playlist name".into()));
     }
@@ -545,7 +540,10 @@ fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
 fn playlist_write_error(error: sqlx::Error) -> sqlx::Error {
     // PostgreSQL constraint diagnostics can include the bound name.
     match error {
-        sqlx::Error::Database(_) => sqlx::Error::Protocol("playlist write failed".into()),
+        sqlx::Error::Database(error) => sqlx::Error::Protocol(format!(
+            "playlist write failed [{}]",
+            error.code().as_deref().unwrap_or("unknown")
+        )),
         other => other,
     }
 }

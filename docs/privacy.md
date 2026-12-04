@@ -26,7 +26,8 @@ are outside this implementation's scope.
   (`music_playlist_items`) hold the playlist ID, position and recording ID.
   The repository scopes access to the owner in that guild and redacts names
   in diagnostics. `/privacy delete`, operator erasure and leaving the server
-  remove both tables' rows. Writes reuse the member erasure cutoff.
+  remove both tables' rows. Writes reuse the member erasure cutoff. Members
+  who opt out can still delete their saved playlists.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
