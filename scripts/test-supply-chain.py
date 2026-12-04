@@ -317,6 +317,14 @@ class SupplyChainTests(unittest.TestCase):
         self.assertTrue(images[1].startswith("gcr.io/distroless/base-nossl-debian13:nonroot@"))
         self.assertIn("package-ecosystem: docker", (ROOT / ".github/dependabot.yml").read_text())
 
+    def test_runtime_build_packs_relative_relocations(self):
+        dockerfile = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
+        self.assertRegex(
+            dockerfile,
+            r"(?m)^RUN cargo rustc --release --locked --package two-bot --bin two-bot\s+"
+            r"-- -C link-arg=-Wl,-z,pack-relative-relocs$",
+        )
+
     def test_distroless_runtime_installs_nothing_and_runs_as_nonroot(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
         runtime = dockerfile.split(" AS runtime", 1)[1]
