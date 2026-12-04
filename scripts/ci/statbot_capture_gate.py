@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from schema_gate_common import Refused
 
 INDEX_SQL = """
 SELECT EXISTS (
@@ -74,16 +75,11 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "index":
-            from schema_gate_common import Refused
-
-            try:
-                verify_index()
-            except Refused:
-                raise ValueError("production index reader failed target verification") from None
+            verify_index()
             print("Production event-store member identity index is valid.")
         else:
             print(verify_budget(*(json.loads(path.read_text()) for path in args.reports)))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+    except (Refused, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         parser.exit(1, f"Statbot {args.command} gate refused. Check the index or capture replay budget.\n")
 
 

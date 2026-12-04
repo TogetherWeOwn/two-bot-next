@@ -46,11 +46,13 @@ MAX_STARTUP_EVIDENCE_BYTES = 1024
 # Well below CPython's default recursion limit (1000): any report deeper
 # than this is refused up front with an explicit stack instead of recursing.
 MAX_READYZ_DEPTH = 100
-CAPTURE_FLAGS = (
-    "TWO_EVENT_STORE_CAPTURE", "TWO_EVENT_STORE_LIFECYCLE", "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
-    "TWO_EVENT_STORE_GUILD_METADATA", "TWO_EVENT_STORE_POLLS", "TWO_EVENT_STORE_TYPING",
-    "TWO_EVENT_STORE_VOICE_STATUS", "TWO_EVENT_STORE_PREMIUM", "TWO_VOICE_PRESENCE_CAPTURE",
-)
+MEASURED_CAPTURE_FLAGS = frozenset({
+    "TWO_EVENT_STORE_CAPTURE", "TWO_EVENT_STORE_CHANNEL_ACTIVITY", "TWO_VOICE_PRESENCE_CAPTURE",
+})
+CAPTURE_FLAGS = MEASURED_CAPTURE_FLAGS | {
+    "TWO_EVENT_STORE_LIFECYCLE", "TWO_EVENT_STORE_GUILD_METADATA", "TWO_EVENT_STORE_POLLS",
+    "TWO_EVENT_STORE_TYPING", "TWO_EVENT_STORE_VOICE_STATUS", "TWO_EVENT_STORE_PREMIUM",
+}
 
 class DuplicateKeyError(ValueError):
     """A JSON object repeats a key; the message never carries key/value data."""
@@ -137,8 +139,8 @@ def render(args):
     capture = getattr(args, "enable_statbot_capture", False)
     if capture and (not artifact or production_vars.get("TWO_RETENTION_MODE") != "execute"):
         return reject("render: Statbot capture requires a staged artifact and retention Execute")
-    for flag in CAPTURE_FLAGS:
-        if capture:
+    for flag in sorted(CAPTURE_FLAGS):
+        if capture and flag in MEASURED_CAPTURE_FLAGS:
             production_vars[flag] = "1"
         else:
             production_vars.pop(flag, None)
@@ -292,6 +294,12 @@ def readyz(args):
         # in the workflow; it must never certify the deploy.
         if args.status != "200" or not _gateway_ready(report):
             return reject("gateway not ready: /readyz is not 200 with gateway ready; roll back")
+        if getattr(args, "require_statbot_capture", False) and report.get("statbot_capture_active") is not True:
+            return reject("Statbot capture writers or gateway subscriptions are not ready")
+        if getattr(args, "require_fresh_identify", False):
+            startup = gateway_startup_evidence(report.get("gateway_startup"))
+            if not startup or startup["mode"] != "fresh_identify":
+                return reject("Statbot capture changes subscriptions and requires fresh IDENTIFY")
         startup_path = getattr(args, "startup_evidence", None)
         if args.mode == "deploy" and startup_path:
             try:
@@ -533,6 +541,8 @@ def main(argv=None):
     render_cmd.add_argument("--enable-statbot-capture", action="store_true")
 
     readyz_cmd = commands.add_parser("readyz", help="judge one /readyz answer against the revision")
+    readyz_cmd.add_argument("--require-fresh-identify", action="store_true")
+    readyz_cmd.add_argument("--require-statbot-capture", action="store_true")
     readyz_cmd.add_argument("--status", required=True)
     readyz_cmd.add_argument("--body", required=True)
     readyz_cmd.add_argument("--sha", required=True)

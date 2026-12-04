@@ -107,6 +107,9 @@ on:
         description: Enable the Statbot event-store capture flags for this exact staged production deployment
         type: boolean
         default: false
+      statbot_budget_run_id:
+        description: Exact main pipeline capture budget run ID (capture only)
+        type: string
 
       release_plan_run_id:
         description: "Protected attendance release only: attempt-one reviewed production plan run ID"
@@ -186,6 +189,7 @@ jobs:
           CUTOVER_HOLD: ${{ inputs.cutover_hold }}
           ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}
           ENABLE_STATBOT_CAPTURE: ${{ inputs.enable_statbot_capture }}
+          STATBOT_BUDGET_RUN_ID: ${{ inputs.statbot_budget_run_id }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -342,6 +346,23 @@ jobs:
               refuse(f"{control} requires a fresh protected, staged, exact-SHA deploy with automatic promotion disabled")
           if enable_statbot_capture and enable_event_social:
               refuse("Statbot capture requires a dedicated deployment")
+          budget_run = os.environ.get("STATBOT_BUDGET_RUN_ID", "")
+          if enable_statbot_capture:
+              if not re.fullmatch(r"[1-9][0-9]{0,19}", budget_run):
+                  refuse("Statbot capture requires an exact main capture-budget run")
+              base = f"repos/{repo}/actions/runs/{budget_run}"
+              budget = api(base, "the Statbot capture-budget run")
+              if (budget.get("head_sha") != sha or budget.get("head_branch") != "main"
+                      or budget.get("event") != "workflow_dispatch"
+                      or budget.get("path") != ".github/workflows/pipeline-benchmark.yml"
+                      or budget.get("run_attempt") != 1 or budget.get("conclusion") != "success"
+                      or (budget.get("head_repository") or {}).get("full_name") != repo):
+                  refuse("Statbot capture-budget run does not qualify this exact source")
+              jobs = api(f"{base}/attempts/1/jobs", "the Statbot capture-budget job").get("jobs", [])
+              if not any(j.get("name") == "capture-budget" and j.get("conclusion") == "success" for j in jobs):
+                  refuse("Statbot capture-budget job did not pass")
+          elif budget_run:
+              refuse("Statbot capture-budget evidence applies only to capture deployments")
           if recovery_run:
               mode = "interrupted-recovery"
               if (event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
@@ -1128,56 +1149,6 @@ jobs:
           TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
         run: python3 scripts/ci/statbot_capture_gate.py index
 
-  capture-budget:
-    needs: guard
-    if: needs.guard.outputs.enable_statbot_capture == 'true'
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    services:
-      agent-testdb:
-        image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: two_bot_test_pipeline_bench
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_INITDB_ARGS: >-
-            -c shared_preload_libraries=pg_stat_statements -c autovacuum=off
-            -c logging_collector=on -c log_destination=jsonlog
-            -c log_min_duration_statement=0 -c log_rotation_age=0 -c log_rotation_size=0
-        options: --health-cmd "pg_isready -U agent_test -d two_bot_test_pipeline_bench"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.guard.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: tooling
-          persist-credentials: false
-          sparse-checkout: scripts/ci
-      - name: Measure capture-off and capture-on SQL exchanges
-        env:
-          SOURCE_SHA: ${{ needs.guard.outputs.sha }}
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_pipeline_bench
-          TWO_RETENTION_MODE: execute
-        shell: bash
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
-          cargo build -p two-bot --example pipeline_capture_bench --locked
-          bench=target/debug/examples/pipeline_capture_bench
-          "$bench" > "$RUNNER_TEMP/capture-off.json"
-          TWO_EVENT_STORE_CAPTURE=1 TWO_EVENT_STORE_CHANNEL_ACTIVITY=1 TWO_VOICE_PRESENCE_CAPTURE=1 \
-            "$bench" > "$RUNNER_TEMP/capture-on.json"
-          python3 tooling/scripts/ci/statbot_capture_gate.py budget \
-            "$RUNNER_TEMP/capture-off.json" "$RUNNER_TEMP/capture-on.json" >> "$GITHUB_STEP_SUMMARY"
-
   # Pre-deploy role-drift gate: a production database whose grants lag the
   # migrations fails this job (and, through `needs`, the deploy below)
   # instead of crash-looping the new build at gateway startup with SQLSTATE
@@ -1777,13 +1748,13 @@ jobs:
 
   production:
     name: wrangler ${{ needs.guard.outputs.mode }} + readyz gate
-    needs: [guard, soak, recheck, schema-gate, roles-gate, staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index, capture-budget]
+    needs: [guard, soak, recheck, schema-gate, roles-gate, staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index]
     # `!cancelled()` (not `always()`): a cancelled run must never deploy, while
     # skipped gates still bypass for rollback and live-SHA redeploys. The soak
     # must have succeeded or been skipped (a failed soak fails closed: no bake,
     # no deploy), and a skipped recheck counts only for manual runs — an
     # automatic run always needs a fresh recheck pass with no skip.
-    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mode != 'interrupted-recovery' && needs.guard.outputs.skip == '' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && ((needs.guard.outputs.auto != 'true' && needs.recheck.result == 'skipped') || (needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && (needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || (needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && (needs.guard.outputs.enable_statbot_capture != 'true' || (needs.capture-index.result == 'success' && needs.capture-budget.result == 'success'))"
+    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mode != 'interrupted-recovery' && needs.guard.outputs.skip == '' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && ((needs.guard.outputs.auto != 'true' && needs.recheck.result == 'skipped') || (needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && (needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || (needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && (needs.guard.outputs.enable_statbot_capture != 'true' || needs.capture-index.result == 'success')"
     # The protected status read shares the deploy-production lane.
     # Outside this job, the guard, gates, soak and recheck
     # jobs carry no concurrency, so recovery
@@ -2358,6 +2329,13 @@ jobs:
           readyz="$RUNNER_TEMP/production-readyz.json"
           # The same explicit agent name the staging gate sends (scripts/staging_rollout.py).
           agent="two-bot-next-production-rollout/1.0"
+          capture_args=()
+          if [ "$ENABLE_STATBOT_CAPTURE" = true ]; then
+            capture_args+=(--require-statbot-capture)
+          fi
+          if [ -f "$RUNNER_TEMP/statbot-fresh-required" ]; then
+            capture_args+=(--require-fresh-identify)
+          fi
           # The compute step always exports DEPLOY_ID, but a guarded SHA that
           # predates stamping (its Dockerfile has no BOT_DEPLOY_ID ARG) can
           # never report it: judge the legacy revision/build-ID shape then,
@@ -2387,7 +2365,7 @@ jobs:
             code=$(curl -s --max-time 10 --max-filesize 65536 -H "User-Agent: $agent" "${readyz_headers[@]}" -o "$readyz" -w '%{http_code}' "$url/readyz") || code=000
             # The verdict follows the script's exit code; `state` carries its
             # fixed-vocabulary reason either way.
-            if state=$(python3 ../tooling/scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${deploy_id_arg[@]}" "$@" 2>&1); then
+            if state=$(python3 ../tooling/scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${deploy_id_arg[@]}" "${capture_args[@]}" "$@" 2>&1); then
               return 0
             else
               return 1

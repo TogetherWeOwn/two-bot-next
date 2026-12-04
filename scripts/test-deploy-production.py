@@ -350,7 +350,7 @@ class StaticGuardTests(unittest.TestCase):
         # Unknown inputs are rejected by GitHub before a production run.
         self.assertEqual(set(inputs), {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
                                        "release_plan_run_id", "release_pins", "release_recovery_run_id",
-                                       "enable_event_social", "enable_statbot_capture"})
+                                       "enable_event_social", "enable_statbot_capture", "statbot_budget_run_id"})
         capture = children(inputs["enable_statbot_capture"][1:], 8)
         self.assertEqual(value(capture["type"]), "boolean")
         self.assertEqual(value(capture["default"]), "false")
@@ -373,7 +373,7 @@ class StaticGuardTests(unittest.TestCase):
         # new schema and waives the ledger check inside the reviewed gate
         # script, never here.
         self.assertEqual(value(production["needs"]), "[guard, soak, recheck, schema-gate, roles-gate, "
-                         "staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index, capture-budget]")
+                         "staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index]")
         for gate in ("schema-gate", "roles-gate"):
             condition = value(children(JOBS[gate][1:], 4)["if"])
             self.assertEqual(condition, '"!cancelled() && needs.guard.result == \'success\' '
@@ -422,7 +422,7 @@ class StaticGuardTests(unittest.TestCase):
 
     def test_every_job_uses_explicit_public_hosted_runner(self):
         # scripts/test-runner-routing.py also rejects dormant/indirect routes.
-        self.assertEqual(list(JOBS), ["guard", "schema-gate", "capture-index", "capture-budget", "roles-gate", "soak",
+        self.assertEqual(list(JOBS), ["guard", "schema-gate", "capture-index", "roles-gate", "soak",
                                       "staging-soak-evidence", "recheck",
                                       "promotion-skipped", "release-plan", "release-prepare", "release-apply",
                                       "production", "release-recover", "release-reconcile"])
@@ -502,14 +502,17 @@ class StaticGuardTests(unittest.TestCase):
     def test_production_deploys_only_validated_guard_outputs(self):
         # Raw inputs reach only the guard step's env; everything downstream
         # reads the guard's validated outputs.
-        ordinary = {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold", "enable_event_social"}
+        ordinary = {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold", "enable_event_social",
+                    "enable_statbot_capture", "statbot_budget_run_id"}
         input_lines = [line.strip() for line in LINES if ordinary.intersection(re.findall(r"inputs\.(\w+)", line))]
         self.assertEqual(input_lines, ["SHA: ${{ inputs.sha }}", "ROLLBACK: ${{ inputs.rollback }}",
                                        "IMAGE: ${{ inputs.image }}",
                                        "ALLOW_UNSTAGED: ${{ inputs.allow_unstaged }}",
                                        "TAKEOVER: ${{ inputs.takeover }}",
                                        "CUTOVER_HOLD: ${{ inputs.cutover_hold }}",
-                                       "ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}"])
+                                       "ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}",
+                                       "ENABLE_STATBOT_CAPTURE: ${{ inputs.enable_statbot_capture }}",
+                                       "STATBOT_BUDGET_RUN_ID: ${{ inputs.statbot_budget_run_id }}"])
         production = "\n".join(JOBS["production"])
         # Only the protected producer's plan ID and manifest pins can reach the production job.
         self.assertEqual(set(re.findall(r"inputs\.(\w+)", production)), {"release_plan_run_id", "release_pins"})
@@ -738,7 +741,7 @@ class StaticGuardTests(unittest.TestCase):
     def test_readyz_gate_judges_the_guarded_sha_and_mode_without_secrets(self):
         self.assertIn('production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" '
                       '--mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" '
-                      '"${deploy_id_arg[@]}" "$@" 2>&1',
+                      '"${deploy_id_arg[@]}" "${capture_args[@]}" "$@" 2>&1',
                       GATE)
         # The flag is conditional: real runs judge the computed ID only when
         # the deployed Dockerfile can stamp it; callers without an exported
@@ -1116,7 +1119,7 @@ class GuardBehaviourTests(unittest.TestCase):
               run_sha="", run_conclusion="", run_updated="", hold="", auto_disabled="", spike="",
               run_path="", run_event="", cutover_hold="", release_plan="", release_pins="",
               repository_id="1396224242", ref_protected="true", run_attempt="1", enable_event_social="false",
-              **responses):
+              enable_statbot_capture="false", budget_id="", **responses):
         if image is None:
             image = IMAGE if rollback else ""
         api = {**green(), "staging-latest": {"total_count": 1, "workflow_runs": [staging_run()]},
@@ -1249,6 +1252,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 "WORKFLOW_RUN_PATH": run_path, "WORKFLOW_RUN_EVENT": run_event,
                 "INJECT_ERROR_RATE_SPIKE": spike, "CUTOVER_HOLD": cutover_hold,
                 "ENABLE_EVENT_SOCIAL": enable_event_social,
+                "ENABLE_STATBOT_CAPTURE": enable_statbot_capture, "STATBOT_BUDGET_RUN_ID": budget_id,
                 "PRODUCTION_WORKER_URL": "https://production.example.test",
                 "AUTO_APPROVE": auto,
                 "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
@@ -1287,6 +1291,13 @@ class GuardBehaviourTests(unittest.TestCase):
                 result = self.guard(**{**valid, **overridden})
                 self.assertRefused(result, "event-social requires a fresh protected, staged, exact-SHA deploy")
                 self.assertEqual(result[3], [])
+
+    def test_statbot_capture_refuses_unsafe_or_unattested_dispatch(self):
+        valid = dict(enable_statbot_capture="true", auto_disabled="true", takeover="true", cutover_hold="false")
+        self.assertRefused(self.guard(**valid), "requires an exact main capture-budget run")
+        for override in (dict(event="schedule"), dict(run_attempt="2"), dict(allow_unstaged="true"),
+                         dict(takeover="false"), dict(auto_disabled="false"), dict(rollback="a" * 36)):
+            self.assertRefused(self.guard(**(valid | override)), "Statbot capture requires a fresh protected")
 
     def recheck(self, sha=SHA, hold="", auto_disabled="", **responses):
         api = {"production-readyz": {"status": 200, "build_revision": "f" * 40},
@@ -3230,7 +3241,7 @@ class RenderTests(unittest.TestCase):
 
 class ReadyzVerdictTests(unittest.TestCase):
     def judge(self, status="200", body=None, mode="deploy", sha=SHA, build_id=BUILD_ID,
-              deploy_id=DEPLOY_ID):
+              deploy_id=DEPLOY_ID, extra=()):
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             path = Path(tmp) / "readyz.json"
             if body is not None:
@@ -3239,8 +3250,18 @@ class ReadyzVerdictTests(unittest.TestCase):
                        "--sha", sha, "--mode", mode, "--build-id", build_id]
             if deploy_id is not None:
                 command += ["--deploy-id", deploy_id]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(command + list(extra), capture_output=True, text=True, timeout=60)
             return result.returncode, result.stdout.strip()
+
+    def test_activation_requires_active_writers_and_first_identify(self):
+        body = json.loads(report())
+        extra = ("--require-statbot-capture", "--require-fresh-identify")
+        self.assertEqual(self.judge(body=json.dumps(body), extra=extra)[0], 1)
+        body["statbot_capture_active"] = True
+        body["gateway_startup"] = {"mode": "resume", "started_unix": 1, "ready_unix": 2}
+        self.assertEqual(self.judge(body=json.dumps(body), extra=extra)[0], 1)
+        body["gateway_startup"]["mode"] = "fresh_identify"
+        self.assertEqual(self.judge(body=json.dumps(body), extra=extra)[0], 0)
 
     def test_matching_revision_passes_only_when_gateway_ready(self):
         code, message = self.judge("200", report())

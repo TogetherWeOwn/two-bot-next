@@ -562,7 +562,8 @@ class AdmittedArtifactRenderTests(unittest.TestCase):
         code, result, error = self.render(config=config, extra=extra)
         self.assertEqual(code, 0, error)
         for flag in production_deploy.CAPTURE_FLAGS:
-            self.assertEqual(result["env"]["production"]["vars"][flag], "1")
+            self.assertEqual(result["env"]["production"]["vars"].get(flag),
+                             "1" if flag in production_deploy.MEASURED_CAPTURE_FLAGS else None)
             self.assertNotIn(flag, result["env"]["staging"]["vars"])
 
     def test_render_uses_staged_module_and_production_digest_without_restamping(self):
