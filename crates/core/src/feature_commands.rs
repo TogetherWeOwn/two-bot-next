@@ -342,6 +342,21 @@ pub fn automation_commands() -> Vec<CommandDefinition> {
     ]
 }
 
+/// Management commands served by the custom-command runtime itself.
+pub fn is_custom_command_management(name: &str) -> bool {
+    matches!(
+        name,
+        "command"
+            | "command-remove"
+            | "command-list"
+            | "command-inspect"
+            | "command-clone"
+            | "command-disable"
+            | "command-enable"
+            | "command-edit"
+    )
+}
+
 /// Manage-Server-only giveaway administration; entry buttons remain open to members.
 #[must_use]
 pub fn giveaway_command() -> CommandDefinition {

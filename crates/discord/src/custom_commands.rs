@@ -35,6 +35,7 @@ use two_bot_core::{
         ARGS_TOO_LONG_REPLY, INVALID_ARGS_REPLY, INVALID_COMMAND_LIST_PAGE,
         MAX_INSPECT_ARGUMENT_UNITS,
     },
+    feature_commands::is_custom_command_management,
     router::{replies::InteractionReply, InteractionHandler},
     HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
@@ -311,17 +312,7 @@ impl CustomCommandRuntime {
         let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_ref() else {
             return Ok(false);
         };
-        let management = matches!(
-            data.name.as_str(),
-            "command"
-                | "command-remove"
-                | "command-list"
-                | "command-inspect"
-                | "command-clone"
-                | "command-disable"
-                | "command-enable"
-                | "command-edit"
-        );
+        let management = is_custom_command_management(&data.name);
         let builtin = builtin_command_names().contains(&data.name);
         // This reserved builtin is router-owned even while unpublished.
         if data.name == "automod-preview" || (builtin && !management) {

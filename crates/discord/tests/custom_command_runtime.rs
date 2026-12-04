@@ -202,7 +202,17 @@ async fn additional_guild_automation_registries_and_runs_are_isolated() {
         .unwrap();
     }
 
-    let base = two_bot_core::feature_commands::automation_commands().len();
+    let management = [
+        "command",
+        "command-clone",
+        "command-disable",
+        "command-edit",
+        "command-enable",
+        "command-inspect",
+        "command-list",
+        "command-remove",
+    ];
+    let base = management.len();
     let response = || ScriptedResponse::json(200, json!({"id": "9001"}));
     let mock = MockRest::start(
         vec![
@@ -300,12 +310,9 @@ async fn additional_guild_automation_registries_and_runs_are_isolated() {
             .iter()
             .map(|def| def["name"].as_str().unwrap())
             .collect();
-        let mut expected_names: Vec<_> = two_bot_core::feature_commands::automation_commands()
-            .into_iter()
-            .map(|def| def.name)
-            .collect();
+        let mut expected_names = management.to_vec();
         for (name, description) in expected {
-            expected_names.push(name.to_owned());
+            expected_names.push(name);
             assert!(wire
                 .iter()
                 .any(|def| def["name"] == name && def["description"] == description));

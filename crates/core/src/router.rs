@@ -67,7 +67,8 @@ use super::commands::{
     MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
 };
 use super::feature_commands::{
-    announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
+    announcement_commands, automation_commands, is_custom_command_management,
+    scorecard_attendance_command, FeatureGates,
 };
 use super::moderation::{ModerationAction, ModerationGates};
 use super::onboarding::{GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID};
@@ -1180,7 +1181,11 @@ impl InteractionRouter {
             .filter(|command| !reserved.contains(&command.name))
             .cloned()
             .collect::<Vec<_>>();
-        let merged = merge_registry_from(&automation_commands(), &visible)?;
+        let builtins = automation_commands();
+        let managed = builtins
+            .iter()
+            .filter(|command| is_custom_command_management(&command.name));
+        let merged = merge_registry_from(managed, &visible)?;
         Self::log_withheld(self.gates.configured_guild, &merged.withheld);
         Ok(merged.commands)
     }
