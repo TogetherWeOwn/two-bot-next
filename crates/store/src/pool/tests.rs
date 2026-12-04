@@ -158,3 +158,43 @@ async fn readiness_recovers_from_a_stale_socket_and_reports_database_failure() {
     .await
     .expect("database failure fixture stalled");
 }
+
+#[tokio::test]
+async fn cancelled_idle_probe_releases_the_pool_slot() {
+    let (listener, pool) = wire_fixture().await;
+    let (query_sent, query_received) = tokio::sync::oneshot::channel();
+    let client = async {
+        assert!(ping(&pool).await);
+        wait_for_idle(&pool).await;
+        {
+            let mut probe = std::pin::pin!(ping(&pool));
+            // Cancel after the server sees the query without answering it.
+            tokio::select! {
+                received = query_received => received.unwrap(),
+                result = &mut probe => panic!("unanswered probe completed: {result}"),
+            }
+            assert!(timeout(Duration::from_millis(25), probe).await.is_err());
+        }
+        assert!(timeout(Duration::from_secs(2), ping(&pool)).await.unwrap());
+        wait_for_idle(&pool).await;
+        pool.close().await;
+    };
+    let server = async {
+        let mut stalled = accept(&listener).await;
+        select_one(&mut stalled).await;
+        sync(&mut stalled).await;
+        expect_frame(&mut stalled, b'Q', b"SELECT 1\0").await;
+        query_sent.send(()).unwrap();
+        expect_frame(&mut stalled, b'X', b"").await; // close without a return ping
+
+        let mut replacement = accept(&listener).await;
+        select_one(&mut replacement).await;
+        sync(&mut replacement).await;
+        expect_frame(&mut replacement, b'X', b"").await;
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .expect("cancelled probe fixture stalled");
+}
