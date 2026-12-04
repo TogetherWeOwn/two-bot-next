@@ -545,7 +545,7 @@ fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
 fn playlist_write_error(error: sqlx::Error) -> sqlx::Error {
     // PostgreSQL constraint diagnostics can include the bound name.
     match error {
-        sqlx::Error::Database(_) => sqlx::Error::Protocol("playlist name write failed".into()),
+        sqlx::Error::Database(_) => sqlx::Error::Protocol("playlist write failed".into()),
         other => other,
     }
 }
