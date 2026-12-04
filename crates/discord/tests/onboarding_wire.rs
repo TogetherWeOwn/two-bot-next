@@ -8,7 +8,7 @@ use two_bot_discord::onboarding_messages::*;
 use two_bot_discord::{ActionExecutor, DiscordError};
 
 fn executor(mock: &MockRest) -> ActionExecutor {
-    rustls::crypto::ring::default_provider()
+    two_bot_testsupport::rustls_provider()
         .install_default()
         .ok();
     ActionExecutor::with_proxy("onboarding-mock-token".into(), Some(mock.origin())).unwrap()

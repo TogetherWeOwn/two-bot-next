@@ -38,7 +38,7 @@ const NOW_MS: i64 = 1_700_000_000_000;
 // Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    two_bot_testsupport::rustls_provider()
         .secure_random
         .fill(&mut bytes)
         .expect("OS randomness for the test audit key");
@@ -95,7 +95,7 @@ fn kick_request(target_id: &str) -> InternalMemberRequest {
 }
 
 fn executor(store: MemMemberStore, mock: &MockRest) -> InternalMemberExecutor<MemMemberStore> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     InternalMemberExecutor::new(
         store,
         ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap(),

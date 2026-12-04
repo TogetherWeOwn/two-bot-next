@@ -67,7 +67,7 @@ impl Drop for Mock {
 
 impl Mock {
     async fn start(script: Vec<ScriptedResponse>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let state = MockState {
             script: Arc::new(Mutex::new(script.into())),
             recorded: Arc::new(Mutex::new(vec![])),

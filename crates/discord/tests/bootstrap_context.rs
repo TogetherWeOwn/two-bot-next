@@ -274,7 +274,7 @@ impl SendAdmission for HeldThenFree {
 }
 
 fn governed_executor(mock: &MockRest, blocked: u32) -> (ActionExecutor, Arc<HeldThenFree>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let lane = Arc::new(HeldThenFree {
         key: TokenKey::for_bot_token(TOKEN).unwrap(),
         blocked,
