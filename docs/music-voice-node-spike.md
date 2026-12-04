@@ -253,7 +253,9 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   calling `POST /internal/music/favorites-for` with the guild and `user_ids`.
   The response carries up to 350 `favorites` with user ID, recording MBID and
   `candidate_version`. Split oversized batches and skip any member whose list
-  still overflows. The music flag and shared control key gate the relay.
+  still overflows. A lookup caps total results at 4,096 and drops the pick
+  if it cannot complete within eight seconds. The music flag and shared
+  control key gate the relay.
 - `POST /internal/music/favorite` takes `guild_id`, `user_id`,
   `recording_mbid`, the Discord `interaction_id` and `action` (`add` or
   `remove`). Send the identifiers as strings and the MBID in lowercase.

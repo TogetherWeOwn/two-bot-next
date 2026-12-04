@@ -14,15 +14,18 @@ export async function eligibleVoice({ room, token }: Readback, user: string, sig
     });
     if (!response.ok) {
       response.body?.cancel().catch(() => {});
-      return response.status === 429 ? null : undefined;
+      if (response.status === 429) return "rate_limited";
+      if (response.status === 404) return "ineligible";
+      return;
     }
     const body = await boundedBody(response, 4096, signal);
     if (!body || signal.aborted) return;
     const voice = JSON.parse(utf8.decode(body));
-    if (voice.user_id === user && voice.channel_id === room.channel && voice.deaf === false && voice.self_deaf === false) {
-      return { member: voice.member };
-    }
-  } catch { /* an unavailable or malformed voice state is ineligible */ }
+    if (voice.user_id !== user || (voice.channel_id !== null && typeof voice.channel_id !== "string") ||
+      typeof voice.deaf !== "boolean" || typeof voice.self_deaf !== "boolean") return;
+    if (voice.channel_id !== room.channel || voice.deaf || voice.self_deaf) return "ineligible";
+    return { member: voice.member };
+  } catch { /* the voice read failed */ }
 }
 
 export async function readback({ callback, secret }: Readback, route: Parameters<typeof callbackRequest>[1],
@@ -47,8 +50,8 @@ export async function autoplayCandidates(input: Readback, revision: number, live
   for (let offset = 0; offset < users.length && !signal.aborted; offset += 4) {
     const batch = users.slice(offset, offset + 4);
     const states = await Promise.all(batch.map((id) => eligibleVoice(input, id, signal)));
-    verified.push(...batch.filter((_, index) => states[index]));
-    if (states.includes(null)) break;
+    verified.push(...batch.filter((_, index) => typeof states[index] === "object"));
+    if (states.includes("rate_limited")) break;
   }
   const batches = verified.length ? [verified] : [];
   const favorites: unknown[] = [];

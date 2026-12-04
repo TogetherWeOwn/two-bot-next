@@ -269,8 +269,8 @@ export class MusicBot extends Container<MusicEnv> {
         return new Response(null, { status: 422 });
       };
       const voice = await eligibleVoice(input, confirmation.user_id, signal);
-      if (signal.aborted || voice === null) return refused();
-      if (!voice) return await decline();
+      if (signal.aborted || !voice || voice === "rate_limited") return refused();
+      if (voice === "ineligible") return await decline();
       const result = await readback(input, "confirm", confirmation, signal, confirmation.attempt_id);
       if (result.status === 409) return await decline(); // two-bot reports a stale favorite version
       if (!result.ok || signal.aborted) return refused();
