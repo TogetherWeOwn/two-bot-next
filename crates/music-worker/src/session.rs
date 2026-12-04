@@ -62,6 +62,22 @@ struct Session {
 }
 
 impl Session {
+    fn card_view(&self) -> View {
+        let track = self.queue.current().cloned();
+        let status = match (self.stopped || track.is_none(), self.paused) {
+            (true, _) => Status::Stopped,
+            (false, true) => Status::Paused,
+            (false, false) => Status::Playing,
+        };
+        View {
+            status,
+            track,
+            terminal: self.stopped,
+            position: self.queue.position().unwrap_or_default(),
+            play: self.play,
+        }
+    }
+
     fn new() -> Self {
         Self {
             queue: Queue::new(Limits {
@@ -327,24 +343,7 @@ pub async fn serve(
             tokio::spawn(now_playing::publish(
                 config,
                 client.clone(),
-                move || {
-                    let s = shared.session.lock().ok()?;
-                    let track = s.queue.current().cloned();
-                    let status = if s.stopped || track.is_none() {
-                        Status::Stopped
-                    } else if s.paused {
-                        Status::Paused
-                    } else {
-                        Status::Playing
-                    };
-                    Some(View {
-                        status,
-                        track,
-                        terminal: s.stopped,
-                        position: s.queue.position().unwrap_or_default(),
-                        play: s.play,
-                    })
-                },
+                move || Some(shared.session.lock().ok()?.card_view()),
                 move |body| {
                     let request = http
                         .post("https://music.internal/card")

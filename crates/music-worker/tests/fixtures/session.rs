@@ -273,3 +273,101 @@ async fn serve_rejects_malformed_launch_configuration() {
 
 #[path = "nntune.rs"]
 pub(super) mod nntune;
+
+#[test]
+fn card_view_distinguishes_idle_playing_paused_and_stopped() {
+    let mut session = Session::new();
+    let idle = session.card_view();
+    assert_eq!(idle.status, Status::Stopped);
+    assert!(idle.track.is_none());
+    assert!(!idle.terminal);
+
+    let track = nntune::track();
+    session
+        .apply(Control::Enqueue {
+            recording_mbid: track.recording_mbid.clone(),
+            duration_ms: u64::try_from(track.duration.as_millis()).unwrap(),
+            requester: REQUESTER.into(),
+        })
+        .unwrap();
+    assert!(session.queue.seek(Duration::from_millis(300)));
+    let playing = session.card_view();
+    assert_eq!(playing.status, Status::Playing);
+    assert_eq!(playing.track, Some(track));
+    assert_eq!(playing.position, Duration::from_millis(300));
+    assert_eq!(playing.play, 1);
+    session.apply(Control::Pause).unwrap();
+    let paused = session.card_view();
+    assert_eq!(paused.status, Status::Paused);
+    assert_eq!(paused.position, playing.position);
+    assert_eq!(paused.play, playing.play);
+
+    session.apply(Control::Stop).unwrap();
+    let stopped = session.card_view();
+    assert_eq!(stopped.status, Status::Stopped);
+    assert!(stopped.track.is_none());
+    assert!(stopped.terminal);
+}
+
+#[tokio::test(start_paused = true)]
+async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
+    use music_core::card::PLAYING_ACCENT;
+    use std::{cell::RefCell, future::ready};
+
+    let config = CardConfig::from_env(&|key| match key {
+        "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+        "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+        _ => None,
+    })
+    .unwrap();
+    let (session, _, _) = player();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(|_| {
+            let metadata = json!({
+                "title": "Fixture",
+                "art_url": "https://media.example/cover",
+                "cover_dominant_color": "#9090d0",
+            });
+            let response = axum::http::Response::new(metadata.to_string().into_bytes());
+            Ok(reqwest::Response::from(response))
+        });
+    let sent = RefCell::new(Vec::new());
+    let now = tokio::time::Instant::now();
+    let delay = Duration::from_secs(2);
+    let publication = now_playing::publish(
+        config.clone(),
+        Arc::new(client),
+        || Some(session.card_view()),
+        |body| {
+            let mut sent = sent.borrow_mut();
+            sent.push((body, now.elapsed()));
+            let outcome = match sent.len() {
+                1 => {
+                    config.refresh_accent(&HeaderValue::from_static("cover"));
+                    config.refresh_accent(&HeaderValue::from_static("unknown"));
+                    Delivery::Backoff(delay)
+                }
+                2 => {
+                    config.refresh_accent(&HeaderValue::from_static("state"));
+                    Delivery::Delivered
+                }
+                3 => Delivery::End,
+                _ => panic!("sent another card after permanent refusal"),
+            };
+            ready(outcome)
+        },
+    );
+    timeout(Duration::from_secs(8), publication).await.unwrap();
+
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].0["create"], true);
+    assert_eq!(sent[1].0["create"], true);
+    assert_eq!(sent[2].0["create"], false);
+    assert!(sent[1].1 - sent[0].1 >= delay);
+    let accent = |index: usize| &sent[index].0["body"]["components"][0]["accent_color"];
+    assert_eq!(accent(0), &json!(PLAYING_ACCENT));
+    assert_ne!(accent(1), accent(0));
+    assert_eq!(accent(2), accent(0));
+}
