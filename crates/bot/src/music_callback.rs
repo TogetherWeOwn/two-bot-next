@@ -419,7 +419,10 @@ mod tests {
     use axum::body::Body;
     use serde_json::json;
     use tower::ServiceExt;
-    use twilight_model::gateway::{event::Event, payload::incoming::GuildCreate};
+    use twilight_model::gateway::{
+        event::Event,
+        payload::incoming::{GuildCreate, UnavailableGuild},
+    };
 
     #[test]
     fn callback_authentication_binds_direction_body_and_nonce() {
@@ -596,12 +599,9 @@ mod tests {
         assert_eq!(presence().await, json!({"presence":"occupied"}));
         cache.update(&voice("777", Some("200")));
         assert_eq!(presence().await, unknown);
-        cache.update(&Event::UnavailableGuild(
-            twilight_model::guild::UnavailableGuild {
-                id: Id::new(100),
-                unavailable: true,
-            },
-        ));
+        cache.update(&Event::UnavailableGuild(UnavailableGuild {
+            id: Id::new(100),
+        }));
         assert!(cache.with_continuous_voice_snapshot(100, |_| ()).is_none());
     }
 

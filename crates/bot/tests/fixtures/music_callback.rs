@@ -120,7 +120,7 @@ pub(super) async fn exercise_favorite_actions() {
         app.clone()
             .oneshot(signed(FAVORITE, body.to_string(), &key, nonce))
     };
-    let interaction = |offset| {
+    let interaction = |offset: u64| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
