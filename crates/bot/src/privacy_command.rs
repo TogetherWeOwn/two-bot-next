@@ -25,6 +25,7 @@ use twilight_model::application::interaction::{
     application_command::{CommandDataOption, CommandOptionValue},
     Interaction,
 };
+use two_bot_core::voice_seeding_store::{leaderboard_opted_out, set_leaderboard_opt_out};
 use two_bot_cutover::{
     db::CutoverDb,
     privacy::{
@@ -239,7 +240,7 @@ pub(crate) async fn privacy_command(
     match privacy_action(interaction) {
         action @ (PrivacyAction::LeaderboardOptOut | PrivacyAction::LeaderboardOptIn) => {
             let hidden = action == PrivacyAction::LeaderboardOptOut;
-            let reply = match two_bot_core::voice_seeding_store::set_leaderboard_opt_out(
+            let reply = match set_leaderboard_opt_out(
                 pool, guild, member_id, hidden,
             ).await {
                 Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
@@ -303,20 +304,31 @@ pub(crate) async fn privacy_command(
             }
         },
         PrivacyAction::Status => {
-            // Both reads are independent, so run them concurrently.
-            let (suppressed, switches) = tokio::join!(
+            let (suppressed, switches, leaderboard_hidden) = tokio::join!(
                 is_opted_out(&db, &guild_id, &member),
-                analytics_settings(&db, &guild_id)
+                analytics_settings(&db, &guild_id),
+                leaderboard_opted_out(pool, guild, member_id),
             );
-            match (suppressed, switches) {
-                (Ok(suppressed), Ok((presence, activity, voice))) => {
+            match (suppressed, switches, leaderboard_hidden) {
+                (Ok(suppressed), Ok((presence, activity, voice)), Ok(leaderboard_hidden)) => {
+                    let leaderboard = if leaderboard_hidden {
+                        "hidden"
+                    } else {
+                        "allowed"
+                    };
+                    let sparks = if suppressed {
+                        "Your analytics opt-out hides your Sparks leaderboard entries."
+                    } else {
+                        "Your analytics setting allows Sparks leaderboard entries."
+                    };
                     finish(
                         executor,
                         interaction,
                         format!(
                             "Analytics for you in this server: {}. \
                              Server switches: presence {}, activity {}, voice {}. \
-                             {ANALYTICS_SCOPE_NOTICE}",
+                             {ANALYTICS_SCOPE_NOTICE}\n\
+                             Your saved leaderboard setting is {leaderboard} for this server. {sparks}",
                             if suppressed { "opted out" } else { "on" },
                             on_off(presence),
                             on_off(activity),
@@ -325,7 +337,7 @@ pub(crate) async fn privacy_command(
                     )
                     .await;
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
                     two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "privacy status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
@@ -579,28 +591,78 @@ mod tests {
             assert!(replies[8].starts_with("Analytics persistence is back on"));
             assert_eq!(replies[9], OPT_OUT_COOLDOWN_REPLY);
         }
-        use two_bot_core::voice_seeding_store::leaderboard_opted_out;
-        for (tap, action, hidden) in [
-            (10, "leaderboard-opt-out", true),
-            (11, "leaderboard-opt-in", false),
+        // An opt-out for a different member or server must never affect this reply.
+        let other_pairs = [(GUILD, MEMBER + 1), (GUILD + 10, MEMBER)];
+        for (guild, member) in other_pairs {
+            set_leaderboard_opt_out(db.pool(), guild, member, true)
+                .await
+                .expect("other pair preference");
+        }
+        let mut tap = 10;
+        for (suppressed, sparks) in [
+            (
+                false,
+                "Your analytics setting allows Sparks leaderboard entries.",
+            ),
+            (
+                true,
+                "Your analytics opt-out hides your Sparks leaderboard entries.",
+            ),
         ] {
-            privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
-            assert_eq!(
-                leaderboard_opted_out(db.pool(), GUILD, MEMBER)
+            if suppressed {
+                // The member cooldown does not apply to assisted operator calls.
+                two_bot_cutover::privacy::opt_out_member(&db, &guild, &member, "operator:fixture")
                     .await
-                    .expect("leaderboard preference"),
-                hidden,
-            );
+                    .expect("operator opt-out ignores member cooldown");
+            }
+            for (action, action_reply, hidden, saved) in [
+                (
+                    "leaderboard-opt-out",
+                    "rank and leaderboard entries are hidden",
+                    true,
+                    "hidden",
+                ),
+                (
+                    "leaderboard-opt-in",
+                    "leaderboard opt-out is cleared",
+                    false,
+                    "allowed",
+                ),
+            ] {
+                privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
+                privacy_command(db.pool(), &executor, &interaction(tap + 1, "status"), None).await;
+                {
+                    let replies = replies.lock().expect("leaderboard replies");
+                    assert!(replies[tap as usize].contains(action_reply));
+                    let status = &replies[tap as usize + 1];
+                    assert!(
+                        status.contains(&format!(
+                            "Your saved leaderboard setting is {saved} for this server. {sparks}"
+                        )),
+                        "{status}"
+                    );
+                    assert!(status.contains(ANALYTICS_SCOPE_NOTICE));
+                }
+                assert_eq!(
+                    leaderboard_opted_out(db.pool(), GUILD, MEMBER)
+                        .await
+                        .expect("leaderboard preference"),
+                    hidden,
+                );
+                assert_eq!(
+                    is_opted_out(&db, &guild, &member)
+                        .await
+                        .expect("analytics preference"),
+                    suppressed,
+                );
+                tap += 2;
+            }
         }
-        {
-            let replies = replies.lock().expect("leaderboard replies");
-            assert!(replies[10].contains("rank and leaderboard entries are hidden"));
-            assert!(replies[11].contains("leaderboard opt-out is cleared"));
+        for (guild, member) in other_pairs {
+            assert!(leaderboard_opted_out(db.pool(), guild, member)
+                .await
+                .expect("other pair preference"));
         }
-        // The member cooldown does not apply to assisted operator calls.
-        two_bot_cutover::privacy::opt_out_member(&db, &guild, &member, "operator:fixture")
-            .await
-            .expect("operator opt-out ignores member cooldown");
         let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM privacy_opt_out_audit")
             .fetch_one(db.pool())
             .await
