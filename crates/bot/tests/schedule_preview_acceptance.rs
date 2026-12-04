@@ -81,7 +81,7 @@ async fn pool() -> sqlx::PgPool {
 }
 
 async fn answer(options: Vec<CommandDataOption>) -> String {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(Vec::new(), ScriptedResponse::json(200, json!({"id":"99"}))).await;
     let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
@@ -426,7 +426,7 @@ async fn control_omitted_and_false_preview_keep_create_and_rejection_audits() {
 #[tokio::test]
 async fn concurrent_previews_reach_private_completion_with_no_shared_admission_effects() {
     spies::reset();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let response = ScriptedResponse::json(200, json!({"id":"99"}));
     let (mock, gate) =
         MockRest::start_gated(vec![response.clone(), response.clone()], response).await;
@@ -499,7 +499,7 @@ async fn control_existing_strict_decoders_and_list_remove_remain_live() {
     );
     assert!(subject::schedule_remove_option_strict(&remove).is_ok());
     assert_eq!(subject::schedule_list_page_option_strict(&input), Ok(None));
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let mock = MockRest::start(Vec::new(), ScriptedResponse::json(200, json!({"id":"99"}))).await;
     let executor =
         ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin())).expect("executor");

@@ -27,7 +27,7 @@ type Sending = tokio::task::JoinHandle<VoiceMovePatch>;
 type Completion = Option<SendCooldown>;
 
 fn executor(origin: &str, gate: Arc<dyn SendAdmission>) -> ActionExecutor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let origin = Some(origin.to_owned());
     let transport = HyperTransport::with_admission(TOKEN.into(), origin.clone(), gate)
         .unwrap()
