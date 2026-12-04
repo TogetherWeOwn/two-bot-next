@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 
 const FIXTURE_ID: u64 = 765_432_109_876_543_210;
