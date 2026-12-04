@@ -251,3 +251,21 @@ python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot commands_cli
 If pool admission is unavailable, stop local compilation and use hosted CI;
 never bypass it with direct Cargo or an alternate target directory. See
 [the build-cache runbook](build-cache.md).
+
+## Isolated multi-guild staging
+
+On a workers.dev test site, use a dedicated Discord application installed in
+the test guilds and a disposable Postgres database. Set `TWO_DEPLOY_ENV=staging`,
+pin `DISCORD_APPLICATION_ID` to the bot token's application, and use one test
+guild as `GUILD_ID`. Set `TWO_MULTI_GUILD=1` and `TWO_MULTI_GUILD_IDS` to a
+JSON array of up to ten additional guild IDs, such as `["2222","7777"]`.
+
+Additional guilds get custom slash commands and their management commands.
+Discord publishes each catalog to its own guild. Each invocation uses the
+confirmed registration for that guild and reads that guild's saved definitions.
+The home guild uses the existing runtime.
+
+To check isolation, save the same command name with different replies in two
+additional guilds. Run it in both, remove it in one, and verify the other still
+answers. To disable additional routing, unset `TWO_MULTI_GUILD` and restart.
+Remove the test app installations and delete the test site after verification.

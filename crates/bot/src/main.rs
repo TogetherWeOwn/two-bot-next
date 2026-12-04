@@ -111,6 +111,7 @@ mod metrics_http;
 mod moderation_cli;
 mod moderation_recent_command;
 mod moderation_release_cli;
+mod multi_guild;
 mod music_callback;
 mod music_capture;
 mod n8n_webhook;
@@ -360,6 +361,20 @@ async fn run(cli_args: &[String], row_staging: bool) {
     // Refusals narrow the command surface, not liveness or analytics jobs.
     let activation = activation::BootActivation::from_config(&config);
     activation.log_refusals();
+    let multi_guild_config =
+        multi_guild::MultiGuildConfig::from_env(config.guild_id, activation.application_id())
+            .and_then(|multi| {
+                if multi.is_some() && gateway_prerequisites(&config).is_err() {
+                    return Err(sqlx::Error::InvalidArgument(
+                        "multi-guild mode requires a gateway and database".into(),
+                    ));
+                }
+                Ok(multi)
+            })
+            .unwrap_or_else(|error| {
+                tracing::error!(reason = %error, "multi-guild startup refused");
+                std::process::exit(1)
+            });
     if receiver_config.as_ref().is_some_and(|receiver| {
         internal_receiver_prerequisites(&config, receiver.web_jobs_guild()).is_err()
     }) {
@@ -817,6 +832,21 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         &activation,
                         voice.is_some(),
                     );
+                    let multi_guild = if let Some(config) = multi_guild_config {
+                        let executor = runtime.as_ref().map(|runtime| runtime.executor());
+                        let additional =
+                            multi_guild::MultiGuild::bootstrap(config, pool.clone(), executor)
+                                .await;
+                        Some(additional.map_err(|error| {
+                            step_failure(
+                                FailureClass::CustomCommandsInitFailed,
+                                "multi_guild_init",
+                                error,
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
                     if voice
                         .as_ref()
                         .is_some_and(|sink| sink.lobby_beacon_enabled())
@@ -1103,6 +1133,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         ),
                         channel_activity,
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
+                        multi_guild,
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     // Voice-room game names need GUILD_PRESENCES; record

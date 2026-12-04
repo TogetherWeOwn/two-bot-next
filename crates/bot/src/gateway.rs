@@ -1907,6 +1907,7 @@ pub struct ShardState {
     pub(crate) lifecycle_guild: Option<Id<GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
     pub(crate) guild_dispatch_capture: DispatchCapture,
+    pub(crate) multi_guild: Option<crate::multi_guild::MultiGuild>,
 }
 
 impl ShardState {
@@ -1943,6 +1944,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             lifecycle_guild: None,
             channel_activity: None,
             guild_dispatch_capture: DispatchCapture::default(),
+            multi_guild: None,
         }
     }
 }
@@ -1986,6 +1988,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         lifecycle_guild,
         channel_activity,
         guild_dispatch_capture,
+        multi_guild,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2113,6 +2116,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             seeding_tick,
             activity_tick,
             Vec::new(),
+            multi_guild,
         ),
         move |(
             mut shard,
@@ -2124,6 +2128,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut seeding_tick,
             mut activity_tick,
             mut activity,
+            mut multi_guild,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2397,8 +2402,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(|parsed| {
-                            let event = Event::from(parsed);
+                        let mut dispatch = parsed.map(Event::from).filter(|event| {
+                            !multi_guild.as_mut().is_some_and(|guilds| guilds.route(event))
+                        }).map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
                             Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
@@ -2572,6 +2578,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     seeding_tick,
                     activity_tick,
                     activity,
+                    multi_guild,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
