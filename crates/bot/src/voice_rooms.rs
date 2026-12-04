@@ -16444,6 +16444,9 @@ where
                             user.id.get(),
                             LobbyMemberAccess {
                                 roles: member.roles.clone(),
+                                pending: cache
+                                    .member(Id::new(actor.live.guild_id), user.id)
+                                    .is_some_and(|cached| cached.pending()),
                                 timeout_until: member.communication_disabled_until,
                                 ..Default::default()
                             },
