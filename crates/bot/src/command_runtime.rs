@@ -924,7 +924,7 @@ impl CommandRuntime {
         };
         let admitted = self.spawn_first(
             lanes,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
+            two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work)),
         );
         if !admitted {
             self.reply_busy(busy, deadline, ack);
@@ -971,7 +971,7 @@ impl CommandRuntime {
             return;
         };
         let runtime = Arc::clone(self);
-        let flow = target.flow.clone();
+        let flow = target.flow;
         let work = async move {
             // Shedding load is a member-visible failure: the busy reply
             // carries the flow's reference like any other error.
@@ -999,10 +999,14 @@ impl CommandRuntime {
                 );
             }
         };
-        self.spawn(
+        if !self.spawn(
             LANE_BUSY,
-            InteractionAck::track(ack, two_bot_discord::flow::in_flow(flow, work)),
-        );
+            two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
+        ) {
+            if let (Some(ack), Some(flow)) = (ack, flow) {
+                ack.record_unanswered(&flow);
+            }
+        }
     }
 
     /// Shares this runtime's pool, executor/pacing and onboarding gates with
@@ -1228,8 +1232,10 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let interaction = interaction.into_owned();
-                let ack =
-                    ingress.and_then(|(received, _)| self.interaction_ack(&interaction, received));
+                let application = self.application_id.load(Ordering::Relaxed);
+                let ack = ingress
+                    .filter(|_| application == 0 || application == interaction.application_id.get())
+                    .and_then(|(received, _)| self.interaction_ack(&interaction, received));
                 let is_ticket = matches!(
                     interaction.data.as_ref(),
                     Some(twilight_model::application::interaction::InteractionData::MessageComponent(component))
@@ -1247,13 +1253,11 @@ impl CommandRuntime {
                     let user = interaction.author_id().map(|id| id.get());
                     let flow = two_bot_discord::flow::interaction_meta(&interaction);
                     let admitted = tickets.try_spawn_component(user, |permit| {
-                        InteractionAck::track(
-                            ack,
-                            two_bot_discord::flow::in_flow(flow, async move {
-                                let _permit = permit;
-                                runtime.on_interaction(&interaction).await;
-                            }),
-                        )
+                        let work = async move {
+                            let _permit = permit;
+                            runtime.on_interaction(&interaction).await;
+                        };
+                        two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work))
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);

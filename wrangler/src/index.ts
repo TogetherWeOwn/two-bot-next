@@ -496,7 +496,8 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 // Prometheus exposition is small; cap the proxied body so a compromised or
 // wedged container cannot exhaust the isolate reading it.
-const MAX_METRICS_BODY_BYTES = 64 * 1024;
+const MAX_OPS_BODY_BYTES = 64 * 1024;
+const MAX_METRICS_BODY_BYTES = 96 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -1439,7 +1440,7 @@ export class TwoBotContainer extends Container<Env> {
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
           const metrics = url.search === "?view=event-store" ? "http://c/metrics?view=event-store" : "http://c/metrics";
-          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n");
+          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
         }
         // The summary roll-up serves the scrape bearer and the dashboard page
         // alike. Readiness is meaningful data for the dashboard, so the
@@ -1672,7 +1673,7 @@ export class TwoBotContainer extends Container<Env> {
    * a string URL builds a bare request and drops container-authenticated
    * headers (x-two-*), turning every signed call into a 504.
    */
-  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers): Promise<Response> {
+  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
     const unavailable = (status: number) =>
       new Response(unavailableBody, {
@@ -1704,13 +1705,13 @@ export class TwoBotContainer extends Container<Env> {
     }
     if (!upstream.ok) {
       // Cancel without reading: a huge non-2xx body must not bypass
-      // the 64 KiB cap by being drained here.
+      // the body cap by being drained here.
       releaseBody(upstream);
       return unavailable(504);
     }
     let body: string | null;
     try {
-      body = await readBoundedText(upstream, MAX_METRICS_BODY_BYTES, fetchSignal);
+      body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
       return unavailable(504);
     }

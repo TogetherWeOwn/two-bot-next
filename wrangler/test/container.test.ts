@@ -3317,20 +3317,21 @@ test("DO /ops/metrics: rejected container fetch still returns 504 with a generic
 
 test("DO /ops/metrics: oversized body returns 502 with a generic body", async (t) => {
   const h = await harness(t);
-  t.mock.method(h.bot, "containerFetch", async () => new Response("m 1\n".repeat(20000)));
+  t.mock.method(h.bot, "containerFetch", async () => new Response(paddedMetrics(96 * 1024 + 1)));
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
   assert.equal(response.status, 502);
   assert.equal(await response.text(), "metrics unavailable\n");
 });
 
-test("DO /ops/metrics: small body proxies status with the exposition content type", async (t) => {
+test("DO /ops/metrics: full metric budget proxies the entire exposition", async (t) => {
   const h = await harness(t);
-  t.mock.method(h.bot, "containerFetch", async () => new Response("# HELP x\n", { status: 200 }));
+  const body = paddedMetrics(96 * 1024);
+  t.mock.method(h.bot, "containerFetch", async () => new Response(body));
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "text/plain; version=0.0.4; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.equal(await response.text(), "# HELP x\n");
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), body);
 });
 
 test("Worker and DO private scrape preserve the bounded REST guard fixture", async (t) => {
@@ -4580,23 +4581,24 @@ function paddedMetrics(bytes: number): Uint8Array {
   return new TextEncoder().encode(body + "#" + "x".repeat(bytes - body.length - 2) + "\n");
 }
 
-for (const bytes of [64 * 1024, 64 * 1024 + 1]) {
+const METRICS_BYTES = 96 * 1024;
+for (const bytes of [METRICS_BYTES, METRICS_BYTES + 1]) {
   test(`background metrics: streaming ${bytes} bytes respects the cap and cancels oversize`, async (t) => {
     const h = await backgroundMetricsHarness(t);
     let cancelled = 0;
     let pulls = 0;
-    const chunks = [paddedMetrics(64 * 1024), ...(bytes > 64 * 1024 ? [new Uint8Array([32])] : [])];
+    const chunks = [paddedMetrics(METRICS_BYTES), ...(bytes > METRICS_BYTES ? [new Uint8Array([32])] : [])];
     h.setMetricsResponse(async () => new Response(new ReadableStream({
       pull(controller) {
         pulls++;
         if (chunks.length) controller.enqueue(chunks.shift()!);
-        else if (bytes === 64 * 1024) controller.close();
+        else if (bytes === METRICS_BYTES) controller.close();
         else throw new Error("must cancel before a third read");
       },
       cancel() { cancelled++; return new Promise<void>(() => {}); },
     }, { highWaterMark: 0 })));
     await h.tick();
-    if (bytes > 64 * 1024) {
+    if (bytes > METRICS_BYTES) {
       h.assertInterrupted();
       assert.equal(cancelled, 1, "cancel hook does not need to finish");
       assert.equal(pulls, 2);

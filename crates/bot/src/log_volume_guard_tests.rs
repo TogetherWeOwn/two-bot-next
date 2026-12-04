@@ -345,10 +345,11 @@ const HOT_PATH_SOURCES: [(&str, &str); 2] = [
     ("gateway_metrics.rs", include_str!("gateway_metrics.rs")),
 ];
 
-/// The six catalog-scoped source files, read at compile time so the suite
+/// The catalog-scoped source files, read at compile time so the suite
 /// is fully offline.
-const LOG_SCOPED_SOURCES: [(&str, &str); 6] = [
+const LOG_SCOPED_SOURCES: [(&str, &str); 7] = [
     ("gateway.rs", include_str!("gateway.rs")),
+    ("gateway_restart.rs", include_str!("gateway_restart.rs")),
     ("main.rs", include_str!("main.rs")),
     ("server.rs", include_str!("server.rs")),
     ("shutdown.rs", include_str!("shutdown.rs")),
@@ -356,11 +357,14 @@ const LOG_SCOPED_SOURCES: [(&str, &str); 6] = [
     ("voice_rooms.rs", include_str!("voice_rooms.rs")),
 ];
 
-/// (file, message) for the 34 catalog session-path rows: the 32 traced
-/// messages plus the 2 drain outcomes that surface as error text. Every row
+/// (file, message) for catalog session-path rows, including drain outcomes
+/// that surface as error text. Every row
 /// is class `session` in the guard doc, so the table records presence, not
 /// a second class column. A cataloged line without a row here fails closed.
-const SESSION_LOG_CAPS: [(&str, &str); 34] = [
+const SESSION_LOG_CAPS: [(&str, &str); 37] = [
+    ("gateway_restart.rs", "gateway deploy socket opening"),
+    ("gateway_restart.rs", "gateway socket dropped"),
+    ("gateway_restart.rs", "gateway deploy replay committed"),
     ("gateway.rs", "gateway shutdown cursor flushed"),
     (
         "gateway.rs",
@@ -771,13 +775,11 @@ fn exposition_series_count_matches_the_cardinality_budget() {
         .filter(|line| line.starts_with("# TYPE "))
         .count();
     assert_eq!(help_headers, 5, "optional HELP uses the scrape byte budget");
-    assert_eq!(type_headers, 89, "rendered TYPE family count changed");
+    assert_eq!(type_headers, 91, "rendered TYPE family count changed");
     let series = text.lines().filter(|line| !line.starts_with('#')).count();
     assert_eq!(
-        series, 851,
-        "exposition grew past the 851-sample budget (4 process-incarnation + 21 events + 4 scalars + 1 rsvp-refused + 1 latency \
-         + 22 handler and voice histogram samples + 16 interaction ACK histogram samples + 180 rest + 11 REST guard + 72 jobs + 126 job-last-error-class + 58 voice + 8 join-occupancy + 26 vote-kick + 6 event-voice-tick + 16 voice-names + 2 db-errors + 2 containment-store-errors + 4 send-admissions + 2 prefix-refused + 6 dispatch-drops + 2 raid-dropped-joins + 2 join-risk-dropped-joins + 2 checkpoint-failures + 7 drop-poison + 84 internal-actions + 45 moderation-enforcements + 3 facts-drain + 3 presence-capture + 8 automod-decisions + 24 automod-previews + 4 pool + 1 audit-halt + 1 event-store-lag + 1 eventsub-received + 19 eventsub-classified + 4 eventsub-posts + 3 reconcile-passes + 2 reconcile-actions + 5 reconcile-errors + 1 gateway-drain-skips + 1 retention-replay-needed + 1 ticket-component-drops + 4 feed-fetches + 12 feed-fetch-errors + 1 voice-inbox-overflow + 1 voice-queue-overflow + 22 ticket-lifecycle (2 retire + 3 abandon + 13 purge + 2 claim + 2 close subsets)); \
-         update docs/log-volume-guard.md with the new series"
+        series, 860,
+        "cold-start exposition changed; update the per-family counts in docs/log-volume-guard.md"
     );
 }
 

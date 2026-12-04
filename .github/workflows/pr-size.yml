@@ -12,8 +12,11 @@ name: pr-size
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # Drafts are sized on open and synchronize. A readiness change leaves
+    # the diff and size exception inputs unchanged.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   pull_request_review:
+    # Approval and dismissal can change the required size-exception verdict.
     types: [submitted, dismissed]
   schedule:
     - cron: '17 7 * * 1'
@@ -28,16 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  # Previous policy:
-  # One group per PR head commit for push, label and review events: the newest
-  # event cancels the older run on the same commit (each run reads live PR
-  # state), so verdicts for one commit never overlap. A new push is a new
-  # commit and a new group, so its required gate never waits behind stale runs
-  # (a queue held #2708's gate for over an hour on 2026-11-26), and a late
-  # review on an old commit cannot cancel it. Manual dispatch has its own
-  # group and never cancels.
-  # Separate event types so a review cannot replace a queued pull_request run.
-  # Only pull_request events cancel in-progress runs within their group.
+  # A new head or label update supersedes an older PR run. Reviews and
+  # dispatches use separate groups so they cannot cancel a new head's gate.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 

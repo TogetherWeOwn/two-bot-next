@@ -172,22 +172,18 @@ pub struct RetentionReport {
     /// return means a departed guild's rows survived a storage or
     /// constraint error (see the warn log for the guild id).
     pub guild_purges_failed: u64,
-    /// Queued guild purges deferred by an unresolved replay guard in this
+    /// Queued guild purges deferred by replay guards or pending deletions in this
     /// run, in both modes. Deferred guilds stay queued and the purge itself
-    /// does not delete their rows until guards settle; the independent raw
+    /// waits for guards to settle and deletions to complete. The independent raw
     /// event-store age policy can still remove eligible captures. Unlike
     /// `guild_purges_failed` this needs no incident response, only guard
-    /// settlement (see `purge_guild` for
-    /// the per-guard settlement path). The dry run probes the same guards,
-    /// so it reports exactly what the live run will defer, including guards
-    /// of members with a pending user-deletion request: those rows are
-    /// replay fences, not stale data, so they defer the guild too.
+    /// settlement or deletion completion. The dry run projects both.
     pub guild_purges_deferred: u64,
     /// Age of the longest-waiting deferred guild purge, in seconds since
     /// `retention_guild_purge_queue.enqueued_at`. Zero when nothing was
     /// deferred this run. Operators watch this alongside
     /// `guild_purges_deferred`: a growing age means a departed guild's rows
-    /// wait on a guard that may never settle on its own.
+    /// wait on a guard or a pending receipt.
     pub guild_purges_deferred_oldest_secs: u64,
     /// User-deletion requests completed by this run.
     pub deletions_completed: u64,
@@ -592,11 +588,6 @@ async fn run_retention_core(
             let schema_gap = !gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gap).await?;
             let deferred = selected.deferred;
-            let eligible: Vec<(String, String)> = selected
-                .eligible
-                .iter()
-                .map(|(_, guild_id, user_id)| (guild_id.clone(), user_id.clone()))
-                .collect();
             // With schema gaps a purge built from an incomplete plan would
             // dequeue work it did not fully delete, so every queued guild
             // stays queued (failed, not purged) and guard probing is
@@ -614,7 +605,7 @@ async fn run_retention_core(
                 (0, queued as u64, 0, 0)
             } else {
                 let (rows, deferred_guilds, deferred_oldest) =
-                    count_queued_guild_rows(&mut tx, &eligible, effective).await?;
+                    count_queued_guild_rows(&mut tx, &selected.eligible, effective).await?;
                 (rows, 0, deferred_guilds, deferred_oldest)
             };
             tx.commit().await?;
@@ -819,21 +810,22 @@ async fn run_retention_core(
                                 .execute(&mut *tx)
                                 .await?;
                             // Gaps are pre-gated above, so a deferrable
-                            // refusal here is an unresolved replay guard:
+                            // refusal means a replay guard or pending deletion:
                             // keep the guild queued as deferred, not failed.
-                            if is_deferrable_refusal(&err) {
+                            let pending = matches!(&err, sqlx::Error::InvalidArgument(reason)
+                                if reason == GUILD_PENDING_DELETIONS);
+                            if pending || is_deferrable_refusal(&err) {
                                 guild_deferred += 1;
                                 guild_deferred_oldest =
                                     guild_deferred_oldest.max((*waited_secs).max(0) as u64);
-                                let failure =
-                                    deletion_intake_failure("replay guard deferred the purge");
+                                let failure = deletion_intake_failure("guild purge deferred");
                                 tracing::warn!(
                                     guild_id = %guild,
                                     waited_secs = (*waited_secs).max(0),
                                     class = STORE_UNAVAILABLE_CLASS,
                                     step = RetentionStep::DeletionIntake.as_str(),
                                     failure = %failure,
-                                    "retention guild purge deferred by unresolved replay guard, kept queued"
+                                    "retention guild purge deferred, kept queued"
                                 );
                             } else {
                                 guild_failed += 1;
@@ -961,7 +953,13 @@ async fn count_raw_expiry_candidates(
                 .fetch_all(&mut *tx)
                 .await?;
         for guild_id in &queued {
-            if !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await? {
+            let completing = eligible_pairs
+                .iter()
+                .filter(|(guild, _)| guild == guild_id)
+                .count();
+            if !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await?
+                && !guild_purge_waits_for_deletions(&mut tx, guild_id, completing).await?
+            {
                 queued_unguarded.push(guild_id.clone());
             }
         }
@@ -1672,11 +1670,30 @@ async fn count_overdue_deletions(
     Ok(overdue as u64)
 }
 
+const GUILD_PENDING_DELETIONS: &str = "guild has pending deletion requests";
+
+async fn guild_purge_waits_for_deletions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild: &str,
+    projected_completions: usize,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM retention_deletion_requests
+         WHERE guild_id = $1 AND status = 'pending' OFFSET $2)",
+    )
+    .bind(guild)
+    .bind(projected_completions as i64)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 /// Purge one departed guild's rows and dequeue it, returning rows purged.
 /// Covers every guild-keyed erasure-plan table (in plan order, child before
 /// parent) plus the raw `presence_probe`, and leaves
 /// `retention_deletion_requests` to the receipt path so a pending deletion
 /// for a departed guild still completes with a receipt instead of vanishing.
+/// Waits for that drain to finish before deleting the guild's music erasure
+/// fences, so a late completion cannot recreate them after dequeue.
 /// Re-checks the queue row under the caller's lock: a guild whose purge was
 /// cancelled via [`cancel_guild_purge`] (rejoin before the run) keeps its rows.
 /// Refuses before the guild-purge DELETEs while any replay guard is unresolved
@@ -1720,6 +1737,9 @@ async fn purge_guild(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
+    if guild_purge_waits_for_deletions(tx, guild_id, 0).await? {
+        return Err(sqlx::Error::InvalidArgument(GUILD_PENDING_DELETIONS.into()));
+    }
     let mut purged = 0u64;
     purged += sqlx::query("DELETE FROM presence_probe WHERE guild_id = $1")
         .bind(guild_id)
@@ -1750,6 +1770,11 @@ async fn purge_guild(
             .await?
             .rows_affected();
     }
+    purged += sqlx::query("DELETE FROM music_member_erasure_fences WHERE guild_id = $1")
+        .bind(guild_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
     sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
         .bind(guild_id)
         .execute(&mut **tx)
@@ -1869,7 +1894,7 @@ enum ProjectionBind<'a> {
 /// previews exactly what the live run will defer.
 async fn count_queued_guild_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    eligible_deletions: &[(String, String)],
+    eligible_deletions: &[(String, String, String)],
     effective: Option<OffsetDateTime>,
 ) -> Result<(u64, u64, u64), sqlx::Error> {
     let queued: Vec<(String, i64)> = sqlx::query_as(
@@ -1882,18 +1907,34 @@ async fn count_queued_guild_rows(
     let mut deferred_guilds = 0u64;
     let mut deferred_oldest = 0u64;
     for (guild, waited_secs) in &queued {
-        if crate::member_erasure::has_unresolved_guild_guards(&mut *tx, guild).await? {
+        let mut eligible_users: Vec<&str> = eligible_deletions
+            .iter()
+            .filter(|(_, pending_guild, _)| pending_guild == guild)
+            .map(|(_, _, user_id)| user_id.as_str())
+            .collect();
+        if crate::member_erasure::has_unresolved_guild_guards(&mut *tx, guild).await?
+            || guild_purge_waits_for_deletions(tx, guild, eligible_users.len()).await?
+        {
             deferred_guilds += 1;
             deferred_oldest = deferred_oldest.max((*waited_secs).max(0) as u64);
             continue;
         }
-        let mut eligible_users: Vec<&str> = eligible_deletions
-            .iter()
-            .filter(|(pending_guild, _)| pending_guild == guild)
-            .map(|(_, user_id)| user_id.as_str())
-            .collect();
         eligible_users.sort_unstable();
         eligible_users.dedup();
+        // Request completion upserts one fence per member before guild purge.
+        let fences: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT member_key FROM music_member_erasure_fences WHERE guild_id = $1
+                UNION
+                SELECT sha256(convert_to($1 || ':' || user_id, 'UTF8'))
+                FROM unnest($2::text[]) AS eligible(user_id)
+             ) AS fence_keys",
+        )
+        .bind(guild)
+        .bind(&eligible_users[..])
+        .fetch_one(&mut **tx)
+        .await?;
+        total += fences as u64;
         // Table names and predicates come from the reviewed embedded plan,
         // never caller input. The probe is not a plan table, so the
         // user-deletion stage never touches it; only its own time window

@@ -48,6 +48,12 @@ const GATEWAY_RS_EVENTS: [&str; 28] = [
     "live interaction cache full; evicted the oldest, its claim recovers from the durable job",
 ];
 
+const GATEWAY_RESTART_EVENTS: [&str; 3] = [
+    "gateway deploy socket opening",
+    "gateway socket dropped",
+    "gateway deploy replay committed",
+];
+
 /// `crates/bot/src/main.rs`: the twelve cataloged `tracing` messages.
 const MAIN_RS_TRACED_EVENTS: [&str; 12] = [
     "gateway intents resolved",
@@ -251,10 +257,11 @@ const TEST_ONLY_EMISSIONS: [&str; 2] = [
     "synthetic_pretty_control",
 ];
 
-/// The six catalog-scoped source files, read at compile time so the suite is
+/// The catalog-scoped source files, read at compile time so the suite is
 /// fully offline.
-const SCOPED_SOURCES: [(&str, &str); 6] = [
+const SCOPED_SOURCES: [(&str, &str); 7] = [
     ("gateway.rs", include_str!("gateway.rs")),
+    ("gateway_restart.rs", include_str!("gateway_restart.rs")),
     ("main.rs", include_str!("main.rs")),
     ("server.rs", include_str!("server.rs")),
     ("shutdown.rs", include_str!("shutdown.rs")),
@@ -441,8 +448,9 @@ fn catalog_entries_appear_at_their_documented_files() {
             .copied()
             .unwrap_or_else(|| panic!("no source for {file}"))
     };
-    let expectations: [(&str, &[&str]); 6] = [
+    let expectations: [(&str, &[&str]); 7] = [
         ("gateway.rs", &GATEWAY_RS_EVENTS),
+        ("gateway_restart.rs", &GATEWAY_RESTART_EVENTS),
         ("main.rs", &MAIN_RS_TRACED_EVENTS),
         ("server.rs", &SERVER_RS_EVENTS),
         ("shutdown.rs", &SHUTDOWN_RS_EVENTS),
@@ -497,6 +505,7 @@ fn emitted_event_names_match_the_catalog_unknowns_fail() {
     }
     let mut known = Vec::new();
     known.extend(GATEWAY_RS_EVENTS);
+    known.extend(GATEWAY_RESTART_EVENTS);
     known.extend(MAIN_RS_TRACED_EVENTS);
     known.extend(SERVER_RS_EVENTS);
     known.extend(SHUTDOWN_RS_EVENTS);
