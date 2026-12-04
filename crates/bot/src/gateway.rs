@@ -35,6 +35,7 @@ use two_bot_core::gateway_session::{
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
     FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
+    MusicDeparture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -1205,15 +1206,24 @@ fn hold_cursor_on_facts_poison(
     true
 }
 
-/// Music leave purge runs only with exact `TWO_MUSIC=1`, the gate
-/// `music_commands::from_vars` uses. With music off it writes nothing, so no
-/// `left_at` or fence row commits outside the checkpoint transaction (#3030).
-static MUSIC_LEAVE_PURGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    music_leave_purge_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
+/// A leave always purges music rows. The music flag controls the cutoff.
+static MUSIC_LEAVE_FENCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    music_leave_fence_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
 });
 
-fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
+fn music_leave_fence_enabled(two_music: Option<&str>) -> bool {
     two_music == Some("1")
+}
+
+fn music_departure_for(event: &Event, fence: bool) -> Option<MusicDeparture> {
+    match event {
+        Event::MemberRemove(removed) if !removed.user.bot => Some(MusicDeparture {
+            guild: removed.guild_id,
+            member: removed.user.id,
+            fence,
+        }),
+        _ => None,
+    }
 }
 
 /// Serial retention lifecycle for one gateway dispatch, ahead of the
@@ -1241,11 +1251,7 @@ fn music_leave_purge_enabled(two_music: Option<&str>) -> bool {
 /// warning (TOG-25067). The replay is conditional: a later rejoin means the
 /// guild is live and the insert must be skipped, per the privacy.md ordering
 /// check.
-async fn retention_lifecycle(
-    store: &GatewaySessionStore,
-    event: &Event,
-    music_enabled: bool,
-) -> Option<sqlx::Error> {
+async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Option<sqlx::Error> {
     let pool = store.pool();
     let write = match event {
         Event::GuildDelete(deleted) => {
@@ -1267,17 +1273,6 @@ async fn retention_lifecycle(
                 Ok(())
             }
         }
-        // Music leave purge, only with music on. A missing grant (`42501`) or
-        // any non-schema error holds the cursor; a missing table (`42P01`)
-        // takes the schema-gap skip below.
-        Event::MemberRemove(removed) if music_enabled && !removed.user.bot => {
-            two_bot_cutover::music_member::erase_departed_member(
-                pool,
-                &removed.guild_id.get().to_string(),
-                &removed.user.id.get().to_string(),
-            )
-            .await
-        }
         _ => Ok(()),
     };
     match write {
@@ -1286,7 +1281,7 @@ async fn retention_lifecycle(
             let code = crate::db_log::error_code(&error);
             let code = code.as_deref().unwrap_or("unknown");
             let permission_gap_on_rejoin =
-                code == "42501" && matches!(event, Event::GuildCreate(_) | Event::MemberRemove(_));
+                code == "42501" && matches!(event, Event::GuildCreate(_));
             if crate::gateway_failure::is_schema_gap(&error) && !permission_gap_on_rejoin {
                 if is_real_guild_removal(event) {
                     tracing::error!(
@@ -1465,12 +1460,14 @@ fn apply_dispatch<I: InviteSource>(
     // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
     let mut event_capture = None;
+    let mut music_departure = None;
     let mut lifecycle = Vec::new();
     if let Some((guild, mut row)) = lifecycle_message {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
     }
     if let Some(dispatch) = dispatch {
+        music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
         // A cold voice RESUME is followed by IDENTIFY; READY connects.
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),
@@ -1549,7 +1546,7 @@ fn apply_dispatch<I: InviteSource>(
                 failures,
                 deadline,
                 async {
-                    match retention_lifecycle(store, &dispatch.event, *MUSIC_LEAVE_PURGE).await {
+                    match retention_lifecycle(store, &dispatch.event).await {
                         Some(error) => Err(error),
                         None => Ok(()),
                     }
@@ -1707,7 +1704,10 @@ fn apply_dispatch<I: InviteSource>(
             (legacy, extra) => legacy.or_else(|| extra.map(|row| *row)),
         };
         if let Some(group) = group {
-            let funnel_only = durable_job.is_none() && capture.is_none() && lifecycle.is_empty();
+            let funnel_only = durable_job.is_none()
+                && capture.is_none()
+                && lifecycle.is_empty()
+                && music_departure.is_none();
             if !funnel_only || !FunnelDispatch::compatible(&batch) {
                 two_bot_core::metrics::global().checkpoint_failure("pre_commit");
                 return Err(sqlx::Error::Protocol("invalid grouped checkpoint".into()));
@@ -1728,12 +1728,13 @@ fn apply_dispatch<I: InviteSource>(
                 generation,
                 failures,
                 deadline,
-                store.commit_dispatch_with_captures(
+                store.commit_dispatch_with_music_departure(
                     &checkpoint,
                     batch,
                     durable_job,
                     capture,
                     &lifecycle,
+                    music_departure,
                 ),
             )),
             "commit",
@@ -4719,8 +4720,8 @@ mod tests {
     }
 
     #[test]
-    fn music_leave_purge_needs_exact_two_music_one() {
-        assert!(music_leave_purge_enabled(Some("1")));
+    fn music_leave_fence_needs_exact_two_music_one() {
+        assert!(music_leave_fence_enabled(Some("1")));
         for off in [
             None,
             Some(""),
@@ -4729,21 +4730,12 @@ mod tests {
             Some(" 1"),
             Some("1 "),
         ] {
-            assert!(!music_leave_purge_enabled(off), "TWO_MUSIC={off:?}");
+            assert!(!music_leave_fence_enabled(off), "TWO_MUSIC={off:?}");
         }
     }
 
-    /// #3030: with music off, the lifecycle write for a human member leave
-    /// skips the music purge (no `left_at` or fence write). The lazy pool can
-    /// never connect, so any write attempt returns an error; with music on the
-    /// same leave reaches the database.
-    #[tokio::test]
-    async fn member_leave_with_music_off_skips_music_purge() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(200))
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy pool");
-        let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
+    #[test]
+    fn member_leave_always_carries_music_cleanup_into_checkpoint() {
         let leave = Event::MemberRemove(
             serde_json::from_value(serde_json::json!({
                 "guild_id": "22",
@@ -4751,14 +4743,12 @@ mod tests {
             }))
             .expect("real MemberRemove payload"),
         );
-        assert!(
-            retention_lifecycle(&store, &leave, false).await.is_none(),
-            "music off: the leave must skip the music purge"
-        );
-        assert!(
-            retention_lifecycle(&store, &leave, true).await.is_some(),
-            "music on: the leave purge must reach the database"
-        );
+        for fence in [false, true] {
+            let departure = music_departure_for(&leave, fence).expect("music cleanup");
+            assert_eq!(departure.guild.get(), 22);
+            assert_eq!(departure.member.get(), 33);
+            assert_eq!(departure.fence, fence);
+        }
     }
 
     /// The worker itself — not just the error constructors — records a

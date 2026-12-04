@@ -9,7 +9,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use twilight_model::id::{
-    marker::{ChannelMarker, MessageMarker, UserMarker},
+    marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     Id,
 };
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
@@ -19,6 +19,7 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
 use crate::db::{project_event, FunnelWrite};
+use crate::music_member::DeparturePurge;
 use crate::retention::CAPTURE_AUDIT;
 
 #[path = "gateway_funnel_commit.rs"]
@@ -30,6 +31,13 @@ pub use funnel_commit::FunnelDispatch;
 pub struct GatewayJob {
     pub payload: String,
     pub occurred_at_ms: i64,
+}
+
+/// Music cleanup carried by a human member's gateway removal dispatch.
+pub struct MusicDeparture {
+    pub guild: Id<GuildMarker>,
+    pub member: Id<UserMarker>,
+    pub fence: bool,
 }
 
 /// One allowlisted raw capture, committed with its delivery checkpoint.
@@ -487,12 +495,26 @@ impl GatewaySessionStore {
         session: &GatewaySession,
         batch: FunnelBatch,
         job: Option<GatewayJob>,
+        capture: Option<GatewayCapture>,
+        lifecycle: &[LifecycleCapture],
+    ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        self.commit_dispatch_with_music_departure(session, batch, job, capture, lifecycle, None)
+            .await
+    }
+
+    pub async fn commit_dispatch_with_music_departure(
+        &self,
+        session: &GatewaySession,
+        batch: FunnelBatch,
+        job: Option<GatewayJob>,
         mut capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
+        music_departure: Option<MusicDeparture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
         if job.is_none()
             && capture.is_none()
             && lifecycle.is_empty()
+            && music_departure.is_none()
             && FunnelDispatch::compatible(&batch)
         {
             let outcomes = self
@@ -523,7 +545,28 @@ impl GatewaySessionStore {
         // over these tables) so the suppressed set prefetched below is fresh:
         // whoever locks first wins. Lock order matches `opt_out_member`'s
         // sorted order, and ROW EXCLUSIVE never blocks other writers.
-        let lock = if capture.is_some() || !lifecycle.is_empty() {
+        let writes_event_store = capture.is_some() || !lifecycle.is_empty();
+        let music_purge = if let Some(departure) = music_departure {
+            if departure.guild.to_string() != self.guild_id {
+                return Err(sqlx::Error::InvalidArgument(
+                    "gateway music departure belongs to another guild".into(),
+                ));
+            }
+            // Member erasure locks event and membership tables before music
+            // tables, and music tables before privacy_opt_outs.
+            let prefix = if writes_event_store {
+                "LOCK TABLE event_store, events, invite_snapshots IN ROW EXCLUSIVE MODE"
+            } else {
+                "LOCK TABLE events, invite_snapshots IN ROW EXCLUSIVE MODE"
+            };
+            sqlx::query(prefix).execute(&mut *tx).await?;
+            DeparturePurge::prepare(&mut tx, departure.fence)
+                .await?
+                .map(|purge| (purge, departure.member))
+        } else {
+            None
+        };
+        let lock = if writes_event_store {
             "LOCK TABLE event_store, events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
         } else {
             "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
@@ -571,6 +614,11 @@ impl GatewaySessionStore {
         if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
+        }
+        if let Some((purge, member)) = music_purge {
+            purge
+                .apply(&mut tx, &self.guild_id, &member.to_string())
+                .await?;
         }
         let job_id = if let Some(job) = job {
             let queued: i64 = sqlx::query_scalar(
