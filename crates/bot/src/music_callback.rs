@@ -112,7 +112,6 @@ struct Confirmation {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum HistoryAction {
     Record {
-        play_id: String,
         play: HistoryEntry,
         requested_at_ms: Option<i64>,
     },
@@ -450,14 +449,12 @@ async fn history(guild: u64, pool: Option<&PgPool>, bytes: &[u8]) -> Result<Resp
             .await
             .map(|()| Code::NO_CONTENT.into_response()),
         HistoryAction::Record {
-            play_id,
             play,
             requested_at_ms,
         } => {
             let valid_time = |millis| (1_420_070_400_000..10_000_000_000_000).contains(&millis);
-            if !recording_mbid(&play_id)
-                || !recording_mbid(&play.recording_mbid)
-                || !valid_time(play.played_at_ms)
+            if !recording_mbid(&play.recording_mbid)
+                || !valid_time(play.played_at_us / 1000)
                 || requested_at_ms.is_some_and(|time| !valid_time(time))
                 || !matches!(play.source.as_str(), "queue" | "similar" | "radio")
                 || play.requester_user_id.as_deref().is_some_and(|id| {
@@ -466,7 +463,7 @@ async fn history(guild: u64, pool: Option<&PgPool>, bytes: &[u8]) -> Result<Resp
             {
                 return Err(Code::BAD_REQUEST);
             }
-            music_history::record(pool, guild, &play_id, &play, requested_at_ms)
+            music_history::record(pool, guild, &play, requested_at_ms)
                 .await
                 .map(|_| Code::NO_CONTENT.into_response())
         }
@@ -501,49 +498,33 @@ mod tests {
             Arc::new(RwLock::new(GatewayState::Connected)),
             Some(db.pool().clone()),
         );
-        let now = UNIX_EPOCH.elapsed().unwrap().as_millis();
-        let record = json!({"action":"record","play_id":fixture::SONG,"play":{
-            "recording_mbid":fixture::SONG,"played_at_ms":now,"source":"radio"
+        let now = UNIX_EPOCH.elapsed().unwrap().as_micros();
+        let record = json!({"action":"record","play":{
+            "recording_mbid":fixture::SONG,"played_at_us":now,"source":"radio"
         }});
+        let mut named_radio = record.clone();
+        named_radio["play"]["requester_user_id"] = json!("200");
+        let recent = json!({"action":"recent"});
+        let clear = json!({"action":"clear"});
+        use StatusCode as Code;
         for (guild, operation, status, rows) in [
-            ("101", record.clone(), StatusCode::BAD_REQUEST, None),
-            ("100", record, StatusCode::NO_CONTENT, None),
-            ("100", json!({"action":"recent"}), StatusCode::OK, Some(1)),
-            (
-                "101",
-                json!({"action":"clear"}),
-                StatusCode::BAD_REQUEST,
-                None,
-            ),
-            (
-                "100",
-                json!({"action":"clear"}),
-                StatusCode::NO_CONTENT,
-                None,
-            ),
-            ("100", json!({"action":"recent"}), StatusCode::OK, Some(0)),
+            ("100", named_radio, Code::BAD_REQUEST, None),
+            ("101", record.clone(), Code::BAD_REQUEST, None),
+            ("100", record, Code::NO_CONTENT, None),
+            ("100", recent.clone(), Code::OK, Some(1)),
+            ("101", recent.clone(), Code::BAD_REQUEST, None),
+            ("101", clear.clone(), Code::BAD_REQUEST, None),
+            ("100", clear, Code::NO_CONTENT, None),
+            ("100", recent, Code::OK, Some(0)),
         ] {
             let body = json!({"guild_id":guild,"operation":operation});
-            let response = app
-                .clone()
-                .oneshot(fixture::signed(
-                    HISTORY,
-                    body.to_string(),
-                    &key,
-                    rand::random(),
-                ))
-                .await
-                .unwrap();
+            let request = fixture::signed(HISTORY, body.to_string(), &key, rand::random());
+            let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             if let Some(rows) = rows {
-                assert_eq!(
-                    fixture::json_response(response)
-                        .await
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    rows
-                );
+                let data = fixture::json_response(response).await;
+                assert_eq!(data.as_array().unwrap().len(), rows);
+                assert!(data[0]["requester_user_id"].is_null());
             }
         }
         db.close().await.unwrap();

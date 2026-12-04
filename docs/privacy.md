@@ -23,8 +23,9 @@ are outside this implementation's scope.
   `/music clear-favorites` work outside voice and acknowledge privately.
 - Server play history (`music_play_history`) keeps the newest 200 playback
   starts per guild in two-bot Postgres. Rows hold the guild ID, MusicBrainz
-  recording ID, start time, playback source (queue, similar or radio), an
-  internal play ID and, when permitted, the queue requester's Discord ID.
+  recording ID, start time, playback source (queue, similar or radio) and,
+  when permitted, the queue requester's Discord ID. The retention job deletes
+  plays older than 90 days. History reads enforce the same age limit.
   `/privacy delete`, operator erasure and leaving the server remove the
   member's requested plays. Clear history or guild purge removes the guild's
   entries. The live queue stays in memory. Production use requires privacy v15.

@@ -4,7 +4,6 @@ CREATE TABLE music_play_history (
     requester_user_id TEXT,
     played_at TIMESTAMPTZ NOT NULL,
     source TEXT NOT NULL CHECK (source IN ('queue', 'similar', 'radio')),
-    play_id UUID NOT NULL,
-    PRIMARY KEY (guild_id, played_at, play_id),
+    PRIMARY KEY (guild_id, played_at, recording_mbid, source),
     CHECK (requester_user_id IS NULL OR source = 'queue')
 );

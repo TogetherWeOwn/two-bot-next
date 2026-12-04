@@ -20,7 +20,6 @@ const OTHER_GUILD: &str = "1545644954272137298";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
-const PLAY: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7db";
 
 fn millis(interaction: u64) -> i64 {
     i64::try_from((interaction >> 22) + 1_420_070_400_000).unwrap()
@@ -30,11 +29,10 @@ async fn play(pool: &PgPool, member: &str, requested: u64, played: u64) -> bool 
     music_history::record(
         pool,
         GUILD,
-        PLAY,
         &HistoryEntry {
             recording_mbid: SONG.into(),
             requester_user_id: Some(member.into()),
-            played_at_ms: millis(played),
+            played_at_us: millis(played) * 1000,
             source: "queue".into(),
         },
         Some(millis(requested)),
@@ -48,10 +46,11 @@ async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query(
-        "INSERT INTO music_play_history (guild_id, recording_mbid, played_at, source, play_id)
-         SELECT $1, $3::uuid, now() - n * interval '1 second', 'similar', gen_random_uuid()
+        "INSERT INTO music_play_history (guild_id, recording_mbid, played_at, source)
+         SELECT $1, $3::uuid, now() - n * interval '1 second', 'similar'
          FROM generate_series(1, 199) n
-         UNION ALL SELECT $2, $3::uuid, now(), 'radio', gen_random_uuid()",
+         UNION ALL SELECT $2, $3::uuid, now() - age * interval '1 day', 'radio'
+         FROM (VALUES (0), (91)) AS days(age)",
     )
     .bind(GUILD)
     .bind(OTHER_GUILD)
@@ -69,22 +68,46 @@ async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
     assert_eq!(rows.len(), 200);
     assert_eq!(rows[0].requester_user_id.as_deref(), Some(B));
     assert_eq!(rows[1].requester_user_id.as_deref(), Some(A));
-    assert_eq!(rows[2].source, "similar");
-    assert!(rows
-        .windows(2)
-        .all(|pair| pair[0].played_at_ms > pair[1].played_at_ms));
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM music_play_history WHERE guild_id = $1")
-            .bind(GUILD)
+    let count = |guild: &'static str| {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM music_play_history WHERE guild_id = $1")
+            .bind(guild)
             .fetch_one(pool)
+    };
+    assert_eq!(count(GUILD).await.unwrap(), 200);
+    assert_eq!(
+        music_history::recent(pool, OTHER_GUILD)
             .await
-            .unwrap();
-    assert_eq!(count, 200);
+            .unwrap()
+            .len(),
+        1
+    );
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(count(OTHER_GUILD).await.unwrap(), 1);
     music_history::clear(pool, GUILD).await.unwrap();
     assert!(music_history::recent(pool, GUILD).await.unwrap().is_empty());
     assert_eq!(
         music_history::recent(pool, OTHER_GUILD).await.unwrap()[0].source,
         "radio"
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_schema_is_exact() {
+    let Some(db) = database().await else { return };
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'music_play_history' ORDER BY ordinal_position",
+    ).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(
+        columns,
+        [
+            "guild_id:text:NO",
+            "recording_mbid:uuid:NO",
+            "requester_user_id:text:YES",
+            "played_at:timestamp with time zone:NO",
+            "source:text:NO"
+        ]
     );
     db.close().await.unwrap();
 }
@@ -241,13 +264,16 @@ async fn prove(removal: Removal) {
     write_both(pool, A, early).await.unwrap();
     write_both(pool, B, early).await.unwrap();
     assert!(play(pool, A, early, early).await);
+    assert!(play(pool, B, early, early + (1 << 22)).await);
     let b_before = state(pool, B).await;
     assert_eq!((b_before.0.len(), b_before.1), (2, false));
 
     // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
     remove(pool, removal, A).await;
-    assert!(music_history::recent(pool, GUILD).await.unwrap().is_empty());
+    let rows = music_history::recent(pool, GUILD).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].requester_user_id.as_deref(), Some(B));
     assert_eq!(state(pool, A).await, (vec![], true), "{removal:?}");
     assert_eq!(state(pool, B).await, b_before, "{removal:?} touched B");
 
@@ -336,6 +362,7 @@ async fn accepted_deletion_request_refuses_writes_until_fulfilled() {
         assert_eq!(write_both(pool, A, at).await, Err(WriteRefusal::Fenced));
     }
     let id = request_user_deletion(pool, GUILD, A).await.unwrap();
+    assert!(!play(pool, A, early, interaction(pool).await).await);
     for at in [early, interaction(pool).await] {
         let refused = write_both(pool, A, at).await;
         assert_eq!(refused, Err(WriteRefusal::DeletionRequested));

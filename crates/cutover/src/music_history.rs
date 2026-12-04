@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 const MAX_PLAYS: i64 = 200;
+const MAX_AGE_HOURS: i32 = 90 * 24;
 
 #[derive(Deserialize, Serialize, sqlx::FromRow)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryEntry {
     pub recording_mbid: String,
     pub requester_user_id: Option<String>,
-    pub played_at_ms: i64,
+    pub played_at_us: i64,
     pub source: String,
 }
 
@@ -20,18 +21,17 @@ pub struct HistoryEntry {
 pub async fn record(
     pool: &PgPool,
     guild: &str,
-    play_id: &str,
     play: &HistoryEntry,
     requested_at_ms: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     crate::music_member::lock(&mut tx, true).await?;
     let inserted = sqlx::query(
-        "WITH times AS (SELECT to_timestamp($4::double precision / 1000) AS played,
-                               to_timestamp($7::double precision / 1000) AS requested)
+        "WITH times AS (SELECT to_timestamp($4::double precision / 1000000) AS played,
+                               to_timestamp($6::double precision / 1000) AS requested)
          INSERT INTO public.music_play_history
-             (guild_id, recording_mbid, requester_user_id, played_at, source, play_id)
-         SELECT $1, $2::uuid, $3::text, played, $5, $6::uuid FROM times
+             (guild_id, recording_mbid, requester_user_id, played_at, source)
+         SELECT $1, $2::uuid, $3::text, played, $5 FROM times
          WHERE played BETWEEN clock_timestamp() - interval '2 minutes'
                           AND clock_timestamp() + interval '5 seconds'
            AND NOT EXISTS (SELECT FROM public.retention_guild_purge_queue WHERE guild_id = $1)
@@ -50,18 +50,18 @@ pub async fn record(
     .bind(guild)
     .bind(&play.recording_mbid)
     .bind(play.requester_user_id.as_deref())
-    .bind(play.played_at_ms)
+    .bind(play.played_at_us)
     .bind(&play.source)
-    .bind(play_id)
     .bind(requested_at_ms)
     .execute(&mut *tx)
     .await?
     .rows_affected() != 0;
     if inserted {
         sqlx::query(
-            "DELETE FROM public.music_play_history WHERE guild_id = $1 AND (played_at, play_id) < (
-                 SELECT played_at, play_id FROM public.music_play_history WHERE guild_id = $1
-                 ORDER BY played_at DESC, play_id DESC OFFSET $2 LIMIT 1
+            "DELETE FROM public.music_play_history WHERE guild_id = $1
+             AND (played_at, recording_mbid, source) < (
+                 SELECT played_at, recording_mbid, source FROM public.music_play_history WHERE guild_id = $1
+                 ORDER BY played_at DESC, recording_mbid DESC, source DESC OFFSET $2 LIMIT 1
              )",
         )
         .bind(guild)
@@ -77,14 +77,22 @@ pub async fn record(
 pub async fn recent(pool: &PgPool, guild: &str) -> Result<Vec<HistoryEntry>, sqlx::Error> {
     sqlx::query_as(
         "SELECT recording_mbid::text, requester_user_id, source,
-                (extract(epoch FROM played_at) * 1000)::bigint AS played_at_ms
+                (extract(epoch FROM played_at) * 1000000)::bigint AS played_at_us
          FROM public.music_play_history WHERE guild_id = $1
-         ORDER BY played_at DESC, play_id DESC LIMIT $2",
+         AND played_at >= now() - make_interval(hours => $3)
+         ORDER BY played_at DESC, recording_mbid DESC, source DESC LIMIT $2",
     )
     .bind(guild)
     .bind(MAX_PLAYS)
+    .bind(MAX_AGE_HOURS)
     .fetch_all(pool)
     .await
+}
+
+pub(crate) async fn expire(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.music_play_history WHERE played_at < now() - make_interval(hours => $1)")
+        .bind(MAX_AGE_HOURS).execute(tx).await?;
+    Ok(())
 }
 
 /// Clear one guild's history, ordered with playback-start writes.

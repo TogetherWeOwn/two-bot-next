@@ -842,6 +842,8 @@ async fn run_retention_core(
                     }
                 }
             }
+            *active_step = RetentionStep::Expiry;
+            crate::music_history::expire(&mut tx).await?;
             tx.commit().await?;
             RetentionReport {
                 presence_raw_deleted: presence,
