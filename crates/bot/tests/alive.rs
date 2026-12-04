@@ -24,7 +24,7 @@ use std::{
 
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, PgPool};
+use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, Executor as _, PgPool};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
@@ -233,7 +233,14 @@ struct Bot {
 }
 
 impl Bot {
-    fn spawn(db: &TestDb, addr: SocketAddr, gateway: Option<&str>, api: &str, logs: &Logs) -> Self {
+    fn spawn(
+        db: &TestDb,
+        addr: SocketAddr,
+        gateway: Option<&str>,
+        api: &str,
+        logs: &Logs,
+        onboarding_override: Option<(&str, &str)>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_two-bot"));
         command.env_clear();
         // Keep the coverage harness's per-process profile destination.
@@ -253,6 +260,7 @@ impl Bot {
             }
         };
         let mut child = command
+            .envs(onboarding_override)
             .env("LISTEN_ADDR", addr.to_string())
             .env("DISCORD_TOKEN", token)
             .env("GUILD_ID", GUILD)
@@ -289,7 +297,7 @@ impl Bot {
         );
     }
 
-    async fn terminate(&mut self) {
+    async fn terminate(&mut self, exit_code: i32) {
         self.assert_alive();
         let pid = self.child.id().expect("running child PID");
         // Bash's builtin works even in slim test containers without /bin/kill.
@@ -304,7 +312,7 @@ impl Bot {
             .await
             .expect("SIGTERM exit deadline")
             .unwrap();
-        assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
+        assert_eq!(status.code(), Some(exit_code), "unexpected exit: {status}");
         self.drain().await;
     }
 
@@ -739,30 +747,62 @@ async fn raw_url(db: &TestDb) -> Option<String> {
 }
 
 async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &Logs, saved: &str) {
-    for url in [saved, "wss://remote.invalid"] {
+    for (url, both_fail) in [
+        (saved, false),
+        ("wss://remote.invalid", false),
+        (saved, true),
+    ] {
         logs.lock().await.clear();
         seed_raw(db, url).await;
+        if both_fail {
+            // Hide the checkpoint table in this fixture's isolated schema.
+            db.pool
+                .execute("ALTER TABLE gateway_sessions RENAME TO gateway_sessions_probe")
+                .await
+                .unwrap();
+        }
         let addr = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()
             .local_addr()
             .unwrap();
-        bots.push(Bot::spawn(db, addr, None, api, logs));
+        let gateway = both_fail.then_some(saved);
+        let env = both_fail.then_some(("DISCORD_GUILD_ID", "1"));
+        bots.push(Bot::spawn(db, addr, gateway, api, logs, env));
         let bot = bots.last_mut().unwrap();
+        let (class, step) = if both_fail {
+            ("checkpoint_load_failed", "checkpoint_load")
+        } else {
+            ("onboarding_gates_invalid", "onboarding_gates")
+        };
+        let class_field = format!("\"error_class\":\"{class}\"");
+        let step_field = format!("\"failed_step\":\"{step}\"");
         timeout(STEP, async {
-            while !logs.lock().await.lines().any(|line| {
-                line.contains("\"error_class\":\"onboarding_gates_invalid\"")
-                    && line.contains("\"failed_step\":\"onboarding_gates\"")
-            }) {
+            while !logs
+                .lock()
+                .await
+                .lines()
+                .any(|line| line.contains(&class_field) && line.contains(&step_field))
+            {
                 bot.assert_alive();
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("positive post-load onboarding failure deadline");
-        assert!(db.store().load().await.unwrap().is_none());
-        assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
-        assert!(bot.cleanup().await, "probe teardown");
+        .unwrap_or_else(|_| panic!("startup did not report {class}/{step}"));
+        wait_http(bot, addr, "/healthz", 200).await;
+        bot.terminate(1).await;
+        if both_fail {
+            assert!(logs
+                .lock()
+                .await
+                .contains("\"startup_phase\":\"onboarding_identity\""));
+            db.pool
+                .execute("ALTER TABLE gateway_sessions_probe RENAME TO gateway_sessions")
+                .await
+                .unwrap();
+        }
+        assert_eq!(raw_url(db).await.as_deref(), both_fail.then_some(url));
     }
 }
 
@@ -846,7 +886,14 @@ async fn lifecycle(
         } else {
             decoy.unwrap_or("ws://127.0.0.1:1")
         };
-        bots.push(Bot::spawn(db, addr, Some(gateway), &discord.api, logs));
+        bots.push(Bot::spawn(
+            db,
+            addr,
+            Some(gateway),
+            &discord.api,
+            logs,
+            None,
+        ));
         let bot = bots.last_mut().unwrap();
         let health = wait_http(bot, addr, "/healthz", 200).await;
         assert!(health.contains("\"status\":\"ok\""));
@@ -1012,7 +1059,7 @@ async fn lifecycle(
         }
         bot.assert_alive();
         assert_ready_correlation(&logs.lock().await);
-        bot.terminate().await;
+        bot.terminate(0).await;
         assert_attendance_capture_dormant(db).await;
         let rebound = TcpListener::bind(addr)
             .await
@@ -1287,7 +1334,7 @@ async fn fixture_teardown_releases_processes_sockets_and_schemas_after_each_outc
         ];
         let schema = db.schema.clone();
         let logs = Logs::default();
-        let mut bot = Bot::spawn(&db, addr, Some(&discord.url), &discord.api, &logs);
+        let mut bot = Bot::spawn(&db, addr, Some(&discord.url), &discord.api, &logs, None);
         let phase = Cell::new("health readiness");
         let exercised = AssertUnwindSafe(async {
             timeout(STEP, async {
