@@ -9,8 +9,7 @@ use twilight_model::http::interaction::{
 };
 use two_bot_core::onboarding::{
     preselected_game_keys, MentionPolicy, PickerKind, SessionPick, GAME_PICKS,
-    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID, START_GAME_SELECT_ID,
-    START_SESSION_SELECT_ID,
+    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID,
 };
 
 pub fn allowed_mentions(policy: MentionPolicy) -> AllowedMentions {
@@ -88,7 +87,8 @@ pub fn picker_components(
     picker_components_with_apply_id(picker, member_roles, session_picks, None)
 }
 
-fn picker_components_with_apply_id(
+/// Render the picker with an optional custom ID for its apply control.
+pub fn picker_components_with_apply_id(
     picker: Option<PickerKind>,
     member_roles: &[&str],
     session_picks: &[SessionPick],
@@ -143,19 +143,6 @@ fn picker_components_with_apply_id(
                 .collect(),
         )],
     }
-}
-
-/// Tag the private apply control so the shared handler can count start-channel completions.
-pub fn start_picker_components(
-    picker: PickerKind,
-    member_roles: &[&str],
-    session_picks: &[SessionPick],
-) -> Vec<Component> {
-    let apply_id = match picker {
-        PickerKind::Games => START_GAME_SELECT_ID,
-        PickerKind::Session => START_SESSION_SELECT_ID,
-    };
-    picker_components_with_apply_id(Some(picker), member_roles, session_picks, Some(apply_id))
 }
 
 #[cfg(test)]

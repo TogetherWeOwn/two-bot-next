@@ -775,10 +775,10 @@ fn exposition_series_count_matches_the_cardinality_budget() {
         .filter(|line| line.starts_with("# TYPE "))
         .count();
     assert_eq!(help_headers, 5, "optional HELP uses the scrape byte budget");
-    assert_eq!(type_headers, 91, "rendered TYPE family count changed");
+    assert_eq!(type_headers, 93, "rendered TYPE family count changed");
     let series = text.lines().filter(|line| !line.starts_with('#')).count();
     assert_eq!(
-        series, 860,
+        series, 862,
         "cold-start exposition changed; update the per-family counts in docs/log-volume-guard.md"
     );
 }

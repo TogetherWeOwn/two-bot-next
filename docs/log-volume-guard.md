@@ -20,7 +20,7 @@ high-rate event without a cap row fails the suite.
   guild/member/channel ID, token, query string, body or message content ever
   becomes a label or a log field.
 
-## Cardinality budget: 860 samples
+## Cardinality budget: 862 samples
 
 `GET /metrics` renders this many non-comment samples from process start,
 before any traffic. Adding any series fails the pinned count until this
@@ -33,6 +33,7 @@ table and the test are updated together.
 | `two_bot_gateway_events_total{event}` | 21 | `EVENTS` allowlist |
 | reconnects, resumes, disconnects, missed | 4 | scalar counters |
 | `two_bot_gateway_rsvp_refused_total` | 1 | label-free counter: RSVP interactions refused past the 32 in-flight bound |
+| `two_bot_onboarding_start_opens_total`, `two_bot_onboarding_start_completions_total` | 2 | label-free counters for private picker opens and completed picks from `#start-here` |
 | `two_bot_gateway_latency_seconds` | 1 | gauge, `NaN` until measured |
 | `two_bot_handler_duration_seconds` | 11 | 8 buckets + `+Inf` + sum + count |
 | `two_bot_interaction_ack_seconds{kind}` | 18 | 2 fixed kinds × (6 finite buckets + `+Inf` + sum + count) |
@@ -77,7 +78,7 @@ table and the test are updated together.
 | `two_bot_retention_replay_needed_total` | 1 | label-free counter: skipped retention purges needing Operator replay (one per real guild removal whose purge-queue write hit the schema gap); resets on process restart |
 | `two_bot_ticket_lifecycle_total{event,outcome}` | 22 | per-event subsets (2 `retire` + 3 `abandon` + 13 `purge` + 2 `claim` + 2 `close`): each event renders its success outcomes plus the `query` collapse trapdoor, and `purge` adds the 12 `db_cause` classes; closed vocabulary, no `other` row, no member text, channel names, ticket ids or error strings in labels |
 | `two_bot_ticket_component_drops_total` | 1 | label-free counter: ticket components refused before spawning (runtime or per-member saturated); resets on process restart |
-| `# HELP` / `# TYPE` headers | 96 | 91 types plus HELP for AutoMod decisions, three EventSub reconciliation families, and the REST guard pause gauge |
+| `# HELP` / `# TYPE` headers | 98 | 93 types plus HELP for AutoMod decisions, three EventSub reconciliation families, and the REST guard pause gauge |
 
 ## Per-event caps (gateway metric labels)
 

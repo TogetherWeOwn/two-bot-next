@@ -18,7 +18,7 @@ use two_bot_core::{
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
-    defer_ephemeral, picker_components, start_picker_components,
+    defer_ephemeral, picker_components, picker_components_with_apply_id,
 };
 use two_bot_discord::onboarding_permissions::MemberAccess;
 use two_bot_discord::{route_interaction, ActionExecutor, RoutedInteraction};
@@ -1018,11 +1018,13 @@ impl OnboardingRuntime {
             PickerKind::Games => &[],
             PickerKind::Session => &config.session_picks,
         };
-        let components = if from_start {
-            start_picker_components(kind, &role_refs, session_picks)
-        } else {
-            picker_components(Some(kind), &role_refs, session_picks)
+        let apply_id = match (from_start, kind) {
+            (true, PickerKind::Games) => Some(START_GAME_SELECT_ID),
+            (true, PickerKind::Session) => Some(START_SESSION_SELECT_ID),
+            _ => None,
         };
+        let components =
+            picker_components_with_apply_id(Some(kind), &role_refs, session_picks, apply_id);
         let caption = match kind {
             PickerKind::Games => {
                 "Here's your games picker — only you can see this menu. Choosing in the Apply game roles menu updates your roles right away: unselected catalog game roles are removed, and selecting nothing clears the catalog game roles you hold. The preview menu is preview only, with no role changes."

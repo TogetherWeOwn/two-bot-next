@@ -116,12 +116,8 @@ After deployment, check the pins for **Open onboarding**. If absent, use the
 `two-bot commands onboarding-entry CHANNEL_ID --apply`. Add `--allow-live-guild`
 in TWO. Pin the reported message. To roll back, delete it.
 
-For smoke, accept the rules as a regular test member, click the pinned button,
-verify the picker is private, and complete an available pick.
-In [`/ops/metrics`](runbook.md#logs-and-keepalive), confirm one additional
-`two_bot_onboarding_start_opens_total` and `two_bot_onboarding_start_completions_total`.
-These unlabelled process totals count opens and delivered game applies, clears
-or reachable session routes. Use scrape history across restarts.
+For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels)
+increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
 
 ## Prompt decisions
 

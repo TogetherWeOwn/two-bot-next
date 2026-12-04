@@ -74,6 +74,7 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
     use crate::discord_test_common::{MockRest, ScriptedResponse};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    const RECENT_MESSAGES: &str = "/channels/12/messages?limit=100";
     crate::gateway::ensure_crypto_provider();
     let posted = AtomicBool::new(false);
     let guild = TWO_STAGING_GUILD_ID;
@@ -87,8 +88,8 @@ async fn publisher_verifies_target_and_reuses_the_existing_post() {
                 let name = if id == "12" { "start-here" } else { "general" };
                 json!({"id":id,"guild_id":guild,"type":0,"name":name})
             }
-            ("GET", "/channels/12/messages") if !posted.load(Ordering::Relaxed) => json!([]),
-            ("GET", "/channels/12/messages") => json!([{"id":"98","author":{"id":app},
+            ("GET", RECENT_MESSAGES) if !posted.load(Ordering::Relaxed) => json!([]),
+            ("GET", RECENT_MESSAGES) => json!([{"id":"98","author":{"id":app},
                 "components":[{"components":[{"custom_id":START_BUTTON_ID}]}]}]),
             ("POST", "/channels/12/messages") => {
                 assert!(!posted.swap(true, Ordering::Relaxed));
