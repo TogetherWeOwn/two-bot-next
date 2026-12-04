@@ -228,7 +228,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
-  assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=next%2Fone%2Btwo%3D`]);
+  assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=${fixtures.first.next_cursor}`]);
   pages = [fixtures.first, fixtures.first];
   await step();
   assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.

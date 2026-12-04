@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 const RANGE: u64 = 4 * 1024 * 1024;
 const TIMEOUT: u64 = 10;
 const LEASE_TTL: u64 = 45;
+const FIXED_LEASE_TTL: u64 = 900;
 
 #[cfg(feature = "fixture")]
 #[path = "fixtures/transport.rs"]
@@ -36,6 +37,7 @@ pub struct Client {
     stream: Option<Url>,
     access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
+    session_id: Option<String>,
     http: reqwest::Client,
     #[cfg(any(test, feature = "fixture"))]
     capture: Option<Capture>,
@@ -68,6 +70,7 @@ impl Client {
             stream: None,
             access: None,
             key: key.to_owned(),
+            session_id: None,
             http,
             #[cfg(any(test, feature = "fixture"))]
             capture: None,
@@ -98,6 +101,15 @@ impl Client {
     pub async fn track(&self, track: &Track) -> Result<Value, Error> {
         self.api(&format!("/v1/tracks/{}", recording_id(track)?), None)
             .await
+    }
+
+    /// Use the same opaque session for every playback by one pool identity.
+    pub fn with_session_id(mut self, id: &str) -> Result<Self, Error> {
+        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::Contract);
+        }
+        self.session_id = Some(id.to_owned());
+        Ok(self)
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
@@ -171,7 +183,7 @@ struct Play {
     lease_epoch: u64,
     expires_at: u64,
     lease_expires_at: u64,
-    heartbeat_interval_secs: u64,
+    heartbeat_interval_secs: Heartbeat,
     #[serde(skip)]
     session: String,
     #[serde(skip)]
@@ -180,9 +192,20 @@ struct Play {
     heartbeat_at: u64,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum Heartbeat {
+    Interval(u64),
+    Fixed(()),
+}
+
 impl Play {
     fn receipt(&self) -> Value {
         json!({"session_id": self.session, "play_id": self.play_id, "lease_epoch": self.lease_epoch})
+    }
+
+    fn fixed(&self) -> bool {
+        matches!(self.heartbeat_interval_secs, Heartbeat::Fixed(()))
     }
 }
 
@@ -222,7 +245,12 @@ impl Playback {
     pub fn wake_at(&self) -> Option<u64> {
         self.play.as_ref().map(|p| {
             let renew_at = p.expires_at.saturating_sub(TIMEOUT + 1);
-            renew_at.min(p.heartbeat_at).min(p.lease_expires_at)
+            let lease_at = if p.fixed() {
+                p.lease_expires_at.saturating_sub(TIMEOUT + 1)
+            } else {
+                p.lease_expires_at
+            };
+            renew_at.min(p.heartbeat_at).min(lease_at)
         })
     }
 
@@ -236,10 +264,11 @@ impl Playback {
     }
 
     async fn issue(&mut self, track: &str, previous: Option<Play>) -> Result<(), Error> {
-        let session = previous.as_ref().map_or_else(
-            || format!("{:032x}", rand::random::<u128>()),
-            |p| p.session.clone(),
-        );
+        let session = previous
+            .as_ref()
+            .map(|play| play.session.clone())
+            .or_else(|| self.client.session_id.clone())
+            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         let mut payload = json!({"track_id": track, "session_id": session});
         if let Some(play) = &previous {
             payload["play_id"] = json!(play.play_id);
@@ -260,8 +289,22 @@ impl Playback {
             return Err(Error::Contract);
         }
         play.session = session;
-        self.fence(Some(play.receipt()));
+        if play.fixed() {
+            if self.client.session_id.is_none() {
+                return Err(Error::Contract);
+            }
+            self.uncertain = None;
+        } else {
+            self.fence(Some(play.receipt()));
+        }
         let time = now();
+        let (lease_ttls, heartbeat_at) = match play.heartbeat_interval_secs {
+            Heartbeat::Interval(seconds @ 1..=15) => (1..=LEASE_TTL, time + seconds),
+            // A service-account play can only be replaced by a new play on
+            // the same session. NNTune gives it neither heartbeat nor end.
+            Heartbeat::Fixed(()) => ((TIMEOUT + 2)..=FIXED_LEASE_TTL, u64::MAX),
+            Heartbeat::Interval(_) => return Err(Error::Contract),
+        };
         let stream = endpoint(&play.stream_url, &format!("/play/{track}"))?;
         if self
             .client
@@ -273,14 +316,11 @@ impl Playback {
         }
         play.stream_url = stream.into();
         let lease_ttl = play.lease_expires_at.saturating_sub(time);
-        if play.expires_at <= time + TIMEOUT + 1
-            || !(1..=LEASE_TTL).contains(&lease_ttl)
-            || !(1..=15).contains(&play.heartbeat_interval_secs)
-        {
+        if play.expires_at <= time + TIMEOUT + 1 || !lease_ttls.contains(&lease_ttl) {
             return Err(Error::Contract);
         }
         play.track = track.into();
-        play.heartbeat_at = time + play.heartbeat_interval_secs;
+        play.heartbeat_at = heartbeat_at;
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
@@ -292,6 +332,10 @@ impl Playback {
             return Ok(());
         }
         let mut play = self.play.take().ok_or(Error::Closed)?;
+        let heartbeat = match play.heartbeat_interval_secs {
+            Heartbeat::Fixed(()) => return self.issue(&play.track, None).await,
+            Heartbeat::Interval(seconds) => seconds,
+        };
         self.fence(Some(play.receipt()));
         if time >= play.lease_expires_at {
             self.end().await?;
@@ -309,7 +353,7 @@ impl Playback {
             return Err(Error::Contract);
         }
         play.lease_expires_at = expiry;
-        play.heartbeat_at = time + play.heartbeat_interval_secs;
+        play.heartbeat_at = time + heartbeat;
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
@@ -322,7 +366,9 @@ impl Playback {
 
     async fn end(&mut self) -> Result<(), Error> {
         if let Some(play) = self.play.take() {
-            self.fence(Some(play.receipt()));
+            if !play.fixed() {
+                self.fence(Some(play.receipt()));
+            }
         }
         let pending = self.uncertain.as_ref();
         if let Some((_, receipt)) = pending.filter(|(until, _)| Instant::now() < *until) {

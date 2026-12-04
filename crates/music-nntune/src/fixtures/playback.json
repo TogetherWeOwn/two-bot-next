@@ -65,6 +65,11 @@
     [
       0,
       "stop",
+      "Err(Contract)"
+    ],
+    [
+      0,
+      "stop",
       "Ok(())"
     ],
     [
@@ -254,7 +259,16 @@
     },
     {
       "status": 200,
-      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
+      "response": "{\"lease\":\"released\",\"lease_epoch\":2}",
+      "body": {
+        "lease_epoch": 1
+      },
+      "session": "e",
+      "target": "POST https://api.nntune.com/v1/plays/e/end Bearer ntk_fixture_only"
+    },
+    {
+      "status": 200,
+      "response": "{\"lease\":\"expired\",\"lease_epoch\":1}",
       "body": {
         "lease_epoch": 1
       },
@@ -362,7 +376,7 @@
     },
     {
       "status": 200,
-      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
+      "response": "{\"lease\":\"superseded\",\"lease_epoch\":2}",
       "body": {
         "lease_epoch": 1
       },
