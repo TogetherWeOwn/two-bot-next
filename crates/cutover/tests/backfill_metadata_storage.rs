@@ -87,6 +87,24 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         restore(live.pool(), copy.pool(), scope, &receipt).await,
         Err(HistoryError::Concurrent)
     ));
+    let first = HistoryChannel {
+        channel: Id::new(22),
+        ..scope
+    };
+    assert!(matches!(
+        rehearse_and_apply(live.pool(), copy.pool(), first, None, &rows, |_| {
+            Err(HistoryError::Invalid)
+        })
+        .await,
+        Err(HistoryError::Invalid)
+    ));
+    let receipt = rehearse_and_apply(live.pool(), copy.pool(), first, None, &rows, |_| Ok(()))
+        .await
+        .unwrap();
+    restore(live.pool(), copy.pool(), first, &receipt)
+        .await
+        .unwrap();
+    assert_eq!(first.cursor(live.pool()).await.unwrap(), None);
     live.close().await.unwrap();
     copy.close().await.unwrap();
 }

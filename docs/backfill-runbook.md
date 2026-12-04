@@ -329,7 +329,8 @@ Burst triage:
 ### Production
 
 Use the protected `production Statbot backfill` workflow on main after the
-serving revision reports `statbot_capture_active: true` and retention Execute.
+protected capture deploy has served `/readyz` with `statbot_capture_active: true`
+and retention Execute is verified.
 The `production-backfill` Environment requires an independent reviewer and a
 main-only branch policy. Bind the approved historically public channel ID,
 production writer and Discord admission credentials there. The database login
@@ -347,6 +348,11 @@ retrying a failed or cancelled run.
 If the run stops during commit, compare the cursor's `updated_at` with the
 pending receipt from the step summary. Keep that receipt and backup reference
 for recovery before dispatching another page.
+If the runner loses the summary, stop dispatches and verify the cursor timestamp
+against the failed run. Recover the preimage hash from the same backup with the
+[UTC baseline and hash queries](../crates/cutover/src/backfill_metadata_restore.rs).
+Count the run's surviving raw rows and daily buckets using the
+[restore predicates](../crates/cutover/src/backfill_metadata_restore.sql).
 
 Before apply, take a fresh provider backup and restore it to a separate
 PlanetScale branch with fresh credentials. Pin the backup reference, UTC
