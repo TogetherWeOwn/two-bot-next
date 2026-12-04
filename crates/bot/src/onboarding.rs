@@ -7,7 +7,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use twilight_model::application::interaction::application_command::CommandOptionValue;
 use twilight_model::application::interaction::{Interaction, InteractionData};
-use twilight_model::channel::message::{ComponentType, MessageFlags};
+use twilight_model::channel::message::{component::ComponentType, MessageFlags};
 use twilight_model::gateway::event::Event;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
