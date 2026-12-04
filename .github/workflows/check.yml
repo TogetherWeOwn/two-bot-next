@@ -62,8 +62,8 @@ jobs:
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
     # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
-    # and worker-UI-only PRs skip it; the `check` and `ci-ok` aggregators
-    # only enforce it when selected.
+    # and worker-UI-only PRs skip it. The base selector can also defer it for
+    # verified offline soak tooling drafts. `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]
@@ -3213,6 +3213,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
@@ -3248,9 +3249,13 @@ jobs:
                   "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
+            draft_args=()
+            if [[ "${PR_DRAFT:-}" == true && "$FULL_SUITE" == false ]]; then
+              draft_args+=(--pr-draft)
+            fi
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
-                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA") \
+                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA" "${draft_args[@]}") \
               && valid_selection <<< "$plan"; then
               # The base selector leaves workflow fixtures off only for
               # verified Markdown changes outside the CI rollout guide.

@@ -489,6 +489,131 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.assertFalse(plan.pop(inputs.NEXTEST))
         self.assertTrue(all(plan.values()))
 
+    def test_supply_deferral_is_draft_only_and_bound_to_both_trees(self):
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        selector.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
+        ignore = self.root / ".dockerignore"
+        ignore.write_bytes((ROOT / ".dockerignore").read_bytes())
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.write_text("# offline tool\n")
+        base = self.commit("reviewed selector and Docker exclusions")
+        offline.write_text("# offline tool edit\n")
+        fixture_path = self.root / "scripts/fixtures/soak_evidence_sample.jsonl"
+        fixture_path.parent.mkdir()
+        fixture_path.write_text("{}\n")
+        head = self.commit("offline tool and fixture change")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", head, "-m", "draft candidate")
+        merge = self.git("rev-parse", "HEAD")
+
+        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        output = self.root / ".git/job-inputs-outputs"
+        env = {**os.environ, "REUSE": "false", "RUNNER_TEMP": str(self.root),
+               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
+
+        def plan(candidate_base, candidate_head, draft="true", event="pull_request",
+                 full="false", merge_ref=None):
+            output.write_text("")
+            run = subprocess.run(
+                ["bash", "-e", "-c", script], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "EVENT_NAME": event, "PR_DRAFT": draft, "FULL_SUITE": full,
+                     "BASE_SHA": candidate_base, "HEAD_SHA": candidate_head,
+                     "MERGE_SHA": merge_ref or self.git("rev-parse", "HEAD")})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        draft = plan(base, head)
+        self.assertEqual(draft[SUPPLY], "false")
+        for lane in (RUST, WORKER, PARITY, inputs.WORKFLOW_FIXTURES):
+            self.assertEqual(draft[lane], "true")
+        for draft_value, event, full in (("false", "pull_request", "true"),
+                                         ("false", "pull_request", "false"),
+                                         ("", "pull_request", "false"),
+                                         ("True", "pull_request", "false"),
+                                         ("true", "workflow_dispatch", "true"),
+                                         ("true", "push", "true"),
+                                         ("true", "schedule", "true"),
+                                         ("true", "merge_group", "true")):
+            with self.subTest(draft=draft_value, event=event, full=full):
+                self.assertEqual(plan(base, head, draft_value, event, full)[SUPPLY], "true")
+        self.assertEqual(plan(base, head, merge_ref=head)[SUPPLY], "true")
+
+        # A merge candidate can appear offline-only while the separately
+        # inventoried head differs in a runtime input. Test the actual head.
+        self.git("switch", "-q", "--detach", head)
+        (self.root / "Cargo.lock").write_text("# altered source lockfile\n")
+        source_with_lock = self.commit("runtime input on head")
+        merge_with_different_source = self.git(
+            "commit-tree", f"{merge}^{{tree}}", "-p", base, "-p", source_with_lock, "-m", "different source")
+        self.git("switch", "-q", "--detach", merge_with_different_source)
+        self.assertEqual(plan(base, source_with_lock)[SUPPLY], "true")
+
+        for path in ("Dockerfile", "crates/music-worker/Dockerfile", ".dockerignore",
+                     "crates/bot/src/main.rs", "crates/music-worker/native-components.json",
+                     "Cargo.lock", "nested/package-lock.json", ".trivyignore.yaml",
+                     ".github/workflows/sbom.yml", "scripts/install-trivy.sh",
+                     "scripts/script_intake.py", "scripts/validate-sbom.py",
+                     "scripts/fixtures/unknown.json"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "--detach", head)
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("changed\n")
+                mixed = self.commit("offline and other inputs")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", mixed, "-m", "mixed draft candidate")
+                self.assertEqual(plan(base, mixed)[SUPPLY], "true")
+
+        for change in ("delete", "rename", "symlink", "mode", "empty"):
+            with self.subTest(change=change):
+                self.git("switch", "-q", "--detach", base)
+                if change == "delete":
+                    offline.unlink()
+                elif change == "rename":
+                    offline.rename(offline.with_name("test_soak_evidence.py"))
+                elif change == "symlink":
+                    offline.unlink()
+                    offline.symlink_to(selector.name)
+                elif change == "mode":
+                    offline.chmod(0o755)
+                self.git("add", "--", "scripts")
+                self.git("commit", "-qm", change, "--allow-empty")
+                ambiguous = self.git("rev-parse", "HEAD")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", ambiguous, "-m", "ambiguous candidate")
+                self.assertEqual(plan(base, ambiguous)[SUPPLY], "true")
+
+    def test_draft_supply_requires_effective_docker_exclusions(self):
+        ignore_text = (ROOT / ".dockerignore").read_bytes()
+        ignore = self.root / ".dockerignore"
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.parent.mkdir()
+        offline.write_text("# offline tool\n")
+        ignore.write_bytes(ignore_text)
+        start = self.commit("known exclusions")
+        for override in (None, "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore",
+                         "negation", "carriage returns"):
+            with self.subTest(override=override):
+                self.git("switch", "-q", "--detach", start)
+                base = start
+                if override is not None:
+                    if override == "negation":
+                        ignore.write_bytes(ignore_text + b"!scripts/soak_evidence.py\n")
+                    elif override == "carriage returns":
+                        ignore.write_bytes(ignore_text.replace(b"\n", b"\r"))
+                    else:
+                        specific = self.root / override
+                        specific.parent.mkdir(parents=True, exist_ok=True)
+                        specific.write_text(".git\n")
+                    base = self.commit("effective Docker ignore changes")
+                offline.write_text("# offline tool changes\n")
+                head = self.commit("offline edit")
+                self.assertEqual(inputs.draft_can_defer_sbom(
+                    self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
+
     def test_ready_markdown_pr_uses_the_event_base_selector(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
