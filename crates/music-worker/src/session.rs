@@ -212,6 +212,34 @@ struct PlaybackReports {
 }
 
 impl PlaybackReports {
+    fn new(sender: mpsc::Sender<Listen>) -> Self {
+        Self {
+            sender,
+            active: None,
+        }
+    }
+
+    fn start(
+        http: reqwest::Client,
+        endpoint: String,
+        epoch: HeaderValue,
+        key: HeaderValue,
+    ) -> (Self, JoinHandle<()>) {
+        let (sender, mut receiver) = mpsc::channel::<Listen>(16);
+        let task = tokio::spawn(async move {
+            while let Some(listen) = receiver.recv().await {
+                let _ = http
+                    .post(endpoint.as_str())
+                    .header("x-music-epoch", epoch.clone())
+                    .header(SESSION, key.clone())
+                    .json(&listen)
+                    .send()
+                    .await;
+            }
+        });
+        (Self::new(sender), task)
+    }
+
     fn observe(&mut self, sent: usize, session: &Session, frame: &Frame) {
         if self
             .active
@@ -262,19 +290,8 @@ impl PlaybackReports {
 #[test]
 fn playback_reports_only_advance_with_sent_audio_frames() {
     let (sender, mut reports) = mpsc::channel(16);
-    let mut reporter = PlaybackReports {
-        sender,
-        active: None,
-    };
-    let mut session = Session::new();
-    let recording = "10000000-0000-4000-8000-000000000001";
-    session
-        .apply(Control::Enqueue {
-            recording_mbid: recording.into(),
-            duration_ms: 1_000,
-            requester: "123".into(),
-        })
-        .unwrap();
+    let mut reporter = PlaybackReports::new(sender);
+    let mut session = fixture::queued_session();
     reporter.observe(0, &session, &Frame::Audio(vec![1]));
     assert!(reports.try_recv().is_err(), "frame is not sent yet");
     reporter.observe(1, &session, &Frame::Idle);
@@ -288,7 +305,7 @@ fn playback_reports_only_advance_with_sent_audio_frames() {
     let end = reports.try_recv().unwrap();
     assert_eq!(
         (end.recording_mbid.as_str(), end.play, end.played_ms),
-        (recording, 1, Some(40))
+        (fixture::RECORDING, 1, Some(40))
     );
     assert!(reports.try_recv().is_err());
 }
@@ -465,32 +482,16 @@ pub async fn serve(
                 },
             ))
         });
-        let (mut reports, report_task) = if report_listens {
-            let (sender, mut receiver) = mpsc::channel::<Listen>(16);
-            let http = http.clone();
-            let epoch = epoch.clone();
-            let key = shared.key.expose().clone();
-            let task = tokio::spawn(async move {
-                while let Some(listen) = receiver.recv().await {
-                    let _ = http
-                        .post("https://music.internal/listen")
-                        .header("x-music-epoch", epoch.clone())
-                        .header(SESSION, key.clone())
-                        .json(&listen)
-                        .send()
-                        .await;
-                }
-            });
-            (
-                Some(PlaybackReports {
-                    sender,
-                    active: None,
-                }),
-                Some(task),
-            )
-        } else {
-            (None, None)
-        };
+        let (mut reports, report_task) = report_listens
+            .then(|| {
+                PlaybackReports::start(
+                    http.clone(),
+                    "https://music.internal/listen".into(),
+                    epoch.clone(),
+                    shared.key.expose().clone(),
+                )
+            })
+            .unzip();
         let runner = tokio::runtime::Handle::current();
         let mut voice = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -514,8 +515,7 @@ pub async fn serve(
                 &mut stats,
                 false,
             ));
-            // The counter also includes a last successful frame followed by
-            // transport failure before the next playback tick.
+            // A transport failure can end playback before the next frame callback.
             if let Some(reports) = &mut reports {
                 reports.finish(stats.sent_frames);
             }
