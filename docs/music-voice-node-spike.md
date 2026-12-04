@@ -212,16 +212,21 @@ music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
 `channel_id`. It refuses unless `deploy-music-production.yml` never ran a
 production or drain action and `two-music-production` does not exist in the
 account serving `two-bot-next-production` (the apps are shared). It uploads
-staging armed (S1/S2 tokens, pool 2, a per-run `MUSIC_SMOKE_AUTH` and
-workers.dev on), sends one keyed `POST /smoke` per join (lease, launch, epoch-
-checked `/receipt`, confirmed stop, release) and applies
-`scripts/ci/music_gate.py`: every join recorded, at least 98 % delivered, zero
-close 4017, zero inbound media, every stop confirmed. A join that fails after
-connecting has no counters, so the gate fails: diagnose the driver before retry.
+staging armed (the S1 token, pool 1, a per-run `MUSIC_SMOKE_AUTH` and
+workers.dev on). DAVE keys a group only once a second member is in the call, so
+a player alone never sends audio. The run first seats S2 in the channel as a
+silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
+Actions runner; S2 never reaches Cloudflare). It then sends one keyed
+`POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
+release), stops the listener and applies `scripts/ci/music_gate.py`: every join
+recorded, at least 98 % delivered, zero player close 4017, zero player inbound
+media, every stop confirmed, and a listener that stayed without a 4017 and
+heard S1's own announced SSRC on at least 98 % of the joins. A join that fails after connecting has no counters, so the gate
+fails: diagnose the driver before retry.
 It always re-uploads disarmed from the committed config (pool 0, key replaced,
 tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
-that disarm. Audibility, rekeys and sustained playback still need a person in
-the channel.
+that disarm. Listener ingress proves delivery to a member, not audibility;
+audibility, rekeys and sustained playback still need a person in the channel.
 
 ## TWO Music control path (Phase 5a)
 

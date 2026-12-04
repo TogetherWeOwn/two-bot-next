@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Phase 4c join gate (deploy-music-staging.yml): one JSON line per join on stdin, each
-{join, status, at, body} with the Worker's answer raw. Passes (exit 0) only with exactly one
-receipt per join 1..N, every receipt measured, >=98% delivered, and zero 4017 and media."""
+{join, status, at, body} with the Worker's answer raw, and the DAVE listener's result file.
+Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measured, >=98%
+delivered, zero 4017 and media, and a listener that stayed without a 4017 and heard the
+player's own SSRC on >=98% of the joins."""
 import json
 import sys
 from pathlib import Path
@@ -39,7 +41,17 @@ def receipt(line: dict) -> dict | None:
     return body
 
 
-def verdict(lines: list, joins: int) -> dict:
+def heard(text: str) -> dict:
+    """The listener's typed result from its last line (at most 512 bytes), else all None."""
+    rows = [row for row in text.splitlines() if row.strip()]
+    line = strict(rows[-1]) if rows and len(rows[-1].encode()) <= 512 else None
+    value = line.get("listener") if line else None
+    value = value if isinstance(value, dict) else {}
+    return {"ok": value.get("ok") if type(value.get("ok")) is bool else None,
+            **{k: value[k] if count(value.get(k)) else None for k in ("close_4017", "joins_heard")}}
+
+
+def verdict(lines: list, joins: int, listener: dict) -> dict:
     ids = [line.get("join") for line in lines]
     measured = [(line, r) for line in lines if (r := receipt(line)) is not None]
     out = {"joins": joins, "attempts": len(lines), "unmeasured": len(lines) - len(measured),
@@ -51,16 +63,23 @@ def verdict(lines: list, joins: int) -> dict:
                         "status": line.get("status") if line.get("status") in STATUSES else None,
                         **({k: r[k] for k in ("self_deaf", *COUNTERS)} if (r := receipt(line)) else {"measured": False})}
                        for line in lines]
+    out["listener"] = listener
+    stayed = listener["ok"] is True and listener["close_4017"] == 0 and listener["joins_heard"] is not None
     out["pass"] = (out["every_join_once"] and out["delivered"] * 50 >= joins * 49 and out["unmeasured"] == 0
-                   and out["close_4017"] == 0 and out["media_datagrams"] == 0)
+                   and out["close_4017"] == 0 and out["media_datagrams"] == 0
+                   and stayed and listener["joins_heard"] * 50 >= joins * 49)
     return out
 
 
 if __name__ == "__main__":
-    joins = int(sys.argv[1]) if len(sys.argv) == 2 and sys.argv[1].isdigit() else 0
+    joins = int(sys.argv[1]) if len(sys.argv) == 3 and sys.argv[1].isdigit() else 0
     if not 1 <= joins <= 50:
         sys.exit("joins must be 1 to 50")
     lines = [decode_json(line) for line in sys.stdin if line.strip()]
-    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins)
+    try:
+        listener = heard(Path(sys.argv[2]).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
+        listener = heard("")
+    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, listener)
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)

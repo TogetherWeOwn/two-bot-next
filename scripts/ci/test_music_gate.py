@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,9 +21,16 @@ def lines(bodies, statuses=None):
             for n, body in enumerate(bodies, 1)]
 
 
-def gate(rows, joins=50):
+def gate(rows, joins=50, listener=None):
+    """`listener` is the result file's raw text; by default a listener that heard every join."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
-    result = subprocess.run([sys.executable, str(GATE), str(joins)], input=text, capture_output=True, text=True, timeout=30)
+    if listener is None:
+        listener = json.dumps({"listener": {"ok": True, "close_4017": 0, "joins_heard": joins}}) + "\n"
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch, "listener")
+        path.write_text(listener)
+        result = subprocess.run([sys.executable, str(GATE), str(joins), str(path)], input=text, capture_output=True,
+                                text=True, timeout=30)
     summary = json.loads(result.stdout)
     if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
@@ -79,6 +87,19 @@ class MusicGateTests(unittest.TestCase):
             with self.subTest(joins=joins):
                 result = subprocess.run([sys.executable, str(GATE), joins], input="", capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_the_listener_must_stay_and_hear_the_player_on_each_join(self):
+        def result(**fields):
+            value = {"ok": True, "failure": None, "media_datagrams": 2750, "close_4017": 0, "joins_heard": 50, **fields}
+            return '{"level":"INFO"}\n' + json.dumps({"listener": value}) + "\n"
+        self.assertTrue(gate(lines([DELIVERED] * 50), listener=result(joins_heard=49)))
+        # Media on one join only, a lost or failed listener, or untyped counters all fail.
+        for listener in ["", result(joins_heard=1), result(joins_heard=48), result(joins_heard=None),
+                         result(ok=False, failure="Gateway"), result(close_4017=1), result(close_4017=False),
+                         result(close_4017=0.0), result(joins_heard=50.0), json.dumps({"listener": [1]}) + "\n",
+                         result(failure="x" * 600)]:
+            with self.subTest(listener=listener[-80:]):
+                self.assertFalse(gate(lines([DELIVERED] * 50), listener=listener))
 
 
 if __name__ == "__main__":
