@@ -285,7 +285,6 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENT_STORE_POLLS: "poll capture stays dormant until its separate activation",
   TWO_EVENT_STORE_TYPING: "typing rollups stay dormant until separate activation",
   TWO_EVENT_STORE_VOICE_STATUS: "voice status capture stays dormant until separate activation",
-  TWO_EVENT_STORE_PREMIUM: "premium capture stays dormant until separate activation",
   TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_DISCORD_SNAPSHOT_REACTION_USERS: "operator-only reaction-user switch requiring published policy wording",
   TWO_DISCORD_SNAPSHOT_POLL_VOTERS: "operator-only poll-voter switch requiring published policy wording",
