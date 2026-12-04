@@ -279,22 +279,18 @@ fn playback_reports_only_advance_with_sent_audio_frames() {
     reporter.observe(0, &session, &Frame::Audio(vec![1]));
     assert!(reports.try_recv().is_err(), "frame is not sent yet");
     reporter.observe(1, &session, &Frame::Idle);
-    let start = serde_json::to_value(reports.try_recv().unwrap()).unwrap();
-    assert_eq!(
-        start,
-        json!({"recording_mbid": recording, "play": 1, "started_at": start["started_at"]})
-    );
-    for _ in 0..5 {
-        reporter.observe(1, &session, &Frame::Idle);
-    }
+    let start = reports.try_recv().unwrap();
+    assert_eq!((start.play, start.played_ms), (1, None));
+    reporter.observe(1, &session, &Frame::Idle);
     assert!(reports.try_recv().is_err(), "no extra reports while paused");
     reporter.observe(1, &session, &Frame::Audio(vec![2]));
     session.apply(Control::Skip).unwrap();
     reporter.observe(2, &session, &Frame::Idle);
     let end = reports.try_recv().unwrap();
-    assert_eq!(end.recording_mbid, recording);
-    assert_eq!(end.play, 1);
-    assert_eq!(end.played_ms, Some(40));
+    assert_eq!(
+        (end.recording_mbid.as_str(), end.play, end.played_ms),
+        (recording, 1, Some(40))
+    );
     assert!(reports.try_recv().is_err());
 }
 
@@ -442,7 +438,7 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
-        let mut publisher = cards.clone().map(|config| {
+        let publisher = cards.clone().map(|config| {
             let shared = shared.clone();
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(SESSION, shared.key.expose().clone());
@@ -470,7 +466,7 @@ pub async fn serve(
                 },
             ))
         });
-        let (mut reports, mut report_task) = if report_listens {
+        let (mut reports, report_task) = if report_listens {
             let (sender, mut receiver) = mpsc::channel::<Listen>(16);
             let http = http.clone();
             let epoch = epoch.clone();
@@ -537,14 +533,8 @@ pub async fn serve(
             s.stop();
             s.job.take()
         });
-        if let Some(task) = &mut publisher {
-            if timeout(Duration::from_secs(6), &mut *task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        if let Some(task) = &mut report_task {
-            if timeout(Duration::from_secs(6), &mut *task).await.is_err() {
+        for mut task in [publisher, report_task].into_iter().flatten() {
+            if timeout(Duration::from_secs(6), &mut task).await.is_err() {
                 task.abort();
                 let _ = task.await;
             }

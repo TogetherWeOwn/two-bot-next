@@ -2,6 +2,7 @@ import { boundedBody } from "./control.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 import type { Track } from "./scrobbler.ts";
 
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 export type PlaybackReport = {
@@ -15,14 +16,14 @@ export async function playbackReport(request: Request): Promise<PlaybackReport |
   const body = await boundedBody(request, 256, AbortSignal.timeout(2_000));
   if (!body) return;
   try {
-    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    const data = JSON.parse(utf8.decode(body));
     const { recording_mbid, play, started_at, played_ms } = data;
     const keys = played_ms === undefined ? "play,recording_mbid,started_at" : "play,played_ms,recording_mbid,started_at";
     const now = Math.floor(Date.now() / 1_000);
     if (Object.keys(data).sort().join() !== keys || typeof recording_mbid !== "string" || !MBID.test(recording_mbid)
       || !Number.isSafeInteger(play) || play < 1 || !Number.isSafeInteger(started_at) || started_at > now
       || started_at < now - 86_400 || (played_ms !== undefined
-        && (!Number.isSafeInteger(played_ms) || played_ms < 20 || played_ms % 20 !== 0))) return;
+        && (!Number.isSafeInteger(played_ms) || played_ms < 20 || played_ms % 20 !== 0 || played_ms > (now - started_at + 2) * 1_000))) return;
     return { recording_mbid, play, started_at, ...(played_ms === undefined ? {} : { played_ms }) };
   } catch { /* malformed report */ }
 }
@@ -39,7 +40,7 @@ export async function listenMetadata(env: NntuneEnv, recording: string): Promise
   }
   const body = await boundedBody(response, 64 * 1024, signal);
   if (!body) return;
-  const { mbid, title, artist, release, release_mbid, artist_mbid, duration_ms } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+  const { mbid, title, artist, release, release_mbid, artist_mbid, duration_ms } = JSON.parse(utf8.decode(body));
   if (mbid !== recording || typeof title !== "string" || typeof artist !== "string") return;
   return { track: {
     track_name: title,

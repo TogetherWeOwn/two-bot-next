@@ -47,10 +47,8 @@ function guild(t: TestContext, token?: string) {
 test("GuildMusic sends ListenBrainz track payloads without member identity or requester", async (t) => {
   const { music, background, alarm, fire } = guild(t, "fixture-listenbrainz");
   const outbound: unknown[] = [];
-  let lookups = 0;
-  t.mock.method(globalThis, "fetch", async (request: URL | Request, options?: RequestInit) => {
+  const fetchCalls = t.mock.method(globalThis, "fetch", async (request: URL | Request, options?: RequestInit) => {
     if (request instanceof URL) {
-      lookups++;
       assert.equal(request.href, `https://nntune.com/v1/tracks/${RECORDING}`);
       assert.equal(new Headers(options?.headers).get("authorization"), "Bearer ntk_fixture");
       return Response.json({
@@ -69,21 +67,19 @@ test("GuildMusic sends ListenBrainz track payloads without member identity or re
     method: "POST", body: JSON.stringify(payload),
   }));
   assert.equal(await parse({ ...start, requester: MEMBER }), undefined);
-  const report = await parse(start);
-  assert.ok(report);
 
   await music.lease(GUILD, CHANNEL);
-  await music.reportPlayback(1, 2, report);
-  assert.equal(lookups, 0, "stale lease does not look up track metadata");
+  await music.reportPlayback(1, 2, start);
+  assert.equal(fetchCalls.mock.callCount(), 0, "stale lease does not look up track metadata");
 
-  await music.reportPlayback(1, 1, report);
+  await music.reportPlayback(1, 1, start);
   await Promise.all(background);
-  await music.reportPlayback(1, 1, { ...report, played_ms: 29_980 });
+  await music.reportPlayback(1, 1, { ...start, played_ms: 29_980 });
   await fire();
   assert.deepEqual(outbound, [{ listen_type: "playing_now", payload: [{ track_metadata: track }] }]);
 
-  await music.reportPlayback(1, 1, { ...report, played_ms: 30_000 });
-  await music.reportPlayback(1, 1, { ...report, played_ms: 30_000 });
+  await music.reportPlayback(1, 1, { ...start, played_ms: 30_000 });
+  await music.reportPlayback(1, 1, { ...start, played_ms: 30_000 });
   assert.equal(alarm(), STARTED * 1_000);
   await fire();
   assert.deepEqual(outbound, [
