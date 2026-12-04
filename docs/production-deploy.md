@@ -382,8 +382,8 @@ Non-expiring disable: the repository variable
 `PRODUCTION_AUTO_PROMOTE_DISABLED` is the durable replacement for an
 expiry-only hold. Only the exact value `true` disables automatic promotion;
 any other value (including unset/empty) is off. With it set, an automatic
-run that otherwise passes the guard — both the `workflow_run` completions
-(`deploy-staging`, `check`) and the daily schedule backstop — skips green
+run that otherwise passes the guard after staging completion or on the
+daily schedule skips green
 before the soak with reason `auto-promote-disabled` (a guard refusal stays
 red and deploys nothing, as before), and the pre-deploy `recheck` re-reads
 it after the gates/soak so a disable set before that checkpoint still
@@ -1098,7 +1098,10 @@ Recovery can still build from the guarded source if it predates the archive
 producer or the authenticated attempt inventory shows the archive is
 absent or expired. This fallback compiles the three stamps into the binary
 through `image_vars`. An advertised archive that fails verification stops
-the deployment. Rollback uses its existing production snapshot and digest.
+the deployment. If a partial rerun omitted `container smoke`, rerun all jobs
+on the same main push before dispatching recovery. Recovery requires the
+successful smoke check from the latest CI attempt. Rollback uses its existing
+production snapshot and digest.
 
 Production renders its own config instead of calling `staging_rollout.py
 prepare`. That path also snapshots the staging Cloudflare application and
