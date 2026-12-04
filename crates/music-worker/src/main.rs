@@ -34,6 +34,7 @@ fn listener_line((result, stats): Played) -> String {
         "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
         "media_datagrams": stats.map(|stats| stats.media_datagrams),
         "close_4017": stats.map(|stats| stats.close_4017),
+        "joins_heard": stats.map(|stats| stats.heard),
     }});
     format!("{line}\n")
 }
@@ -133,11 +134,12 @@ mod tests {
     fn listener_line_is_one_json_line_with_its_counters() {
         let stats = Stats {
             media_datagrams: 3,
+            heard: 2,
             ..Stats::default()
         };
         let heard: serde_json::Value =
             serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
-        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0});
+        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2});
         assert_eq!(heard, json!({"listener": expected}));
         let lost = listener_line((Err(Failure::Gateway), None));
         assert!(lost.ends_with("}\n") && lost.matches('\n').count() == 1);

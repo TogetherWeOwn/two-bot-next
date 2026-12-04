@@ -83,10 +83,11 @@ pub(crate) async fn play_fixture_with(
 
 /// The qualification listener: joins `MUSIC_CHANNEL_ID` as a silent DAVE
 /// member so each player join has a group to key with. It leaves after
-/// `MUSIC_LISTEN_SECONDS` or on SIGTERM, whichever comes first.
+/// `MUSIC_LISTEN_SECONDS` or on SIGTERM, whichever comes first. Only media
+/// from the `MUSIC_LISTEN_FOR` user's announced SSRC counts.
 pub async fn listen(env: impl Fn(&str) -> Option<String>) -> Played {
-    listen_with(env, async |token, guild, channel, stop, stats| {
-        gateway::listen(token, guild, channel, stop, stats).await
+    listen_with(env, async |token, guild, channel, stop, player, stats| {
+        gateway::listen(token, guild, channel, stop, player, stats).await
     })
     .await
 }
@@ -99,6 +100,7 @@ pub(crate) async fn listen_with(
             u64,
             u64,
             tokio::sync::watch::Receiver<bool>,
+            u64,
             &mut Stats,
         ) -> Result<usize, Failure>
         + Send
@@ -112,14 +114,15 @@ pub(crate) async fn listen_with(
     let prepared = (|| {
         let seconds = number("MUSIC_LISTEN_SECONDS")?;
         let token = Secret::new(env("MUSIC_DISCORD_TOKEN").ok_or(Failure::Config)?);
-        Ok((
+        let player = number("MUSIC_LISTEN_FOR")?;
+        let target = (
             number("MUSIC_GUILD_ID")?,
             number("MUSIC_CHANNEL_ID")?,
-            token,
-            seconds,
-        ))
+            player,
+        );
+        Ok((target, token, seconds))
     })();
-    let (guild, channel, token, seconds) = match prepared {
+    let ((guild, channel, player), token, seconds) = match prepared {
         Ok(prepared) => prepared,
         Err(failure) => return (Err(failure), Some(Stats::default())),
     };
@@ -143,7 +146,7 @@ pub(crate) async fn listen_with(
                         // Keep the sender alive: a dropped one would also read as stop.
                         std::future::pending::<()>().await;
                     });
-                    listen(&token, guild, channel, stop, &mut stats).await
+                    listen(&token, guild, channel, stop, player, &mut stats).await
                 })
             });
         (

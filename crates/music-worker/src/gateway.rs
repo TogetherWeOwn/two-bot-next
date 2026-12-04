@@ -49,15 +49,16 @@ pub async fn play(
     play_with(config(token).build(), guild, channel, opus, stats).await
 }
 
-/// Join as the qualification listener (`Role::Listen`) until `stop` turns true.
+/// Join as the qualification listener (`Role::Listen`) for `player`'s audio until `stop` turns true.
 pub async fn listen(
     token: &Secret<String>,
     guild: u64,
     channel: u64,
     stop: watch::Receiver<bool>,
+    player: u64,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    listen_with(config(token).build(), guild, channel, stop, stats).await
+    listen_with(config(token).build(), guild, channel, stop, player, stats).await
 }
 
 pub(crate) async fn listen_with(
@@ -65,9 +66,10 @@ pub(crate) async fn listen_with(
     guild: u64,
     channel: u64,
     stop: watch::Receiver<bool>,
+    player: u64,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    run_with(config, guild, channel, Role::Listen(stop), stats).await
+    run_with(config, guild, channel, Role::Listen(stop, player), stats).await
 }
 
 /// The shard, which must not be polled again once it has ended.
@@ -162,12 +164,12 @@ async fn run_with(
         guild,
         channel,
         user,
-        listening: matches!(role, Role::Listen(_)),
+        listening: matches!(role, Role::Listen(..)),
     };
     let mut retried = false;
     loop {
         // A listener stopped before it joins never joins.
-        if matches!(&role, Role::Listen(stop) if *stop.borrow()) {
+        if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
             return Ok(0);
         }
         // Every attempt starts with one join and fresh credentials.

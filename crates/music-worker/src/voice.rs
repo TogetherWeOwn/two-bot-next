@@ -35,8 +35,9 @@ pub enum Role<'a> {
     /// Send these frames, then leave.
     Play(&'a [Vec<u8>]),
     /// The qualification listener: the second DAVE member a player needs. It
-    /// sends no audio, only counts ingress, and leaves once `stop` turns true.
-    Listen(watch::Receiver<bool>),
+    /// sends no audio, counts only ingress from this player user's announced
+    /// SSRC, and leaves once `stop` turns true.
+    Listen(watch::Receiver<bool>, u64),
 }
 
 #[derive(Deserialize)]
@@ -103,7 +104,7 @@ pub async fn run(
     let mut draining = false;
     let (opus, stop) = match role {
         Role::Play(opus) => (opus, None),
-        Role::Listen(stop) => (&[][..], Some(stop)),
+        Role::Listen(stop, player) => (&[][..], Some((stop, player))),
     };
     let result = session(join, opus, stop, stats, left, voice_state, &mut draining).await;
     // Once the leave is sent the audio has played; a later failure only cuts the ingress count short.
@@ -117,7 +118,7 @@ pub async fn run(
 async fn session(
     join: &Join,
     opus: &[Vec<u8>],
-    mut stop: Option<watch::Receiver<bool>>,
+    listen: Option<(watch::Receiver<bool>, u64)>,
     stats: &mut Stats,
     mut left: watch::Receiver<bool>,
     voice_state: impl Fn(bool) -> Result<(), Failure>,
@@ -145,7 +146,10 @@ async fn session(
     let mut hello = false;
     // The voice WebSocket closed while draining; only the gateway can confirm the leave now.
     let mut socket_closed = false;
-    let listening = stop.is_some();
+    let listening = listen.is_some();
+    let (mut stop, player) = listen.unzip();
+    // The player's current SSRC, and whether its media has arrived yet.
+    let mut speaker: Option<(u32, bool)> = None;
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
     // After the last frame, leave and keep counting ingress until Discord confirms it.
@@ -233,6 +237,10 @@ async fn session(
                             send(&mut socket, json_message(3, json!({"t": nonce, "seq_ack": seq}))).await?;
                             heartbeat.reset();
                         }
+                        5 if player.is_some() && d["user_id"].as_str().and_then(|user| user.parse().ok()) == player => {
+                            let ssrc = d["ssrc"].as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).ok_or(Failure::Protocol)?;
+                            if speaker.is_none_or(|(known, _)| known != ssrc) { speaker = Some((ssrc, false)); }
+                        }
                         2 | 4 | 8 | 9 => return Err(Failure::Protocol),
                         _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
                     }
@@ -252,7 +260,14 @@ async fn session(
             media = async {
                 match udp.as_ref() { Some(udp) => udp.ingress().await, None => std::future::pending().await }
             } => {
-                if media? { stats.media_datagrams += 1; }
+                match (media?, speaker.as_mut()) {
+                    (Some(_), _) if !listening => stats.media_datagrams += 1,
+                    (Some(ssrc), Some((known, heard))) if ssrc == *known => {
+                        stats.media_datagrams += 1;
+                        if !*heard { *heard = true; stats.heard += 1; }
+                    }
+                    _ => {}
+                }
             }
             _ = heartbeat.tick(), if !socket_closed => {
                 if !acknowledged { return Err(Failure::Timeout); }
