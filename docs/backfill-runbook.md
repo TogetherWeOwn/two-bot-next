@@ -328,47 +328,37 @@ Burst triage:
 
 ### Production
 
-Use the protected `production Statbot backfill` workflow on main after the
-protected capture deploy has served `/readyz` with `statbot_capture_active: true`
-and retention Execute is verified.
-The `production-backfill` Environment requires an independent reviewer and a
-main-only branch policy. Bind the approved historically public channel ID,
-production writer and Discord admission credentials there. The database login
-needs the existing history writer and admission grants, plus scoped delete
-and update access for restore. Verify the approved grants before binding it.
+Use `production Statbot backfill` after `/readyz` reports `statbot_capture_active: true`
+and retention Execute is verified. Protect the `production-backfill` Environment
+with independent review and a main-only policy. Bind the approved historically
+public channel and credentials with verified history-write, Discord admission
+and scoped restore grants.
 
 Dispatch `dry-run` first through the live bot's Discord REST admission lane.
 Pin the capture-start snowflake as the exclusive `before` in the Environment
 and dispatch to keep history behind live capture.
-Use `start` for the first apply and the exact stored channel checkpoint for
-later applies. Each dispatch handles at most 100 source rows and 120 seconds.
-The page and checkpoint commit together. Check the stored cursor before
-retrying a failed or cancelled run.
-If the run stops during commit, compare the cursor's `updated_at` with the
-pending receipt from the step summary. Keep that receipt and backup reference
-for recovery before dispatching another page.
-If the runner loses the summary, stop dispatches and verify the cursor's `updated_at`
-against the failed run. Use RFC 3339 UTC with full microsecond precision for the receipt.
-Recover the preimage hash from the same backup with the
-[UTC baseline and hash queries](../crates/cutover/src/backfill_metadata_restore.rs).
-Count the run's surviving raw rows and daily buckets using the
+Use `start` for the first apply and the exact stored checkpoint for later pages.
+Each dispatch caps at 100 source rows and 120 seconds. The page and cursor
+commit together. After a failure, compare the cursor's `updated_at` with the
+pending step receipt before retrying. Keep the receipt and backup reference.
+If the summary is lost, stop dispatches and match `updated_at` to the failed
+run in RFC 3339 UTC at full microsecond precision. Recover the preimage with the
+[hash queries](../crates/cutover/src/backfill_metadata_restore.rs) on the same
+backup and count raw rows and daily buckets using the
 [restore predicates](../crates/cutover/src/backfill_metadata_restore.sql).
 
-Before apply, take a fresh provider backup and restore it to a separate
-PlanetScale branch with fresh credentials. Pin the backup reference, UTC
-creation time, copy branch ID and copy credential in the protected Environment.
-Use the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
+Before apply, restore a fresh backup to an isolated PlanetScale branch with
+fresh credentials. Pin the backup reference, UTC time, branch ID and copy
+credential. Follow the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
 for isolated Bot and Web readbacks and same-day cleanup. The runner rehearses
-the exact forward page and inverse on the copy, compares the daily and cursor
-preimage and the raw keys and daily projection, and refuses live commit on a
-mismatch. It reports counts and a restore receipt without message metadata.
+the page and inverse, compares the cursor and daily preimage, raw keys and daily
+projection, and refuses a live commit on mismatch. The report includes counts
+and a restore receipt.
 
-Stop new dispatches on regression. To undo the latest committed page, restore
-the same backup onto a new isolated branch, pin it in the Environment and
-dispatch `restore` with that page's receipt. The inverse deletes only raw
-rows stamped by that run, restores only its affected daily buckets and
-rewinds its cursor. It refuses to rewind over a later checkpoint. Keep the
-Worker/image rollback separate and use takeover for that protected rollback.
+Stop dispatches on regression. To undo the latest page, restore the same backup
+to a new isolated branch, pin it and dispatch `restore` with the page receipt.
+This deletes that run's raw rows, restores its affected days and rewinds the
+cursor if the checkpoint still matches. Use takeover for Worker/image rollback.
 
 After Privacy Policy v10 is live and raw retention is in execute mode, run
 `backfill-metadata --apply --guild <id> --channel <id>` with `TWO_ANALYTICS_BACKFILL_ENABLED=1`,
