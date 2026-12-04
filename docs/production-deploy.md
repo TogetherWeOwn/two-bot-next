@@ -1441,17 +1441,23 @@ Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
 replaces any dashboard-set plain var.
 
-**Worker secret slots.** An operator sets these on `two-music-staging` (and
-later `two-music-production`) with `wrangler secret put --env <env>`, reading
-each value from its operator secure store, never from a log, thread or PR.
+**Worker secret slots.** An operator sets these with
+`npx wrangler secret put <NAME> --name two-music-staging` (or
+`--name two-music-production`), piping each value from its operator secure
+store, never from a log, thread or PR. Always pass `--name`: run from
+`wrangler/` without it, Wrangler reads the two-bot config and writes the secret
+to two-bot. Each `secret put` immediately deploys a new version of the code
+already served, outside the SHA-tagged workflow. So set staging slots only
+while staging serves pool 0, and set production slots in rollout step 2 before
+activation.
 
 | Secret | Value |
 |---|---|
-| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. The staging tokens are also the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN` for `deploy-music-staging.yml`. |
+| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. `deploy-music-staging.yml` overwrites the staging tokens: its armed upload sets them from the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN`, and its disarm upload sets both to `disarmed`. Put the real tokens back before a later staging phase. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
-| `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Setting it on two-bot starts its music control path, so set it there only in the phase that turns music on. |
+| `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
 | `NNTUNE_API_BASE` | `https://nntune.com` |
-| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. |
+| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
 | `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
 | `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
 

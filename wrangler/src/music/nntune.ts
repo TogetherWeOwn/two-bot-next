@@ -20,17 +20,21 @@ function origin(raw: string | undefined): URL {
   return url;
 }
 
+// Credentials are visible ASCII with no spaces: whitespace or an empty value is a broken secret, not a header.
+const TOKEN = /^[\x21-\x7e]{1,512}$/;
+
 function access(env: NntuneEnv): Record<string, string> {
   const { NNTUNE_ACCESS_CLIENT_ID: id, NNTUNE_ACCESS_CLIENT_SECRET: secret } = env;
-  if (!id && !secret) return {};
-  if (!id || !secret) throw Error("invalid NNTune configuration");
-  return { "cf-access-client-id": id, "cf-access-client-secret": secret };
+  if (id === undefined && secret === undefined) return {};
+  if (!TOKEN.test(id ?? "") || !TOKEN.test(secret ?? "")) throw Error("invalid NNTune configuration");
+  return { "cf-access-client-id": id!, "cf-access-client-secret": secret! };
 }
 
 /** The API base and request headers; throws when any part is missing or malformed. */
 export function nntuneApi(env: NntuneEnv): { base: URL; headers: Record<string, string> } {
   const base = origin(env.NNTUNE_API_BASE);
-  if (!env.NNTUNE_API_KEY?.startsWith("ntk_")) throw Error("invalid NNTune configuration");
+  const key = env.NNTUNE_API_KEY ?? "";
+  if (!key.startsWith("ntk_") || key.length === 4 || !TOKEN.test(key)) throw Error("invalid NNTune configuration");
   return { base, headers: { authorization: `Bearer ${env.NNTUNE_API_KEY}`, ...access(env) } };
 }
 
@@ -49,7 +53,7 @@ export function nntuneContainerEnv(env: NntuneEnv): Record<string, string> {
   const vars: Record<string, string> = {
     NNTUNE_API_BASE: env.NNTUNE_API_BASE!, NNTUNE_API_KEY: env.NNTUNE_API_KEY!, NNTUNE_STREAM_ORIGIN: env.NNTUNE_STREAM_ORIGIN!,
   };
-  if (env.NNTUNE_ACCESS_CLIENT_ID) {
+  if (env.NNTUNE_ACCESS_CLIENT_ID !== undefined) {
     vars.NNTUNE_ACCESS_CLIENT_ID = env.NNTUNE_ACCESS_CLIENT_ID;
     vars.NNTUNE_ACCESS_CLIENT_SECRET = env.NNTUNE_ACCESS_CLIENT_SECRET!;
   }

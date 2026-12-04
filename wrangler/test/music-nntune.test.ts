@@ -20,6 +20,11 @@ test("NNTune API calls carry the ntk_ key and, when set, the whole Access pair",
   for (const broken of [
     { ...full, NNTUNE_ACCESS_CLIENT_SECRET: undefined },
     { ...full, NNTUNE_ACCESS_CLIENT_ID: "" },
+    { ...full, NNTUNE_ACCESS_CLIENT_SECRET: "   " },
+    { ...full, NNTUNE_ACCESS_CLIENT_SECRET: "secret with space" },
+    { ...full, NNTUNE_API_KEY: "ntk_" },
+    { ...full, NNTUNE_API_KEY: "ntk_ fixture" },
+    { ...full, NNTUNE_API_KEY: "ntk_fixture\n" },
     { ...full, NNTUNE_API_KEY: undefined },
     { ...full, NNTUNE_API_KEY: "sk_wrong_prefix" },
     { ...full, NNTUNE_API_BASE: undefined },
@@ -39,5 +44,8 @@ test("a playback container gets the complete NNTune configuration or none of it"
   assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_STREAM_ORIGIN: undefined }), {});
   assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_ACCESS_CLIENT_SECRET: undefined }), {});
   assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_API_KEY: undefined }), {});
+  assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_API_KEY: "ntk_" }), {});
+  assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_ACCESS_CLIENT_SECRET: "   " }), {});
+  assert.deepEqual(nntuneContainerEnv({ ...full, NNTUNE_ACCESS_CLIENT_ID: "", NNTUNE_ACCESS_CLIENT_SECRET: "" }), {});
   assert.deepEqual(nntuneContainerEnv({}), {});
 });

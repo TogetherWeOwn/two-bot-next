@@ -263,6 +263,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const halfSet = calls.length;
   assert.equal(await step(), 60_000);
   assert.deepEqual(calls.slice(halfSet), []);
+  // A whitespace-only Access secret is just as broken: no NNTune call.
+  access = { ...pair, NNTUNE_ACCESS_CLIENT_SECRET: "   " };
+  await mf.setOptions(options("\n// reload with a blank Access secret"));
+  assert.equal(await step(), 60_000);
+  assert.deepEqual(calls.slice(halfSet), []);
   // With no Access pair, only the bearer key is sent.
   access = {};
   pages = [fixtures.last];
