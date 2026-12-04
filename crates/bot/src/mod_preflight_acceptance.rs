@@ -97,16 +97,29 @@ async fn invoke_script(
 
 #[tokio::test]
 async fn preflight_reports_only_the_four_effective_permissions_privately() {
-    for (denied, expected, admin) in [
-        (Permissions::empty(), ["Yes", "Yes", "Yes", "Yes"], false),
+    for (denied, expected, admin, timeout) in [
+        (
+            Permissions::empty(),
+            ["Yes", "Yes", "Yes", "Yes"],
+            false,
+            false,
+        ),
         (
             Permissions::READ_MESSAGE_HISTORY | Permissions::MANAGE_MESSAGES,
             ["Yes", "No", "No", "Yes"],
+            false,
             false,
         ),
         (
             Permissions::VIEW_CHANNEL,
             ["Yes", "Yes", "Yes", "Yes"],
+            true,
+            false,
+        ),
+        (
+            Permissions::empty(),
+            ["Yes", "Yes", "No", "No"],
+            false,
             true,
         ),
     ] {
@@ -117,6 +130,9 @@ async fn preflight_reports_only_the_four_effective_permissions_privately() {
             docs[4]["type"] = json!(5);
             event.channel.as_mut().expect("channel").kind =
                 twilight_model::channel::ChannelType::GuildAnnouncement;
+        }
+        if timeout {
+            docs[3]["communication_disabled_until"] = json!("2099-01-01T00:00:00Z");
         }
         docs[4]["permission_overwrites"] = json!([deny(BOT, denied)]);
         let (text, calls) = invoke(&event, docs.into()).await;
@@ -200,12 +216,15 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
     malformed[4]["permission_overwrites"] = Value::Null;
     let mut wrong_kind = evidence();
     wrong_kind[4]["type"] = json!(5);
+    let mut obfuscated = evidence();
+    obfuscated[4]["flags"] = json!(1 << 17);
     for (docs, read_count, reply_start) in [
         (revoked, 2, "You need the Moderate Members"),
         (hidden, 5, "You need the Moderate Members"),
         (foreign, 5, "Could not verify"),
         (malformed, 5, "Could not verify"),
         (wrong_kind, 5, "Could not verify"),
+        (obfuscated, 5, "Could not verify"),
     ] {
         let (text, calls) = invoke(&event, docs.into_iter().take(read_count).collect()).await;
         assert!(text.starts_with(reply_start), "{text}");

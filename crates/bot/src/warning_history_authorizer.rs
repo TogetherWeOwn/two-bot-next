@@ -29,6 +29,11 @@ pub(super) enum Refusal {
     Unavailable,
 }
 
+pub(super) struct BotAuthority {
+    pub(super) actor: ModerationActor,
+    timed_out: bool,
+}
+
 /// The invoking IDs come from authenticated guild interaction context. The
 /// caller owns activation and private acknowledgement, and supplies the
 /// remaining shared authority budget as an absolute deadline.
@@ -74,7 +79,7 @@ pub(super) async fn read_authorities(
     guild: &str,
     actor_id: &str,
     deadline: Instant,
-) -> Result<(GuildFacts, ModerationActor, ModerationActor), Refusal> {
+) -> Result<(GuildFacts, ModerationActor, BotAuthority), Refusal> {
     let doc = read(executor, &format!("/guilds/{guild}"), deadline).await?;
     let facts = parse_guild(&doc, guild).map_err(|_| Refusal::Unavailable)?;
     let member = read(
@@ -106,7 +111,10 @@ pub(super) async fn read_authorities(
     let (roles, true) = parse_member(&member, &bot_id).map_err(|_| Refusal::Unavailable)? else {
         return Err(Refusal::Unavailable);
     };
-    let bot = actor_authority(&bot_id, roles, &facts).ok_or(Refusal::Unavailable)?;
+    let bot = BotAuthority {
+        actor: actor_authority(&bot_id, roles, &facts).ok_or(Refusal::Unavailable)?,
+        timed_out: is_timed_out(&member["communication_disabled_until"])?,
+    };
     Ok((facts, actor, bot))
 }
 
@@ -126,11 +134,18 @@ fn can_invoke(member: &Value) -> Result<bool, Refusal> {
     if optional_flag(member["user"].get("system"))? || optional_flag(member.get("pending"))? {
         return Ok(false);
     }
-    match member.get("communication_disabled_until") {
-        Some(Value::Null) => Ok(true),
-        Some(Value::String(until)) => {
+    let timeout = member
+        .get("communication_disabled_until")
+        .ok_or(Refusal::Unavailable)?;
+    is_timed_out(timeout).map(|timed_out| !timed_out)
+}
+
+fn is_timed_out(timeout: &Value) -> Result<bool, Refusal> {
+    match timeout {
+        Value::Null => Ok(false),
+        Value::String(until) => {
             let until = OffsetDateTime::parse(until, &Rfc3339).map_err(|_| Refusal::Unavailable)?;
-            Ok(until <= OffsetDateTime::now_utc())
+            Ok(until > OffsetDateTime::now_utc())
         }
         _ => Err(Refusal::Unavailable),
     }
@@ -142,7 +157,7 @@ fn check_channel(
     channel_id: &str,
     facts: &GuildFacts,
     actor: &ModerationActor,
-    bot: &ModerationActor,
+    bot: &BotAuthority,
 ) -> Result<(), Refusal> {
     if doc["type"].as_u64().ok_or(Refusal::Unavailable)? != 0 {
         return Err(Refusal::Denied);
@@ -163,7 +178,7 @@ pub(super) fn channel_bits(
     channel_id: &str,
     facts: &GuildFacts,
     actor: &ModerationActor,
-    bot: &ModerationActor,
+    bot: &BotAuthority,
 ) -> Result<(Permissions, Permissions), Refusal> {
     if doc["id"].as_str() != Some(channel_id) || doc["guild_id"].as_str() != Some(&facts.guild_id) {
         return Err(Refusal::Unavailable);
@@ -211,10 +226,11 @@ pub(super) fn channel_bits(
         let member_override = overwrites.get(&(1, member.user_id.as_str())).copied();
         resolve_effective_permissions(member.permissions, everyone, &roles, member_override)
     };
-    Ok((
-        Permissions::from_bits_truncate(effective(actor)),
-        Permissions::from_bits_truncate(effective(bot)),
-    ))
+    let mut bot_bits = Permissions::from_bits_truncate(effective(&bot.actor));
+    if bot.timed_out && !bot_bits.contains(Permissions::ADMINISTRATOR) {
+        bot_bits &= Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY;
+    }
+    Ok((Permissions::from_bits_truncate(effective(actor)), bot_bits))
 }
 
 #[cfg(test)]

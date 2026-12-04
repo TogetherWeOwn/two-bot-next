@@ -67,7 +67,7 @@ pub(crate) async fn reply(executor: &ActionExecutor, interaction: &Interaction) 
                     && interaction.app_permissions.is_some_and(|bits| {
                         !bits.intersects(Permissions::VIEW_CHANNEL | Permissions::ADMINISTRATOR)
                     })
-                    && bot.permissions & Permissions::ADMINISTRATOR.bits() == 0 =>
+                    && bot.actor.permissions & Permissions::ADMINISTRATOR.bits() == 0 =>
             {
                 return Ok(Permissions::empty());
             }
