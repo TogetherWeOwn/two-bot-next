@@ -21,7 +21,7 @@ const BOT_READ: &str = "GET /guilds/22/members/999";
 const FIRST_REMOVAL: &str = "DELETE /guilds/22/members/5001/roles/77";
 const SECOND_REMOVAL: &str = "DELETE /guilds/22/members/5001/roles/79";
 
-/// Install the process-wide rustls crypto provider (ring) unless one is set.
+/// Install the process-wide rustls crypto provider (aws-lc-rs) unless one is set.
 /// Same body as the binary's `gateway::ensure_crypto_provider`, inlined
 /// because this lib-compiled test module cannot import binary-only modules.
 fn ensure_crypto_provider() {

@@ -47,14 +47,20 @@ use two_bot_discord::{
 #[path = "gateway_capture_tests.rs"]
 mod capture_tests;
 
-/// Install the process-wide rustls crypto provider (ring) unless one is set.
+#[cfg(test)]
+#[path = "tls_pqc_tests.rs"]
+mod tls_pqc_tests;
+
+/// Install the process-wide rustls crypto provider (aws-lc-rs) unless one is set.
 ///
-/// Building a [`Shard`] panics without exactly one provider. The binary calls
+/// aws-lc-rs with `prefer-post-quantum` offers the hybrid X25519MLKEM768 group
+/// first and keeps classic X25519 as fallback (`tls_pqc_tests`). Building a
+/// [`Shard`] panics without exactly one provider. The binary calls
 /// this at startup; tests call it on demand (`install_default` succeeds only
 /// once per process, hence the `get_default` guard).
 pub fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }
 

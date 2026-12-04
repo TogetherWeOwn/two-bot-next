@@ -51,7 +51,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = [
     "http1",
-    "ring",
+    "aws-lc-rs",
     "webpki-roots",
 ] }
 hyper-util = { version = "0.1", default-features = false, features = [
@@ -105,13 +105,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 # double. Same WS stack twilight-gateway itself uses; `server` for the mock
 # listener, `sha1_smol` (BSD-3-Clause, allowed in deny.toml) for the handshake.
 futures-util = "0.3"
-# Sole rustls crypto provider (ring): twilight's `rustls-platform-verifier`
+# Sole rustls crypto provider (aws-lc-rs): twilight's `rustls-platform-verifier`
 # stack builds its TLS connector at client/shard construction (even for
 # plain-ws/plain-HTTP targets like the mock), and rustls panics without
-# exactly one provider feature. `ring` needs only perl+cc (present on CI
-# ubuntu runners). S3 also declares this on the bot crate so the release
-# binary shares the same provider (`ensure_crypto_provider`, TOG-9808).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# exactly one provider feature. `prefer-post-quantum` puts the hybrid
+# X25519MLKEM768 group first in every ClientHello, with classic X25519 kept
+# as fallback, so links upgrade when Discord or Postgres enable it.
+# `aws-lc-sys` builds with the C compiler already on CI and in the image.
+# S3 also declares this on the bot crate so the release binary shares the
+# same provider (`ensure_crypto_provider`, TOG-9808). Adding `ring` back is
+# caught by `crates/bot/src/tls_pqc_tests.rs`.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
+] }
 tokio-websockets = { version = "0.13", default-features = false, features = [
     "server",
     "sha1_smol",

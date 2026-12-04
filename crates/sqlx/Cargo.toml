@@ -18,7 +18,7 @@ sqlx-upstream = { package = "sqlx", version = "=0.9.0", default-features = false
     "derive",
     "postgres",
     "runtime-tokio",
-    "tls-rustls-ring-webpki",
+    "tls-rustls-aws-lc-rs",
 ] }
 sqlx-core = { version = "=0.9.0", default-features = false, features = ["json", "migrate", "offline", "time"] }
 sqlx-macros = { version = "=0.9.0", default-features = false, features = ["migrate"] }

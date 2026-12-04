@@ -37,7 +37,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
-# Sole rustls crypto provider (ring): twilight's Shard build panics without
+# Sole rustls crypto provider (aws-lc-rs): twilight's Shard build panics without
 # exactly one provider feature enabled. Declared here (not on a lib) so the
 # release binary and `cargo test` share the same provider.
 rustls = { workspace = true }
