@@ -14,6 +14,18 @@ interface Env {
   MUSIC_CONTROL_HMAC: string;
   NNTUNE_API_BASE: string;
   NNTUNE_API_KEY: string;
+  // NNTune's API sits behind Cloudflare Access until launch; its service token
+  // pair is set together or not at all.
+  NNTUNE_ACCESS_CLIENT_ID?: string;
+  NNTUNE_ACCESS_CLIENT_SECRET?: string;
+}
+
+function nntuneHeaders(env: Env): Record<string, string> {
+  const { NNTUNE_ACCESS_CLIENT_ID: id, NNTUNE_ACCESS_CLIENT_SECRET: secret } = env;
+  const headers: Record<string, string> = { authorization: `Bearer ${env.NNTUNE_API_KEY}` };
+  if (!id && !secret) return headers;
+  if (!id || !secret) throw Error("invalid NNTune configuration");
+  return { ...headers, "cf-access-client-id": id, "cf-access-client-secret": secret };
 }
 
 const HOUR = 60 * 60 * 1000;
@@ -95,10 +107,11 @@ async function page(env: Env, cursor: string | null) {
   if (base.origin !== env.NNTUNE_API_BASE.replace(/\/$/, "") || base.protocol !== "https:"
     || base.port || !(base.hostname === "nntune.com" || base.hostname.endsWith(".nntune.com"))
     || !env.NNTUNE_API_KEY?.startsWith("ntk_")) throw Error("invalid NNTune configuration");
+  const headers = nntuneHeaders(env);
   const url = new URL("/v1/tracks", base);
   if (cursor !== null) url.searchParams.set("cursor", cursor);
   const response = await fetch(url, {
-    headers: { authorization: `Bearer ${env.NNTUNE_API_KEY}` },
+    headers,
     redirect: "manual", signal: AbortSignal.timeout(10_000),
   });
   if (response.status !== 200 || !response.body) throw Error("catalogue response failed");

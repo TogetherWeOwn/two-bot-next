@@ -2,7 +2,7 @@
 # .github/workflows/deploy-music-production.yml is its release path
 # (docs/production-deploy.md, "TWO Music"); deploy-music-staging.yml uploads
 # staging only, for the Phase 4c qualification joins. Secrets (MUSIC_CONTROL_HMAC,
-# NNTUNE_API_KEY, MUSIC_BOT_TOKEN_n) and the per-guild identity settings
+# NNTUNE_API_KEY, NNTUNE_ACCESS_CLIENT_ID/SECRET, MUSIC_BOT_TOKEN_n) and the per-guild identity settings
 # (NNTUNE_API_BASE, MUSIC_GUILD_ID, MUSIC_BOT_APP_n, MUSIC_BOT_PUBKEY_n) are
 # Worker secrets set per environment, never committed.
 name = "two-music"

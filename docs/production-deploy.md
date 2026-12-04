@@ -1436,9 +1436,23 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
 `check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
-`NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
+`NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `NNTUNE_ACCESS_CLIENT_ID`,
+`NNTUNE_ACCESS_CLIENT_SECRET`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
 replaces any dashboard-set plain var.
+
+**Worker secret slots.** An operator sets these on `two-music-staging` (and
+later `two-music-production`) with `wrangler secret put --env <env>`, reading
+each value from its operator secure store, never from a log, thread or PR.
+
+| Secret | Value |
+|---|---|
+| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. The staging tokens are also the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN` for `deploy-music-staging.yml`. |
+| `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
+| `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Setting it on two-bot starts its music control path, so set it there only in the phase that turns music on. |
+| `NNTUNE_API_BASE` | `https://nntune.com` |
+| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. |
+| `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
 
 **First rollout order** (each step through its own protected path):
 
