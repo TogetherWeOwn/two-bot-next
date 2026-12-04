@@ -116,8 +116,7 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         backfill_metadata_restore::restore(live.pool(), copy.pool(), scope, &receipt)
             .await
             .map_err(|e| e.to_string())?;
-        println!("Scoped backfill restore verified.");
-        return Ok(());
+        return write_history_summary(format_args!("Scoped backfill restore verified."));
     }
     let cursor = scope.cursor(live.pool()).await.map_err(|e| e.to_string())?;
     let expected = args.get("expected-cursor").unwrap_or("resume");
@@ -139,8 +138,10 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
-        println!("{mode}: {} source rows, no history writes.", page.len());
-        return Ok(());
+        return write_history_summary(format_args!(
+            "{mode}: {} source rows, no history writes.",
+            page.len()
+        ));
     }
     let copy = isolated_copy().await?;
     let receipt = backfill_metadata_restore::rehearse_and_apply(
@@ -157,15 +158,20 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .at
         .format(&Rfc3339)
         .map_err(|_| "Cannot format receipt.")?;
-    println!(
+    write_history_summary(format_args!(
         "Scoped restore rehearsed. Committed {} source rows. Restore receipt: {} {} {} {}",
         page.len(),
         instant,
         receipt.baseline,
         receipt.change.raw,
         receipt.change.days
-    );
-    Ok(())
+    ))
+}
+
+fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "{summary}")
+        .map_err(|_| "Cannot write history summary.".into())
 }
 
 fn record_pending_receipt(receipt: &PageReceipt) -> Result<(), HistoryError> {

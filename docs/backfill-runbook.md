@@ -348,8 +348,9 @@ retrying a failed or cancelled run.
 If the run stops during commit, compare the cursor's `updated_at` with the
 pending receipt from the step summary. Keep that receipt and backup reference
 for recovery before dispatching another page.
-If the runner loses the summary, stop dispatches and verify the cursor timestamp
-against the failed run. Recover the preimage hash from the same backup with the
+If the runner loses the summary, stop dispatches and verify the cursor's `updated_at`
+against the failed run. Use RFC 3339 UTC with full microsecond precision for the receipt.
+Recover the preimage hash from the same backup with the
 [UTC baseline and hash queries](../crates/cutover/src/backfill_metadata_restore.rs).
 Count the run's surviving raw rows and daily buckets using the
 [restore predicates](../crates/cutover/src/backfill_metadata_restore.sql).
