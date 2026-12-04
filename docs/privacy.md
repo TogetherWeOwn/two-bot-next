@@ -14,7 +14,8 @@ are outside this implementation's scope.
   guild-scoped member erasure. `/privacy delete`, operator erasure and leaving
   the server delete both tables' rows for the member. A leave purges the rows
   in the gateway checkpoint transaction even while music is off. With music on
-  (`TWO_MUSIC=1`), a leave also advances `music_member_erasure_fences`. A
+  (`TWO_MUSIC_ENABLED=1`, or the staging dry-run `TWO_MUSIC=1`), a leave also
+  advances `music_member_erasure_fences`. A
   privacy-suppressed member's leave records neither a departure time nor a
   fence. Writes need a current join, a fresh interaction after it and the
   cutoff, and no deletion request.
@@ -405,7 +406,8 @@ crash-looping, with one exception: a missing grant (`42501`) on an available
 rejoin holds the cursor (the gateway fails the dispatch and replays it) until
 the ACL plan is applied, because the queue may hold a pending purge for that
 guild (a human member removal holds it too, for its music purge, but only
-while music is on, `TWO_MUSIC=1`). A missing queue table (`42P01`) on a rejoin is still skipped — an absent
+while `TWO_MUSIC_ENABLED=1` or the staging dry-run `TWO_MUSIC=1`). A missing
+queue table (`42P01`) on a rejoin is still skipped — an absent
 table holds nothing to cancel — and
 a skipped true guild removal is logged at error level with the guild id
 (`retention purge skipped; schema gap, operator replay required`), increments

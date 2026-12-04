@@ -22,14 +22,15 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const put = async (key: string | Record<string, unknown>, value?: unknown) => {
     for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
   };
+  const storage = { get: async (key: string) => values.get(key), put, delete: async (key: string) => values.delete(key) };
   const instance = Object.assign(Object.create(MusicBot.prototype), {
     stopped: 0,
-    env, ctx: { container: runtime, storage: { get: async (key: string) => values.get(key), put, delete: async (key: string) => values.delete(key) } },
+    env, ctx: { container: runtime, storage },
     destroy: async () => { calls.push("destroy"); runtime.running = false; },
     renewActivityTimeout: () => calls.push("activity"),
     startAndWaitForPorts: async (options: unknown) => { calls.push(JSON.stringify(options)); runtime.running = true; },
   }) as MusicBot;
-  return { instance, calls, values, runtime };
+  return { instance, calls, values, runtime, storage };
 }
 
 test("heartbeats need the current epoch and launch key; only the current launch can be stopped", async () => {
@@ -75,6 +76,32 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.equal((await beat("3", "KEY")).status, 400);
   assert.equal((await beat("3")).status, 204);
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
+});
+
+test("concurrent enqueues share a launch and require the member to still be in voice", async (t) => {
+  const { instance, runtime, calls, values } = bot(undefined, false);
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const member = "500000000000000001";
+  let channel = A;
+  const queued: unknown[] = [];
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
+    assert.equal(url, "http://music/control");
+    assert.equal(new Headers(init.headers).get("x-music-session"), (values.get("session") as typeof SESSION).key);
+    queued.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  } }) });
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    return Response.json({ user_id: member, channel_id: channel });
+  });
+  const recording = "10000000-0000-4000-8000-000000000001";
+  const enqueue = () => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000);
+  assert.deepEqual(await Promise.all([enqueue(), enqueue()]), [204, 204]);
+  assert.equal(calls.length, 1, "one container start");
+  assert.deepEqual(queued, Array(2).fill({ action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member }));
+  channel = "200000000000000002";
+  assert.equal(await enqueue(), 403);
+  assert.equal(queued.length, 2);
 });
 
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
@@ -344,6 +371,18 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   await assert.rejects(launch, /stopped during launch/);
   assert.equal(await stop, true);
   assert.equal(racing.runtime.running, false);
+
+  const beforeStart = bot(undefined, false, 4);
+  const put = beforeStart.storage.put;
+  beforeStart.storage.put = async (key, value) => {
+    if (typeof key === "object" && key.fence === 5) assert.equal(await beforeStart.instance.stopAndConfirm(5), true);
+    return put(key, value);
+  };
+  const session = { guild: GUILD, channel: A, identity: 1 };
+  await assert.rejects(beforeStart.instance.launch({ ...session, epoch: 5 }), /stopped during launch/);
+  assert.equal(beforeStart.values.has("session"), false);
+  await beforeStart.instance.launch({ ...session, epoch: 6 });
+  assert.equal(beforeStart.runtime.running, true);
 });
 
 test("a receipt comes only from this epoch's running process, under its own epoch", async () => {

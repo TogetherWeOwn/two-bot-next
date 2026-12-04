@@ -1,6 +1,6 @@
 // Private two-bot <-> TWO Music control hops (docs/music-voice-node-spike.md).
 // Workers only route; the receiver verifies the envelope and claims the nonce.
-import { boundedBody, MAX_CONTROL_BODY } from "./music/control.ts";
+import { boundedBody, MAX_CONTROL_BODY, PLAY_ROUTE, PLAY_WINDOW_MS } from "./music/control.ts";
 
 export const MUSIC_HOST = "music.internal";
 export const MUSIC_CALLBACK_PREFIX = "/internal/music/";
@@ -65,7 +65,8 @@ export async function relayControl(send: (forward: Request) => Promise<Response>
 
 export async function forwardControl(request: Request, target: Fetcher | undefined, origin: string): Promise<Response> {
   if (!target) return unavailable();
-  const signal = AbortSignal.timeout(FORWARD_TIMEOUT_MS);
+  const timeout = new URL(request.url).pathname === PLAY_ROUTE ? PLAY_WINDOW_MS + 5_000 : FORWARD_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeout);
   const forward = await controlRequest(request, origin, signal);
   if (!forward) return new Response(null, { status: 400 });
   return relayControl((request) => target.fetch(request), forward, signal);

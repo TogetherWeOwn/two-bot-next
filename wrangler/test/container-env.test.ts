@@ -530,4 +530,6 @@ test("the music signing key reaches the container only with the flag and the MUS
     assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: json as never, MUSIC_CONTROL: binding }), undefined);
   }
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), key);
+  assert.equal(containerEnv({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }).TWO_MUSIC_ENABLED, "1");
+  assert.equal(containerEnv({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key }).TWO_MUSIC_ENABLED, undefined);
 });

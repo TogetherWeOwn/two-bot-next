@@ -41,6 +41,9 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> +
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
+const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
+// Matches the Worker ceiling and leaves five seconds for clock skew.
+const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Song {
@@ -163,10 +166,18 @@ impl SignedMusic {
             .ok()
     }
 
-    async fn post(&self, target: &str, body: Vec<u8>) -> Option<Bytes> {
+    async fn send(
+        &self,
+        target: &str,
+        body: Vec<u8>,
+    ) -> Option<hyper::Response<hyper::body::Incoming>> {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let request = self.signed_post(target, body, u64::try_from(now).ok()?)?;
-        let response = self.client.request(request).await.ok()?;
+        self.client.request(request).await.ok()
+    }
+
+    async fn post(&self, target: &str, body: Vec<u8>) -> Option<Bytes> {
+        let response = self.send(target, body).await?;
         if response.status() != hyper::StatusCode::OK {
             return None;
         }
@@ -284,9 +295,35 @@ impl MusicControl for SignedMusic {
         })
     }
 
-    /// Unavailable until the music Worker's control routes are merged.
-    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
-        Box::pin(async { Err(ControlError::Unavailable) })
+    fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
+        Box::pin(async move {
+            let Control::Play(recording) = control else {
+                return Err(ControlError::Unavailable);
+            };
+            let now = SystemTime::now();
+            let expires = now
+                .checked_add(PLAY_TIMEOUT)
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .and_then(|epoch| u64::try_from(epoch.as_millis()).ok())
+                .ok_or(ControlError::Unavailable)?;
+            let body = serde_json::json!({
+                "guild_id": at.guild_id.to_string(), "channel_id": at.channel_id.to_string(),
+                "member_id": at.member_id.to_string(), "recording_mbid": recording.to_ascii_lowercase(),
+                "expires_at_ms": expires,
+            });
+            let body = serde_json::to_vec(&body).map_err(|_| ControlError::Unavailable)?;
+            let response = tokio::time::timeout(
+                PLAY_TIMEOUT + TIMEOUT,
+                self.send("/internal/session/play", body),
+            )
+            .await
+            .ok()
+            .flatten()
+            .ok_or(ControlError::Unavailable)?;
+            (response.status() == hyper::StatusCode::NO_CONTENT)
+                .then_some(Reply::Done)
+                .ok_or(ControlError::Unavailable)
+        })
     }
 }
 
@@ -641,7 +678,7 @@ const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 
 pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
-/// `/music` handling, only with `TWO_MUSIC=1` and a valid control key.
+/// `/music` handling, only with `TWO_MUSIC_ENABLED=1` and a valid control key.
 #[must_use]
 pub fn from_env(guild_id: u64, token: String, owns: Owns) -> Option<Observer> {
     let vars: HashMap<String, String> = std::env::vars().collect();
@@ -658,7 +695,7 @@ fn from_vars(
     owns: Owns,
     vars: &HashMap<&str, &str>,
 ) -> Option<Observer> {
-    if vars.get("TWO_MUSIC") != Some(&"1") {
+    if vars.get("TWO_MUSIC_ENABLED") != Some(&"1") {
         return None;
     }
     let music = SignedMusic::new(vars.get("MUSIC_CONTROL_HMAC").unwrap_or(&""));

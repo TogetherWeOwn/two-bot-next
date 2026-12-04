@@ -234,6 +234,13 @@ audibility, rekeys and sustained playback still need a person in the channel.
 
 ## TWO Music control path (Phase 5a)
 
+`/music play` sends a signed recording MBID and the caller's guild, channel
+and member IDs to `POST /internal/session/play`. The guild object validates
+the recording and its duration with NNTune before it leases a player. Only
+the recording MBID goes to NNTune. The player checks the caller's current
+Discord voice channel after any cold start. It receives the requester ID for
+the in-memory queue cap and refuses commands past their signed deadline.
+
 Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 `wrangler.toml` may commit only `"0"` (`wrangler/scripts/check-env-bindings.py`).
 

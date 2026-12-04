@@ -1210,7 +1210,8 @@ fn hold_cursor_on_facts_poison(
 
 /// A leave always purges music rows. The music flag controls the cutoff.
 static MUSIC_LEAVE_FENCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    music_leave_fence_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
+    music_leave_fence_enabled(std::env::var("TWO_MUSIC_ENABLED").ok().as_deref())
+        || music_leave_fence_enabled(std::env::var("TWO_MUSIC").ok().as_deref())
 });
 
 fn music_leave_fence_enabled(two_music: Option<&str>) -> bool {
