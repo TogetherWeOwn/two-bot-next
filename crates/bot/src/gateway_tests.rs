@@ -655,13 +655,24 @@ async fn spawn_runner_with_automod_until_shutdown(
     JoinHandle<Result<(), sqlx::Error>>,
     Arc<RwLock<GatewayState>>,
 ) {
+    spawn_runner_with_store(&db.store, url, commands, automod, shutdown).await
+}
+
+async fn spawn_runner_with_store(
+    store: &GatewaySessionStore,
+    url: &str,
+    commands: Option<Arc<crate::command_runtime::CommandRuntime>>,
+    automod: Option<Arc<crate::automod_gateway::ProductionAutomod>>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (
+    JoinHandle<Result<(), sqlx::Error>>,
+    Arc<RwLock<GatewayState>>,
+) {
     ensure_crypto_provider();
-    let saved = load_boot_session(&db.store)
-        .await
-        .expect("load boot session");
+    let saved = load_boot_session(store).await.expect("load boot session");
     let shard = transport::test_shard(saved.as_ref(), url, None).expect("loopback transport");
     let pipeline = Arc::new(build_pipeline(
-        db.store.milestones().await.expect("milestones"),
+        store.milestones().await.expect("milestones"),
         None,
     ));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
@@ -669,7 +680,7 @@ async fn spawn_runner_with_automod_until_shutdown(
         shard,
         pipeline,
         state.clone(),
-        db.store.clone(),
+        store.clone(),
         None,
         None,
         commands,

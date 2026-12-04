@@ -1,5 +1,6 @@
 //! Render confirmed discovery pages as new, private Discord callbacks.
 
+use std::time::Duration;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle, ComponentType};
 use twilight_model::channel::message::embed::{Embed, EmbedField, EmbedFooter};
@@ -13,12 +14,81 @@ use two_bot_core::help::plan_discovery;
 use two_bot_core::message_safety::text_len;
 use two_bot_core::CommandDefinition;
 
-use crate::brand::{brand_embed, brand_footer_for, EmbedKind, BRAND_KIT_TAG};
+use crate::brand::{
+    brand_embed, brand_footer_for, EmbedKind, BRAND_FOOTER_TEXT, BRAND_ICON_URL, BRAND_KIT_TAG,
+};
 
 pub const HELP_TITLE: &str = "Together We Own help";
 pub(crate) const HELP_SURFACE: &str = "Help";
 // Bump when page chrome, navigation labels, or control behavior changes.
 const RENDER_VERSION: &str = "discovery-v1";
+
+/// A successful discovery reply from the gateway's Help owner.
+#[derive(Clone, Copy)]
+pub enum DiscoveryCallbackKind {
+    Slash,
+    Component,
+}
+
+impl DiscoveryCallbackKind {
+    pub(crate) fn record_accepted(self, response: &InteractionResponse, elapsed: Duration) {
+        let callback_kind = match self {
+            Self::Slash => "slash",
+            Self::Component => "component",
+        };
+        let footer = discovery_footer(response);
+        let footer_approved = footer.is_some_and(|footer| approved_footer_text(&footer.text, self));
+        let icon_approved =
+            footer.and_then(|footer| footer.icon_url.as_deref()) == Some(BRAND_ICON_URL);
+        tracing::info!(
+            parent: None,
+            msg = "help_discovery_callback_accepted",
+            callback_kind,
+            brand_kit = BRAND_KIT_TAG,
+            footer_approved,
+            icon_approved,
+            ack_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+        );
+    }
+}
+
+fn discovery_footer(response: &InteractionResponse) -> Option<&EmbedFooter> {
+    let data = response.data.as_ref()?;
+    if response.kind != InteractionResponseType::ChannelMessageWithSource
+        || data.flags != Some(MessageFlags::EPHEMERAL)
+    {
+        return None;
+    }
+    let [embed] = data.embeds.as_deref()? else {
+        return None;
+    };
+    embed.footer.as_ref()
+}
+
+fn approved_footer_text(text: &str, kind: DiscoveryCallbackKind) -> bool {
+    let suffix = text
+        .strip_prefix(BRAND_FOOTER_TEXT)
+        .and_then(|text| text.strip_prefix(" · "))
+        .and_then(|text| text.strip_prefix(HELP_SURFACE));
+    if suffix == Some("") {
+        return matches!(kind, DiscoveryCallbackKind::Slash);
+    }
+    let Some((page, count)) = suffix
+        .and_then(|text| text.strip_prefix(" · Page "))
+        .and_then(|text| text.split_once(" of "))
+    else {
+        return false;
+    };
+    let page_number = |number: &str| {
+        if !matches!(number.as_bytes().first(), Some(b'1'..=b'9')) {
+            return None;
+        }
+        number.parse::<usize>().ok()
+    };
+    matches!((page_number(page), page_number(count)), (Some(page), Some(count))
+        if (2..=MAX_HELP_PAGES).contains(&count) && page <= count
+            && (matches!(kind, DiscoveryCallbackKind::Component) || page == 1))
+}
 
 /// Read a cursor only from a button on the app's own private reply to this actor.
 /// Call after the router admits the guild. Pass the bot and application IDs
@@ -98,7 +168,8 @@ impl DiscoveryPlan {
         self.pages.len()
     }
 
-    /// Render page one with an expiry fixed by the original help invocation.
+    /// Render page one, including any published task instructions, with an
+    /// expiry fixed by the original help invocation.
     pub fn first(&self, actor: u64, expires_at: u64) -> Option<InteractionResponse> {
         let mut response = self.render(0, actor, expires_at)?;
         response.data.as_mut()?.content = Some(

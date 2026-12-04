@@ -65,6 +65,11 @@
     [
       0,
       "stop",
+      "Err(Contract)"
+    ],
+    [
+      0,
+      "stop",
       "Ok(())"
     ],
     [
@@ -198,10 +203,9 @@
       "target": "GET https://stream.nntune.com/play/10000000-0000-4000-8000-000000000001 Bearer fixture_grant"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "a",
         "lease_epoch": 1
       },
       "session": "a",
@@ -217,10 +221,9 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "d",
         "lease_epoch": 1
       },
       "session": "d",
@@ -249,17 +252,24 @@
       "status": 503,
       "response": "null",
       "body": {
-        "play_id": "e",
         "lease_epoch": 1
       },
       "session": "e",
       "target": "POST https://api.nntune.com/v1/plays/e/end Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":2}",
       "body": {
-        "play_id": "e",
+        "lease_epoch": 1
+      },
+      "session": "e",
+      "target": "POST https://api.nntune.com/v1/plays/e/end Bearer ntk_fixture_only"
+    },
+    {
+      "status": 200,
+      "response": "{\"lease\":\"expired\",\"lease_epoch\":1}",
+      "body": {
         "lease_epoch": 1
       },
       "session": "e",
@@ -275,10 +285,9 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "f",
         "lease_epoch": 1
       },
       "session": "f",
@@ -294,10 +303,9 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "bad",
         "lease_epoch": 1
       },
       "session": "bad",
@@ -322,10 +330,9 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "long",
         "lease_epoch": 1
       },
       "session": "long",
@@ -341,10 +348,9 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "good",
         "lease_epoch": 1
       },
       "session": "good",
@@ -360,30 +366,27 @@
       "target": "POST https://api.nntune.com/v1/plays Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"expired\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "resumed",
         "lease_epoch": 1
       },
       "session": "resumed",
       "target": "POST https://api.nntune.com/v1/plays/resumed/end Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"superseded\",\"lease_epoch\":2}",
       "body": {
-        "play_id": "b",
         "lease_epoch": 1
       },
       "session": "b",
       "target": "POST https://api.nntune.com/v1/plays/b/end Bearer ntk_fixture_only"
     },
     {
-      "status": 204,
-      "response": "null",
+      "status": 200,
+      "response": "{\"lease\":\"released\",\"lease_epoch\":1}",
       "body": {
-        "play_id": "c",
         "lease_epoch": 1
       },
       "session": "c",
