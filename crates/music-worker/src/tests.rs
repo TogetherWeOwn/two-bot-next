@@ -93,13 +93,20 @@ async fn ingress_counts_an_injected_media_datagram_only() {
         let (_, worker) = peer.recv_from(&mut buf).await.unwrap();
         let reply = encode_response(29, worker);
         let media = &[0x80, 0x78, 0, 1, 0, 0, 0, 0];
-        // Media and an echo before the reply, then a late duplicate, an echo and media.
+        // One 24-byte report block, following the 8-byte RTCP header, with a 20-byte AEAD trailer.
+        let mut report = [0; 52];
+        report[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+        let mut wrong_length = report;
+        wrong_length[3] = 8;
         for datagram in [
             &media[..],
             &29_u32.to_be_bytes(),
             &reply[..],
             &reply[..],
             &29_u32.to_be_bytes(),
+            &report,
+            &report[..51],
+            &wrong_length,
             media,
             // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
@@ -116,11 +123,22 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .unwrap();
         assert_eq!(media, u64::MAX);
         let mut kinds = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..8 {
             kinds.push(udp.ingress().await.unwrap());
         }
-        // The reply and echo are control. The malformed media datagrams have no SSRC.
-        assert_eq!(kinds, [None, None, Some(0), Some(0), Some(0)]);
+        assert_eq!(
+            kinds,
+            [
+                None,
+                None,
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0)
+            ]
+        );
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(server, worker)
@@ -558,6 +576,10 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
     let seen = run.server.await.unwrap();
     assert_eq!(seen.frames, 0);
     assert!(!seen.ops.contains(&5), "a listener never sends speaking");
+    assert!(
+        !seen.ops.contains(&15),
+        "a listener leaves relay delivery enabled"
+    );
 }
 
 #[tokio::test]

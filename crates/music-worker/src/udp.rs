@@ -13,6 +13,18 @@ pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 /// truncated by the kernel, so at most this much of any media is ever copied.
 const CONTROL: usize = DISCOVERY_LEN + 1;
 
+/// Discord's SRTCP receiver report has a clear header and an AEAD tag and nonce
+/// after the report. Require the exact report length so a prefix is insufficient.
+fn receiver_report(datagram: &[u8]) -> bool {
+    let [flags, 201, high, low, ..] = datagram else {
+        return false;
+    };
+    let bytes = 8 + 24 * usize::from(flags & 0x1f);
+    flags & 0xe0 == 0x80
+        && (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4 == bytes
+        && datagram.len() == bytes + 16 + 4
+}
+
 /// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
 fn rtp_ssrc(datagram: &[u8]) -> Option<u32> {
     match datagram {
@@ -84,16 +96,16 @@ impl VoiceUdp {
         Ok(())
     }
 
-    /// Reads one inbound datagram without decrypting or buffering it. For media
-    /// (neither a keepalive echo nor an IP-discovery reply) only the clear RTP
-    /// header's SSRC is read, and only from a datagram shaped like an encrypted
-    /// Opus RTP packet; anything else reports SSRC 0.
+    /// Reads one inbound datagram without decrypting or buffering it. Keepalive
+    /// echoes, discovery replies and receiver reports are control. For other
+    /// datagrams, only a packet shaped like encrypted Opus RTP yields an SSRC.
     pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
         let mut datagram = [0; CONTROL];
         let size = self.socket.recv(&mut datagram).await?;
         let datagram = &datagram[..size];
-        let media =
-            datagram != self.ssrc.to_be_bytes() && decode_response(datagram, self.ssrc).is_err();
+        let media = datagram != self.ssrc.to_be_bytes()
+            && decode_response(datagram, self.ssrc).is_err()
+            && !receiver_report(datagram);
         Ok(media.then(|| rtp_ssrc(datagram).unwrap_or(0)))
     }
 

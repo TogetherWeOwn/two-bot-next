@@ -27,7 +27,7 @@ pub const LOG_FILTER: &str = "off,music_worker=info";
 pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
-    /// Inbound UDP datagrams other than keepalive echoes and discovery replies.
+    /// Inbound UDP datagrams other than keepalive echoes, discovery replies and receiver reports.
     pub media_datagrams: u64,
     /// Player only: the SSRC assigned by Discord to this transport.
     pub ssrc: Option<u32>,
