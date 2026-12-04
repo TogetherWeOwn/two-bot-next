@@ -260,13 +260,16 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Writes check current membership, pending deletion and the erasure cutoff
   in the same transaction. The response is 204 on success, including repeat
   adds or removes, and 409 when the membership or erasure fence refuses it.
+  After a failed or timed-out request, let the member initiate a new action.
+  A retry with a fresh nonce can overwrite a newer action for the same favorite.
 - `POST /internal/music/humans-present` takes `guild_id` and `channel_id`
   and returns a `presence` of `occupied`, `empty` or `unverifiable` without
   member IDs. A bot-only channel is empty. A disconnected gateway gives an
   unverifiable answer. An uninterrupted replay can restore a valid snapshot
   after reconnect. A known dispatch gap invalidates both occupancy and roster
-  reads until a new full guild snapshot is applied. Phase 11a.1 connects the
-  channel-empty hint and periodic reconciliation to playback.
+  reads until a new full guild snapshot is applied. The gap increments
+  `two_bot_gateway_missed_events_total`. Phase 11a.1 connects the channel-empty
+  hint and periodic reconciliation to playback.
 - `POST /internal/music/confirm` takes the guild, user, recording, candidate
   version and an `attempt_id` equal to the signing nonce. Under the music
   member-write and erasure locks it sends the same body in a signed

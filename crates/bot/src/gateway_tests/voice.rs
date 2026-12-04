@@ -374,7 +374,11 @@ async fn registered_voice_id_with_rsvp_payload_has_one_voice_callback() {
     db.close().await;
 }
 
-async fn cold_voice_gateway(release_ready: Arc<Notify>, rooms_enabled: bool) -> MockGateway {
+async fn cold_voice_gateway(
+    release_ready: Arc<Notify>,
+    rooms_enabled: bool,
+    fresh_sequence: u64,
+) -> MockGateway {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let gateway_url = url.clone();
@@ -440,7 +444,8 @@ async fn cold_voice_gateway(release_ready: Arc<Notify>, rooms_enabled: bool) -> 
                             // A complete snapshot can repair a gap, even if its own
                             // packet is the one that revealed the break.
                             ws.send(Message::text(
-                                json!({"op":0,"s":3,"t":"GUILD_CREATE","d":guild}).to_string(),
+                                json!({"op":0,"s":fresh_sequence,"t":"GUILD_CREATE","d":guild})
+                                    .to_string(),
                             ))
                             .await
                             .unwrap();
@@ -457,15 +462,17 @@ async fn cold_voice_gateway(release_ready: Arc<Notify>, rooms_enabled: bool) -> 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn cold_voice_resume_commits_replay_before_identify_and_reconciles_stored_rooms() {
-    cold_voice_resume(true).await;
-    cold_voice_resume(false).await;
+    cold_voice_resume(true, false).await;
+    cold_voice_resume(false, false).await;
+    cold_voice_resume(true, true).await;
 }
 
-async fn cold_voice_resume(rooms_enabled: bool) {
+async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     use crate::voice_snapshot::{new_shared_cache, read_voice_total};
     let db = TestDb::new().await;
     let release = Arc::new(Notify::new());
-    let mut mock = cold_voice_gateway(release.clone(), rooms_enabled).await;
+    let fresh_sequence = 2 + u64::from(gap);
+    let mut mock = cold_voice_gateway(release.clone(), rooms_enabled, fresh_sequence).await;
     db.store
         .commit_dispatch(
             &checkpoint("saved-session", 2, &mock.url),
@@ -597,13 +604,13 @@ async fn cold_voice_resume(rooms_enabled: bool) {
             .tracked_rooms,
         0
     );
-    wait_sequence(&db.store, 3).await;
+    wait_sequence(&db.store, fresh_sequence).await;
     assert_eq!(
         db.store.load().await.unwrap().unwrap().session_id,
         "voice-session"
     );
     wait_connected(&state).await;
-    assert_eq!(cache.voice_generation(), 1);
+    assert_eq!(cache.voice_generation(), u64::from(gap));
     assert_eq!(
         cache.with_continuous_voice_snapshot(VOICE_GUILD_ID, |_| ()),
         Some(())
