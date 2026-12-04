@@ -125,9 +125,10 @@ jobs:
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
               curl --config - --silent --show-error --max-time $(( left < 180 ? left : 180 )) --output "$scratch/receipt" \
                 --write-out '%{http_code}' --request POST "https://$worker/smoke") || status=000
-            body=$(jq -c 'objects' "$scratch/receipt" 2>/dev/null) || body=
-            jq -nc --argjson join "$join" --arg status "$status" --argjson body "${body:-null}" \
-              '($body // {}) + {join: $join, status: $status, at: (now | todate)}' | tee -a "$scratch/receipts"
+            # The body travels raw; music_gate.py decodes it strictly. A failed transfer keeps none.
+            [[ "$status" == 000 ]] && : > "$scratch/receipt"
+            jq -nc --argjson join "$join" --arg status "$status" --rawfile body "$scratch/receipt" \
+              '{join: $join, status: $status, at: (now | todate), body: $body}' | tee -a "$scratch/receipts"
           done
           { echo '```'; cat "$scratch/receipts"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           # Phase 4c transport gate; a person listening in the channel confirms audibility.
