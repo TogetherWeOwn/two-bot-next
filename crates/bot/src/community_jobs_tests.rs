@@ -1094,7 +1094,7 @@ async fn community_ticks_write_rows_and_stay_gated() {
     // the same ID in a second guild must remain untouched.
     sqlx::query(
         "INSERT INTO members (guild_id, member_id, joined_at, last_active_at, is_bot, left_at)
-         SELECT $1, n::text, '2026-08-01'::timestamptz, '2026-08-02'::timestamptz, FALSE, NULL
+         SELECT $1, n::text, '2026-08-01'::timestamptz, '2026-08-02'::timestamptz, FALSE, NULL::timestamptz
          FROM generate_series(7000, 11096) n
          UNION ALL SELECT '2222', '7000', '2026-08-01', '2026-08-02', FALSE, NULL",
     )
