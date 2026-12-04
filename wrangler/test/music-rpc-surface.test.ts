@@ -11,8 +11,8 @@ import { Catalogue } from "../src/music/index.ts";
 // to be; every helper is an ECMAScript #private method or an instance field.
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch"]],
-  [GuildMusic, ["alarm", "cardBegin", "cardSettled", "fetch", "lease", "press", "release", "renew", "settings", "updateSettings"]],
-  [MusicBot, ["fetch", "heartbeat", "launch", "onStop", "press", "receipt", "stopAndConfirm"]],
+  [GuildMusic, ["alarm", "cardBegin", "cardSettled", "fetch", "lease", "press", "publishCard", "release", "renew", "settings", "updateSettings"]],
+  [MusicBot, ["fetch", "heartbeat", "launch", "onStop", "press", "publishCard", "receipt", "stopAndConfirm"]],
 ]);
 
 test("music Durable Objects define only their intended RPC methods", () => {
@@ -81,7 +81,7 @@ test("music Durable Object helpers are not callable over RPC", { timeout: 20_000
 // MusicBot inherits the Containers SDK's public methods. Every member on its
 // prototype chain is called over real workerd RPC; only the intended surface
 // may be found. `alarm` stays inherited for the runtime, which refuses it over RPC.
-const BOT_RPC = ["alarm", "fetch", "heartbeat", "launch", "onStop", "press", "receipt", "stopAndConfirm"];
+const BOT_RPC = ["alarm", "fetch", "heartbeat", "launch", "onStop", "press", "publishCard", "receipt", "stopAndConfirm"];
 
 test("MusicBot's inherited Containers SDK members are not callable over RPC", { timeout: 20_000 }, async (t) => {
   const bundle = await build({
@@ -135,7 +135,8 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
             }
           }
           // The intended surface still answers, and the SDK's fetch no longer forwards.
-          const control = [await stub.heartbeat(1, "0".repeat(32)), (await stub.fetch("https://music/")).status];
+          const control = [await stub.heartbeat(1, "0".repeat(32)), (await stub.fetch("https://music/")).status,
+            (await stub.publishCard(1, "0".repeat(32), new Request("http://music.internal/card"))).status];
           return Response.json({ members: [...members], outcomes, reserved, control });
         },
       };`,
@@ -153,7 +154,7 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
     alarm: "TypeError: 'alarm' is a reserved method and cannot be called over RPC.",
     pipelined: `TypeError: The RPC receiver does not implement the method "effectiveAllowedHosts".`,
   });
-  assert.deepEqual(control, [false, 404]);
+  assert.deepEqual(control, [false, 404, 409]);
   // The chain really includes the SDK: the probe is not vacuous.
   for (const name of ["destroy", "start", "startAndWaitForPorts", "stop", "schedule", "sql", "containerFetch", "allowHost",
     "setAllowedHosts", "setOutboundHandler", "renewActivityTimeout", "onActivityExpired", "getState"]) {

@@ -13,7 +13,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-type Call = { method: string; path: string; auth: string | null };
+type Call = { method: string; path: string; auth: string | null; body?: Record<string, unknown> };
 type Reply = (call: Call) => Response | Promise<Response>;
 
 function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) {
@@ -25,7 +25,7 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) 
     const url = new URL(input);
     assert.equal(url.origin, "https://discord.com");
     const call = { method: init.method ?? "GET", path: url.pathname.replace("/api/v10", "") + url.search,
-      auth: new Headers(init.headers).get("authorization") };
+      auth: new Headers(init.headers).get("authorization"), body: typeof init.body === "string" ? JSON.parse(init.body) : undefined };
     calls.push(call);
     return reply(call);
   });
@@ -39,7 +39,7 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) 
     setAlarm: async (at: number) => { state.alarm = at; },
   };
   const env = {
-    MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-one",
+    MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-one", MUSIC_BOT_APP_1: BOT,
     GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
     MUSIC_BOT: { getByName: () => ({ stopAndConfirm: async () => true }) },
   } as unknown as MusicEnv;
@@ -90,6 +90,84 @@ const sf = (offset: number) => String(((BigInt(1_800_000_000_000) - 1_420_070_40
 const missing = (code: number) => Response.json({ code, message: "Unknown" }, { status: 404 });
 const history = (call: Call) => call.method === "GET" && call.path.startsWith(`/channels/${CHANNEL}/messages?`);
 const deletes = (calls: Call[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path.split("/").at(-1));
+
+test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {
+  let patches = 0;
+  const { music, calls, cards } = setup(t, ({ method, body, auth }) => {
+    assert.equal(auth, "Bot token-one");
+    assert.deepEqual(body?.allowed_mentions, { parse: [] });
+    assert.equal(body?.flags, 1 << 15);
+    if (method === "POST") {
+      assert.equal(cards()[0]?.state, "unresolved");
+      assert.equal(body?.nonce, MARKER);
+      assert.equal(body?.enforce_nonce, true);
+      return Response.json(card(ID, BOT, MARKER));
+    }
+    assert.equal(method, "PATCH");
+    assert.equal(body?.nonce, undefined);
+    return new Response(null, { status: ++patches === 1 ? 400 : 204 });
+  });
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: null };
+  assert.deepEqual(await music.publishCard(1, 2, update), { status: 409 });
+  assert.equal((await music.publishCard(1, 1, update)).status, 204);
+  assert.equal(cards()[0]?.state, "created");
+  assert.equal((await music.publishCard(1, 1, { ...update, create: false, fallback: body })).status, 204);
+  await music.release(1, 1);
+  assert.deepEqual(await music.publishCard(1, 1, update), { status: 409 });
+  assert.deepEqual(calls.map(({ method, path }) => [method, path]), [["POST", `/channels/${CHANNEL}/messages`],
+    ["PATCH", `/channels/${CHANNEL}/messages/${ID}`], ["PATCH", `/channels/${CHANNEL}/messages/${ID}`]]);
+});
+
+test("an ambiguous create stays eligible for cleanup even after a retry finds its edit target", async (t) => {
+  let tries = 0;
+  const { music, cards, calls } = setup(t, ({ method }) => {
+    if (method === "PATCH") return new Response(null, { status: 204 });
+    if (++tries === 1) return Response.json(card(ID, OTHER_BOT, MARKER));
+    return Response.json(card(ID, BOT, MARKER));
+  });
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: null };
+  assert.equal((await music.publishCard(1, 1, update)).status, 502);
+  assert.equal((await music.publishCard(1, 1, update)).status, 204);
+  assert.equal(cards()[0]?.state, "unresolved");
+  assert.equal((await music.publishCard(1, 1, { ...update, create: false })).status, 204);
+  assert.deepEqual(calls.map(({ method }) => method), ["POST", "POST", "PATCH"]);
+});
+
+test("the nonce window closes on an ambiguous create even while the lease renews", async (t) => {
+  const { music, time, calls } = setup(t, () => new Response(null, { status: 503 }));
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: null };
+  assert.equal((await music.publishCard(1, 1, update)).status, 503);
+  time.now += MINUTE;
+  assert.equal(await music.renew(1, 1), true);
+  time.now += MINUTE;
+  assert.equal((await music.publishCard(1, 1, update)).status, 409);
+  assert.equal(calls.length, 1);
+});
+
+test("an in-flight create blocks another writer and suppresses fallback after release", async (t) => {
+  let firstWrite!: () => void;
+  const started = new Promise<void>((resolve) => { firstWrite = resolve; });
+  let rejected!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { rejected = resolve; });
+  const { music, calls, cards } = setup(t, () => { firstWrite(); return pending; });
+  await music.lease(GUILD, CHANNEL);
+  const body = { components: card(ID, BOT, MARKER).components };
+  const update = { marker: MARKER, create: true, body, fallback: body };
+  const first = music.publishCard(1, 1, update);
+  await started;
+  assert.deepEqual(await music.publishCard(1, 1, update), { status: 429, after: "1" });
+  await music.release(1, 1);
+  rejected(new Response(null, { status: 400 }));
+  assert.equal((await first).status, 409);
+  assert.equal(calls.length, 1);
+  assert.equal(cards()[0]?.state, "unresolved");
+});
 
 test("a card is recorded before its create, deleted by its verified ID when the lease ends, and a duplicate found by marker", async (t) => {
   const dup = [card(sf(9), BOT, MARKER)];

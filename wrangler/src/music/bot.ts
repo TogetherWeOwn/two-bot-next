@@ -4,6 +4,7 @@ import { ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
 import { boundedBody } from "./control.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
+import { cardEnv, cardUpdate } from "./card.ts";
 
 const SESSION = "session";
 const REFUSALS = new Map<unknown, string>([
@@ -19,14 +20,18 @@ const RECEIPT_MS = 150_000;
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 
-/** The container's 30 s heartbeat: its DO by platform container ID, its launch by the per-launch key. */
-async function heartbeat(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
+/** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
+async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/heartbeat" || !/^[1-9]\d{0,15}$/.test(raw)
-    || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
+  const { pathname, search } = new URL(request.url);
+  if (request.method !== "POST" || search || (pathname !== "/heartbeat" && pathname !== "/card")
+    || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
-  return new Response(null, { status: await bot.heartbeat(Number(raw), key) ? 204 : 409 });
+  if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
+  const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
+  return new Response(null, { status: beat ? 204 : 409,
+    headers: typeof beat === "string" ? { "x-music-card-accent": beat } : {} });
 }
 
 /**
@@ -46,7 +51,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   static {
     // Calls to two-bot arrive with its Rust receiver (Phase 9a.2), epoch-checked here.
-    this.outboundByHost = { [MUSIC_HOST]: heartbeat };
+    this.outboundByHost = { [MUSIC_HOST]: containerRequest };
   }
 
   /**
@@ -72,19 +77,25 @@ export class MusicBot extends Container<MusicEnv> {
   // Helpers are static #private: off the RPC surface, and usable on instances
   // the tests build without the SDK constructor.
   static #session(bot: MusicBot) {
-    return bot.ctx.storage.get<Stored>(SESSION);
+    return bot.ctx.storage.get<Stored & { cardMarker?: string }>(SESSION);
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
-  async launch(session: Session): Promise<void> {
+  async launch(session: Session & { qualification?: true }): Promise<void> {
     const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
+    const accent = !session.qualification && this.env.MUSIC_PLACEHOLDER_IMAGE_URL
+      ? await this.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
+      : "state";
+    const card = session.qualification ? undefined : cardEnv(this.env, session.identity, accent);
     if ((await this.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || this.stopped >= session.epoch) throw RangeError("stale epoch");
     if (this.launching || this.ctx.container?.running) throw Error("previous container still running");
     const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
     // A late exit event from the previous process ignores a "starting" session.
-    await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...session, key, phase: "starting" } });
+    await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
     const run = this.startAndWaitForPorts({ startOptions: { envVars: {
+      ...card,
       MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
       MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
       ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
@@ -103,7 +114,7 @@ export class MusicBot extends Container<MusicEnv> {
       await MusicBot.#retire(this, session);
       throw Error("stopped during launch");
     }
-    await this.ctx.storage.put(SESSION, { ...session, key, phase: "running" });
+    await this.ctx.storage.put(SESSION, { ...launch, phase: "running" });
   }
 
   /**
@@ -124,20 +135,40 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
-  async heartbeat(epoch: number, key: string): Promise<boolean> {
+  async heartbeat(epoch: number, key: string, accent = false): Promise<boolean | "state" | "cover"> {
     const session = await MusicBot.#session(this);
     // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;
     // Only a launch that finished starting renews; one still starting waits for that.
     if (session.phase === "starting") return false;
-    if (session.phase === "running" && await this.env.GUILD_MUSIC.getByName(session.guild).renew(session.identity, epoch)) {
+    const guild = this.env.GUILD_MUSIC.getByName(session.guild);
+    if (session.phase === "running" && await guild.renew(session.identity, epoch)) {
       // A replacement may have launched during the await; its timer is its own.
       if ((await MusicBot.#session(this))?.key === key) this.renewActivityTimeout();
-      return true;
+      return accent && session.cardMarker ? await guild.settings().then((settings) => settings.accent, () => true as const) : true;
     }
     // Only if this launch is still the current one after the await.
     if ((await MusicBot.#session(this))?.key === key) await this.destroy();
     return false;
+  }
+
+  async publishCard(epoch: number, key: string, request: Request): Promise<Response> {
+    const current = async () => {
+      const session = await MusicBot.#session(this);
+      if (session?.epoch === epoch && session.key === key && session.phase === "running" && session.cardMarker
+        && this.stopped < epoch && this.ctx.container?.running) return session;
+    };
+    if (!await current()) return new Response(null, { status: 409 });
+    const update = await cardUpdate(request);
+    if (!update) return new Response(null, { status: 400 });
+    const session = await current();
+    if (session?.cardMarker !== update.marker) return new Response(null, { status: 409 });
+    try {
+      const { status, after } = await this.env.GUILD_MUSIC.getByName(session.guild).publishCard(session.identity, epoch, update);
+      return new Response(null, { status, headers: after ? { "retry-after": after } : {} });
+    } catch {
+      return new Response(null, { status: 502 });
+    }
   }
 
   /**
