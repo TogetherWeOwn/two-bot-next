@@ -1,5 +1,6 @@
+#![cfg(test)]
+
 use super::*;
-use time::Duration;
 use two_bot_cutover::{db::CutoverDb, privacy};
 use two_bot_testsupport::TestDatabase;
 
