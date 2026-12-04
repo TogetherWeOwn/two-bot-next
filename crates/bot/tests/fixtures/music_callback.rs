@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use tower::ServiceExt;
 use two_bot_cutover::music_member;
 
-use super::{router, GatewayState, Readback, FAVORITE};
+use super::{router, Actor as CallbackActor, GatewayState, Readback, CONFIRM, FAVORITE, FAVORITES};
 
 pub(super) fn signed(path: &str, body: String, key: &[u8; 32], nonce: [u8; 16]) -> Request {
     let timestamp = SystemTime::now()
@@ -111,8 +111,13 @@ pub(super) async fn exercise_favorite_actions() {
     sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ('100', '200', now() - interval '1 day')")
         .execute(pool).await.unwrap();
     let key = rand::random();
+    let mut readback = Readback::new(100, key, Arc::default());
+    readback.actor = Some(CallbackActor::Fixture(Actor::new(
+        pool.clone(),
+        rand::random(),
+    )));
     let app = router(
-        Some(Arc::new(Readback::new(100, key, Arc::default()))),
+        Some(Arc::new(readback)),
         Arc::new(RwLock::new(GatewayState::Connected)),
         Some(pool.clone()),
     );
@@ -140,12 +145,45 @@ pub(super) async fn exercise_favorite_actions() {
     ).fetch_all(pool)
     };
 
+    let favorites = || async {
+        json_response(
+            app.clone()
+                .oneshot(signed(
+                    FAVORITES,
+                    json!({"guild_id":"100","user_ids":["200","201"]}).to_string(),
+                    &key,
+                    rand::random(),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await
+    };
+    let before = favorites().await;
+    let rows = before["favorites"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let member = rows.iter().find(|row| row["user_id"] == "200").unwrap();
+    let other = rows.iter().find(|row| row["user_id"] == "201").unwrap();
+    let confirm = || async {
+        let attempt = rand::random();
+        let mut pick = member.clone();
+        pick["guild_id"] = json!("100");
+        pick["attempt_id"] = json!(hex::encode(attempt));
+        app.clone()
+            .oneshot(signed(CONFIRM, pick.to_string(), &key, attempt))
+            .await
+            .unwrap()
+    };
+    assert_eq!(json_response(confirm().await).await["show_name"], false);
+
     let nonce = rand::random();
     let remove = action("remove", &early);
     let response = post(remove.clone(), nonce).await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(owners().await.unwrap(), ["100:201", "101:200"]);
+    assert_eq!(confirm().await.status(), StatusCode::CONFLICT);
+    assert_eq!(favorites().await["favorites"], json!([other]));
     assert_eq!(
         post(remove, nonce).await.unwrap().status(),
         StatusCode::UNAUTHORIZED

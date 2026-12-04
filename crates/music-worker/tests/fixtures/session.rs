@@ -45,12 +45,13 @@ fn shared(session: Session, endpoint: String) -> Shared {
         session: Mutex::new(session),
         ready: Notify::new(),
         key: Secret::new(HeaderValue::from_static(KEY)),
-        autoplay: (
-            reqwest::Client::builder().no_proxy().build().unwrap(),
-            HeaderValue::from_static("7"),
-            100,
+        autoplay: Autoplay {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            epoch: HeaderValue::from_static("7"),
+            guild: 100,
             endpoint,
-        ),
+        },
+        autoplay_ready: Notify::new(),
         settled: Notify::new(),
     }
 }
@@ -106,6 +107,22 @@ pub(super) async fn stop_listener() -> (StatusCode, Result<(), Failure>) {
 }
 
 #[tokio::test]
+async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for action in ["skip", "pause", "resume"] {
+        let body = json!({"action": action}).to_string();
+        assert_eq!(post(&router, KEY, &body).await.unwrap().status(), 204);
+        assert!(shared.ready.notified().now_or_never().is_none());
+    }
+    assert_eq!(
+        post(&router, KEY, &enqueue_body()).await.unwrap().status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+}
+
+#[tokio::test]
 async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
     let (observed, mut requests) = mpsc::unbounded_channel();
     let callback = Router::new().route(
@@ -132,17 +149,24 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
     ] {
         let shared = Arc::new(shared(Session::new(), endpoint.clone()));
         let router = app(shared.clone());
-        let command = json!({
-            "action": "autoplay_pick",
-            "recording_mbid": RECORDING,
-            "user_id": REQUESTER,
-            "candidate_version": "cd".repeat(32),
-            "duration_ms": 1000,
-            "display_name": "canary",
-            "queue_revision": 0,
-            "switch_revision": 1,
+        let picker = shared.clone();
+        let result = tokio::spawn(async move {
+            picker
+                .commit_pick(
+                    0,
+                    1,
+                    music_core::autoplay::Favorite {
+                        member: REQUESTER.parse().unwrap(),
+                        recording_mbid: RECORDING,
+                        version: "fixture-version",
+                    },
+                    Track {
+                        recording_mbid: RECORDING.into(),
+                        duration: Duration::from_secs(1),
+                    },
+                )
+                .await
         });
-        let result = tokio::spawn(post(&router, KEY, &command.to_string()));
         let (confirmation, finish) = requests.recv().await.unwrap();
         let reserve =
             json!({"action": "reserve_autoplay", "confirmation": confirmation}).to_string();
@@ -181,11 +205,15 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
             confirmation["attempt_id"].clone()
         };
         finish
-            .send(json!({"attempt_id": attempt, "show_name": show_name}))
+            .send(json!({"attempt_id": attempt, "show_name": show_name, "display_name": "canary"}))
             .unwrap();
         assert_eq!(
-            result.await.unwrap().unwrap().status(),
-            if order == "reserved" { 204 } else { 409 }
+            result.await.unwrap(),
+            if order == "reserved" {
+                Ok(())
+            } else {
+                Err(StatusCode::CONFLICT)
+            }
         );
         let expected = (order == "reserved").then(|| show_name.then(|| "canary".to_owned()));
         assert_eq!(shared.lock().unwrap().attribution, expected);
@@ -194,6 +222,102 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
         }
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn empty_session_skips_recent_and_stale_favorites_then_commits_the_next_member() {
+    let [a, b] = [
+        "10000000-0000-4000-8000-000000000002",
+        "10000000-0000-4000-8000-000000000003",
+    ];
+    let (observed, mut requests) = mpsc::unbounded_channel();
+    let callback = Router::new()
+        .route("/autoplay/candidates", post_candidates([a, b]))
+        .route(
+            "/autoplay",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let observed = observed.clone();
+                async move {
+                    let (send, receive) = tokio::sync::oneshot::channel::<Response>();
+                    assert_eq!(body["switch_revision"], 8);
+                    observed.send((body["confirmation"].clone(), send)).unwrap();
+                    receive.await.unwrap()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+    let client = Arc::new(
+        Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |request| {
+                let recording = request.url().path().rsplit('/').next().unwrap();
+                assert!([a, b].contains(&recording), "recent or unknown recording");
+                assert_eq!(request.url().query(), None);
+                let body = json!({"mbid": recording, "duration_ms": 1000}).to_string();
+                Ok(reqwest::Response::from(axum::http::Response::new(body)))
+            }),
+    );
+    let shared = Arc::new(shared(queued_session(), endpoint));
+    let router = app(shared.clone());
+    let autoplay = tokio::spawn(shared.clone().run_autoplay(client));
+    assert_eq!(
+        post(&router, KEY, r#"{"action":"skip"}"#)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let (stale, refuse) = timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    refuse
+        .send(StatusCode::UNPROCESSABLE_ENTITY.into_response())
+        .unwrap();
+    let (next, confirm) = timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(next["user_id"], stale["user_id"]);
+    assert_ne!(next["recording_mbid"], stale["recording_mbid"]);
+    assert_eq!(next["candidate_version"], next["user_id"]);
+    let reserve = json!({"action": "reserve_autoplay", "confirmation": next}).to_string();
+    assert_eq!(post(&router, KEY, &reserve).await.unwrap().status(), 204);
+    assert!(shared.lock().unwrap().queue.current().is_none());
+    let settled = shared.settled.notified();
+    tokio::pin!(settled);
+    settled.as_mut().enable();
+    confirm
+        .send(Json(json!({"attempt_id": next["attempt_id"], "show_name": false})).into_response())
+        .unwrap();
+    timeout(Duration::from_secs(3), settled).await.unwrap();
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap()
+            .queue
+            .current()
+            .unwrap()
+            .recording_mbid,
+        next["recording_mbid"].as_str().unwrap()
+    );
+    assert_eq!(shared.lock().unwrap().attribution, Some(None));
+    autoplay.abort();
+    server.abort();
+}
+
+fn post_candidates([a, b]: [&'static str; 2]) -> axum::routing::MethodRouter {
+    axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+        assert_eq!(headers[SESSION], KEY);
+        assert_eq!(headers["x-music-epoch"], "7");
+        Json(json!({"switch_revision": 8, "favorites": [
+            {"user_id": "10", "recording_mbid": a, "candidate_version": "10"},
+            {"user_id": "11", "recording_mbid": b, "candidate_version": "11"},
+            {"user_id": "12", "recording_mbid": RECORDING, "candidate_version": "12"}
+        ]}))
+    })
 }
 
 #[tokio::test]
