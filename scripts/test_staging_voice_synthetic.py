@@ -1325,7 +1325,7 @@ class OwnedRoomRegressionTest(unittest.TestCase):
 class RoomNamingTest(unittest.TestCase):
     def run_scenario(self, *, return_after=305, update_guild=owned.GUILD,
                      update_room=owned.OWN, empty_echo=True, empty_name=synth.EMPTY_NAME,
-                     extra_occupant=False):
+                     extra_occupant=False, empty_read_error=False):
         names = (synth.OCCUPIED_NAME, synth.EMPTY_NAME)
 
         def update(name, room=owned.OWN, guild=owned.GUILD):
@@ -1336,16 +1336,20 @@ class RoomNamingTest(unittest.TestCase):
         creator = owned.creator_state(owned.TEMP_NAME)
         fake = owned.make_fake(rooms=rooms, before=[creator], after=[creator, *rooms.values()],
                                creator_name=owned.ORIGINAL_NAME)
-        session = owned.FakeSession([
+        batches = [
             [owned.GUILD_CREATE],
             [owned.channel_create(owned.OWN, name=names[0]), owned.voice_update(owned.OWN)],
             [owned.status_update(owned.OWN)],
             [*([owned.voice_update(owned.OWN, user_id="901")] if extra_occupant else []),
              *([owned.voice_update(None)] if empty_echo else []), update(names[1])],
-            [owned.voice_update(owned.OWN), update(names[0], update_room, update_guild)],
+        ]
+        if not empty_read_error:
+            batches.append([owned.voice_update(owned.OWN), update(names[0], update_room, update_guild)])
+        batches.extend([
             [owned.channel_create(owned.REJOIN), owned.voice_update(owned.REJOIN)],
             [owned.channel_delete(owned.OWN), owned.channel_delete(owned.REJOIN)],
         ])
+        session = owned.FakeSession(batches)
         now = 100
         pump = session.pump
 
@@ -1356,6 +1360,8 @@ class RoomNamingTest(unittest.TestCase):
                     empty = event["d"]["name"] == names[1]
                     now = 100 + (0.5 if empty else return_after)
                     fake.rooms[owned.OWN]["name"] = empty_name if empty else names[0]
+                    if empty and empty_read_error:
+                        fake.get_plan[f"/channels/{owned.OWN}"] = [("raise", TimeoutError())]
                 return until(event)
             return pump(receive, deadline)
 
@@ -1380,6 +1386,15 @@ class RoomNamingTest(unittest.TestCase):
         self.assertEqual({row["room_id"] for row in rows}, {owned.OWN})
         self.assertEqual([channel for _, channel in voices],
                          [owned.CREATOR, None, owned.OWN, owned.CREATOR, None])
+
+    def test_empty_name_read_timeout_preserves_other_checks(self):
+        code, evidence, _ = self.run_scenario(empty_read_error=True)
+        verdicts = owned.verdicts(evidence)
+        self.assertEqual(code, 1)
+        self.assertEqual(verdicts["empty-room-rename"], "FAIL")
+        self.assertIn("TimeoutError reading room name", owned.detail(evidence, "empty-room-rename"))
+        self.assertEqual(verdicts["rejoin"], "PASS")
+        self.assertEqual(verdicts["delete"], "PASS")
 
     def test_invalid_transitions_fail(self):
         for overrides, failing_check in (

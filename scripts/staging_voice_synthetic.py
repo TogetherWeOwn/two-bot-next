@@ -513,8 +513,10 @@ def evaluate(obs):
         else:
             for result, elapsed in zip(results, obs["rename_latency_ms"]):
                 timely = elapsed is not None and 0 <= elapsed <= RENAME_READBACK_MS
-                out.append(check(result.name, result.verdict == "pass" and timely,
-                                 f"{result.reason}; eligibility to readback={elapsed} ms"))
+                detail = f"{result.reason}; eligibility to readback={elapsed} ms"
+                if elapsed is None and (note := obs.get("room_naming_note")):
+                    detail = f"{detail}; {note}"
+                out.append(check(result.name, result.verdict == "pass" and timely, detail))
     return out
 
 
@@ -958,7 +960,11 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
                 interrupted = True
 
     def readback(index):
-        room = read_room()
+        try:
+            room = read_room()
+        except OSError as error:
+            obs["room_naming_note"] = f"{type(error).__name__} reading room name"
+            return None
         observed = time.monotonic()
         if room.get("id") == room_id:
             readbacks[index] = {
@@ -999,6 +1005,8 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
         if interrupted or not echoed or updated_at is None:
             return None
         observed = readback(index)
+        if observed is None:
+            return None
         if updated_at < eligible:
             elapsed_ms = math.floor((updated_at - eligible) * 1_000)
         else:

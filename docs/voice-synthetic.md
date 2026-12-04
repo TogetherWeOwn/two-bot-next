@@ -125,13 +125,13 @@ no permanent staging keepalive, host timer or new always-on cost is authorized.
   main, not the PR.
 
 Live runs retry up to twice after 60 s only when the pause and another
-450-second attempt fit the original staging grant and the runner budget
+630-second attempt fit the original staging grant and the runner budget
 anchored at the voice job's first step. Runner queue time still counts against
 the original grant. When voice is required, the first step checks that the
 grant has time for the entire attempt before checkout. The workflow checks both
-deadlines before every attempt and retry pause. The 300-second work cutoff
-supports the 180-second empty-room grace and leaves 150 seconds for separately
-bounded restoration.
+deadlines before every attempt and retry pause. The 480-second work cutoff
+covers the rename cooldown and room deletion wait. The separately bounded
+restoration reserve is 150 seconds.
 Evidence JSON is uploaded as the `voice-synthetic-<run id>` artifact for 14 days. A reusable
 workflow caller can provide the optional `artifact_invocation` label to append
 `-<label>` to that artifact and the `staging-use-voice-start-<run id>-<attempt>`
@@ -228,8 +228,11 @@ checks run afterwards.
 
 Both renames require a readback within 5,000 ms of eligibility. The leave
 request starts that first window and gives a conservative earliest possible
-start for the return cooldown. The workflow retains the three readbacks
-and the two elapsed times in the voice evidence artifact.
+start for the return cooldown. The bot starts its cooldown when it dequeues
+the empty rename. Because the synthetic cannot see that instant, the elapsed
+time for the return also includes the delay from leaving to that dequeue.
+The workflow retains all three readbacks and both elapsed times in the voice
+evidence artifact so a failed run shows the measured margin for each transition.
 
 ### Offline replay
 
