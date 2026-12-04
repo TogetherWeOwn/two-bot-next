@@ -12,12 +12,13 @@ const ACK: &str = "{\"op\":11,\"d\":null}";
 /// Accept one connection and take its RESUME. Answer it with an ACK before
 /// any dispatch (unconfirmed connection), then, once `go` fires, replay the
 /// last committed dispatch (a duplicate, so nothing commits), send `then`,
-/// wait for `gate` (when given), ACK again and send `after`.
+/// wait for `gate` (when given), then ACK again. Send any later frames after
+/// their own gate opens.
 async fn quiet_gateway(
     go: tokio::sync::oneshot::Receiver<()>,
     then: Vec<Value>,
     gate: Option<tokio::sync::oneshot::Receiver<()>>,
-    after: Vec<Value>,
+    after: Option<(tokio::sync::oneshot::Receiver<()>, Vec<Value>)>,
 ) -> (String, mpsc::Receiver<Value>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("mock listen");
     let url = format!("ws://{}", listener.local_addr().expect("address"));
@@ -25,6 +26,7 @@ async fn quiet_gateway(
     let task = tokio::spawn(async move {
         let mut go = Some(go);
         let mut gate = gate;
+        let mut after = after;
         let (stream, _) = listener.accept().await.expect("mock accept");
         let (_, mut ws) = ServerBuilder::new()
             .accept(stream)
@@ -62,10 +64,13 @@ async fn quiet_gateway(
                 ws.send(Message::text(ACK.to_owned()))
                     .await
                     .expect("confirmed ack");
-                for frame in &after {
-                    ws.send(Message::text(frame.to_string()))
-                        .await
-                        .expect("later frame");
+                if let Some((gate, frames)) = after.take() {
+                    gate.await.expect("later frame gate");
+                    for frame in frames {
+                        ws.send(Message::text(frame.to_string()))
+                            .await
+                            .expect("later frame");
+                    }
                 }
             }
         }
@@ -169,7 +174,7 @@ async fn a_blocked_or_late_refresh_never_commits() {
 async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
-    let (url, mut auth, mock) = quiet_gateway(wait, Vec::new(), None, Vec::new()).await;
+    let (url, mut auth, mock) = quiet_gateway(wait, Vec::new(), None, None).await;
     // Old enough to need a refresh, young enough that this boot RESUMEs it.
     let age = CHECKPOINT_TOUCH_AFTER_MS + 60_000;
     db.store
@@ -261,16 +266,20 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
     let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
+    let (next_ack, next_ack_wait) = tokio::sync::oneshot::channel();
     let (url, mut auth, mock) = quiet_gateway(
         wait,
         vec![presence(43), presence(44)],
         Some(ack_wait),
-        vec![presence(45), serde_json::from_str(ACK).expect("ack")],
+        Some((
+            next_ack_wait,
+            vec![presence(45), serde_json::from_str(ACK).expect("ack")],
+        )),
     )
     .await;
     db.store
         .commit_dispatch(
-            &aged(QUIET_SESSION, 42, &url, 60_000),
+            &aged(QUIET_SESSION, 42, &url, CHECKPOINT_TOUCH_AFTER_MS + 60_000),
             FunnelBatch::default(),
         )
         .await
@@ -310,9 +319,14 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
         advanced.updated_at_ms >= acked_from,
         "the advance stamps the ACK"
     );
-    // The mock's second ACK follows at once: one advance per interval, so a
-    // peer's unsolicited ACKs cannot queue a write per presence update.
+    // Send the next ACK after the first advance has committed. The initial
+    // stamp was old enough to need a touch, but the advance refreshed it.
+    // Let the wall clock move so a redundant touch would change the stamp.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    next_ack.send(()).expect("mock waiting for the next ACK");
     stays_at(&db, 44, "a second ACK within the interval must wait").await;
+    let after_ack = db.store.load().await.unwrap().expect("checkpoint kept");
+    assert_eq!(after_ack.updated_at_ms, advanced.updated_at_ms);
 
     runner.abort();
     let _ = runner.await;
@@ -379,8 +393,7 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     let (go, wait) = tokio::sync::oneshot::channel();
     let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
     // 43 never arrives.
-    let (url, mut auth, mock) =
-        quiet_gateway(wait, vec![presence(44)], Some(ack_wait), Vec::new()).await;
+    let (url, mut auth, mock) = quiet_gateway(wait, vec![presence(44)], Some(ack_wait), None).await;
     db.store
         .commit_dispatch(
             &aged(QUIET_SESSION, 42, &url, 60_000),
@@ -429,7 +442,7 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
     let (go, wait) = tokio::sync::oneshot::channel();
     let (_held_ack, ack_wait) = tokio::sync::oneshot::channel::<()>();
     let expected = frames.len() as u64;
-    let (url, mut auth, mock) = quiet_gateway(wait, frames, Some(ack_wait), Vec::new()).await;
+    let (url, mut auth, mock) = quiet_gateway(wait, frames, Some(ack_wait), None).await;
     db.store
         .commit_dispatch(
             &aged(QUIET_SESSION, 42, &url, 60_000),
