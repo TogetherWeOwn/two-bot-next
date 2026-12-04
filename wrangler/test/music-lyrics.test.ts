@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  LYRICS_UNAVAILABLE, LyricsCache, lyricPage, lyricPages, lyricPreview, lyricsEnabled, NO_LYRICS, playbackPosition,
+  LYRICS_UNAVAILABLE, LyricsCache, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
 } from "../src/music/lyrics.ts";
 
 const track = (n: number) => `01234567-abcd-0000-0000-${String(n).padStart(12, "0")}`;
@@ -120,4 +120,10 @@ test("synced previews follow position, and full pages preserve plain or synced-o
   assert.ok(pages.every((page) => page.length <= 4_000 && page.isWellFormed()));
   assert.equal(pages.join(""), "🎵".repeat(2_900) + "\n\\#\\<@123\\> \\*last\\*");
   assert.deepEqual(lyricPage(long, 3), { kind: "lyrics", description: pages[1], page: 2, pages: 2 });
+  for (const requested of [0, NaN, 1.5]) {
+    assert.deepEqual(lyricPage(long, requested), { kind: "lyrics", description: pages[0], page: 1, pages: 2 });
+  }
+  const largest = lyricPages({ kind: "found", synced: [], plain: "*".repeat(65_536) });
+  assert.ok(largest.length <= MAX_LYRICS_PAGES);
+  assert.equal(largest.join(""), "\\*".repeat(65_536));
 });

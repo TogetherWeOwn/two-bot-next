@@ -180,6 +180,6 @@ export function lyricPages(lyrics: Lyrics): string[] {
 
 export function lyricPage(lyrics: Lyrics, requested: number) {
   const pages = lyricPages(lyrics);
-  const page = Math.min(requested, pages.length);
+  const page = Math.min(Math.max(1, Math.trunc(requested) || 1), pages.length);
   return { kind: "lyrics", description: pages[page - 1]!, page, pages: pages.length };
 }
