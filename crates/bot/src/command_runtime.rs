@@ -3040,7 +3040,7 @@ impl CommandRuntime {
             )
             .await
         {
-            warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "command reply edit failed");
+            warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "sticky reply edit failed");
         }
     }
 

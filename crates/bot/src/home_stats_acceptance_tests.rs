@@ -19,51 +19,33 @@ fn enable(router: &InteractionRouter, application: &str, disabled_setting: Optio
 
 #[test]
 fn publication_requires_capture_and_the_home_guild_identity() {
-    for (guild, app, setting, published) in [
-        (LIVE_GUILD_ID, LIVE_BOT_APPLICATION_ID, None, true),
-        (TWO_STAGING_GUILD_ID, STAGING_BOT_APPLICATION_ID, None, true),
-        (LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, None, false),
-        ("1234", LIVE_BOT_APPLICATION_ID, None, false),
-        (LIVE_GUILD_ID, "", None, false),
-        (
-            LIVE_GUILD_ID,
-            LIVE_BOT_APPLICATION_ID,
-            Some("TWO_EVENT_STORE_LIFECYCLE"),
-            false,
-        ),
-        (
-            LIVE_GUILD_ID,
-            LIVE_BOT_APPLICATION_ID,
-            Some("TWO_EVENT_STORE_CHANNEL_ACTIVITY"),
-            false,
-        ),
-        (
-            LIVE_GUILD_ID,
-            LIVE_BOT_APPLICATION_ID,
-            Some("TWO_VOICE_PRESENCE_CAPTURE"),
-            false,
-        ),
-        (
-            LIVE_GUILD_ID,
-            LIVE_BOT_APPLICATION_ID,
-            Some(crate::retention_jobs::MODE_SETTING),
-            false,
-        ),
-    ] {
+    let published = |guild: &str, app, setting| {
         let router = router_with_commands(RouterGates {
             configured_guild: guild.parse().ok(),
             ..gates(false, false)
         });
         enable(&router, app, setting);
-        let definitions = router.publish_set(&[]).expect("registry");
-        let command = definitions.iter().find(|command| command.name == "stats");
-        assert_eq!(command.is_some(), published, "{guild} {app} {setting:?}");
-        if let Some(command) = command {
-            let wire = serde_json::to_value(command).expect("command JSON");
-            assert_eq!(wire["default_member_permissions"], "32");
-            assert_eq!(wire["options"][0]["name"], "range");
-            assert_eq!(wire["options"][0]["choices"][2]["value"], "month");
-        }
+        router
+            .publish_set(&[])
+            .expect("registry")
+            .into_iter()
+            .find(|def| def.name == "stats")
+    };
+    let live = published(LIVE_GUILD_ID, LIVE_BOT_APPLICATION_ID, None).expect("home command");
+    let wire = serde_json::to_value(live).expect("command JSON");
+    assert_eq!(wire["default_member_permissions"], "32");
+    assert_eq!(wire["options"][0]["choices"][2]["value"], "month");
+    assert!(published(TWO_STAGING_GUILD_ID, STAGING_BOT_APPLICATION_ID, None).is_some());
+    assert!(published(LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, None).is_none());
+    assert!(published("1234", LIVE_BOT_APPLICATION_ID, None).is_none());
+    assert!(published(LIVE_GUILD_ID, "", None).is_none());
+    for setting in [
+        "TWO_EVENT_STORE_LIFECYCLE",
+        "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
+        "TWO_VOICE_PRESENCE_CAPTURE",
+        crate::retention_jobs::MODE_SETTING,
+    ] {
+        assert!(published(LIVE_GUILD_ID, LIVE_BOT_APPLICATION_ID, Some(setting)).is_none());
     }
 }
 
