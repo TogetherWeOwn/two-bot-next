@@ -809,7 +809,7 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
         config.clone(),
         Arc::new(client),
         || Some(session.card_view()),
-        |body| {
+        |body, _, _| {
             let mut sent = sent.borrow_mut();
             sent.push((body, now.elapsed()));
             let outcome = match sent.len() {
