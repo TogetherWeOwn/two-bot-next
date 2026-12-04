@@ -106,27 +106,28 @@ fn documented_legacy_rows_equal_parity_section1() {
     // `/lockdown-preview` (48, unpublished until its publication slice),
     // in-place `/command-edit` (49), plus `/command-clone` (50), and the
     // dark private automod verdict preview `/automod-preview`
-    // (51, unpublished until its publication slice).
+    // (51, unpublished until its publication slice), and the staff overview
+    // (52, published when capture is on).
     // No Next-only row appears in the legacy §1 table above;
     // the registry-equality test below covers every published builtin instead.
-    // 52 entries: 51 contiguous parity rows plus the `/lfg-edit` companion
+    // 53 entries: 52 contiguous parity rows plus the `/lfg-edit` companion
     // sharing LFG row 26.
-    assert_eq!(COMMAND_PERMISSIONS.len(), 52);
+    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.command)
             .collect::<HashSet<_>>()
             .len(),
-        52
+        53
     );
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.parity_row)
             .collect::<HashSet<_>>(),
-        (1..=51).collect::<HashSet<_>>(),
-        "parity rows are contiguous 1..=51"
+        (1..=52).collect::<HashSet<_>>(),
+        "parity rows are contiguous 1..=52"
     );
     for (name, parity_row, required_permissions) in
         [("command-inspect", 33, 1 << 5), ("lfg-list", 38, 1 << 33)]

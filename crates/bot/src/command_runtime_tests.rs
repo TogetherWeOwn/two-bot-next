@@ -77,6 +77,8 @@ mod giveaway_countdown_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "home_stats_acceptance_tests.rs"]
+mod home_stats_acceptance_tests;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
@@ -5874,6 +5876,7 @@ fn production_router_matches_composed_production_wiring() {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
             HandlerId::ScorecardAttendance,
             HandlerId::AutomationAdmin,
             HandlerId::AutomationCustom,

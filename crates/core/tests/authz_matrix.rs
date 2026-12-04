@@ -34,9 +34,9 @@ fn guild(fixture: &Value) -> u64 {
     fixture["guild_id"].as_u64().expect("guild_id")
 }
 
-fn router(guild_id: u64) -> InteractionRouter {
-    InteractionRouter::new(RouterGates {
-        configured_guild: Some(guild_id),
+fn router(fixture: &Value) -> InteractionRouter {
+    let router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(guild(fixture)),
         scorecard: true,
         automations: true,
         announcements: true,
@@ -47,7 +47,9 @@ fn router(guild_id: u64) -> InteractionRouter {
         self_roles: true,
         onboarding_picker: true,
         session_picker: true,
-    })
+    });
+    router.enable_home_stats(fixture["application_id"].as_u64().expect("application_id"));
+    router
 }
 
 fn roles(fixture: &Value) -> BTreeMap<String, u64> {
@@ -113,7 +115,7 @@ fn fixture_routes_equal_the_retained_builtin_set() {
 fn role_x_route_matrix_matches_expected_status() {
     let fixture = fixture();
     let guild_id = guild(&fixture);
-    let router = router(guild_id);
+    let router = router(&fixture);
     let roles = roles(&fixture);
     let mut checked = 0_usize;
     for route_row in fixture["routes"].as_array().unwrap() {
@@ -146,15 +148,14 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 49 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 490, "matrix size drifted");
+    // 50 routes x 10 roles: a silently emptied fixture must not pass.
+    assert_eq!(checked, 500, "matrix size drifted");
 }
 
 #[test]
 fn guild_fence_and_unresolved_permissions() {
     let fixture = fixture();
-    let guild_id = guild(&fixture);
-    let router = router(guild_id);
+    let router = router(&fixture);
     for case in fixture["context_cases"].as_array().unwrap() {
         let context = case["context"].as_str().unwrap();
         let ctx_guild = case["guild_id"].as_u64();

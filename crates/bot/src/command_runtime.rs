@@ -590,9 +590,15 @@ impl CommandRuntime {
         } else {
             None
         };
-        Some(Self::from_gates(
+        let runtime = Self::from_gates(
             pool, executor, gates, self_roles, tickets, member, onboarding, activation,
-        ))
+        );
+        crate::home_stats_command::enable(
+            &runtime.interactions.router,
+            activation.application_id(),
+            |name| std::env::var(name).ok(),
+        );
+        Some(runtime)
     }
 
     /// Composition seam shared by boot and mock-Discord tests. Only narrowed
@@ -1884,6 +1890,7 @@ impl CommandRuntime {
         let owner = match name.as_str() {
             "privacy" => Some(HandlerId::Privacy),
             "game-mix" => Some(HandlerId::GameMix),
+            "stats" => Some(HandlerId::HomeStats),
             "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
                 Some(HandlerId::AutomationAdmin)
             }
@@ -1934,6 +1941,11 @@ impl CommandRuntime {
                     voice.as_deref(),
                 )
                 .await;
+            }
+            "stats" => {
+                let report =
+                    crate::home_stats_command::report(&self.pool, self.guild_id, interaction).await;
+                self.finish(interaction, report).await;
             }
             "game-mix" => {
                 let guild_id = self.guild_id.to_string();
@@ -3028,7 +3040,7 @@ impl CommandRuntime {
             )
             .await
         {
-            warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "sticky reply edit failed");
+            warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "command reply edit failed");
         }
     }
 
@@ -3654,6 +3666,7 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     // Onboarding ingress owns the preview, including its private refusal.
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
+    router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
     router
 }
 

@@ -177,6 +177,12 @@ const HELP_GROUPS: &[HelpGroup] = &[
         anchor: None,
     },
     HelpGroup {
+        title: "Server activity",
+        requires: Some("Manage Server"),
+        commands: &["stats"],
+        anchor: None,
+    },
+    HelpGroup {
         title: "Voice rooms",
         requires: None,
         commands: &[

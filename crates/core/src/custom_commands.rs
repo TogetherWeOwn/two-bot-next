@@ -339,7 +339,7 @@ pub fn builtin_command_names() -> HashSet<String> {
 }
 
 /// Reserved names a saved row keeps for maintenance; new rows stay refused.
-pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
+pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music", "stats"];
 
 /// Names a custom command may not be *written* under: every builtin plus the
 /// voice-room and assistant sets, plus the dark routed names (see
@@ -354,6 +354,7 @@ pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music"];
 #[must_use]
 pub fn reserved_command_names() -> HashSet<String> {
     let mut names = builtin_command_names();
+    names.insert("stats".to_owned());
     names.extend(
         super::voice_rooms::voice_commands()
             .into_iter()

@@ -131,6 +131,11 @@ The reader has a two-second deadline and does not run as a background job.
 
 ## Home server overview rollup
 
+TWO staff with Manage Server or Administrator can use `/stats` in the
+home guild. It uses the existing guild command registry and responds
+privately. The command appears when message, membership and voice capture
+are all on and retention is executing. It defaults to Week.
+
 The overview reads captured activity for the past 24 hours, 7 days or 30
 days. It counts distinct message IDs, membership joins and leaves, and
 distinct accounts with a message or recorded time in voice. Captured

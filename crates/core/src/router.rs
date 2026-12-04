@@ -61,6 +61,9 @@ use std::sync::OnceLock;
 
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
@@ -153,6 +156,7 @@ pub enum HandlerId {
     Reopen,
     WelcomePreview,
     GameMix,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -467,6 +471,7 @@ pub struct InteractionRouter {
     staging_automod_preview: OnceLock<()>,
     lobby_beacon: OnceLock<()>,
     music: OnceLock<()>,
+    home_stats: OnceLock<()>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -492,6 +497,7 @@ impl InteractionRouter {
             staging_automod_preview: OnceLock::new(),
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
+            home_stats: OnceLock::new(),
             music_taken: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
@@ -524,6 +530,19 @@ impl InteractionRouter {
     /// Publish `/music` and yield it to the bot-crate music handler.
     pub fn enable_music(&self) {
         let _ = self.music.set(());
+    }
+
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
     }
 
     #[must_use]
@@ -615,6 +634,7 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
         ] {
             register(id);
         }
@@ -899,6 +919,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
+            "stats" if self.home_stats.get().is_some() => Row {
+                handler: HandlerId::HomeStats,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
             // Scorecard check-in gates `ManageEvents` both in the published
             // definition (`feature_commands.rs`) and at dispatch (`rsvp.rs`
             // `require_manage_events`): Discord picker hiding is not
@@ -1127,6 +1152,9 @@ impl InteractionRouter {
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
         }
+        if self.home_stats.get().is_some() {
+            reserved.insert("stats".to_owned());
+        }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
                 crate::commands::LOBBY_BEACON_COMMANDS
@@ -1300,6 +1328,10 @@ impl InteractionRouter {
             Vec::new()
         };
         let mut merged = merge_registry(&extra, &visible)?;
+        // The overview uses a spare slot in the existing guild registry.
+        if self.home_stats.get().is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
+        }
         // Preview may use a spare slot but must not evict persisted custom
         // commands or change the existing /myroom deferral decision.
         if self.staging_automod_preview.get().is_some()
