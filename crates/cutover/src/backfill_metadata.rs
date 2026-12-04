@@ -1,6 +1,6 @@
 //! Atomic, guild-scoped storage for a page of historical message metadata.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
 use twilight_model::id::{
     marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
@@ -12,7 +12,7 @@ use crate::retention::{ANALYTICS_RAW_RETENTION_DAYS, RETENTION_CADENCE_SECONDS};
 pub const PAGE_SIZE: u16 = 100;
 pub const MAX_AGE_DAYS: i32 = 365;
 // Send history the next sweep can expire directly to anonymous counts.
-const RAW_HISTORY_SECONDS: i64 =
+pub(crate) const RAW_HISTORY_SECONDS: i64 =
     ANALYTICS_RAW_RETENTION_DAYS as i64 * 86_400 - RETENTION_CADENCE_SECONDS as i64;
 
 pub struct HistoricalMessage {
@@ -44,7 +44,7 @@ impl From<sqlx::Error> for HistoryError {
 }
 
 impl HistoryChannel {
-    fn family(self) -> String {
+    pub(crate) fn family(self) -> String {
         format!("history-metadata:{}:{}", self.guild, self.channel)
     }
 
@@ -67,6 +67,19 @@ impl HistoryChannel {
         before: Option<Id<MessageMarker>>,
         page: &[HistoricalMessage],
     ) -> Result<Id<MessageMarker>, HistoryError> {
+        let mut tx = pool.begin().await?;
+        lock_history_writes(&mut tx, Some(&self.guild.to_string())).await?;
+        let (next, _, _, _) = self.write_page(&mut tx, before, page).await?;
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    pub(crate) async fn write_page(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        before: Option<Id<MessageMarker>>,
+        page: &[HistoricalMessage],
+    ) -> Result<(Id<MessageMarker>, i64, i64, String), HistoryError> {
         let next = page.last().ok_or(HistoryError::Invalid)?.id;
         if page.len() > usize::from(PAGE_SIZE)
             || before.is_some_and(|bound| page[0].id >= bound)
@@ -79,8 +92,15 @@ impl HistoryChannel {
             .iter()
             .map(|row| row.author.map(|id| id.to_string()))
             .collect();
-        let mut tx = pool.begin().await?;
-        lock_history_writes(&mut tx, None).await?;
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = $1), true)",
+        )
+        .bind(self.guild.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        if !enabled {
+            return Err(HistoryError::Invalid);
+        }
         let changed = if let Some(before) = before {
             sqlx::query(
                 "UPDATE public.backfill_cursors SET cursor = $2, updated_at = now()
@@ -89,43 +109,42 @@ impl HistoryChannel {
             .bind(self.family())
             .bind(next.to_string())
             .bind(before.to_string())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
         } else {
             sqlx::query(
-                "INSERT INTO public.backfill_cursors (family, cursor) VALUES ($1, $2)
+                "INSERT INTO public.backfill_cursors (family, cursor, updated_at) VALUES ($1, $2, now())
                          ON CONFLICT (family) DO NOTHING",
             )
             .bind(self.family())
             .bind(next.to_string())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
         };
         if changed.rows_affected() != 1 {
             return Err(HistoryError::Concurrent);
         }
-        sqlx::query(WRITE_PAGE_SQL)
+        let (raw, days, fingerprint) = sqlx::query_as(WRITE_PAGE_SQL)
             .bind(self.guild.to_string())
             .bind(self.channel.to_string())
             .bind(ids)
             .bind(authors)
             .bind(RAW_HISTORY_SECONDS)
             .bind(MAX_AGE_DAYS * 24)
-            .execute(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-        tx.commit().await?;
-        Ok(next)
+        Ok((next, raw, days, fingerprint))
     }
 }
 
 // Use the same lock order as other capture writers and opt-out purges.
-async fn lock_history_writes(
+pub(crate) async fn lock_history_writes(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settings_guild: Option<&str>,
 ) -> Result<(), HistoryError> {
     sqlx::raw_sql(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
-         SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'",
+         SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s'; SET LOCAL TIME ZONE 'UTC'",
     )
     .execute(&mut **tx)
     .await?;
@@ -163,20 +182,28 @@ const WRITE_PAGE_SQL: &str = "
         SELECT 'MESSAGE_CREATE', $1, $2, message_id, author_id, event_time,
                'activity:message:' || $1 || ':' || $2 || ':' || message_id
         FROM eligible
-        WHERE event_time > statement_timestamp() - make_interval(secs => $5::bigint)
-          AND event_time <= statement_timestamp()
+        WHERE event_time > now() - make_interval(secs => $5::bigint)
+          AND event_time <= now()
         ON CONFLICT (dedup_key) DO NOTHING
-    )
+        RETURNING dedup_key
+    ), days AS (
     INSERT INTO public.backfill_metadata_daily_counts
         (guild_id, channel_id, day, message_count, updated_at)
-    SELECT $1, $2, (event_time AT TIME ZONE 'UTC')::date, count(*), statement_timestamp()
+    SELECT $1, $2, (event_time AT TIME ZONE 'UTC')::date, count(*), now()
     FROM eligible
-    WHERE event_time <= statement_timestamp() - make_interval(secs => $5::bigint)
-      AND event_time >= statement_timestamp() - make_interval(hours => $6)
+    WHERE event_time <= now() - make_interval(secs => $5::bigint)
+      AND event_time >= now() - make_interval(hours => $6)
     GROUP BY 3
     ON CONFLICT (guild_id, channel_id, day) DO UPDATE
     SET message_count = backfill_metadata_daily_counts.message_count + excluded.message_count,
-        updated_at = excluded.updated_at";
+        updated_at = excluded.updated_at
+    RETURNING day, message_count
+    )
+    SELECT (SELECT count(*) FROM raw), (SELECT count(*) FROM days),
+           encode(sha256(convert_to(jsonb_build_array(
+               (SELECT jsonb_agg(dedup_key ORDER BY dedup_key) FROM raw),
+               (SELECT jsonb_agg(to_jsonb(days) ORDER BY day) FROM days)
+           )::text, 'UTF8')), 'hex')";
 
 pub(crate) async fn record_snapshot_page(
     pool: &PgPool,
