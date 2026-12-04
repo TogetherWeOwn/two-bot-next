@@ -179,6 +179,10 @@ class FixtureTests(unittest.TestCase):
         files[registry] = "mod plain;\n"
         for declarations, extra_file, expected in (
             ("mod plain;\n", None, []),
+            ('#[path = "plain.rs"]\nmod plain;\n', None, []),
+            ('#[path = "db_store.rs"]\nmod plain;\n', None, ["invalid or duplicate"]),
+            ('#[path = "plain.rs"]\n', None, ["integration path has no module"]),
+            ('#[path = "plainXrs"]\nmod plain;\n', None, ["invalid or duplicate"]),
             ("", None, ["unregistered=['plain']"]),
             ("mod plain;\nmod missing;\n", None, ["missing=['missing']"]),
             ("mod plain;\nmod db_store;\n", None, ["must be disjoint"]),

@@ -354,14 +354,22 @@ def consolidated_layout(tests, targets):
         raise ValueError("shared integration target must load the suite registry")
     registry = tests / "integration_tests.rs"
     modules = set()
+    module_path = None
     for line in registry.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("//"):
             continue
+        path = re.fullmatch(r'#\[path = "([a-z_][a-z0-9_]*)\.rs"\]', line)
+        if path and module_path is None:
+            module_path = path[1]
+            continue
         match = re.fullmatch(r"mod ([a-z_][a-z0-9_]*);", line)
-        if not match or match[1] in modules:
+        if not match or match[1] in modules or module_path not in (None, match[1]):
             raise ValueError(f"invalid or duplicate integration module: {line}")
         modules.add(match[1])
+        module_path = None
+    if module_path is not None:
+        raise ValueError(f"integration path has no module: {module_path}.rs")
     standalone = set()
     for target in targets:
         if target == harness:
