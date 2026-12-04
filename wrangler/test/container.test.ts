@@ -3323,22 +3323,14 @@ test("DO /ops/metrics: oversized body returns 502 with a generic body", async (t
   assert.equal(await response.text(), "metrics unavailable\n");
 });
 
-test("DO /ops/metrics: small body proxies status with the exposition content type", async (t) => {
-  const h = await harness(t);
-  t.mock.method(h.bot, "containerFetch", async () => new Response("# HELP x\n", { status: 200 }));
-  const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
-  assert.equal(response.status, 200);
-  assert.equal(response.headers.get("content-type"), "text/plain; version=0.0.4; charset=utf-8");
-  assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.equal(await response.text(), "# HELP x\n");
-});
-
-test("DO /ops/metrics: full metric budget proxies the entire body", async (t) => {
+test("DO /ops/metrics: full metric budget proxies the entire exposition", async (t) => {
   const h = await harness(t);
   const body = paddedMetrics(96 * 1024);
   t.mock.method(h.bot, "containerFetch", async () => new Response(body));
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/plain; version=0.0.4; charset=utf-8");
+  assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), body);
 });
 

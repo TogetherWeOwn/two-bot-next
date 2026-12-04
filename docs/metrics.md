@@ -577,19 +577,15 @@ as dynamic labels.
 
 ### Member command quality
 
-`handled` requires a confirmed callback within 3 seconds and a flow that
-finishes without a recorded failure. A recorded failure after a timely defer
-still counts as `errored`. A terminal or rejected flow with no confirmed
-callback within 3 seconds counts as both `errored` and `missed_3s_deadline`.
-Timely policy or input refusals without a recorded failure count as handled.
-Silent Help refusals for a different guild or application are outside the sample.
+`handled` requires a confirmed callback within 3 seconds and a flow with no recorded failure.
+Failures after a timely defer count as `errored`. Late or unconfirmed callbacks count as
+both `errored` and `missed_3s_deadline`. Timely policy or input refusals without a recorded
+failure count as handled. Silent Help refusals for a different guild or application are excluded.
 
-The optloop reads the authenticated `/ops/metrics` scrape. Compute error rate
-as `errored / (handled + errored)` and leave it unavailable when the denominator
-is zero. Ack p95 is reported as the upper bound of the first histogram bucket
-containing the 95th percentile, or as above 3 seconds when only the infinite
-bucket qualifies. An empty histogram has no p95. Counters and buckets cover the
-serving process, keyed by its compiled deploy ID and process incarnation.
+The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
+when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
+that contains the 95th percentile, shown as above 3 seconds if only the infinite bucket
+qualifies. Empty histograms have no p95. The deploy ID and process incarnation identify the sample.
 
 ## Readiness breakdown (`/readyz`)
 
