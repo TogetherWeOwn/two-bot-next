@@ -155,6 +155,31 @@ test("only the chosen application inventory reaches a normal launch, with its gu
   }
 });
 
+test("only qualification launches give the SDK a longer, abortable allocation budget", async () => {
+  for (const qualification of [true, undefined] as const) {
+    const fresh = bot(undefined, false, 3);
+    fresh.instance.startAndWaitForPorts = (async (options: {
+      cancellationOptions?: { instanceGetTimeoutMS?: number; portReadyTimeoutMS?: number; abort?: AbortSignal };
+    }) => {
+      const cancellation = options.cancellationOptions;
+      if (qualification) {
+        assert.ok(cancellation);
+        assert.equal(cancellation.instanceGetTimeoutMS, 40_000);
+        assert.equal(cancellation.portReadyTimeoutMS, 50_000);
+        assert.ok(cancellation.abort instanceof AbortSignal);
+        assert.equal(cancellation.abort.aborted, false);
+      } else {
+        assert.equal(cancellation, undefined);
+      }
+      assert.equal((fresh.values.get("session") as { phase: string }).phase, "starting");
+      fresh.runtime.running = true;
+    }) as MusicBot["startAndWaitForPorts"];
+    await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, ...(qualification ? { qualification } : {}) });
+    assert.deepEqual(fresh.calls, []); // no release during allocation
+    assert.equal((fresh.values.get("session") as { phase: string }).phase, "running");
+  }
+});
+
 test("the private card route rejects a wrong launch key before reading the body", async () => {
   const live = bot({ ...SESSION, cardMarker: MARKER });
   const handler = MusicBot.outboundByHost![MUSIC_HOST]!;
