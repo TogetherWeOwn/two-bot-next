@@ -31,6 +31,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_automod_previews_total{result,filter,mode}` | AutoMod preview outcomes. Counts once before callback dispatch, including explicit guild and disabled refusals; a successful audited replay does not count. Audit failures count only as `unavailable`. See the 24 fixed label tuples below |
 | `two_bot_handler_duration_seconds` | Cumulative histogram over nonduplicate dispatch parse/pipeline/durable commit, including failures; seconds |
 | `two_bot_interaction_ack_seconds{kind}` | Time from gateway receipt of `INTERACTION_CREATE` to Discord's first confirmed initial callback for a slash command or component handled by the shared command runtime. Includes discovery help, custom commands, and busy replies. Separate voice, onboarding, and ordered RSVP runtimes use their own callback paths |
+| `two_bot_interaction_ack_phase_seconds{kind,phase}` | The same confirmed callbacks, split into `receipt_to_callback` and `callback_to_confirmation` |
 | `two_bot_interaction_outcomes_total{kind,command,outcome}` | Terminal shared-runtime slash and component results. One `handled` or `errored` count per observed interaction, plus `missed_3s_deadline` when the initial callback was unconfirmed or confirmed after 3 seconds. Labels are compiled command names and fixed component families, with custom commands and unknown labels grouped under `other` |
 | `two_bot_rest_requests_total{route,result}` | Executor HTTP sends, including retries; result `2xx`, `3xx`, `4xx`, `429`, `5xx` at response headers or `transport` (failure/cancellation/timeout before headers); later body failures do not hide 429/5xx |
 | `two_bot_rest_guard_invalid_requests_total` | Shared guard observations of 401, 403 or 429 response headers, across guarded REST callers |
@@ -586,6 +587,13 @@ as dynamic labels.
 - `two_bot_interaction_ack_seconds` histogram buckets (`le`, seconds):
   `0.05`, `0.1`, `0.15`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
   Both `kind` values (`slash` and `component`) render from process start.
+- `two_bot_interaction_ack_phase_seconds` uses the same buckets and kinds.
+  `receipt_to_callback` ends when the first constructed initial callback request
+  enters the executor's send path. `callback_to_confirmation` includes admission,
+  any retry waits and attempts, and Discord response validation. Each confirmed
+  callback contributes once to both phases. The four series start at zero,
+  and empty histograms have no p95. Use the total ACK histogram for the
+  150 ms p95 target.
 
 ### Member command quality
 

@@ -4335,6 +4335,7 @@ impl ActionExecutor {
                 .create_response(interaction_id, interaction_token, &response),
         )?;
         // request_of maps pre-send build failures to Rejected (finding 7).
+        InteractionAck::callback_started(interaction_id.get());
         let (mut res, _) = self
             .send_with_deadline(&req, None, deadline, callback_admission)
             .await?;
@@ -5757,7 +5758,7 @@ mod tests {
 
     async fn strict_fixture_exchange(
         token: &str,
-        gate: Arc<crate::strict_transport_fixture::Admission>,
+        gate: Arc<dyn SendAdmission>,
         reply: &'static [u8],
     ) -> (HyperTransport, tokio::task::JoinHandle<Vec<u8>>) {
         use crate::strict_transport_fixture::{loopback, read_request};
@@ -6269,6 +6270,89 @@ mod tests {
             assert_eq!(attempts, 1);
             assert_eq!(now.elapsed(), Duration::ZERO);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_callback_phases_include_pre_wire_retry_time() {
+        use std::sync::atomic::AtomicUsize;
+        use two_bot_core::metrics::Metrics;
+
+        #[derive(Debug)]
+        struct BlockFirst {
+            inner: Admission,
+            attempts: AtomicUsize,
+        }
+
+        impl SendAdmission for BlockFirst {
+            fn token_key(&self) -> &TokenKey {
+                self.inner.token_key()
+            }
+
+            fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+                Box::pin(async {
+                    if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return Err(AdmissionError::Blocked);
+                    }
+                    self.inner.admit().await
+                })
+            }
+        }
+
+        static METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::default);
+        let token = "fixture-ack-phase-retry";
+        let gate = Arc::new(BlockFirst {
+            inner: Admission::new(token, None, None),
+            attempts: AtomicUsize::new(0),
+        });
+        let (transport, server) = strict_fixture_exchange(
+            token,
+            gate.clone(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let executor = ActionExecutor::assemble(token.to_owned(), None, transport).unwrap();
+        let interaction = serde_json::from_value(serde_json::json!({
+            "application_id": "1", "attachment_size_limit": 10485760,
+            "authorizing_integration_owners": {}, "id": "1", "token": "fixture",
+            "type": 3, "version": 1, "data": {"custom_id": "fixture", "component_type": 2}
+        }))
+        .unwrap();
+        let received = Instant::now() - Duration::from_millis(80);
+        let ack = InteractionAck::new(&interaction, received, &METRICS).expect("component receipt");
+        let response = crate::interactions::text_response(
+            two_bot_core::router::replies::InteractionReply::new("fixture", true),
+        );
+        let mut callback = std::pin::pin!(InteractionAck::track(
+            Some(ack),
+            executor.answer_interaction_since_receipt(1, "fixture", &response, received),
+        ));
+        assert!(futures_util::poll!(&mut callback).is_pending());
+        assert_eq!(gate.attempts.load(Ordering::Relaxed), 1);
+        // Check before confirmation and advance past the retry timer without
+        // polling the next attempt. Resume real time for loopback I/O.
+        let scrape = METRICS.render(None);
+        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
+            assert!(scrape.contains(&format!(
+                "two_bot_interaction_ack_phase_seconds_count{{kind=\"component\",phase=\"{phase}\"}} 0\n"
+            )));
+        }
+        advance(Duration::from_millis(120)).await;
+        resume();
+        callback.await.unwrap();
+        assert!(server.await.unwrap().starts_with(b"POST "));
+        assert_eq!(gate.attempts.load(Ordering::Relaxed), 2);
+        let scrape = METRICS.render(None);
+        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
+            assert!(scrape.contains(&format!(
+                "two_bot_interaction_ack_phase_seconds_count{{kind=\"component\",phase=\"{phase}\"}} 1\n"
+            )));
+        }
+        assert!(scrape.contains(
+            "two_bot_interaction_ack_phase_seconds_sum{kind=\"component\",phase=\"receipt_to_callback\"} 0.08\n"
+        ));
+        assert!(scrape.contains(
+            "two_bot_interaction_ack_phase_seconds_bucket{kind=\"component\",phase=\"callback_to_confirmation\",le=\"0.1\"} 0\n"
+        ));
     }
 
     #[tokio::test(start_paused = true)]

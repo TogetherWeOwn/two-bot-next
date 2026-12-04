@@ -36,6 +36,7 @@ table and the test are updated together.
 | `two_bot_gateway_latency_seconds` | 1 | gauge, `NaN` until measured |
 | `two_bot_handler_duration_seconds` | 11 | 8 buckets + `+Inf` + sum + count |
 | `two_bot_interaction_ack_seconds{kind}` | 18 | 2 fixed kinds × (6 finite buckets + `+Inf` + sum + count) |
+| `two_bot_interaction_ack_phase_seconds{kind,phase}` | 36 | 2 fixed kinds × 2 fixed phases × (6 finite buckets + `+Inf` + sum + count) |
 | `two_bot_interaction_outcomes_total{kind,command,outcome}` | 6 | 2 fixed kinds × 3 zeroed `other` outcomes. Allowlisted commands and components add series on first use |
 | `two_bot_voice_join_to_move_seconds` | 11 | label-free; 8 buckets + `+Inf` + sum + count |
 | `two_bot_rest_requests_total{route,result}` | 180 | 30 route templates x 6 results |

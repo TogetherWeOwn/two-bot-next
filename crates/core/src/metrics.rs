@@ -667,6 +667,7 @@ const BUCKETS_MICROS: &[u64] = &[
 ];
 const INTERACTION_ACK_BUCKETS_MICROS: &[u64] =
     &[50_000, 100_000, 150_000, 250_000, 1_000_000, 3_000_000];
+const INTERACTION_ACK_PHASES: [&str; 2] = ["receipt_to_callback", "callback_to_confirmation"];
 /// Space reserved for component outcome samples in the scrape budget test.
 pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
@@ -814,6 +815,8 @@ struct Values {
     latency_micros: Option<u64>,
     handler: Histogram,
     interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
+    interaction_ack_phases:
+        [[Histogram; INTERACTION_ACK_PHASES.len()]; InteractionCommandKind::ALL.len()],
     interaction_outcomes: [BTreeMap<&'static str, [u64; 3]>; InteractionCommandKind::ALL.len()],
     voice_join_to_move: Histogram,
     voice_join_occupancy: [u64; 8],
@@ -1213,13 +1216,24 @@ impl Metrics {
             .observe(duration, BUCKETS_MICROS);
     }
 
-    /// Elapsed time from gateway reception to the first confirmed callback.
-    pub fn interaction_ack_latency(&self, kind: InteractionCommandKind, duration: Duration) {
-        self.0
+    /// Record the total and both phases for one confirmed callback in the same scrape snapshot.
+    pub fn interaction_ack_latency(
+        &self,
+        kind: InteractionCommandKind,
+        receipt_to_callback: Duration,
+        callback_to_confirmation: Duration,
+    ) {
+        let mut values = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .interaction_ack[kind as usize]
-            .observe(duration, INTERACTION_ACK_BUCKETS_MICROS);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.interaction_ack[kind as usize].observe(
+            receipt_to_callback.saturating_add(callback_to_confirmation),
+            INTERACTION_ACK_BUCKETS_MICROS,
+        );
+        let [before, after] = &mut values.interaction_ack_phases[kind as usize];
+        before.observe(receipt_to_callback, INTERACTION_ACK_BUCKETS_MICROS);
+        after.observe(callback_to_confirmation, INTERACTION_ACK_BUCKETS_MICROS);
     }
 
     /// Record one terminal result and, independently, any missed deadline.
@@ -2221,6 +2235,21 @@ impl Metrics {
                 INTERACTION_ACK_BUCKETS_MICROS,
             );
         }
+        let ack_phase = "two_bot_interaction_ack_phase_seconds";
+        header(&mut out, ack_phase, "histogram", "");
+        for (kind, histograms) in InteractionCommandKind::ALL
+            .into_iter()
+            .zip(&values.interaction_ack_phases)
+        {
+            for (phase, histogram) in INTERACTION_ACK_PHASES.into_iter().zip(histograms) {
+                histogram.render_series(
+                    &mut out,
+                    ack_phase,
+                    &format!("kind=\"{}\",phase=\"{phase}\"", kind.label()),
+                    INTERACTION_ACK_BUCKETS_MICROS,
+                );
+            }
+        }
         let interaction_outcomes = "two_bot_interaction_outcomes_total";
         header(&mut out, interaction_outcomes, "counter", "");
         for (kind, commands) in InteractionCommandKind::ALL
@@ -3127,7 +3156,15 @@ mod tests {
             values.eventsub_received = u64::MAX;
             values.eventsub_classified.fill(u64::MAX);
             values.automod_previews.fill(u64::MAX);
-            for ack in &mut values.interaction_ack {
+            let Values {
+                interaction_ack,
+                interaction_ack_phases,
+                ..
+            } = &mut *values;
+            for ack in interaction_ack
+                .iter_mut()
+                .chain(interaction_ack_phases.iter_mut().flatten())
+            {
                 ack.count = u64::MAX;
                 ack.sum_micros = u64::MAX;
                 ack.buckets.fill(u64::MAX);

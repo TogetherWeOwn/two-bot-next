@@ -2795,6 +2795,13 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     let metrics = ACKS.render(None);
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
+    for (kind, count) in [("slash", 1), ("component", 3)] {
+        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
+            assert!(metrics.contains(&format!(
+                "two_bot_interaction_ack_phase_seconds_count{{kind=\"{kind}\",phase=\"{phase}\"}} {count}\n"
+            )));
+        }
+    }
     for (outcome, count) in [("handled", 1), ("errored", 1), ("missed_3s_deadline", 1)] {
         assert!(metrics.contains(&format!(
             "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
@@ -3771,9 +3778,15 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         ],
     );
     let count = |n| {
-        assert!(ACKS.render(None).contains(&format!(
+        let metrics = ACKS.render(None);
+        assert!(metrics.contains(&format!(
             "two_bot_interaction_ack_seconds_count{{kind=\"slash\"}} {n}\n"
         )));
+        for phase in ["receipt_to_callback", "callback_to_confirmation"] {
+            assert!(metrics.contains(&format!(
+                "two_bot_interaction_ack_phase_seconds_count{{kind=\"slash\",phase=\"{phase}\"}} {n}\n"
+            )));
+        }
     };
     count(0);
     for member in [88, 89] {
