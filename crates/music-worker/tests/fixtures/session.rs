@@ -123,6 +123,27 @@ async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
 }
 
 #[tokio::test]
+async fn private_enqueues_cannot_apply_after_the_signed_command_deadline() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for (expires, status) in [("garbage", 400), ("1", 408), ("18446744073709551615", 204)] {
+        let request = axum::http::Request::post("/control")
+            .header(SESSION, KEY)
+            .header("x-music-command-expires", expires)
+            .body(Body::from(enqueue_body()))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+        assert_eq!(
+            shared.lock().unwrap().queue.current().is_some(),
+            status == 204
+        );
+    }
+}
+
+#[tokio::test]
 async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
     let (observed, mut requests) = mpsc::unbounded_channel();
     let callback = Router::new().route(

@@ -1,6 +1,8 @@
 // Wire format matches music-core::control::Envelope (direction ToMusic).
 const utf8 = new TextEncoder();
 export const MAX_CONTROL_BODY = 64 * 1024;
+export const PLAY_ROUTE = "/internal/session/play";
+export const PLAY_WINDOW_MS = 50_000;
 
 function hex(value: string | null, length: number): Uint8Array | undefined {
   if (value?.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) return;

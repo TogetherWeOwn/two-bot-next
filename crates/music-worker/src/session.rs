@@ -435,6 +435,17 @@ async fn control(
     if !bool::from(key.as_bytes().ct_eq(shared.key.expose().as_bytes())) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let expires = request
+        .headers()
+        .get("x-music-command-expires")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
     let body = timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024))
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
@@ -461,6 +472,13 @@ async fn control(
         };
         let _ = timeout_at(deadline, settled).await;
     };
+    if expires.is_some_and(|expires| {
+        UNIX_EPOCH
+            .elapsed()
+            .map_or(true, |now| now.as_millis() >= u128::from(expires))
+    }) {
+        return Err(StatusCode::REQUEST_TIMEOUT);
+    }
     if session.stopped {
         return Err(StatusCode::GONE);
     }

@@ -54,6 +54,8 @@ export class MusicBot extends Container<MusicEnv> {
   override interceptHttps = true;
   // In-memory ordering between a launch in flight and a stop of its epoch.
   private launching: Promise<unknown> | undefined;
+  private admitting = false;
+  private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
 
   static {
@@ -89,19 +91,27 @@ export class MusicBot extends Container<MusicEnv> {
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
   async launch(session: Session & { qualification?: true }): Promise<void> {
-    const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
+    if (this.admitting) throw Error("launch already in progress");
+    this.admitting = true;
+    try { await MusicBot.#launch(this, session); }
+    finally { this.admitting = false; }
+  }
+
+  static async #launch(bot: MusicBot, session: Session): Promise<void> {
+    const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
-    const accent = !session.qualification && this.env.MUSIC_PLACEHOLDER_IMAGE_URL
-      ? await this.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
+    const accent = !session.qualification && bot.env.MUSIC_PLACEHOLDER_IMAGE_URL
+      ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
       : "state";
-    const card = session.qualification ? undefined : cardEnv(this.env, session.identity, accent);
-    if ((await this.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || this.stopped >= session.epoch) throw RangeError("stale epoch");
-    if (this.launching || this.ctx.container?.running) throw Error("previous container still running");
+    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity, accent);
+    if ((await bot.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || bot.stopped >= session.epoch) throw RangeError("stale epoch");
+    if (bot.launching || bot.ctx.container?.running) throw Error("previous container still running");
     const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
     // A late exit event from the previous process ignores a "starting" session.
-    await this.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
-    const run = this.startAndWaitForPorts({
+    await bot.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
+    if (bot.stopped >= session.epoch) throw Error("stopped during launch");
+    const run = bot.startAndWaitForPorts({
       // Serial qualification joins repeatedly destroy and reallocate the same container.
       // Give the SDK time to recover transient allocation failures within this epoch.
       ...(session.qualification ? { cancellationOptions: {
@@ -112,27 +122,69 @@ export class MusicBot extends Container<MusicEnv> {
       } } : {}),
       startOptions: { envVars: {
         ...card,
-        ...(!session.qualification && hasListenBrainzToken(this.env) ? { MUSIC_SCROBBLE: "1" } : {}),
+        ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
-        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
+        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(bot.env)),
       } },
     });
-    this.launching = run.catch(() => {});
+    bot.launching = run.catch(() => {});
     try {
       await run;
     } catch (error) {
-      await MusicBot.#retire(this, session);
+      await MusicBot.#retire(bot, session);
       throw error;
     } finally {
-      this.launching = undefined;
+      bot.launching = undefined;
     }
     // A stop of this epoch during startup wins: the process never serves it.
-    if (this.stopped >= session.epoch) {
-      await MusicBot.#retire(this, session);
+    if (bot.stopped >= session.epoch) {
+      await MusicBot.#retire(bot, session);
       throw Error("stopped during launch");
     }
-    await this.ctx.storage.put(SESSION, { ...launch, phase: "running" });
+    await bot.ctx.storage.put(SESSION, { ...launch, phase: "running" });
+  }
+
+  /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
+  async enqueue(room: Session, member: string, recording: string, duration: number, expires: number): Promise<number> {
+    const { guild, channel, epoch, identity } = room;
+    const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
+    if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
+      || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
+    const current = await MusicBot.#session(this);
+    if (this.stopped >= epoch || Date.now() >= expires || current && current.epoch !== epoch) return 409;
+    if (!current || this.commandLaunch?.epoch === epoch) {
+      if (!this.commandLaunch) {
+        const ready = this.launch(room).finally(() => { this.commandLaunch = undefined; });
+        this.commandLaunch = { epoch, ready };
+      }
+      if (this.commandLaunch.epoch !== epoch) return 409;
+      await this.commandLaunch.ready;
+    }
+    const left = expires - Date.now();
+    if (left <= 0) return 408;
+    const read = AbortSignal.timeout(Math.min(left, 3_000));
+    const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
+    });
+    const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
+    if (!voice.ok) void voice.body?.cancel().catch(() => {});
+    if (!data || read.aborted) return voice.status === 404 ? 403 : 503;
+    const state = JSON.parse(new TextDecoder().decode(data));
+    if (state?.user_id !== member || state.channel_id !== channel) return 403;
+    const session = await MusicBot.#session(this);
+    const remaining = expires - Date.now();
+    if (remaining <= 0) return 408;
+    const container = this.ctx.container;
+    if (session?.epoch !== epoch || session.guild !== guild || session.channel !== channel || session.identity !== identity
+      || session.phase !== "running" || session.qualification || this.stopped >= epoch || !container?.running) return 409;
+    const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
+      method: "POST", signal: AbortSignal.timeout(remaining),
+      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
+      body: JSON.stringify({ action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member }),
+    });
+    void response.body?.cancel().catch(() => {});
+    return response.status === 204 || response.status === 409 ? response.status : 503;
   }
 
   /**

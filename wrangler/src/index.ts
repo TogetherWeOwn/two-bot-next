@@ -919,7 +919,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   }
   // The music signing key reaches the container only while enabled; never logged.
   // Read at container start: enabling or rotating it takes effect on the next start.
-  if (musicReady(env)) vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC!;
+  if (musicReady(env)) {
+    vars["TWO_MUSIC_ENABLED"] = "1";
+    vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC!;
+  }
   return vars;
 }
 

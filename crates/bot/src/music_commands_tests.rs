@@ -383,10 +383,13 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
     let key = hex::encode(rand::random::<[u8; 32]>());
     let upper = key.to_uppercase();
-    let on = HashMap::from([("TWO_MUSIC", "1"), ("MUSIC_CONTROL_HMAC", key.as_str())]);
+    let on = HashMap::from([
+        ("TWO_MUSIC_ENABLED", "1"),
+        ("MUSIC_CONTROL_HMAC", key.as_str()),
+    ]);
     assert!(from_vars(10, "token".into(), music_only(), &on).is_some());
     for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
-        let vars = HashMap::from([("TWO_MUSIC", gate), ("MUSIC_CONTROL_HMAC", key)]);
+        let vars = HashMap::from([("TWO_MUSIC_ENABLED", gate), ("MUSIC_CONTROL_HMAC", key)]);
         assert!(from_vars(10, "token".into(), music_only(), &vars).is_none());
     }
 }
@@ -457,6 +460,45 @@ async fn reservation_requires_matching_attempt_echo() {
         let (music, _) = serve("200 OK", r#""live""#.to_owned()).await;
         let reserved = music.reserve_autoplay(b"{}", attempt).await;
         assert_eq!(reserved, attempt == "live");
+    }
+}
+
+#[tokio::test]
+async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueue_confirmation() {
+    let at = Invocation {
+        guild_id: 100_000_000_000_000_001,
+        channel_id: 200_000_000_000_000_001,
+        member_id: 300_000_000_000_000_001,
+        roles: vec![400_000_000_000_000_001],
+    };
+    for (status, expected) in [
+        ("204 No Content", Ok(Reply::Done)),
+        ("200 OK", Err(ControlError::Unavailable)),
+    ] {
+        let (music, served) = serve(status, String::new()).await;
+        let request = Control::Play("ABCDEF00-0000-4000-8000-000000000001".to_owned());
+        assert_eq!(music.control(at.clone(), request).await, expected);
+        let wire = served.await.unwrap();
+        assert!(wire.starts_with("POST /internal/session/play HTTP/1.1\r\n"));
+        assert!(wire.contains("x-music-signature:"));
+        let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+        let mut body: Json = serde_json::from_str(body).unwrap();
+        assert!(
+            body.as_object_mut()
+                .unwrap()
+                .remove("expires_at_ms")
+                .unwrap()
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "guild_id": at.guild_id.to_string(), "channel_id": at.channel_id.to_string(),
+                "member_id": at.member_id.to_string(), "recording_mbid": "abcdef00-0000-4000-8000-000000000001",
+            })
+        );
     }
 }
 

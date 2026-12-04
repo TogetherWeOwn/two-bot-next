@@ -77,6 +77,32 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
+test("concurrent enqueues share a launch and require the member to still be in voice", async (t) => {
+  const { instance, runtime, calls, values } = bot(undefined, false);
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const member = "500000000000000001";
+  let channel = A;
+  const queued: unknown[] = [];
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
+    assert.equal(url, "http://music/control");
+    assert.equal(new Headers(init.headers).get("x-music-session"), (values.get("session") as typeof SESSION).key);
+    queued.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  } }) });
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    return Response.json({ user_id: member, channel_id: channel });
+  });
+  const recording = "10000000-0000-4000-8000-000000000001";
+  const enqueue = () => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000);
+  assert.deepEqual(await Promise.all([enqueue(), enqueue()]), [204, 204]);
+  assert.equal(calls.length, 1, "one container start");
+  assert.deepEqual(queued, Array(2).fill({ action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member }));
+  channel = "200000000000000002";
+  assert.equal(await enqueue(), 403);
+  assert.equal(queued.length, 2);
+});
+
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
   const { instance } = bot(SESSION);
   const users = Array.from({ length: 7 }, (_, index) => `50000000000000000${index}`);

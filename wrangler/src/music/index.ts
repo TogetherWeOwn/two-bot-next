@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
+import { claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, verifiedNonce } from "./control.ts";
 import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
@@ -30,6 +30,7 @@ function route({ url, method }: Request) {
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
   if (target.pathname === "/internal/settings") return "settings";
+  if (target.pathname === PLAY_ROUTE) return "play";
   if (target.pathname === "/internal/autoplay/reserve") return "reserve";
 }
 

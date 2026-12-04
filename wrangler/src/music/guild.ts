@@ -1,9 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
-import { claimNonce, verifiedNonce } from "./control.ts";
+import { claimNonce, PLAY_ROUTE, PLAY_WINDOW_MS, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
-import type { NntuneEnv } from "./nntune.ts";
+import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 
@@ -405,6 +405,32 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return current ? this.#bot(press.identity).press(slot.epoch, press, current.expires!) : ENDED;
   }
 
+  async #play(body: Uint8Array): Promise<Response> {
+    const reply = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+    let data;
+    try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
+    catch { return reply(400); }
+    const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires } = data ?? {};
+    if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
+      || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
+      || typeof recording !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(recording)
+      || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS || Object.keys(data).length !== 5) return reply(400);
+    if (expires <= Date.now()) return reply(408);
+    if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
+    try {
+      const metadata = await listenMetadata(this.env, recording);
+      const duration = metadata?.durationMs;
+      if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
+      if (expires <= Date.now()) return reply(408);
+      const grant = await this.lease(guild, channel);
+      if ("busy" in grant) return reply(409);
+      const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
+        grant.identity, channel, grant.epoch, Date.now());
+      if (!slot) return reply(409);
+      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration, Math.min(expires, slot.expires!)));
+    } catch { return reply(503); }
+  }
+
   /**
    * two-bot's signed staff change, `{"guild_id": "...", "autoplay": true}` or
    * `{"guild_id": "...", "accent": "cover"}`, answered with the guild's settings.
@@ -412,9 +438,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "POST" || !["/internal/settings", RESERVE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
+    if (request.method !== "POST" || !["/internal/settings", RESERVE, PLAY_ROUTE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
     if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
+    if (url.pathname === PLAY_ROUTE) return this.#play(signed.body);
     if (url.pathname === RESERVE) {
       const body = new TextDecoder().decode(signed.body);
       let candidate;
