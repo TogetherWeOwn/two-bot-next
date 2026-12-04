@@ -286,13 +286,16 @@ production. In the approved rollout window, run this once per identity with
 its bot token injected as `MUSIC_DISCORD_BOT_TOKEN`.
 
 ```sh
-python3 scripts/provision_music_emojis.py "$application_id" --apply "$asset_dir"
+python3 scripts/provision_music_emojis.py "$application_id" --apply assets/music-emojis
 ```
 
-Use the reviewed asset directory with the filenames listed in
-[`provision_music_emojis.py`](../scripts/provision_music_emojis.py). The
-exports are 128 × 128 PNGs plus the animated `nt_playing.gif`, up to 256 KiB
-each. The tool checks the token's application, creates only missing assets
+The [reviewed exports](../assets/music-emojis/) are transparent 128 × 128 PNGs
+plus the animated `nt_playing.gif`, up to 256 KiB each. The GIF moves three
+bars on a fixed baseline and starts on the still indicator's pose. The
+[stencils](../assets/music-emojis/stencils.svg) use NNTune's 24-unit transport
+glyphs, round linework and periwinkle accent. Rebuild them with
+`python3 scripts/export_music_emojis.py` using FFmpeg with librsvg and Pillow.
+The tool checks the token's application, creates only missing assets
 and verifies the resulting inventory before emitting the app ID, emoji IDs
 and animation flags as JSON. Run one instance at a time for each application.
 If Discord refuses an upload, fix the cause and rerun. The next run inventories
