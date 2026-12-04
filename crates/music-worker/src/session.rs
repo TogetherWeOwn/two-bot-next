@@ -343,12 +343,12 @@ mod fixture;
 async fn private_controls_admit_tracks_and_clear_session() {
     use fixture::{post, KEY};
     let app = fixture::router();
-    let add = r#"{"action":"enqueue","recording_mbid":"10000000-0000-4000-8000-000000000001","duration_ms":1000,"requester":"123456789012345678"}"#;
+    let add = fixture::enqueue_body();
     for (key, body, status) in [
-        ("wrong", add, 401),
+        ("wrong", add.as_str(), 401),
         (KEY, "{", 400),
-        (KEY, add, 204),
-        (KEY, add, 204),
+        (KEY, &add, 204),
+        (KEY, &add, 204),
         (KEY, r#"{"action":"pause"}"#, 204),
     ] {
         assert_eq!(post(&app, key, body).await.unwrap().status(), status);
@@ -359,7 +359,7 @@ async fn private_controls_admit_tracks_and_clear_session() {
     let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(state["paused"], true);
     assert_eq!(state["upcoming"].as_array().unwrap().len(), 1);
-    assert!(!String::from_utf8_lossy(&body).contains("123456789012345678"));
+    assert!(!String::from_utf8_lossy(&body).contains(fixture::REQUESTER));
     for action in ["skip", "resume", "stop"] {
         let body = json!({"action": action}).to_string();
         assert_eq!(post(&app, KEY, &body).await.unwrap().status(), 204);

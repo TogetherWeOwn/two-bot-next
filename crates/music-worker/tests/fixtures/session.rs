@@ -6,6 +6,17 @@ use tower::ServiceExt;
 use super::*;
 
 pub(super) const KEY: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const REQUESTER: &str = "123456789012345678";
+
+pub(super) fn enqueue_body() -> String {
+    json!({
+        "action": "enqueue",
+        "recording_mbid": "10000000-0000-4000-8000-000000000001",
+        "duration_ms": 1000,
+        "requester": REQUESTER,
+    })
+    .to_string()
+}
 
 pub(super) fn router() -> Router {
     app(Arc::new(Shared {
