@@ -105,6 +105,8 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   const vars = options.startOptions.envVars;
   assert.equal(vars.MUSIC_DISCORD_TOKEN, "token-1");
   assert.ok(!JSON.stringify(options).includes("token-2"));
+  // No NNTune configuration: the container gets no NNTune variables at all.
+  assert.deepEqual(Object.keys(vars).filter((name) => name.startsWith("NNTUNE_")), []);
   assert.deepEqual(fresh.values.get("session"), { guild: GUILD, channel: A, identity: 1, epoch: 4, key: vars.MUSIC_HEARTBEAT_KEY, phase: "running" });
 });
 

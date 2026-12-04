@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, verifiedNonce } from "./control.ts";
 import { interaction } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
+import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
 export { MusicBot } from "./bot.ts";
 export { GuildMusic } from "./guild.ts";
@@ -9,23 +10,9 @@ export { ContainerProxy } from "@cloudflare/containers";
 
 const utf8 = new TextEncoder();
 
-interface Env {
+interface Env extends NntuneEnv {
   CATALOGUE: DurableObjectNamespace<Catalogue>;
   MUSIC_CONTROL_HMAC: string;
-  NNTUNE_API_BASE: string;
-  NNTUNE_API_KEY: string;
-  // NNTune's API sits behind Cloudflare Access until launch; its service token
-  // pair is set together or not at all.
-  NNTUNE_ACCESS_CLIENT_ID?: string;
-  NNTUNE_ACCESS_CLIENT_SECRET?: string;
-}
-
-function nntuneHeaders(env: Env): Record<string, string> {
-  const { NNTUNE_ACCESS_CLIENT_ID: id, NNTUNE_ACCESS_CLIENT_SECRET: secret } = env;
-  const headers: Record<string, string> = { authorization: `Bearer ${env.NNTUNE_API_KEY}` };
-  if (!id && !secret) return headers;
-  if (!id || !secret) throw Error("invalid NNTune configuration");
-  return { ...headers, "cf-access-client-id": id, "cf-access-client-secret": secret };
 }
 
 const HOUR = 60 * 60 * 1000;
@@ -103,11 +90,7 @@ function trackRow(value: Record<string, unknown>) {
 }
 
 async function page(env: Env, cursor: string | null) {
-  const base = new URL(env.NNTUNE_API_BASE);
-  if (base.origin !== env.NNTUNE_API_BASE.replace(/\/$/, "") || base.protocol !== "https:"
-    || base.port || !(base.hostname === "nntune.com" || base.hostname.endsWith(".nntune.com"))
-    || !env.NNTUNE_API_KEY?.startsWith("ntk_")) throw Error("invalid NNTune configuration");
-  const headers = nntuneHeaders(env);
+  const { base, headers } = nntuneApi(env);
   const url = new URL("/v1/tracks", base);
   if (cursor !== null) url.searchParams.set("cursor", cursor);
   const response = await fetch(url, {

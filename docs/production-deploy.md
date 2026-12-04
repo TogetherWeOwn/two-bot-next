@@ -1437,7 +1437,7 @@ Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 `TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
 `check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
 `NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `NNTUNE_ACCESS_CLIENT_ID`,
-`NNTUNE_ACCESS_CLIENT_SECRET`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
+`NNTUNE_ACCESS_CLIENT_SECRET`, `NNTUNE_STREAM_ORIGIN`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
 replaces any dashboard-set plain var.
 
@@ -1452,7 +1452,15 @@ each value from its operator secure store, never from a log, thread or PR.
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Setting it on two-bot starts its music control path, so set it there only in the phase that turns music on. |
 | `NNTUNE_API_BASE` | `https://nntune.com` |
 | `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. |
+| `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
 | `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
+
+NNTune delivers its values (key, Access pair, API base and stream origin) to
+the operator secure store; copy them into these slots unchanged. A playback
+container receives the NNTune variables only when the whole set is present
+and valid, otherwise none of them, so fixture playback never runs with a
+partial credential. NNTune's default plan allows three concurrent streams and
+no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
 **First rollout order** (each step through its own protected path):
 
