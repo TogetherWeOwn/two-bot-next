@@ -6546,6 +6546,71 @@ mod tests {
         assert_eq!(pace_delay_ms(1000, 350, 1100), 250);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn paced_gets_hold_110ms_floor() {
+        use crate::test_clock::{advance, mark_progress, stall_watchdog, ClockHold, STALL_GRACE};
+        use crate::test_wire::{MockRest, ScriptedResponse};
+
+        stall_watchdog(STALL_GRACE, async {
+            let _clock = ClockHold::start().await;
+            let channel = serde_json::json!({"id": "4444"});
+            let (mock, gate) = MockRest::start_with_first_receipt_gate(
+                vec![],
+                ScriptedResponse::json(200, channel.clone()),
+            )
+            .await;
+            mark_progress();
+            let (exec, mut admissions) = ActionExecutor::with_pacing_probe(
+                "paced-get-test-token".to_owned(),
+                Some(mock.origin()),
+            )
+            .unwrap();
+            let mut first = std::pin::pin!(exec.get_json("/channels/4444"));
+            tokio::select! {
+                result = &mut first => panic!("gated GET completed early: {result:?}"),
+                entered = gate.entered => entered.unwrap(),
+            }
+            let mut last = admissions.try_recv().expect("first GET was admitted");
+            assert_eq!(last.lane, PacingLane::Shared);
+            // A delayed receipt can compress the server's view of the next gap.
+            advance(Duration::from_millis(100)).await;
+            gate.release.send(()).unwrap();
+            assert_eq!(first.await.unwrap().as_ref(), Some(&channel));
+            mark_progress();
+
+            // Two gaps catch a timestamp taken before the preceding lane wait.
+            for _ in 0..2 {
+                let mut next = std::pin::pin!(exec.get_json("/channels/4444"));
+                let just_before = last.at + Duration::from_millis(109);
+                advance(just_before.duration_since(Instant::now())).await;
+                assert!(futures_util::poll!(&mut next).is_pending());
+                assert_eq!(
+                    admissions.try_recv().unwrap_err(),
+                    tokio::sync::mpsc::error::TryRecvError::Empty
+                );
+                advance(Duration::from_millis(2)).await;
+                assert_eq!(next.await.unwrap().as_ref(), Some(&channel));
+                let admitted = admissions.try_recv().expect("next GET was admitted");
+                assert_eq!(admitted.lane, PacingLane::Shared);
+                assert_eq!(admitted.at, last.at + Duration::from_millis(111));
+                last = admitted;
+                mark_progress();
+            }
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(
+                requests[1]
+                    .received_at
+                    .duration_since(requests[0].received_at),
+                Duration::from_millis(11),
+                "receipt lag reproduces the short gap seen by the old assertion"
+            );
+            mock.shutdown().await;
+        })
+        .await
+        .expect("paced GET fixture must complete under the independent watchdog");
+    }
+
     #[test]
     fn throw_for_status_releases_only_confirmed_rejections() {
         let rl = RawResponse {
