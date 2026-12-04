@@ -5387,7 +5387,7 @@ def workflow_policy_errors(workflows):
             continue
         if name == "production-statbot-backfill.yml":
             graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
-            if graph != "6d65bbfe9bebae8a3d5b2274b6f6999e187faff586de53ea86ff679914d66e9e":
+            if graph != "dd9b304b5e3f34d19065752f478dd5d4dd07787d890f5cadfaede059d5116822":
                 errors.append(f"{name}: reviewed backfill protection graph changed")
             continue
         if name == "production-ownership-status.yml":

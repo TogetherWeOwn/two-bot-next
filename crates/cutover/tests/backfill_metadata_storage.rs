@@ -58,9 +58,11 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         .record_page(live.pool(), None, &rows)
         .await
         .unwrap();
-    let receipt = rehearse_and_apply(live.pool(), copy.pool(), scope, Some(before), &rows)
-        .await
-        .unwrap();
+    let receipt = rehearse_and_apply(live.pool(), copy.pool(), scope, Some(before), &rows, |_| {
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!((receipt.change.raw, receipt.change.days), (1, 1));
     assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(rows[1].id));
     assert_eq!(scope.cursor(copy.pool()).await.unwrap(), Some(before));

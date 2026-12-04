@@ -30,18 +30,23 @@ async fn begin(pool: &PgPool, scope: HistoryChannel) -> Result<Tx<'_>, HistoryEr
     Ok(tx)
 }
 
-async fn baseline(tx: &mut Tx<'_>, scope: HistoryChannel) -> Result<Json<Value>, HistoryError> {
+async fn baseline(
+    tx: &mut Tx<'_>,
+    scope: HistoryChannel,
+    as_of: OffsetDateTime,
+) -> Result<Json<Value>, HistoryError> {
     Ok(sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'cursor', (SELECT to_jsonb(c) FROM public.backfill_cursors c WHERE family = $3),
             'days', (SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY day), '[]'::jsonb)
                      FROM public.backfill_metadata_daily_counts d
-                     WHERE guild_id = $1 AND channel_id = $2 AND day >= current_date - $4::integer)
+                     WHERE guild_id = $1 AND channel_id = $2 AND day >= $4::date - $5::integer)
         )",
     )
     .bind(scope.guild.to_string())
     .bind(scope.channel.to_string())
     .bind(scope.family())
+    .bind(as_of.date())
     .bind(MAX_AGE_DAYS)
     .fetch_one(&mut **tx)
     .await?)
@@ -77,32 +82,36 @@ pub async fn rehearse_and_apply(
     scope: HistoryChannel,
     cursor: Option<Id<MessageMarker>>,
     page: &[HistoricalMessage],
+    prepare: impl FnOnce(&PageReceipt) -> Result<(), HistoryError>,
 ) -> Result<PageReceipt, HistoryError> {
     let mut rehearsal = begin(copy, scope).await?;
-    let image = baseline(&mut rehearsal, scope).await?;
+    let anchor = OffsetDateTime::now_utc();
+    let image = baseline(&mut rehearsal, scope, anchor).await?;
     let (at, change, rehearsed) = write(&mut rehearsal, scope, cursor, page).await?;
     if undo(&mut rehearsal, scope, &image, at).await? != change
-        || baseline(&mut rehearsal, scope).await? != image
+        || baseline(&mut rehearsal, scope, anchor).await? != image
     {
         return Err(HistoryError::Invalid);
     }
     rehearsal.rollback().await?;
 
     let mut tx = begin(live, scope).await?;
-    if baseline(&mut tx, scope).await? != image {
+    if baseline(&mut tx, scope, anchor).await? != image {
         return Err(HistoryError::Concurrent);
     }
     let hash = fingerprint(&mut tx, &image).await?;
     let (at, actual, applied) = write(&mut tx, scope, cursor, page).await?;
-    if actual != change || applied != rehearsed {
+    if actual != change || applied != rehearsed || at.date() != anchor.date() {
         return Err(HistoryError::Concurrent);
     }
-    tx.commit().await?;
-    Ok(PageReceipt {
+    let receipt = PageReceipt {
         at,
         baseline: hash,
         change,
-    })
+    };
+    prepare(&receipt)?;
+    tx.commit().await?;
+    Ok(receipt)
 }
 
 /// Restore the latest run's preimage from the same provider backup. The
@@ -117,7 +126,7 @@ pub async fn restore(
     sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *source)
         .await?;
-    let image = baseline(&mut source, scope).await?;
+    let image = baseline(&mut source, scope, receipt.at).await?;
     if fingerprint(&mut source, &image).await? != receipt.baseline {
         return Err(HistoryError::Invalid);
     }
@@ -126,7 +135,7 @@ pub async fn restore(
     let removed = undo(&mut tx, scope, &image, receipt.at).await?;
     if removed.raw > receipt.change.raw
         || removed.days != receipt.change.days
-        || baseline(&mut tx, scope).await? != image
+        || baseline(&mut tx, scope, receipt.at).await? != image
     {
         return Err(HistoryError::Concurrent);
     }

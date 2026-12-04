@@ -12,6 +12,9 @@ on:
         description: Approved historically public channel ID
         type: string
         required: true
+      before:
+        description: Fixed exclusive history cutoff snowflake at live capture start (preview and apply)
+        type: string
       cursor:
         description: resume, start, or the expected stored cursor
         type: string
@@ -55,7 +58,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           endpoint="repos/$GITHUB_REPOSITORY/environments/production-backfill"
           gh api "$endpoint" | jq -e '
-            .deployment_branch_policy.custom_branch_policies == true and
+            .can_admins_bypass == false and .deployment_branch_policy.custom_branch_policies == true and
             any(.protection_rules[]; .type == "required_reviewers"
                 and .prevent_self_review == true and (.reviewers | length) > 0)' >/dev/null
           gh api "$endpoint/deployment-branch-policies" | jq -e '
@@ -79,12 +82,15 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           CHANNEL: ${{ inputs.channel }}
+          BEFORE: ${{ inputs.before }}
           CURSOR: ${{ inputs.cursor }}
           MAX_ROWS: ${{ inputs.max_rows }}
           MAX_SECONDS: ${{ inputs.max_seconds }}
           BACKUP: ${{ inputs.backup }}
           RESTORE_RECEIPT: ${{ inputs.restore_receipt }}
           STATBOT_BACKFILL_CHANNEL_ID: ${{ vars.STATBOT_BACKFILL_CHANNEL_ID }}
+          STATBOT_BACKFILL_BEFORE: ${{ vars.STATBOT_BACKFILL_BEFORE }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           STATBOT_BACKUP_REF: ${{ vars.STATBOT_BACKUP_REF }}
           STATBOT_BACKUP_AT: ${{ vars.STATBOT_BACKUP_AT }}
           STATBOT_COPY_BRANCH: ${{ vars.STATBOT_COPY_BRANCH }}
@@ -94,4 +100,9 @@ jobs:
           TWO_DATABASE_URL: ${{ secrets.STATBOT_BACKFILL_DATABASE_URL }}
           STATBOT_COPY_DATABASE_URL: ${{ inputs.mode != 'dry-run' && secrets.STATBOT_COPY_DATABASE_URL || '' }}
           DISCORD_TOKEN: ${{ inputs.mode != 'restore' && secrets.STATBOT_BACKFILL_DISCORD_TOKEN || '' }}
+          DISCORD_STAFF_ALERT_CHANNEL_ID: ${{ vars.DISCORD_STAFF_ALERT_CHANNEL_ID }}
+          DISCORD_AUDIT_LOG_CHANNEL_ID: ${{ vars.DISCORD_AUDIT_LOG_CHANNEL_ID }}
+          DISCORD_MODERATION_LOG_CHANNEL_ID: ${{ vars.DISCORD_MODERATION_LOG_CHANNEL_ID }}
+          DISCORD_TICKET_CATEGORY_ID: ${{ vars.DISCORD_TICKET_CATEGORY_ID }}
+          DISCORD_TICKET_PANEL_CHANNEL_ID: ${{ vars.DISCORD_TICKET_PANEL_CHANNEL_ID }}
         run: python3 scripts/ci/production_statbot_backfill.py

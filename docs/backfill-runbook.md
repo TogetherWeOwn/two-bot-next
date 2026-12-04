@@ -338,10 +338,15 @@ and update access for restore. Verify the approved grants before binding it.
 
 Dispatch `dry-run` first. The runner reads a single page through the live bot's
 Discord REST admission lane and leaves history and the cursor unchanged.
+Pin the exclusive Discord snowflake at live capture start as `before` in
+the Environment and dispatch. This keeps the first page behind live capture.
 Use `start` for the first apply and the exact stored channel checkpoint for
 later applies. Each dispatch handles at most 100 source rows and 120 seconds.
 The page and checkpoint commit together. Check the stored cursor before
 retrying a failed or cancelled run.
+If the run stops during commit, compare the cursor's `updated_at` with the
+pending receipt from the step summary. Keep that receipt and backup reference
+for recovery before dispatching another page.
 
 Before apply, take a fresh provider backup and restore it to a separate
 PlanetScale branch with fresh credentials. Pin the backup reference, UTC

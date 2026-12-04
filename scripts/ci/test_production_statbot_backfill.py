@@ -1,7 +1,9 @@
 import datetime as dt
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from production_statbot_backfill import invocation
+from production_statbot_backfill import invocation, require_capture
 from schema_gate_common import Refused
 
 
@@ -10,6 +12,7 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
         self.env = {
             "MODE": "dry-run", "CURSOR": "resume", "MAX_ROWS": "100", "MAX_SECONDS": "120",
             "CHANNEL": "123456789012345678", "STATBOT_BACKFILL_CHANNEL_ID": "123456789012345678",
+            "BEFORE": "123456789012345678", "STATBOT_BACKFILL_BEFORE": "123456789012345678",
             "TWO_DATABASE_URL": "postgres://operator.prod:fixture@prod.pg.psdb.cloud/two_bot",
             "TWO_BOT_PRODUCTION_HOST": "prod.pg.psdb.cloud",
             "TWO_BOT_PRODUCTION_DATABASE": "two_bot", "TWO_BOT_PRODUCTION_BRANCH_ID": "prod",
@@ -39,3 +42,15 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
                         {"BACKUP": "other-backup"}):
             with self.subTest(fields=tuple(invalid)), self.assertRaises(Refused):
                 invocation(env | invalid)
+
+    def test_only_a_live_production_capture_readiness_reply_passes(self):
+        worker = "https://two-bot-next-production.example.workers.dev"
+        with patch("production_statbot_backfill.subprocess.run") as run:
+            for body in (b'{"statbot_capture_active":false}\n200',
+                         b'{"statbot_capture_active":true}\n302',
+                         b'{"statbot_capture_active":false,"statbot_capture_active":true}\n200'):
+                run.return_value = subprocess.CompletedProcess([], 0, stdout=body)
+                with self.assertRaises(Refused):
+                    require_capture(worker, 5)
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=b'{"statbot_capture_active":true}\n200')
+            require_capture(worker, 5)

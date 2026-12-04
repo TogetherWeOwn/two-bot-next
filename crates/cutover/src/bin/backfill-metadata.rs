@@ -1,7 +1,8 @@
+use std::{fs::OpenOptions, io::Write};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
-    backfill_metadata::{HistoryChannel, PAGE_SIZE},
+    backfill_metadata::{HistoryChannel, HistoryError, PAGE_SIZE},
     backfill_metadata_restore::{self, PageChange, PageReceipt},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
@@ -129,7 +130,12 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
     let rest = RestClient::from_env(token, None)
         .await
         .map_err(|_| "Discord admission unavailable.")?;
-    let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, cursor, rows)
+    let cutoff = args
+        .get("before")
+        .and_then(|id| id.parse().ok())
+        .ok_or("Invalid history ceiling.")?;
+    let before = Some(cursor.map_or(cutoff, |stored| stored.min(cutoff)));
+    let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, before, rows)
         .await
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
@@ -143,6 +149,7 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         scope,
         cursor,
         &page,
+        record_pending_receipt,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -159,6 +166,25 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         receipt.change.days
     );
     Ok(())
+}
+
+fn record_pending_receipt(receipt: &PageReceipt) -> Result<(), HistoryError> {
+    let path = std::env::var_os("GITHUB_STEP_SUMMARY").ok_or(HistoryError::Invalid)?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|_| HistoryError::Invalid)?;
+    let instant = receipt
+        .at
+        .format(&Rfc3339)
+        .map_err(|_| HistoryError::Invalid)?;
+    writeln!(
+        file,
+        "Pending restore receipt. Verify the cursor timestamp before restoring.\n\n`{} {} {} {}`",
+        instant, receipt.baseline, receipt.change.raw, receipt.change.days
+    )
+    .and_then(|()| file.sync_data())
+    .map_err(|_| HistoryError::Invalid)
 }
 
 async fn isolated_copy() -> Result<two_bot_cutover::CutoverDb, String> {

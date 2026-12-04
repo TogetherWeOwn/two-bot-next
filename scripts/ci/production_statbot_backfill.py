@@ -1,12 +1,14 @@
 """Verify the bounds and database identities for a protected history page."""
 
 import datetime as dt
+import json
 import os
 import re
 import subprocess
+import time
 
 from production_schema_gate import pins_from_url, verify_binding
-from schema_gate_common import Refused, require
+from schema_gate_common import Refused, require, unique_object
 
 GUILD = "326474832151838730"
 SNOWFLAKE = r"[1-9][0-9]{15,19}"
@@ -35,6 +37,10 @@ def bind_copy(env, live, mode):
 def invocation(env):
     mode, channel, cursor = (env[key] for key in ("MODE", "CHANNEL", "CURSOR"))
     require(mode in ("dry-run", "apply", "restore"), "unknown mode")
+    before = env.get("BEFORE", "")
+    if mode != "restore":
+        require(re.fullmatch(SNOWFLAKE, before) and before == env["STATBOT_BACKFILL_BEFORE"],
+                "history ceiling is not pinned")
     require(re.fullmatch(SNOWFLAKE, channel) and channel == env["STATBOT_BACKFILL_CHANNEL_ID"],
             "channel is not approved")
     require(cursor in ("resume", "start") or re.fullmatch(SNOWFLAKE, cursor), "invalid cursor")
@@ -54,17 +60,25 @@ def invocation(env):
         require(not receipt, "unexpected restore receipt")
     command = ["target/debug/backfill-metadata", f"--protected-history={mode}", f"--guild={GUILD}",
                f"--channel={channel}", "--allow-live-guild", f"--max-rows={rows}", f"--expected-cursor={cursor}",
-               f"--restore-receipt={receipt}"]
+               f"--restore-receipt={receipt}", f"--before={before}"]
     return command, int(seconds)
 
 
 def main():
     try:
+        require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "protected dispatch rerun refused")
+        start = time.monotonic()
         command, seconds = invocation(os.environ)
-        keys = ("PATH", "TWO_DATABASE_URL", "STATBOT_COPY_DATABASE_URL", "DISCORD_TOKEN")
+        if os.environ["MODE"] != "restore":
+            require_capture(os.environ["PRODUCTION_WORKER_URL"], seconds)
+        remaining = seconds - (time.monotonic() - start)
+        require(remaining > 0, "execution budget exhausted")
+        keys = ("PATH", "TWO_DATABASE_URL", "STATBOT_COPY_DATABASE_URL", "DISCORD_TOKEN", "GITHUB_STEP_SUMMARY",
+                "DISCORD_STAFF_ALERT_CHANNEL_ID", "DISCORD_AUDIT_LOG_CHANNEL_ID",
+                "DISCORD_MODERATION_LOG_CHANNEL_ID", "DISCORD_TICKET_CATEGORY_ID", "DISCORD_TICKET_PANEL_CHANNEL_ID")
         runtime = {k: os.environ[k] for k in keys if k in os.environ}
         runtime.update(TWO_ANALYTICS_BACKFILL_ENABLED="1", TWO_DB_POOL_MAX="2")
-        result = subprocess.run(command, env=runtime, text=True, capture_output=True, timeout=seconds, check=True)
+        result = subprocess.run(command, env=runtime, text=True, capture_output=True, timeout=remaining, check=True)
     except (Refused, KeyError, ValueError, OSError, subprocess.SubprocessError):
         raise SystemExit("Protected history step refused or timed out. Check the stored cursor before retrying.") from None
     summary = result.stdout.strip()
@@ -77,6 +91,22 @@ def main():
     ):
         raise SystemExit("Protected history step returned no recognized receipt. Check the stored cursor.")
     print(summary)
+
+
+def require_capture(origin, seconds):
+    require(re.fullmatch(r"https://two-bot-next-production\.[a-z0-9-]+\.workers\.dev", origin),
+            "capture probe requires the production Worker origin")
+    timeout = min(5, seconds)
+    reply = subprocess.run(
+        ["curl", "-q", "-fsS", "--proto", "=https", "--max-filesize", "65536",
+         "--write-out", "\n%{http_code}", origin + "/readyz"],
+        env={"PATH": os.defpath}, capture_output=True, timeout=timeout, check=True,
+    )
+    body, _, code = reply.stdout.rpartition(b"\n")
+    require(code == b"200" and len(body) <= 65_536, "production readiness refused")
+    report = json.loads(body, object_pairs_hook=unique_object)
+    require(isinstance(report, dict) and report.get("statbot_capture_active") is True,
+            "capture readiness is unavailable")
 
 
 if __name__ == "__main__":
