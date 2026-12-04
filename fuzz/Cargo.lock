@@ -2216,6 +2216,7 @@ dependencies = [
  "rand",
  "regex",
  "roxmltree",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2300,6 +2301,7 @@ dependencies = [
 name = "two-bot-sqlx"
 version = "0.4.0"
 dependencies = [
+ "rustls",
  "sqlx",
  "sqlx-core",
  "sqlx-macros",

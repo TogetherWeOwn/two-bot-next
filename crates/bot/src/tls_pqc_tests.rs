@@ -232,8 +232,22 @@ fn lockfiles_lock_rustls_on_aws_lc_rs_without_ring() {
     for lock in ["Cargo.lock", "fuzz/Cargo.lock"] {
         let path = format!("{root}/{lock}");
         let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
-        let rustls: Vec<&str> = text
-            .split("[[package]]")
+        let packages: Vec<&str> = text.split("[[package]]").collect();
+        // Only rustls-webpki may name ring, as an unbuilt optional entry.
+        for package in &packages {
+            let webpki = package
+                .trim_start()
+                .starts_with("name = \"rustls-webpki\"\n");
+            let depends_on_ring =
+                package.contains("\n \"ring\",\n") || package.contains("\n \"ring ");
+            assert!(
+                webpki || !depends_on_ring,
+                "{lock}: a package depends on ring: {package}"
+            );
+        }
+        let rustls: Vec<&str> = packages
+            .iter()
+            .copied()
             .filter(|package| package.trim_start().starts_with("name = \"rustls\"\n"))
             .collect();
         assert!(!rustls.is_empty(), "{lock} has no rustls");
