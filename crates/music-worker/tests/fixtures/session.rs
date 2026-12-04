@@ -110,7 +110,11 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         read(send("queue").await.unwrap()).await,
         json!({"count": 1, "upcoming": [RECORDING]})
     );
-    assert_eq!(send("shuffle").await.unwrap().status(), 204);
+    assert!(!shared.lock().unwrap().card_view().shuffle);
+    for enabled in [true, false] {
+        assert_eq!(send("shuffle").await.unwrap().status(), 204);
+        assert_eq!(shared.lock().unwrap().card_view().shuffle, enabled);
+    }
     for mode in [LoopMode::Track, LoopMode::Queue, LoopMode::Off] {
         assert_eq!(send("loop").await.unwrap().status(), 204);
         assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
@@ -504,6 +508,7 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
     session.job = Some(Job {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
+        quality: Default::default(),
     });
     let shared = shared(session, String::new());
 
@@ -583,6 +588,7 @@ pub(super) async fn failed_stream_leaves_no_job() -> bool {
     session.job = Some(Job {
         frames: None,
         done: tokio::spawn(async { Err(Failure::Audio) }),
+        quality: Default::default(),
     });
     matches!(next_frame(&mut session, &client).await, Frame::End)
         && session.job.is_none()
@@ -674,6 +680,7 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     let (release, cleaning) = tokio::sync::oneshot::channel();
     session.job = Some(Job {
         frames: Some(frames),
+        quality: Default::default(),
         done: tokio::spawn(async move {
             cleaning.await.unwrap();
             Ok(())

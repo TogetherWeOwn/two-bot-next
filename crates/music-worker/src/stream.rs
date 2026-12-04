@@ -9,7 +9,10 @@ use tokio::{
 };
 use two_bot_music_audio::RangeReader;
 
-use crate::{playback::encode, Failure};
+use crate::{
+    playback::{encode, AudioQuality},
+    Failure,
+};
 
 struct Ranges {
     playback: Arc<Mutex<Playback>>,
@@ -56,6 +59,7 @@ pub fn track(
     track: &Track,
     start: Duration,
     output: Sender<Vec<u8>>,
+    opened: impl FnOnce(AudioQuality),
 ) -> Result<(), Failure> {
     let runtime = Handle::current();
     let playback = Arc::new(Mutex::new(Playback::new(client)));
@@ -73,7 +77,7 @@ pub fn track(
             bytes,
             total,
         };
-        encode(ranges, start, |packet| {
+        encode(ranges, start, opened, |packet| {
             runtime.block_on(async {
                 let permit = loop {
                     maintain().await.map_err(|_| Failure::Audio)?;
@@ -111,7 +115,11 @@ async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
         let (client, beat, ended) = fixture::playback();
         let (send, mut receive) = tokio::sync::mpsc::channel(1);
         let done = tokio::task::spawn_blocking(move || {
-            track(client, &fixture::track(), Duration::ZERO, send)
+            track(client, &fixture::track(), Duration::ZERO, send, |quality| {
+                assert_eq!(quality.bits, Some(16));
+                assert_eq!(quality.sample_rate, 44_100);
+                assert_eq!(quality.opus_bitrate, 96_000);
+            })
         });
         tokio::time::timeout(Duration::from_secs(5), beat.notified())
             .await
