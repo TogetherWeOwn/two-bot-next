@@ -402,9 +402,7 @@ in the member erasure plan, including any saved music favorites and naming
 preference. They disclose the retained `retention_deletion_requests`
 request/receipt ledger, `privacy_opt_out_audit (member_id, actor)`, and any
 guild-scoped music digest and cutoff separately. The guild-purge queue has its
-own lifecycle. A departed guild's purge drains pending member deletions
-before deleting its music erasure fences. When the database is behind the
-binary (an unapplied migration or grant),
+own lifecycle. When the database is behind the binary (an unapplied migration or grant),
 the gateway acks dispatches whose queue write hits the schema gap instead of
 crash-looping, with one exception: a missing grant (`42501`) on an available
 rejoin holds the cursor (the gateway fails the dispatch and replays it) until
@@ -481,7 +479,7 @@ The manifest explicitly retains these control-plane records:
 | `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. |
 | `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. |
 | `steam_member_erasure_fences` (guild, digest, cutoff) | The bot retains a guild-scoped digest and cutoff to prevent an erased Steam link and its games from returning from an old web snapshot. The digest remains identifiable given the member ID. A newly linked, opted-in account can return after the cutoff. |
-| `music_member_erasure_fences` (guild, digest, cutoff) | The fence prevents delayed writes or stale picks from using erased music data. The digest remains identifiable given the member ID. Keep it while the guild's music data can be written or restored. Purge it on permanent music decommission for the guild after retiring its replay and restore paths. |
+| `music_member_erasure_fences` (guild, digest, cutoff) | The fence prevents delayed writes or stale picks from using erased music data. The digest remains identifiable given the member ID. A departed guild's purge waits for all pending member deletions to complete, then removes the fence. If music is permanently decommissioned in an active guild, purge the fence after retiring its replay and restore paths. |
 | `guild_analytics_settings` | Per-guild ingestion switches (presence/activity/voice). Guild configuration, not member activity; no member IDs stored. |
 | `event_social_deliveries` | Public website event key, retry timestamp and pending public promotion copy. No member fields or Discord IDs. The bot clears the copy on delivery and retains the key for deduplication. |
 | `moderation_idempotency` rows with `done` / `operator_released` | Indefinite replay fence for an uncertain Discord mutation. It retains the guild-scoped caller key, which may itself be a member snowflake and therefore remains as identity-bearing data, plus action, fixed `claim_token` and `request_hash` markers, generic result and timestamps. The obsolete ownership token and actor-derived request hash are replaced, and the original hash is redacted from inspection/audit snapshots. |

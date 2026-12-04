@@ -658,7 +658,7 @@ async fn remove_favorites(
         .await
     {
         Ok(()) => done,
-        Err(ControlError::Unavailable) => "Couldn't confirm the removal. Try again.",
+        Err(ControlError::Unavailable) => "Couldn't confirm that your favorites were updated.",
     }
 }
 
