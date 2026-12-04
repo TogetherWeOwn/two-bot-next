@@ -84,7 +84,6 @@ jobs:
     timeout-minutes: 8
     outputs:
       expires_at: ${{ steps.begin.outputs.expires_at }}
-      checked_at: ${{ steps.clock.outputs.checked_at }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,9 +127,6 @@ jobs:
           path: ${{ runner.temp }}/staging-use.jsonl
           if-no-files-found: error
           retention-days: 14
-
-      - id: clock
-        run: printf 'checked_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   # Called runs never release the parent's grant. The workflow lock covers
   # standalone begin, consumer and cleanup; native expiry covers runner loss.
@@ -180,19 +176,19 @@ jobs:
     timeout-minutes: 10
     outputs: {exercised: "${{ steps.voice.outputs.exercised }}"}
     steps:
-      - name: Refuse an exhausted voice budget before checkout
+      - name: Start the voice job budget and check the staging grant
         id: budget
         env:
           VOICE_SYNTHETIC_REQUIRED: ${{ vars.VOICE_SYNTHETIC_REQUIRED }}
           GRANT_EXPIRES_AT: ${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}
-          VOICE_JOB_ANCHOR: ${{ needs.staging-window.outputs.checked_at }}
         run: |
           set -euo pipefail
+          now=$(date +%s)
+          printf 'started_at=%s\n' "$now" >> "$GITHUB_OUTPUT"
           # Leave the optional binding decision to the only step with the token.
           if [ "${VOICE_SYNTHETIC_REQUIRED:-true}" = false ]; then exit 0; fi
-          now=$(date +%s)
           finish=$((now + 452)) # 300 s work, 150 s restoration, 2 s margin.
-          if [[ ! "$VOICE_JOB_ANCHOR" =~ ^[1-9][0-9]{0,9}$ || ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( VOICE_JOB_ANCHOR > now || finish >= VOICE_JOB_ANCHOR + 540 || finish * 1000 >= GRANT_EXPIRES_AT )); then
+          if [[ ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( finish * 1000 >= GRANT_EXPIRES_AT )); then
             echo '::error::not enough runner or staging grant time for voice work and cleanup'; exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,7 +207,7 @@ jobs:
           TWO_STAGING_EMPTY_GRACE_SECONDS: ${{ vars.STAGING_EMPTY_GRACE_SECONDS || '60' }}
           RUN_ID: ${{ github.run_id }}
           GRANT_EXPIRES_AT: ${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}
-          VOICE_JOB_ANCHOR: ${{ needs.staging-window.outputs.checked_at }}
+          VOICE_JOB_ANCHOR: ${{ steps.budget.outputs.started_at }}
           VOICE_WORK_SECONDS: "300"
         run: |
           set -euo pipefail
@@ -223,7 +219,7 @@ jobs:
             echo "::error::TWO_VOICE_SYNTHETIC_BOT_TOKEN missing and the voice gate is required (set VOICE_SYNTHETIC_REQUIRED=false to opt out)"
             exit 1
           fi
-          # The predecessor's clock counts queues and all runner setup, with a 60 s margin.
+          # Count from the first step of this job and reserve 60 s within its timeout.
           budget=$((VOICE_WORK_SECONDS + 150)) # Hard ceiling; includes Discord restoration.
           reserve_attempt() {
             local now finish

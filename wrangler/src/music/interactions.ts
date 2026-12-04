@@ -1,5 +1,6 @@
 import { boundedBody } from "./control.ts";
 import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 
 // Matches music-core card_message::Control::parse; crates/music-core/tests/fixtures/controls.json pins both.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
@@ -66,7 +67,10 @@ export async function followUp(application: string, token: string, content: stri
 }
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
-export async function interaction(request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">): Promise<Response> {
+export async function interaction(
+  request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
+): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
   const identity = Number(route?.[1]);
   if (request.method !== "POST" || !route || identity > poolSize(env)) return new Response(null, { status: 404 });
@@ -88,7 +92,11 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
   const token: unknown = payload.token;
   if (typeof token !== "string" || !TOKEN.test(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
-  if (!pressed) return Response.json({ type: 4, data: { content: ENDED, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  const refusalContent = (content: string) => {
+    console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId }));
+    return `${content}\n-# Ref: ${requestId}`;
+  };
+  if (!pressed) return Response.json({ type: 4, data: { content: refusalContent(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let refusal: string | null;
     try {
@@ -96,7 +104,7 @@ export async function interaction(request: Request, env: MusicEnv, ctx: Pick<Exe
     } catch {
       refusal = UNAVAILABLE;
     }
-    if (refusal) await followUp(application as string, token, refusal).catch(() => {});
+    if (refusal) await followUp(application as string, token, refusalContent(refusal)).catch(() => {});
   })());
   return Response.json({ type: 6 });
 }
