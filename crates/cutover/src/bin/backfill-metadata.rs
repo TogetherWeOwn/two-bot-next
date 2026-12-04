@@ -122,6 +122,14 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
     let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, before, rows)
         .await
         .map_err(|e| e.to_string())?;
-    println!("{mode}: {} source rows, no history writes.", page.len());
-    Ok(())
+    write_history_summary(format_args!(
+        "{mode}: {} source rows, no history writes.",
+        page.len()
+    ))
+}
+
+fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "{summary}")
+        .map_err(|_| "Cannot write history summary.".into())
 }
