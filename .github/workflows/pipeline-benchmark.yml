@@ -8,6 +8,11 @@ on:
     paths:
       - 'Cargo.lock'
       - '.github/workflows/pipeline-benchmark.yml'
+      - 'crates/bot/src/gateway.rs'
+      - 'crates/bot/src/gateway_tests.rs'
+      - 'crates/bot/src/gateway_tests/checkpoint_touch.rs'
+      - 'crates/core/src/gateway_session.rs'
+      - 'crates/cutover/src/gateway_session.rs'
       - 'crates/discord/examples/pipeline_bench.rs'
       - 'crates/testsupport/src/pipeline_integrity.rs'
       - 'crates/testsupport/tests/pipeline_integrity.rs'
@@ -99,6 +104,16 @@ jobs:
         # The first evidence run bootstraps the measured baseline; no invented numbers.
         if: hashFiles('docs/pipeline-benchmark-baseline.json') != ''
         run: python3 scripts/compare_pipeline_bench.py pipeline-benchmark.json
+      - name: Measure gateway heartbeat replay
+        if: github.event_name != 'schedule'
+        env:
+          TWO_GATEWAY_HEARTBEAT_REPORT: gateway-heartbeat-replay.json
+        run: |
+          python3 scripts/generate_command_reference.py
+          cargo test --locked -p two-bot --bin two-bot \
+            gateway_tests::checkpoint_touch::a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates \
+            -- --ignored --exact --test-threads=1
+          python3 -m json.tool "$TWO_GATEWAY_HEARTBEAT_REPORT"
       - name: Record actual source and separate PR head
         if: always()
         env:
@@ -112,4 +127,5 @@ jobs:
             pipeline-benchmark.json
             pipeline-benchmark-revision.txt
             pipeline-benchmark-pr-head.txt
+            gateway-heartbeat-replay.json
           retention-days: 14

@@ -237,10 +237,10 @@ async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
 
 /// The durable sequence holds `sequence` for every poll across a window that
 /// comfortably covers the writer draining frames already sent.
-async fn stays_at(db: &TestDb, sequence: u64, why: &str) {
+async fn stays_at(store: &GatewaySessionStore, sequence: u64, why: &str) {
     let until = tokio::time::Instant::now() + Duration::from_millis(1500);
     while tokio::time::Instant::now() < until {
-        let row = db.store.load().await.unwrap().expect("checkpoint kept");
+        let row = store.load().await.unwrap().expect("checkpoint kept");
         assert_eq!(row.sequence, sequence, "{why}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -263,7 +263,87 @@ fn presence(sequence: u64) -> Value {
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
+    if let Some(report) = std::env::var_os("TWO_GATEWAY_HEARTBEAT_REPORT") {
+        measure_heartbeat_replay(std::path::Path::new(&report)).await;
+        return;
+    }
     let db = TestDb::new().await;
+    replay_heartbeat_advances(&db.store, &db.store, false).await;
+    db.close().await;
+}
+
+async fn measure_heartbeat_replay(output: &std::path::Path) {
+    use two_bot_testsupport::{
+        pipeline_integrity::{add_observer, completed_statement_profile},
+        TestDatabase,
+    };
+
+    let test_url =
+        std::env::var("TWO_TEST_DATABASE_URL").expect("disposable benchmark database URL");
+    let db = TestDatabase::create_with_max_connections(
+        &test_url,
+        &sqlx::migrate!("../cutover/migrations"),
+        1,
+    )
+    .await
+    .expect("disposable gateway replay database");
+    let (db, observer) = add_observer(&test_url, db)
+        .await
+        .expect("benchmark observer");
+    let refresh = db.independent_pool().await.expect("gateway refresh pool");
+    // Keep progress polls outside the SQL totals while observing the very
+    // same durable rows. The writer and refresh pools retain completion logs.
+    let reader = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            db.pool()
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("log_min_duration_statement", "-1")]),
+        )
+        .await
+        .expect("unlogged checkpoint reader");
+    let reader_logging: String = sqlx::query_scalar("SHOW log_min_duration_statement")
+        .fetch_one(&reader)
+        .await
+        .expect("read checkpoint observer logging mode");
+    assert_eq!(reader_logging, "-1", "checkpoint polls must be unlogged");
+    let writer_store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0)
+        .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
+            Some("ws://127.0.0.1:1"),
+        ))
+        .with_refresh_pool(refresh);
+    let reader_store = GatewaySessionStore::new(reader.clone(), GUILD.to_owned(), 0);
+
+    replay_heartbeat_advances(&writer_store, &reader_store, true).await;
+    reader.close().await;
+    let profile = completed_statement_profile(observer.pool(), db.name()).await;
+    db.close().await.expect("drop gateway replay database");
+    observer.close().await.expect("drop benchmark observer");
+
+    let profile = profile.expect("completed gateway SQL evidence");
+    let exchanges = profile.values().sum::<i64>();
+    let report = json!({
+        "schema_version": 1,
+        "workload": "presence-and-heartbeat",
+        "observed_dispatches": {"GUILD_UPDATE": 1, "PRESENCE_UPDATE": 3},
+        "observed_dispatch_count": 4,
+        "observed_heartbeat_acks": 2,
+        "cursor_advances": 1,
+        "completed_sql_exchanges": exchanges,
+        "sql_exchanges_per_dispatch": exchanges as f64 / 4.0,
+        "server_statement_profile": profile
+    });
+    let file = std::fs::File::create_new(output).expect("create heartbeat replay report");
+    serde_json::to_writer_pretty(file, &report).expect("write heartbeat replay report");
+}
+
+async fn replay_heartbeat_advances(
+    writer: &GatewaySessionStore,
+    reader: &GatewaySessionStore,
+    record_exchanges: bool,
+) {
     let (go, wait) = tokio::sync::oneshot::channel();
     let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
     let (next_ack, next_ack_wait) = tokio::sync::oneshot::channel();
@@ -277,14 +357,15 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
         )),
     )
     .await;
-    db.store
+    writer
         .commit_dispatch(
             &aged(QUIET_SESSION, 42, &url, CHECKPOINT_TOUCH_AFTER_MS + 60_000),
             FunnelBatch::default(),
         )
         .await
         .expect("seed");
-    let (runner, _) = spawn_runner(&db, &url).await;
+    let (runner, _) =
+        spawn_runner_with_store(writer, &url, None, None, std::future::pending()).await;
     let resume = tokio::time::timeout(Duration::from_secs(20), auth.recv())
         .await
         .expect("auth deadline")
@@ -293,17 +374,27 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
 
     // The pre-auth ACK precedes any presence update: nothing trails yet.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 42);
+    assert_eq!(reader.load().await.unwrap().unwrap().sequence, 42);
+
+    let frames_before = if record_exchanges {
+        sqlx::raw_sql("SELECT 'pipeline-accounting-start'")
+            .execute(writer.pool())
+            .await
+            .expect("start heartbeat accounting");
+        Some(heartbeat_replay_frames())
+    } else {
+        None
+    };
 
     // Both presence updates reach reception, but they alone move nothing.
     go.send(()).expect("mock waiting");
-    stays_at(&db, 42, "presence updates skip the commit").await;
+    stays_at(reader, 42, "presence updates skip the commit").await;
 
     let acked_from = two_bot_core::funnel::now_millis_for_test();
     ack_go.send(()).expect("mock gated");
     let advanced = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let row = db.store.load().await.unwrap().expect("checkpoint kept");
+            let row = reader.load().await.unwrap().expect("checkpoint kept");
             if row.sequence == 44 {
                 break row;
             }
@@ -324,14 +415,25 @@ async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     // Let the wall clock move so a redundant touch would change the stamp.
     tokio::time::sleep(Duration::from_millis(20)).await;
     next_ack.send(()).expect("mock waiting for the next ACK");
-    stays_at(&db, 44, "a second ACK within the interval must wait").await;
-    let after_ack = db.store.load().await.unwrap().expect("checkpoint kept");
+    stays_at(reader, 44, "a second ACK within the interval must wait").await;
+    let after_ack = reader.load().await.unwrap().expect("checkpoint kept");
     assert_eq!(after_ack.updated_at_ms, advanced.updated_at_ms);
 
     runner.abort();
     let _ = runner.await;
     mock.abort();
-    db.close().await;
+    if let Some(before) = frames_before {
+        let after = heartbeat_replay_frames();
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|index| after[index] - before[index]),
+            [1, 3, 2],
+            "expected one replayed guild update, three presence updates and two ACKs",
+        );
+        sqlx::raw_sql("SELECT 'pipeline-accounting-stop'")
+            .execute(writer.pool())
+            .await
+            .expect("stop heartbeat accounting");
+    }
 }
 
 #[tokio::test]
@@ -408,9 +510,14 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
         .expect("auth");
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
     go.send(()).expect("mock waiting");
-    stays_at(&db, 42, "presence updates skip the commit").await;
+    stays_at(&db.store, 42, "presence updates skip the commit").await;
     ack_go.send(()).expect("mock gated");
-    stays_at(&db, 42, "an ACK must not advance across the gap at 43").await;
+    stays_at(
+        &db.store,
+        42,
+        "an ACK must not advance across the gap at 43",
+    )
+    .await;
     assert!(
         !runner.is_finished(),
         "the runner must keep serving after the gap, not stop on it"
@@ -425,11 +532,23 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
 /// Process-wide count of received PRESENCE_UPDATE dispatches. Concurrent
 /// tests can raise it early; the 1.5 s poll after the wait covers that case.
 fn presence_updates_received() -> u64 {
-    const SERIES: &str = "two_bot_gateway_events_total{event=\"PRESENCE_UPDATE\"} ";
-    two_bot_core::metrics::global()
-        .render(None)
+    gateway_frames_received(
+        &two_bot_core::metrics::global().render(None),
+        "PRESENCE_UPDATE",
+    )
+}
+
+fn heartbeat_replay_frames() -> [u64; 3] {
+    let metrics = two_bot_core::metrics::global().render(None);
+    ["GUILD_UPDATE", "PRESENCE_UPDATE", "HEARTBEAT_ACK"]
+        .map(|event| gateway_frames_received(&metrics, event))
+}
+
+fn gateway_frames_received(metrics: &str, event: &str) -> u64 {
+    let series = format!("two_bot_gateway_events_total{{event=\"{event}\"}} ");
+    metrics
         .lines()
-        .find_map(|line| line.strip_prefix(SERIES))
+        .find_map(|line| line.strip_prefix(&series))
         .and_then(|count| count.trim().parse().ok())
         .unwrap_or(0)
 }
@@ -471,7 +590,7 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
     })
     .await
     .expect("reception must see every presence frame before shutdown");
-    stays_at(&db, 42, "presence updates alone skip the commit").await;
+    stays_at(&db.store, 42, "presence updates alone skip the commit").await;
     stop.send(()).expect("runner waiting for shutdown");
     tokio::time::timeout(Duration::from_secs(20), runner)
         .await
