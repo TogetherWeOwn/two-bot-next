@@ -1442,9 +1442,13 @@ Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
 replaces any dashboard-set plain var.
 
 **Worker secret slots.** An operator sets these with
-`npx wrangler secret put <NAME> --name two-music-staging` (or
-`--name two-music-production`), piping each value from its operator secure
-store, never from a log, thread or PR. Always pass `--name`: run from
+`WRANGLER_LOG_SANITIZE=true CLOUDFLARE_ACCOUNT_ID=<account> npx wrangler secret put <NAME> --name two-music-staging`
+(or `--name two-music-production`), piping each value from its operator secure
+store, never from a log, thread or PR. `<account>` is the Cloudflare account
+the protected workflow deploys to (its `CLOUDFLARE_ACCOUNT_ID`), so a cached
+login to another account cannot receive the secret. The explicit
+`WRANGLER_LOG_SANITIZE=true` keeps the value out of Wrangler's on-disk debug
+log even if the shell inherited `false`. Always pass `--name`: run from
 `wrangler/` without it, Wrangler reads the two-bot config and writes the secret
 to two-bot. Each `secret put` immediately deploys a new, unstamped version of
 the code already served, outside the SHA-tagged workflow, and the promotion and
