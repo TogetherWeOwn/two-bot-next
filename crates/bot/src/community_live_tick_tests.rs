@@ -87,6 +87,7 @@ fn state() -> State {
             correction_cycles: 0,
         },
         inactivity_days: 14,
+        inactivity_sweep: Mutex::new(None),
         scorecard_lane: Mutex::new(()),
         probe_lease: Mutex::new(None),
     }

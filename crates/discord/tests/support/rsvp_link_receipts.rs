@@ -67,6 +67,7 @@ async fn link_save(pool: &Pool<Postgres>, status: &str) -> String {
     assert!(requests[5].path.ends_with("/messages/@original"));
     let edit: Value = serde_json::from_slice(&requests[5].body).expect("edit JSON");
     assert_ne!(edit["allowed_mentions"]["replied_user"], true);
+    assert_event_link(&edit);
     let text = attendance_reply::deferred_text(&edit, EmbedKind::Ok);
     assert!(!text.is_empty(), "receipt must have visible text");
     text.to_owned()

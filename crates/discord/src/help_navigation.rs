@@ -98,7 +98,8 @@ impl DiscoveryPlan {
         self.pages.len()
     }
 
-    /// Render page one with an expiry fixed by the original help invocation.
+    /// Render page one, including any published task instructions, with an
+    /// expiry fixed by the original help invocation.
     pub fn first(&self, actor: u64, expires_at: u64) -> Option<InteractionResponse> {
         let mut response = self.render(0, actor, expires_at)?;
         response.data.as_mut()?.content = Some(

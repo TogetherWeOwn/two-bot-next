@@ -2699,7 +2699,26 @@ test("keepalive treats oversize /readyz as a failed probe without logging the bo
   assert.ok(h.logs.every((line) => !line.includes("m 1\nm 1")), "no probe bytes in logs");
 });
 
-test("public probe discards oversize non-bot body without buffering it", async (t) => {
+test("public readiness returns a bounded refusal when the upstream body stalls", async (t) => {
+  const h = await harness(t);
+  const originalTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => originalTimeout(ms === 6000 ? 50 : ms));
+  let cancelled = false;
+  h.setProbeResponse((status, path) => path === "/readyz"
+    ? new Response(new ReadableStream({
+      pull: () => new Promise<void>(() => {}),
+      cancel() { cancelled = true; },
+    }), { headers: { "content-type": "application/json" } })
+    : Response.json({ ready: status === 200 }));
+
+  const env = { ...WORKER_ENV, TWO_BOT: { getByName: () => h.bot } } as unknown as Env;
+  const response = await worker.fetch(new Request("https://worker.invalid/readyz"), env, {} as ExecutionContext);
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { ready: false, error_class: "container_unavailable" });
+  assert.equal(cancelled, true);
+});
+
+test("public probe releases an untrusted upstream body without draining it", async (t) => {
   const h = await harness(t);
   const marker = `synthetic-probe-discard-${"d".repeat(64)}`;
   const encoder = new TextEncoder();
@@ -2708,10 +2727,7 @@ test("public probe discards oversize non-bot body without buffering it", async (
   const totalChunks = 32; // ~256 KiB streamed, well over the 64 KiB cap
   let pulls = 0;
   let cancelled = 0;
-  // Mock containerFetch to bypass the SDK proxy pipe: cancelling the pipe's
-  // destination readable rejects its internal pipeTo (unhandled in the test
-  // runtime), while the mocked Response exercises the same bounded reader.
-  t.mock.method(h.bot, "containerFetch", async () => new Response(new ReadableStream({
+  h.setProbeResponse((_, path) => path !== "/readyz" ? Response.json({}) : new Response(new ReadableStream({
     pull(controller) {
       pulls++;
       if (pulls <= totalChunks) controller.enqueue(pulls === 1 ? firstChunk : chunk);
@@ -2724,11 +2740,8 @@ test("public probe discards oversize non-bot body without buffering it", async (
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/readyz"));
   assert.equal(response.status, 500);
   assert.deepEqual(await response.json(), { ready: false, error_class: "container_unavailable" });
-  // Bounded: the reader cancels after ~64 KiB instead of draining ~256 KiB.
-  // The old unbounded arrayBuffer() drain pulls every chunk and never cancels.
-  assert.equal(cancelled, 1, "oversize non-bot probe body must be cancelled");
-  assert.ok(pulls < totalChunks, `expected early cancel, pulled ${pulls}/${totalChunks} chunks`);
-  assert.ok(pulls * 8192 <= 96 * 1024, `expected ~64 KiB discard, pulled ~${pulls * 8} KiB`);
+  assert.equal(cancelled, 1, "untrusted upstream body must be cancelled");
+  assert.equal(pulls, 0, "the probe should not read a non-bot response");
   assert.ok(h.logs.every((line) => !line.includes(marker)), "no raw probe body in logs");
 });
 

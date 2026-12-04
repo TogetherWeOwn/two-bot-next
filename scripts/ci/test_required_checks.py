@@ -20,7 +20,7 @@ import unittest
 
 import yaml
 
-from runner_policy import PR_GATE_RUNNER
+from runner_policy import HEAVY_BLACKSMITH_RUNNER, PR_GATE_RUNNER
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED = {"ci-ok", "gitleaks", "pr-lint"}
@@ -132,7 +132,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
-        self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("runs-on"), HEAVY_BLACKSMITH_RUNNER)
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
@@ -177,6 +177,21 @@ class RequiredChecksReportTests(unittest.TestCase):
         agg = workflow["jobs"]["ci-ok"]
         self.assertIn("fuzz-compile", agg["needs"])
         self.assertIn("FUZZ_COMPILE_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
+
+    def test_fuzz_compiler_cache_is_scoped_and_advisory(self):
+        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        by_name = {step.get("name"): step for step in steps}
+        install = by_name["Start fuzz compiler cache"]
+        probe = by_name["Check fuzz compiler cache availability"]
+        compile_step = by_name["Compile-only fuzz build (no execution)"]
+        self.assertEqual(install["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(install["continue-on-error"], "true")
+        self.assertEqual(probe["if"], "steps.fuzz_cache.outcome == 'success'")
+        self.assertIn('if timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertNotIn("if", compile_step)
+        self.assertNotIn("continue-on-error", compile_step)
+        self.assertLess(steps.index(install), steps.index(probe))
+        self.assertLess(steps.index(probe), steps.index(compile_step))
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
