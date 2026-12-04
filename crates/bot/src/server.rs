@@ -345,7 +345,6 @@ async fn readyz(
 #[derive(serde::Serialize)]
 pub(crate) struct VersionReport {
     pub(crate) deploy_id: &'static str,
-    pub(crate) statbot_capture_active: bool,
     pub(crate) sha: &'static str,
     pub(crate) build_id: &'static str,
 }
