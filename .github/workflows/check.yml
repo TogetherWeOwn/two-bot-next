@@ -1675,7 +1675,9 @@ jobs:
             if [[ "${COVERAGE_ARCHIVE_SELECTED:-false}" == true ]]; then
               shift
               python3 scripts/ci/coverage_archive.py replay "$@" || tests_failed=1
-            elif ! "$@"; then
+              return
+            fi
+            if ! "$@"; then
               echo "::error::tests failed in a gating coverage run: $*" >&2
               tests_failed=1
             fi
@@ -2139,7 +2141,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-
   patch-coverage:
     name: patch coverage
     permissions:

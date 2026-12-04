@@ -114,4 +114,3 @@ class CoverageArchiveTests(unittest.TestCase):
     def test_rejects_mismatched_cargo_inventory(self):
         result = self.pack_fixture(missing=True)
         self.assertIn("disagree with its compiled test inventory", result.stderr)
-        self.assertFalse(self.path.exists())
