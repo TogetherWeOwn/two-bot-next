@@ -57,6 +57,17 @@ retains durable uncertainty; cancellation never releases an ambiguous effect.
 
 ## Private inspection before acting
 
+`/mod-preflight` privately shows whether the bot has View Channel, Read
+Message History, Manage Messages, and Manage Channels in the text or
+announcement channel where it runs. It takes no options. The command is
+available to the paired bot in Together We Own and its staging guild. On
+every call, Discord REST must confirm that the caller still has Moderate
+Members and can use application commands in the channel.
+
+The check reads live roles and channel overwrites. If Discord withholds the
+channel or the evidence is incomplete, it answers with a private retry
+message. It performs no moderation writes or database reads for the report.
+
 `/purge-preview count:1..100` uses the same Manage Messages gate, history page,
 canonical message IDs and pin/own-bot filtering as `/purge`. It lists up to
 `count` newest messages once; it does not refill past exclusions. The private

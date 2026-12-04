@@ -208,7 +208,10 @@ mod tests {
             assert!(staging().permitted(capability));
             assert_eq!(
                 live().permitted(capability),
-                capability == LiveCapability::SelfRoles
+                matches!(
+                    capability,
+                    LiveCapability::SelfRoles | LiveCapability::ModPreflight
+                )
             );
         }
     }

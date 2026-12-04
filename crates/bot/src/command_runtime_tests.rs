@@ -77,6 +77,8 @@ mod giveaway_countdown_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "mod_preflight_acceptance.rs"]
+mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
@@ -783,6 +785,7 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
             );
         }
         let prefixed = token.starts_with("Bot ");
+        assert_eq!(names.contains(&"mod-preflight"), self_roles);
         assert_eq!(
             names.contains(&"lfg-list"),
             staging,
@@ -979,7 +982,8 @@ async fn activation_boot_resumed_uses_current_clearance_and_checks_identity() {
                     "privacy",
                     "reopen",
                     "welcome-preview",
-                    "game-mix"
+                    "game-mix",
+                    "mod-preflight"
                 ],
                 "unrelated core commands remain; uncleared surfaces are replaced"
             );
@@ -1095,7 +1099,15 @@ async fn activation_boot_from_env_fixture() {
     let names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
     if expected == "narrowed" {
         assert_eq!(
-            names,
+            names.contains(&"mod-preflight"),
+            activation.application_id() == Some(1539711683898118154)
+        );
+        let core: Vec<_> = names
+            .into_iter()
+            .filter(|name| *name != "mod-preflight")
+            .collect();
+        assert_eq!(
+            core,
             [
                 "rank",
                 "leaderboard",

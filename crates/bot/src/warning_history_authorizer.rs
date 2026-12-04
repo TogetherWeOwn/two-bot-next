@@ -1,16 +1,19 @@
-//! One fresh authority check for the dormant warning history read.
+//! Fresh Discord authority and channel overwrites for private moderation reads.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::time::Duration;
 
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use tokio::time::{timeout_at, Instant};
-use twilight_model::{
-    guild::Permissions,
-    id::{
-        marker::{ChannelMarker, GuildMarker, UserMarker},
-        Id,
-    },
+#[cfg(test)]
+use tokio::time::timeout_at;
+use tokio::time::Instant;
+use twilight_model::guild::Permissions;
+#[cfg(test)]
+use twilight_model::id::{
+    marker::{ChannelMarker, GuildMarker, UserMarker},
+    Id,
 };
 use two_bot_core::{
     commands::PERM_MODERATE_MEMBERS,
@@ -29,6 +32,7 @@ pub(super) enum Refusal {
 /// The invoking IDs come from authenticated guild interaction context. The
 /// caller owns activation and private acknowledgement, and supplies the
 /// remaining shared authority budget as an absolute deadline.
+#[cfg(test)]
 pub(super) async fn authorize(
     executor: &ActionExecutor,
     configured_guild: Id<GuildMarker>,
@@ -49,39 +53,7 @@ pub(super) async fn authorize(
     let decision = timeout_at(deadline, async {
         let guild = configured_guild.to_string();
         let actor_id = actor.to_string();
-        let doc = read(executor, &format!("/guilds/{guild}"), deadline).await?;
-        let facts = parse_guild(&doc, &guild).map_err(|_| Refusal::Unavailable)?;
-        let member = read(
-            executor,
-            &format!("/guilds/{guild}/members/{actor_id}"),
-            deadline,
-        )
-        .await?;
-        let (roles, is_bot) = parse_member(&member, &actor_id).map_err(|_| Refusal::Unavailable)?;
-        let actor = actor_authority(&actor_id, roles, &facts).ok_or(Refusal::Unavailable)?;
-        if is_bot || actor.permissions & PERM_MODERATE_MEMBERS == 0 || !can_invoke(&member)? {
-            return Err(Refusal::Denied);
-        }
-
-        let bot_id = executor
-            .current_bot_user_id_until(deadline)
-            .await
-            .map_err(|_| Refusal::Unavailable)?
-            .to_string();
-        if bot_id == actor_id {
-            return Err(Refusal::Denied);
-        }
-        let member = read(
-            executor,
-            &format!("/guilds/{guild}/members/{bot_id}"),
-            deadline,
-        )
-        .await?;
-        let (roles, true) = parse_member(&member, &bot_id).map_err(|_| Refusal::Unavailable)?
-        else {
-            return Err(Refusal::Unavailable);
-        };
-        let bot = actor_authority(&bot_id, roles, &facts).ok_or(Refusal::Unavailable)?;
+        let (facts, actor, bot) = read_authorities(executor, &guild, &actor_id, deadline).await?;
         let channel = channel.to_string();
         let doc = read(executor, &format!("/channels/{channel}"), deadline).await?;
         check_channel(&doc, &channel, &facts, &actor, &bot)
@@ -97,7 +69,52 @@ pub(super) async fn authorize(
     decision
 }
 
-async fn read(executor: &ActionExecutor, path: &str, deadline: Instant) -> Result<Value, Refusal> {
+pub(super) async fn read_authorities(
+    executor: &ActionExecutor,
+    guild: &str,
+    actor_id: &str,
+    deadline: Instant,
+) -> Result<(GuildFacts, ModerationActor, ModerationActor), Refusal> {
+    let doc = read(executor, &format!("/guilds/{guild}"), deadline).await?;
+    let facts = parse_guild(&doc, guild).map_err(|_| Refusal::Unavailable)?;
+    let member = read(
+        executor,
+        &format!("/guilds/{guild}/members/{actor_id}"),
+        deadline,
+    )
+    .await?;
+    let (roles, is_bot) = parse_member(&member, actor_id).map_err(|_| Refusal::Unavailable)?;
+    let actor = actor_authority(actor_id, roles, &facts).ok_or(Refusal::Unavailable)?;
+    if is_bot || actor.permissions & PERM_MODERATE_MEMBERS == 0 || !can_invoke(&member)? {
+        return Err(Refusal::Denied);
+    }
+
+    let bot_id = executor
+        .current_bot_user_id_until(deadline)
+        .await
+        .map_err(|_| Refusal::Unavailable)?
+        .to_string();
+    if bot_id == actor_id {
+        return Err(Refusal::Denied);
+    }
+    let member = read(
+        executor,
+        &format!("/guilds/{guild}/members/{bot_id}"),
+        deadline,
+    )
+    .await?;
+    let (roles, true) = parse_member(&member, &bot_id).map_err(|_| Refusal::Unavailable)? else {
+        return Err(Refusal::Unavailable);
+    };
+    let bot = actor_authority(&bot_id, roles, &facts).ok_or(Refusal::Unavailable)?;
+    Ok((facts, actor, bot))
+}
+
+pub(super) async fn read(
+    executor: &ActionExecutor,
+    path: &str,
+    deadline: Instant,
+) -> Result<Value, Refusal> {
     executor
         .get_json_strict_until(path, deadline)
         .await
@@ -123,6 +140,7 @@ fn can_invoke(member: &Value) -> Result<bool, Refusal> {
     }
 }
 
+#[cfg(test)]
 fn check_channel(
     doc: &Value,
     channel_id: &str,
@@ -130,11 +148,29 @@ fn check_channel(
     actor: &ModerationActor,
     bot: &ModerationActor,
 ) -> Result<(), Refusal> {
+    let (actor_bits, bot_bits) = channel_bits(doc, channel_id, facts, actor, bot, 0)?;
+    if !actor_can_use_channel(actor_bits) || !bot_bits.contains(Permissions::VIEW_CHANNEL) {
+        return Err(Refusal::Denied);
+    }
+    Ok(())
+}
+
+pub(super) fn actor_can_use_channel(bits: Permissions) -> bool {
+    bits.contains(Permissions::VIEW_CHANNEL | Permissions::USE_SLASH_COMMANDS)
+}
+
+pub(super) fn channel_bits(
+    doc: &Value,
+    channel_id: &str,
+    facts: &GuildFacts,
+    actor: &ModerationActor,
+    bot: &ModerationActor,
+    expected_type: u64,
+) -> Result<(Permissions, Permissions), Refusal> {
     if doc["id"].as_str() != Some(channel_id) || doc["guild_id"].as_str() != Some(&facts.guild_id) {
         return Err(Refusal::Unavailable);
     }
-    // GuildText is the sole supported leaf. Read this channel's overwrites.
-    if doc["type"].as_u64().ok_or(Refusal::Unavailable)? != 0 {
+    if doc["type"].as_u64().ok_or(Refusal::Unavailable)? != expected_type {
         return Err(Refusal::Denied);
     }
     let mut overwrites = HashMap::new();
@@ -180,12 +216,10 @@ fn check_channel(
         let member_override = overwrites.get(&(1, member.user_id.as_str())).copied();
         resolve_effective_permissions(member.permissions, everyone, &roles, member_override)
     };
-    let view = Permissions::VIEW_CHANNEL.bits();
-    let invoke = view | Permissions::USE_SLASH_COMMANDS.bits();
-    if effective(actor) & invoke != invoke || effective(bot) & view == 0 {
-        return Err(Refusal::Denied);
-    }
-    Ok(())
+    Ok((
+        Permissions::from_bits_truncate(effective(actor)),
+        Permissions::from_bits_truncate(effective(bot)),
+    ))
 }
 
 #[cfg(test)]
