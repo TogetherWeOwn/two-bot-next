@@ -95,7 +95,7 @@ pub(super) async fn read_authorities(
         .map_err(|_| Refusal::Unavailable)?
         .to_string();
     if bot_id == actor_id {
-        return Err(Refusal::Denied);
+        return Err(Refusal::Unavailable);
     }
     let member = read(
         executor,
@@ -110,11 +110,7 @@ pub(super) async fn read_authorities(
     Ok((facts, actor, bot))
 }
 
-pub(super) async fn read(
-    executor: &ActionExecutor,
-    path: &str,
-    deadline: Instant,
-) -> Result<Value, Refusal> {
+async fn read(executor: &ActionExecutor, path: &str, deadline: Instant) -> Result<Value, Refusal> {
     executor
         .get_json_strict_until(path, deadline)
         .await
@@ -148,7 +144,10 @@ fn check_channel(
     actor: &ModerationActor,
     bot: &ModerationActor,
 ) -> Result<(), Refusal> {
-    let (actor_bits, bot_bits) = channel_bits(doc, channel_id, facts, actor, bot, 0)?;
+    if doc["type"].as_u64().ok_or(Refusal::Unavailable)? != 0 {
+        return Err(Refusal::Denied);
+    }
+    let (actor_bits, bot_bits) = channel_bits(doc, channel_id, facts, actor, bot)?;
     if !actor_can_use_channel(actor_bits) || !bot_bits.contains(Permissions::VIEW_CHANNEL) {
         return Err(Refusal::Denied);
     }
@@ -165,13 +164,9 @@ pub(super) fn channel_bits(
     facts: &GuildFacts,
     actor: &ModerationActor,
     bot: &ModerationActor,
-    expected_type: u64,
 ) -> Result<(Permissions, Permissions), Refusal> {
     if doc["id"].as_str() != Some(channel_id) || doc["guild_id"].as_str() != Some(&facts.guild_id) {
         return Err(Refusal::Unavailable);
-    }
-    if doc["type"].as_u64().ok_or(Refusal::Unavailable)? != expected_type {
-        return Err(Refusal::Denied);
     }
     let mut overwrites = HashMap::new();
     for row in doc["permission_overwrites"]

@@ -62,11 +62,13 @@ Message History, Manage Messages, and Manage Channels in the text or
 announcement channel where it runs. It takes no options. The command is
 available to the paired bot in Together We Own and its staging guild. On
 every call, Discord REST must confirm that the caller still has Moderate
-Members and can use application commands in the channel.
+Members. The command checks channel access using live roles and overwrites.
 
-The check reads live roles and channel overwrites. If Discord withholds the
-channel or the evidence is incomplete, it answers with a private retry
-message. It performs no moderation writes or database reads for the report.
+When Discord returns Missing Access, the command reports all four permissions
+as denied only if Discord's permissions for that invocation show that the
+caller could use the channel and the bot could not view it. Incomplete or
+conflicting evidence gets a private retry message. The report performs no
+moderation writes or database reads.
 
 `/purge-preview count:1..100` uses the same Manage Messages gate, history page,
 canonical message IDs and pin/own-bot filtering as `/purge`. It lists up to

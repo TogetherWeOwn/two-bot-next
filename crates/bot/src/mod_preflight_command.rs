@@ -9,10 +9,10 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::RouterRefusal;
-use two_bot_discord::ActionExecutor;
+use two_bot_discord::{ActionExecutor, ChannelReadError};
 
 use super::warning_history_authorizer::{
-    actor_can_use_channel, channel_bits, read, read_authorities, Refusal,
+    actor_can_use_channel, channel_bits, read_authorities, Refusal,
 };
 
 const UNAVAILABLE: &str =
@@ -25,17 +25,17 @@ pub(crate) async fn reply(executor: &ActionExecutor, interaction: &Interaction) 
         Some(InteractionData::ApplicationCommand(command)),
         Some(guild),
         Some(channel),
-        Some(actor),
+        Some(member),
     ) = (
         interaction.data.as_ref(),
         interaction.guild_id,
         interaction.channel.as_ref(),
-        interaction
-            .member
-            .as_ref()
-            .and_then(|member| member.user.as_ref()),
+        interaction.member.as_ref(),
     )
     else {
+        return UNAVAILABLE.to_owned();
+    };
+    let Some(actor) = member.user.as_ref() else {
         return UNAVAILABLE.to_owned();
     };
     if command.guild_id != Some(guild)
@@ -56,18 +56,34 @@ pub(crate) async fn reply(executor: &ActionExecutor, interaction: &Interaction) 
         let guild = guild.to_string();
         let actor = actor.id.to_string();
         let channel_type = u64::from(u8::from(channel.kind));
-        let channel = channel.id.to_string();
         let (facts, actor, bot) = read_authorities(executor, &guild, &actor, deadline).await?;
-        let doc = read(executor, &format!("/channels/{channel}"), deadline).await?;
-        if doc.get("flags").is_some_and(|flags| {
-            flags
-                .as_u64()
-                .is_none_or(|bits| bits & ChannelFlags::CHANNEL_OBFUSCATED.bits() != 0)
-        }) {
+        let doc = match executor.get_channel_json_until(channel.id, deadline).await {
+            Ok(Some(doc)) => doc,
+            // Discord evaluated both principals in this channel when it
+            // dispatched the command. Corroborate the bot's View denial with
+            // Missing Access and use the fresh guild membership check above.
+            Err(ChannelReadError::MissingAccess)
+                if member.permissions.is_some_and(actor_can_use_channel)
+                    && interaction.app_permissions.is_some_and(|bits| {
+                        !bits.intersects(Permissions::VIEW_CHANNEL | Permissions::ADMINISTRATOR)
+                    })
+                    && bot.permissions & Permissions::ADMINISTRATOR.bits() == 0 =>
+            {
+                return Ok(Permissions::empty());
+            }
+            _ => return Err(Refusal::Unavailable),
+        };
+        if doc["type"].as_u64() != Some(channel_type)
+            || doc.get("flags").is_some_and(|flags| {
+                flags
+                    .as_u64()
+                    .is_none_or(|bits| bits & ChannelFlags::CHANNEL_OBFUSCATED.bits() != 0)
+            })
+        {
             return Err(Refusal::Unavailable);
         }
         let (actor_bits, bot_bits) =
-            channel_bits(&doc, &channel, &facts, &actor, &bot, channel_type)?;
+            channel_bits(&doc, &channel.id.to_string(), &facts, &actor, &bot)?;
         if !actor_can_use_channel(actor_bits) {
             return Err(Refusal::Denied);
         }
