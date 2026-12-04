@@ -20,7 +20,7 @@ A key is deleted when ANY of:
   * it is older than --max-hours (default 72), counted from first creation;
     a longer-lived site is deleted and recreated, never kept.
 A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
-is detached, the site deleted, and the run exits 2 so it shows red.
+is detached and the run exits 2. Site deletion follows the rules above.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
@@ -192,8 +192,9 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--max-hours", type=float, default=72)
     ap.add_argument("--only", help="limit to one site key or resource name")
     a = ap.parse_args(argv)
-    if not re.fullmatch(r"[a-z0-9]{2,20}", a.project):
-        raise SystemExit("project must be 2-20 lower-case letters/digits")
+    # A shorter hyphen-prefix would let the caller group other projects' sites.
+    if a.project != "two-bot-next":
+        ap.error("this sweep only supports the two-bot-next project")
     prefix = f"ts-{a.project}-"
     cf = cf or Cloudflare(os.environ["CLOUDFLARE_API_TOKEN"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
     now = now or dt.datetime.now(dt.timezone.utc)
