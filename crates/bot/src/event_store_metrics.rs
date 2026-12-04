@@ -214,15 +214,15 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
     };
     // Only the aggregate exits Postgres. The provider may restrict query
     // stats to the current user, which is also the normal rollup login.
-    let totals = sqlx::query_as(&format!(
+    let totals = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT sum(s.calls)::bigint AS calls,
                 coalesce(sum(s.total_exec_time) / nullif(sum(s.calls), 0) / 1000, 0) AS mean_seconds,
                 {cpu} AS cpu_seconds
          FROM {stat}.pg_stat_statements s {join}
          WHERE s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-             AND s.userid = current_user::regrole AND s.toplevel
+             AND s.userid = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND s.toplevel
              AND starts_with(s.query, 'WITH two_bot_event_store_rollup_bucket AS')"
-    ))
+    )))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
