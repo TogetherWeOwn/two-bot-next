@@ -90,8 +90,10 @@ class MusicGateTests(unittest.TestCase):
     def test_the_join_count_is_bounded(self):
         for joins in ("0", "51", "x"):
             with self.subTest(joins=joins):
-                result = subprocess.run([sys.executable, str(GATE), joins], input="", capture_output=True, text=True, timeout=30)
-                self.assertNotEqual(result.returncode, 0)
+                result = subprocess.run([sys.executable, str(GATE), joins, "listener"], input="", capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("joins must be 1 to 50", result.stderr)
 
     def test_the_listener_must_stay_and_hear_the_player_on_each_join(self):
         def result(**fields):
@@ -109,6 +111,7 @@ class MusicGateTests(unittest.TestCase):
         attempts = lines([DELIVERED] * 49 + [FAILED])
         self.assertFalse(gate(attempts, listener=listener_result(list(range(2, 51)))))
         self.assertTrue(gate(attempts, listener=listener_result(list(range(1, 50)))))
+        self.assertFalse(gate(lines([DELIVERED]), joins=1, listener=listener_result([1, 2])))
         for invalid in ([*range(1, 50), 49], [*range(1, 50), 51], list(range(1, 52))):
             with self.subTest(observations=invalid):
                 self.assertFalse(gate(attempts, listener=listener_result(invalid)))

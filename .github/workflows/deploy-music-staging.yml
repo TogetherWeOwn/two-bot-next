@@ -137,7 +137,7 @@ jobs:
             MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name music-listener --network host \
             --env MUSIC_DISCORD_TOKEN --env MUSIC_ROLE --env MUSIC_GUILD_ID --env MUSIC_CHANNEL_ID --env MUSIC_LISTEN_SECONDS --env MUSIC_LISTEN_FOR \
             two-music-listener > /dev/null
-          # Seated in the requested channel with its transport key: the worker logs this only then.
+          # The worker logs readiness after it sends its DAVE key package.
           for (( try = 1; ; try++ )); do
             # grep -c reads all input: grep -q could SIGPIPE docker logs under pipefail.
             [[ $(docker logs music-listener 2> /dev/null | grep -c '"music listener ready"') -gt 0 ]] && break
@@ -145,6 +145,10 @@ jobs:
             sleep 5
           done
           for (( join = 1; join <= JOINS && $(date +%s) + 10 < deadline; join++ )); do
+            if ! running=$(docker inspect --format '{{.State.Running}}' music-listener 2> /dev/null) || [[ "$running" != true ]]; then
+              echo "::error::the listener exited before join $join"
+              exit 1
+            fi
             : > "$scratch/receipt"
             left=$(( deadline - $(date +%s) ))
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \

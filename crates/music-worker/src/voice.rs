@@ -231,9 +231,8 @@ async fn session(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
-                            // deploy-music-staging starts the joins only after this line.
-                            if listening { tracing::info!("music listener ready"); }
                             send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
+                            if listening { tracing::info!("music listener ready"); }
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
                             acknowledged = true;

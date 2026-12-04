@@ -257,7 +257,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "8553d1e8c734d934e68e4db80050ecfb7414b55734b8c6d47853bbddceb52916",
+    "deploy-music-staging.yml": "501d0e21e2ae027b10547d9c4deed10b416db969383578b0e710851f811b9f0d",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9989,6 +9989,15 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]
         self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
+        join_loop = armed.split("for (( join = 1;", 1)[1]
+        before_post = join_loop.split("do\n", 1)[1].split(': > "$scratch/receipt"', 1)[0]
+        for running in ("true", "false"):
+            result = subprocess.run(
+                ["bash", "-eu", "-c", f"docker() {{ echo {running}; }}\n{before_post}\necho post"],
+                env={**os.environ, "join": "2"}, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0 if running == "true" else 1)
+            self.assertEqual("post" in result.stdout, running == "true")
         collect = next(line for line in armed.splitlines() if '> "$scratch/listener"' in line)
         with tempfile.TemporaryDirectory() as scratch:
             log = b'{"listener":{}}'.ljust(1024) + b"x\n"
