@@ -2630,10 +2630,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             },
         )
     });
-    // The blocking dispatch worker inherits no span context: capture the
-    // serving task's gateway span (child of the run span) and re-enter it per
-    // dispatch so lifecycle events keep guild_id/run_id correlation
-    // (docs/logging.md). Without this, ready/gateway_resumed ship bare.
+    // Carry the serving subscriber and span across the blocking worker so
+    // lifecycle logs can still be joined by run_id (docs/logging.md).
+    let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
     let dispatch = crate::dispatch::dispatch_bounded(
         // Ending reception is cooperative: dispatch_bounded keeps supervising
@@ -2646,6 +2645,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         }),
         crate::dispatch::DISPATCH_BACKLOG,
         move |work, worker| {
+            let _subscriber_guard = tracing::dispatcher::set_default(&dispatch_subscriber);
             let _dispatch_guard = dispatch_span.enter();
             // Already-running work may finish; queued funnel effects are not
             // admitted after a fatal worker error. A cooperative shutdown still

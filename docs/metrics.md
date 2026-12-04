@@ -108,22 +108,15 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 
 ### Gateway restart evidence per deploy
 
-The optloop joins the production Deployment's first gateway startup with
-the Container's gateway lifecycle logs. Use `t3-optloop --bot-deploy-reliability`
-to read the latest deploy records by stamped deploy ID. The
-`deploy_restart_gap_ms` is the elapsed time between the outgoing active
-socket teardown and receipt of the incoming RESUMED marker, after the
-ordered writer commits that marker. Replay totals cover unique dispatches
-after the offered durable sequence and before RESUMED. `sequence_gaps`
-counts missing sequences in that span, including the step to RESUMED.
-The optloop publishes that count as `lost_events` only when both sides
-match the same Discord session and the replay covers the outgoing cursor.
-
-Fresh IDENTIFY, a crash without a disconnect receipt, expired log retention,
-and ambiguous joins leave the restart gap and loss count unknown. A
-`rebuild_snapshot` value of true marks a separate IDENTIFY after RESUMED.
-Replay evidence covers the interval through RESUMED. Each new session
-starts its own sequence space.
+The [gateway lifecycle records](observability-event-catalog.md) carry the
+deploy ID and a session digest. `deploy_restart_gap_ms` measures outgoing
+socket teardown to arrival of the incoming RESUMED marker, once committed.
+Replay counts unique dispatches from the offered durable cursor to RESUMED.
+`sequence_gaps` includes the step to RESUMED. The optloop exports that
+count as `lost_events` when consecutive deploys match the same session and
+the replay covers the outgoing cursor. Fresh IDENTIFY and missing or
+ambiguous receipts leave both metrics unknown. If `rebuild_snapshot` is
+true, a subsequent IDENTIFY starts a separate sequence space.
 
 ## Voice overload bounds
 

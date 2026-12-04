@@ -18,7 +18,7 @@ pub(crate) struct RestartObserver {
 pub(crate) struct RestartReplay {
     offered_sequence: u64,
     replayed_events: u64,
-    lost_events: u64,
+    sequence_gaps: u64,
 }
 
 impl RestartReplay {
@@ -31,7 +31,7 @@ impl RestartReplay {
             resumed_sequence = cursor.sequence,
             resume_unix_ms = cursor.updated_at_ms,
             replayed_events = self.replayed_events,
-            lost_events = self.lost_events,
+            sequence_gaps = self.sequence_gaps,
             rebuild_snapshot,
             "gateway deploy replay committed",
         );
@@ -63,7 +63,7 @@ impl RestartObserver {
             .map(|cursor| RestartReplay {
                 offered_sequence: cursor.sequence,
                 replayed_events: 0,
-                lost_events: 0,
+                sequence_gaps: 0,
             });
         Self {
             replay,
@@ -97,7 +97,7 @@ impl RestartObserver {
             self.replay = None;
         }
         let replay = self.replay.as_mut()?;
-        replay.lost_events = replay.lost_events.saturating_add(missed);
+        replay.sequence_gaps = replay.sequence_gaps.saturating_add(missed);
         if kind == Some("RESUMED") {
             self.replay.take()
         } else {
@@ -111,12 +111,12 @@ impl Drop for RestartObserver {
     fn drop(&mut self) {
         if let Some((session, sequence)) = &self.active_cursor {
             tracing::info!(
-                msg = "gateway_deploy_disconnect",
+                msg = "gateway_socket_dropped",
                 deploy_id = DEPLOY_ID,
                 session_digest = session_digest(session),
                 last_received_sequence = sequence,
                 disconnect_unix_ms = two_bot_core::funnel::now_millis_for_test(),
-                "gateway deploy socket dropped",
+                "gateway socket dropped",
             );
         }
     }
@@ -173,9 +173,9 @@ mod tests {
         assert_eq!(lines[1]["resumed_sequence"], 44);
         assert_eq!(lines[1]["resume_unix_ms"], 1234);
         assert_eq!(lines[1]["replayed_events"], 2);
-        assert_eq!(lines[1]["lost_events"], 1);
+        assert_eq!(lines[1]["sequence_gaps"], 1);
         assert_eq!(lines[1]["rebuild_snapshot"], true);
-        assert_eq!(lines[2]["msg"], "gateway_deploy_disconnect");
+        assert_eq!(lines[2]["msg"], "gateway_socket_dropped");
         assert_eq!(lines[2]["last_received_sequence"], 45);
         assert_eq!(lines[1]["session_digest"], lines[2]["session_digest"]);
         assert!(!captured.text().contains("fixture-private-session"));
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_identify_and_interrupted_socket_leave_replay_unproved() {
+    fn fresh_identify_cancels_replay_and_interruption_clears_active_socket() {
         let captured = crate::logging::Capture::default();
         tracing::subscriber::with_default(
             crate::logging::capture_subscriber(captured.clone()),

@@ -50,7 +50,7 @@ const GATEWAY_RS_EVENTS: [&str; 28] = [
 
 const GATEWAY_RESTART_EVENTS: [&str; 3] = [
     "gateway deploy socket opening",
-    "gateway deploy socket dropped",
+    "gateway socket dropped",
     "gateway deploy replay committed",
 ];
 

@@ -363,7 +363,7 @@ const LOG_SCOPED_SOURCES: [(&str, &str); 7] = [
 /// a second class column. A cataloged line without a row here fails closed.
 const SESSION_LOG_CAPS: [(&str, &str); 37] = [
     ("gateway_restart.rs", "gateway deploy socket opening"),
-    ("gateway_restart.rs", "gateway deploy socket dropped"),
+    ("gateway_restart.rs", "gateway socket dropped"),
     ("gateway_restart.rs", "gateway deploy replay committed"),
     ("gateway.rs", "gateway shutdown cursor flushed"),
     (
