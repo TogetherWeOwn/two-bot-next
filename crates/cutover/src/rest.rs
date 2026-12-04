@@ -1085,6 +1085,16 @@ mod tests {
         let public = || [channel.clone(), roles.clone(), category.clone()];
         let replies = public()
             .into_iter()
+            .chain([
+                page.clone(),
+                channel.clone(),
+                roles.clone(),
+                private.clone(),
+            ])
+            .chain(public())
+            .chain([page.clone()])
+            .chain(public())
+            .chain(public())
             .chain([page])
             .chain(public())
             .chain(public())
@@ -1102,6 +1112,26 @@ mod tests {
             guild: Id::new(10),
             channel: Id::new(20),
         };
+        assert!(matches!(
+            backfill_history::read_bounded_page(db.pool(), &rest, scope, None, 0).await,
+            Err(backfill_history::BackfillError::Unreadable)
+        ));
+        let before = crate::date_to_snowflake(now).parse().unwrap();
+        assert!(matches!(
+            backfill_history::read_bounded_page(db.pool(), &rest, scope, Some(before), 1).await,
+            Err(backfill_history::BackfillError::Ineligible)
+        ));
+        let preview = backfill_history::read_bounded_page(db.pool(), &rest, scope, Some(before), 1)
+            .await
+            .unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].id.to_string(), first);
+        assert_eq!(scope.cursor(db.pool()).await.unwrap(), None);
+        let event_count: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(event_count, 0);
         assert!(!backfill_history::run(db.pool(), &rest, scope, 1)
             .await
             .unwrap());
@@ -1117,8 +1147,10 @@ mod tests {
             Err(backfill_history::BackfillError::Ineligible)
         ));
         let cursors = mock.befores();
-        assert_eq!(cursors.len(), 14);
-        assert_eq!(cursors[10].as_deref(), Some(first.as_str()));
+        assert_eq!(cursors.len(), 28);
+        assert_eq!(cursors[3], Some(before.to_string()));
+        assert_eq!(cursors[10], Some(before.to_string()));
+        assert_eq!(cursors[24].as_deref(), Some(first.as_str()));
         let command =
             format!("--snapshot=reaction-users --channel=20 --message={first} --emoji=🎉");
         for input in [command.as_str(), "--snapshot=pins --channel=20"] {
