@@ -249,6 +249,8 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut posted: Option<(View, Accent)> = None;
     let mut metadata = HashMap::new();
     let mut release = (None, None);
+    let mut retry_at = Instant::now();
+    let mut metadata_changed = false;
     let mut first = None;
     let mut revision = 0u64;
     while let Some(mut current) = view() {
@@ -257,8 +259,11 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 return;
             }
         } else {
+            let retry = Instant::now() >= retry_at;
             let visible = || current.track.iter().chain(&current.upcoming);
-            metadata.retain(|id, _| visible().any(|track| &track.recording_mbid == id));
+            metadata.retain(|id, row: &mut Value| {
+                (!retry || !row.is_null()) && visible().any(|track| &track.recording_mbid == id)
+            });
             let misses = visible().filter(|track| !metadata.contains_key(&track.recording_mbid));
             let fetched = join_all(misses.map(|track| {
                 let client = &client;
@@ -270,6 +275,8 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 }
             }))
             .await;
+            metadata_changed |= fetched.iter().any(|(_, row)| !row.is_null());
+            let mut failed = fetched.iter().any(|(_, row)| row.is_null());
             metadata.extend(fetched);
             let release_id = current
                 .track
@@ -277,16 +284,21 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 .and_then(|track| metadata.get(&track.recording_mbid))
                 .and_then(|row| row["release_mbid"].as_str());
             if release.0.as_deref() != release_id {
-                let year = if let Some(id) = release_id {
-                    client
-                        .release(id)
-                        .await
-                        .ok()
-                        .and_then(|row| positive_number(&row["release"]["year"]))
-                } else {
-                    None
-                };
-                release = (release_id.map(str::to_owned), year);
+                release = (None, None);
+                if let Some(id) = release_id.filter(|_| retry) {
+                    if let Ok(row) = client.release(id).await {
+                        release = (
+                            Some(id.to_owned()),
+                            positive_number(&row["release"]["year"]),
+                        );
+                        metadata_changed |= release.1.is_some();
+                    } else {
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                retry_at = Instant::now() + Duration::from_secs(5);
             }
             let Some(latest) = view() else { return };
             if latest.track != current.track || latest.upcoming != current.upcoming {
@@ -301,6 +313,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
             if posted
                 .as_ref()
                 .is_none_or(|(last, old_accent)| !current.same_card(last) || accent != *old_accent)
+                || metadata_changed
                 || current.terminal
             {
                 revision += 1;
@@ -316,7 +329,10 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 match delivery {
                     Delivery::End => return,
                     Delivery::Backoff(wait) => sleep(wait).await,
-                    Delivery::Delivered => posted = Some((current, accent)),
+                    Delivery::Delivered => {
+                        posted = Some((current, accent));
+                        metadata_changed = false;
+                    }
                 }
             }
         }

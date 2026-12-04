@@ -854,3 +854,70 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
     assert_ne!(accent(1), accent(0));
     assert_eq!(accent(2), accent(0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn card_retries_track_and_release_metadata_during_the_same_playback() {
+    use std::{cell::RefCell, future::ready, sync::atomic::AtomicBool};
+
+    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
+    let config = CardConfig::from_env(&|key| match key {
+        "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+        "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+        _ => None,
+    })
+    .unwrap();
+    let session = queued_session();
+    let track_fails = AtomicBool::new(true);
+    let release_fails = AtomicBool::new(true);
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(move |request| {
+            let (fails, data) = if request.url().path() == format!("/v1/tracks/{RECORDING}") {
+                (
+                    &track_fails,
+                    json!({"title": "Recovered title", "track_no": 7, "release_mbid": RELEASE}),
+                )
+            } else {
+                assert_eq!(request.url().path(), format!("/v1/releases/{RELEASE}"));
+                (&release_fails, json!({"release": {"year": 2001}}))
+            };
+            let status = if fails.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            };
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(data.to_string())
+                .unwrap();
+            Ok(reqwest::Response::from(response))
+        });
+    let sent = RefCell::new(Vec::new());
+    let started = tokio::time::Instant::now();
+    let publication = now_playing::publish(
+        config,
+        Arc::new(client),
+        || Some(session.card_view()),
+        |body, _, _| {
+            let mut sent = sent.borrow_mut();
+            sent.push((body["body"].to_string(), started.elapsed()));
+            ready(if sent.len() == 3 {
+                Delivery::End
+            } else {
+                Delivery::Delivered
+            })
+        },
+    );
+    timeout(Duration::from_secs(15), publication).await.unwrap();
+
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].0.contains("Unknown track"));
+    assert!(sent[1].0.contains("Recovered title"));
+    assert!(sent[1].0.contains("Track 7"));
+    assert!(!sent[1].0.contains("2001"));
+    assert!(sent[2].0.contains("2001"));
+    let retry = Duration::from_secs(5);
+    assert!(sent[1].1 - sent[0].1 >= retry);
+    assert!(sent[2].1 - sent[1].1 >= retry);
+}
