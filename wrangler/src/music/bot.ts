@@ -5,6 +5,8 @@ import type { Press } from "./interactions.ts";
 import { boundedBody } from "./control.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
+import { playbackReport } from "./listen.ts";
+import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
 const REFUSALS = new Map<unknown, string>([
@@ -26,10 +28,11 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || (pathname !== "/heartbeat" && pathname !== "/card")
+  if (request.method !== "POST" || search || (pathname !== "/heartbeat" && pathname !== "/card" && pathname !== "/listen")
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
+  if (pathname === "/listen") return bot.reportPlayback(Number(raw), key, request);
   const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
   return new Response(null, { status: beat ? 204 : 409,
     headers: typeof beat === "string" ? { "x-music-card-accent": beat } : {} });
@@ -107,6 +110,7 @@ export class MusicBot extends Container<MusicEnv> {
       } } : {}),
       startOptions: { envVars: {
         ...card,
+        ...(!session.qualification && hasListenBrainzToken(this.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
         ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(this.env)),
@@ -162,6 +166,26 @@ export class MusicBot extends Container<MusicEnv> {
     // Only if this launch is still the current one after the await.
     if ((await MusicBot.#session(this))?.key === key) await this.destroy();
     return false;
+  }
+
+  async reportPlayback(epoch: number, key: string, request: Request): Promise<Response> {
+    const current = async () => {
+      const session = await MusicBot.#session(this);
+      if (session?.epoch === epoch && session.key === key && session.phase === "running" && !session.qualification
+        && this.stopped < epoch && this.ctx.container?.running) return session;
+    };
+    if (!await current()) return new Response(null, { status: 409 });
+    if (!hasListenBrainzToken(this.env)) return new Response(null, { status: 204 });
+    const report = await playbackReport(request);
+    if (!report) return new Response(null, { status: 400 });
+    const session = await current();
+    if (!session) return new Response(null, { status: 409 });
+    try {
+      await this.env.GUILD_MUSIC.getByName(session.guild).reportPlayback(session.identity, epoch, report);
+      return new Response(null, { status: 204 });
+    } catch {
+      return new Response(null, { status: 502 });
+    }
   }
 
   async publishCard(epoch: number, key: string, request: Request): Promise<Response> {

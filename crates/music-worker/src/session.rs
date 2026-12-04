@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use axum::{
@@ -17,7 +17,7 @@ use music_core::card::Status;
 use music_core::queue::{Limits, Queue, Track};
 use music_nntune::Client;
 use music_worker::{gateway, stream, voice::Frame, Failure, Stats};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -191,6 +191,113 @@ impl Session {
     }
 }
 
+#[derive(Clone, Serialize)]
+struct Listen {
+    recording_mbid: String,
+    play: u64,
+    started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    played_ms: Option<usize>,
+}
+
+struct ReportedPlay {
+    listen: Listen,
+    first_frame: usize,
+    announced: bool,
+}
+
+struct PlaybackReports {
+    sender: mpsc::Sender<Listen>,
+    active: Option<ReportedPlay>,
+}
+
+impl PlaybackReports {
+    fn observe(&mut self, sent: usize, session: &Session, frame: &Frame) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.listen.play != session.play || matches!(frame, Frame::End))
+        {
+            self.finish(sent);
+        }
+        self.announce(sent);
+        if self.active.is_none() && matches!(frame, Frame::Audio(_)) {
+            if let (Some(track), Ok(now)) = (session.queue.current(), UNIX_EPOCH.elapsed()) {
+                self.active = Some(ReportedPlay {
+                    listen: Listen {
+                        recording_mbid: track.recording_mbid.clone(),
+                        play: session.play,
+                        started_at: now.as_secs(),
+                        played_ms: None,
+                    },
+                    first_frame: sent,
+                    announced: false,
+                });
+            }
+        }
+    }
+
+    fn announce(&mut self, sent: usize) {
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| sent > active.first_frame && !active.announced)
+        {
+            active.announced = true;
+            let _ = self.sender.try_send(active.listen.clone());
+        }
+    }
+
+    fn finish(&mut self, sent: usize) {
+        self.announce(sent);
+        if let Some(active) = self.active.take().filter(|active| active.announced) {
+            let mut listen = active.listen;
+            listen.played_ms = Some((sent - active.first_frame) * 20);
+            let _ = self.sender.try_send(listen);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn playback_reports_only_advance_with_sent_audio_frames() {
+    let (sender, mut reports) = mpsc::channel(16);
+    let mut reporter = PlaybackReports {
+        sender,
+        active: None,
+    };
+    let mut session = Session::new();
+    let recording = "10000000-0000-4000-8000-000000000001";
+    session
+        .apply(Control::Enqueue {
+            recording_mbid: recording.into(),
+            duration_ms: 1_000,
+            requester: "123".into(),
+        })
+        .unwrap();
+
+    reporter.observe(0, &session, &Frame::Audio(vec![1]));
+    assert!(reports.try_recv().is_err(), "frame is not sent yet");
+    reporter.observe(1, &session, &Frame::Idle);
+    let start = serde_json::to_value(reports.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        start,
+        json!({"recording_mbid": recording, "play": 1, "started_at": start["started_at"]})
+    );
+    for _ in 0..5 {
+        reporter.observe(1, &session, &Frame::Idle);
+    }
+    assert!(reports.try_recv().is_err(), "no extra reports while paused");
+    reporter.observe(1, &session, &Frame::Audio(vec![2]));
+    session.apply(Control::Skip).unwrap();
+    reporter.observe(2, &session, &Frame::Idle);
+    let end = reports.try_recv().unwrap();
+    assert_eq!(end.recording_mbid, recording);
+    assert_eq!(end.play, 1);
+    assert_eq!(end.played_ms, Some(40));
+    assert!(reports.try_recv().is_err());
+}
+
 struct Shared {
     session: Mutex<Session>,
     ready: Notify,
@@ -297,6 +404,7 @@ pub async fn serve(
         .build()
         .map_err(|_| Failure::Config)?;
     let cards = CardConfig::from_env(&env);
+    let report_listens = env("MUSIC_SCROBBLE").as_deref() == Some("1");
     let run = async move {
         let beats = async {
             loop {
@@ -362,24 +470,61 @@ pub async fn serve(
                 },
             ))
         });
+        let (mut reports, mut report_task) = if report_listens {
+            let (sender, mut receiver) = mpsc::channel::<Listen>(16);
+            let http = http.clone();
+            let epoch = epoch.clone();
+            let key = shared.key.expose().clone();
+            let task = tokio::spawn(async move {
+                while let Some(listen) = receiver.recv().await {
+                    let _ = http
+                        .post("https://music.internal/listen")
+                        .header("x-music-epoch", epoch.clone())
+                        .header(SESSION, key.clone())
+                        .json(&listen)
+                        .send()
+                        .await;
+                }
+            });
+            (
+                Some(PlaybackReports {
+                    sender,
+                    active: None,
+                }),
+                Some(task),
+            )
+        } else {
+            (None, None)
+        };
         let runner = tokio::runtime::Handle::current();
         let mut voice = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(gateway::run(
+            let mut stats = Stats::default();
+            let result = runtime.block_on(gateway::run(
                 gateway::config(&token).build(),
                 guild,
                 channel,
-                |_| {
-                    state
-                        .session
-                        .lock()
-                        .map_or(Frame::End, |mut s| s.frame(&client, &runner))
+                |sent| {
+                    let Ok(mut session) = state.session.lock() else {
+                        return Frame::End;
+                    };
+                    let frame = session.frame(&client, &runner);
+                    if let Some(reports) = &mut reports {
+                        reports.observe(sent, &session, &frame);
+                    }
+                    frame
                 },
-                &mut Stats::default(),
+                &mut stats,
                 false,
-            ))
+            ));
+            // The counter also includes a last successful frame followed by
+            // transport failure before the next playback tick.
+            if let Some(reports) = &mut reports {
+                reports.finish(stats.sent_frames);
+            }
+            result
         });
         tokio::select! {
             result = &mut voice => tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended"),
@@ -393,6 +538,12 @@ pub async fn serve(
             s.job.take()
         });
         if let Some(task) = &mut publisher {
+            if timeout(Duration::from_secs(6), &mut *task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if let Some(task) = &mut report_task {
             if timeout(Duration::from_secs(6), &mut *task).await.is_err() {
                 task.abort();
                 let _ = task.await;

@@ -31,6 +31,8 @@ pub struct Stats {
     pub media_datagrams: u64,
     /// Player only: the SSRC assigned by Discord to this transport.
     pub ssrc: Option<u32>,
+    /// Audio frames successfully sent in this playback, excluding ending silence.
+    pub sent_frames: usize,
     /// Listener only: one clear SSRC per player join heard, in observation order.
     pub heard_ssrcs: Vec<u32>,
     /// A voice session ended before its own exit was observed, so the counts are incomplete.
