@@ -123,16 +123,26 @@ def rust_environment(root, source, toolchain, cache):
         launch = f"{shlex.join(map(str, prefix))} --chdir \"$PWD\" {shlex.join(map(str, suffix))} \"$@\""
         failures = shlex.quote(str(wrappers / "cargo-check-failed"))
         successes = shlex.quote(str(wrappers / "cargo-check-workspaces"))
+        log_template = shlex.quote(str(wrappers / "cargo-check-log.XXXXXX"))
         cargo = (
             'case "${1:-}" in metadata) set -- "$@" --locked ;; esac\n'
             'if [ "${1:-}" = check ]; then\n'
-            f'  if {launch}; then\n'
-            f'    printf "%s\\0" "$PWD" >> {successes}\n'
-            '    exit $?\n  else\n    status=$?\n'
-            f'    : > {failures}\n'
-            '    exit "$status"\n  fi\nfi\n'
+            f'  log=$(mktemp -d -- {log_template}) || exit 1\n'
+            f'  {launch} > "$log/stdout" 2> "$log/stderr"\n'
+            '  status=$?\n'
+            '  if [ "$status" -eq 0 ]; then\n'
+            f'    printf "%s\\0" "$PWD" >> {successes} || exit 1\n'
+            '  else\n'
+            '    printf "%s\\n" "$status" > "$log/status"\n'
+            f'    printf "%s\\0" "$PWD" >> {failures}\n'
+            '  fi\n'
+            '  cat -- "$log/stdout"\n'
+            '  cat -- "$log/stderr" >&2\n'
+            '  exit "$status"\nfi\n'
         ) if name == "cargo" else ""
-        refused_check = f'if [ "${{1:-}}" = check ]; then : > {failures}; fi; ' if name == "cargo" else ""
+        refused_check = (
+            f'if [ "${{1:-}}" = check ]; then printf "%s\\0" "$PWD" >> {failures}; fi; '
+        ) if name == "cargo" else ""
         helper.write_text(
             "#!/bin/sh\n"
             f"case \"$PWD\" in {shlex.quote(str(source))}|{shlex.quote(str(source))}/*|"
@@ -202,8 +212,18 @@ def require_rust_check(wrappers, source):
                           if not lock.relative_to(source).is_relative_to(STATIC_FIXTURE))}
     report = wrappers / "cargo-check-workspaces"
     completed = set(report.read_text().split("\0")) if report.is_file() else set()
-    if (wrappers / "cargo-check-failed").exists() or not {str(path) for path in expected} <= completed:
-        raise ValueError("CodeQL did not complete all isolated Cargo checks, including the root workspace")
+    failure = wrappers / "cargo-check-failed"
+    missing = sorted(str(path.relative_to(source)) for path in expected if str(path) not in completed)
+    if failure.exists() or missing:
+        failed = sorted(set(failure.read_text().strip("\0").split("\0"))) if failure.exists() else []
+        for log in sorted(wrappers.glob("cargo-check-log.*/status")):
+            for name in ("stderr", "stdout"):
+                path = log.with_name(name)
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 4000))
+                    tail = stream.read(4000).decode(errors="replace")
+                print(f"Isolated Cargo check {name} tail: {tail!r}", flush=True)
+        raise ValueError(f"CodeQL did not complete all isolated Cargo checks (missing: {missing!r}, failed: {failed!r})")
 
 
 def scan(args, root):
