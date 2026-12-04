@@ -104,6 +104,30 @@ test("concurrent enqueues share a launch and require the member to still be in v
   assert.equal(queued.length, 2);
 });
 
+test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {
+  const member = "500000000000000001";
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const live = bot(SESSION);
+  let replacement = false;
+  Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
+    assert.deepEqual(JSON.parse(String(init.body)), { action: "move", from: 6, to: 1 });
+    return new Response(null, { status: 204 });
+  } }) });
+  t.mock.method(globalThis, "fetch", async () => {
+    if (replacement) live.values.set("session", { ...SESSION, epoch: 4 });
+    return Response.json({ user_id: member, channel_id: A });
+  });
+  const expires = Date.now() + 5_000;
+  const command = { action: "move", from: 6, to: 1 } as const;
+  assert.equal((await live.instance.command(room, member, command, expires)).status, 204);
+  replacement = true;
+  assert.equal((await live.instance.command(room, member, command, expires)).status, 409);
+  const cold = bot(undefined, false);
+  assert.equal((await cold.instance.command(room, member, { action: "status" }, expires)).status, 409);
+  assert.deepEqual(cold.calls, []);
+});
+
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
   const { instance } = bot(SESSION);
   const users = Array.from({ length: 7 }, (_, index) => `50000000000000000${index}`);

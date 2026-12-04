@@ -29,25 +29,22 @@ impl GuildDispatchCapture {
             return None;
         }
         let guild = Snowflake::new_checked(guild)?;
-        let premium = kind.starts_with("ENTITLEMENT_") || kind.starts_with("SUBSCRIPTION_");
-        if !premium
-            && !matches!(
-                kind,
-                "MESSAGE_CREATE"
-                    | "MESSAGE_POLL_VOTE_ADD"
-                    | "MESSAGE_POLL_VOTE_REMOVE"
-                    | "VOICE_CHANNEL_EFFECT_SEND"
-                    | "VOICE_CHANNEL_STATUS_UPDATE"
-                    | "MESSAGE_DELETE_BULK"
-                    | "MESSAGE_REACTION_REMOVE_ALL"
-                    | "MESSAGE_REACTION_REMOVE_EMOJI"
-                    | "TYPING_START"
-            )
-        {
+        if !matches!(
+            kind,
+            "MESSAGE_CREATE"
+                | "MESSAGE_POLL_VOTE_ADD"
+                | "MESSAGE_POLL_VOTE_REMOVE"
+                | "VOICE_CHANNEL_EFFECT_SEND"
+                | "VOICE_CHANNEL_STATUS_UPDATE"
+                | "MESSAGE_DELETE_BULK"
+                | "MESSAGE_REACTION_REMOVE_ALL"
+                | "MESSAGE_REACTION_REMOVE_EMOJI"
+                | "TYPING_START"
+        ) {
             return None;
         }
         let Envelope::<Activity> { d } = serde_json::from_str(text).ok()?;
-        if !d.guild_id.map_or(premium, |id| id == guild) {
+        if d.guild_id != Some(guild) {
             return None;
         }
         let mut row = Self {
@@ -56,7 +53,6 @@ impl GuildDispatchCapture {
             user: None,
             channel: d.channel_id,
             metadata: Metadata::default(),
-            require_member: d.guild_id.is_none(),
             typing_seconds: None,
         };
         row.metadata = match kind {
@@ -94,15 +90,6 @@ impl GuildDispatchCapture {
                 row.channel = Some(d.id?);
                 Metadata::default()
             }
-            "ENTITLEMENT_CREATE" | "ENTITLEMENT_UPDATE" | "ENTITLEMENT_DELETE" => {
-                row.user = d.user_id;
-                resource(d.id?)
-            }
-            "SUBSCRIPTION_CREATE" | "SUBSCRIPTION_UPDATE" | "SUBSCRIPTION_DELETE" => {
-                row.user = Some(d.user_id?);
-                row.require_member = true;
-                resource(d.id?)
-            }
             "MESSAGE_DELETE_BULK" => Metadata {
                 count: Some(i64::try_from(d.ids?.len()).ok()?),
                 ..Metadata::default()
@@ -113,11 +100,7 @@ impl GuildDispatchCapture {
             }
             _ => return None,
         };
-        if row.require_member {
-            row.user?;
-        } else if !premium {
-            row.channel?;
-        }
+        row.channel?;
         Some(Box::new(row))
     }
 }

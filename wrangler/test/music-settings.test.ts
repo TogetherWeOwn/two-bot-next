@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { GuildMusic, type MusicEnv } from "../src/music/guild.ts";
 import { MusicControl } from "../src/music/index.ts";
-import { PLAY_ROUTE } from "../src/music/control.ts";
+import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
 
 const GUILD = "100000000000000001";
 const KEY = Buffer.alloc(32, 7);
@@ -73,8 +73,10 @@ test("signed play admits one channel lease and passes only track metadata and th
   const replay = request.clone();
   assert.equal((await music.fetch(request)).status, 204);
   assert.equal((await music.fetch(replay)).status, 401);
-  assert.deepEqual(calls, [[`${GUILD}:1`, { guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id,
-    recording_mbid, 1000, expires_at_ms]]);
+  assert.equal((await music.fetch(play({ ...args, play_next: "yes" }))).status, 400);
+  assert.equal((await music.fetch(play({ ...args, play_next: true }))).status, 204);
+  assert.deepEqual(calls, [false, true].map((next) => [`${GUILD}:1`, {
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next]));
 });
 
 test("a signed staff change is applied once; unsigned, stale and malformed ones never write", async (t) => {
@@ -107,6 +109,61 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
     assert.equal((await music.fetch(request)).status, status, `${request.url} ${status}`);
   }
   assert.deepEqual(await music.settings(), { autoplay: false, accent: "state" });
+});
+
+test("signed playback controls stay on one existing channel and return only bounded song details", async (t) => {
+  const channel_id = "200000000000000001", member_id = "300000000000000001";
+  const available = Array.from({ length: 6 }, (_, index) => `10000000-0000-4000-8000-00000000000${index}`);
+  const calls: unknown[] = [];
+  const lookups: string[] = [];
+  const music = setup(t, {
+    MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture",
+    MUSIC_BOT: { getByName: (name: string) => ({
+      command: (...args: unknown[]) => {
+        calls.push([name, ...args]);
+        return (args[2] as { action: string }).action === "status" ? Response.json({ current: available[0], upcoming: available, requester: member_id })
+          : new Response(null, { status: 204 });
+      },
+    }) } as never,
+  });
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    const mbid = url.pathname.split("/").at(-1)!;
+    assert.ok(available.includes(mbid));
+    lookups.push(mbid);
+    return Response.json({ mbid, title: "First", artist: "Artist", duration_ms: 1000 });
+  });
+  const expires_at_ms = NOW * 1000 + 8_000;
+  const request = (action: string, extra = {}) => signed(JSON.stringify({ guild_id: GUILD, channel_id, member_id, action,
+    expires_at_ms, ...extra }), { target: SESSION_ROUTE });
+  assert.deepEqual(await (await music.fetch(request("np"))).json(), { kind: "now_playing", song: null });
+  assert.equal((await music.fetch(request("pause"))).status, 404);
+  assert.equal((await music.fetch(request("enqueue"))).status, 400);
+  assert.equal((await music.fetch(request("status"))).status, 400);
+  for (const page of [0, 101]) assert.equal((await music.fetch(request("queue", { page }))).status, 400);
+  assert.equal((await music.fetch(request("pause", { expires_at_ms: expires_at_ms + 2_001 }))).status, 400);
+  assert.deepEqual(calls, [], "controls never allocate a lease");
+  await music.lease(GUILD, channel_id);
+  const pause = request("pause");
+  const replay = pause.clone();
+  assert.equal((await music.fetch(pause)).status, 204);
+  assert.equal((await music.fetch(replay)).status, 401);
+  const now = await (await music.fetch(request("np"))).json();
+  assert.deepEqual(now, { kind: "now_playing", song: { mbid: available[0], title: "First", artist: "Artist" } });
+  const page = await (await music.fetch(request("queue", { page: 3 }))).json();
+  assert.deepEqual(page, { kind: "queue", page: 2, pages: 2, songs: [{ mbid: available[5], title: "First", artist: "Artist" }] });
+  assert.deepEqual(lookups, [available[0], available[5]]);
+  const edits = [
+    { action: "remove", from: 1 }, { action: "move", from: 6, to: 1 }, { action: "shuffle" }, { action: "loop", mode: "queue" },
+  ];
+  for (const { action, ...fields } of edits) {
+    assert.equal((await music.fetch(request(action, fields))).status, 204);
+    assert.equal((await music.fetch(request(action, { ...fields, unexpected: true }))).status, 400);
+  }
+  assert.equal((await music.fetch(request("move", { from: 6, to: 0 }))).status, 400);
+  assert.equal((await music.fetch(request("loop", { mode: "invalid" }))).status, 400);
+  const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
+  assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, ...edits]
+    .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
 });
 
 test("the control entrypoint routes settings to the deployment guild's object only", async () => {

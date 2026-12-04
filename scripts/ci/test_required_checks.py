@@ -133,6 +133,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
         self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
                    if step.get("name") == "Install pinned cargo-fuzz"]
@@ -486,7 +487,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertLess(order.index("mode"), order.index("select"))
         outputs = jobs["job-inputs"]["outputs"]
         self.assertEqual(outputs["reuse"], "${{ steps.mode.outputs.reuse }}")
-        self.assertEqual(outputs["full-suite"], "${{ steps.mode.outputs.full-suite }}")
+        self.assertEqual(outputs["full-suite"], "${{ steps.select.outputs.full-suite }}")
         plan = next(step for step in jobs["coverage-plan"]["steps"] if step.get("id") == "plan")
         self.assertEqual(plan["env"]["PLAN_FULL"], "${{ needs.job-inputs.outputs.full-suite }}")
         self.assertIn('"${full[@]}"', plan["run"])
@@ -603,7 +604,8 @@ class RequiredChecksReportTests(unittest.TestCase):
             suites.mkdir(parents=True)
             fixture = "import unittest\nclass Fixture(unittest.TestCase):\n def test_fixture(self): {}\n"
             (suites / "test_workflows.py").write_text(fixture.format("self.fail('workflow suite ran')"))
-            (suites / "test_other.py").write_text(fixture.format("pass"))
+            (suites / "test_other.py").write_text(
+                "from pathlib import Path\n" + fixture.format("Path('other-ran').touch()"))
             runner = "scripts/ci/run_unittests_parallel.py"
             self.assertIn(runner, docs["run"])
             command = docs["run"].replace(runner, str(ROOT / runner))
@@ -611,8 +613,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                                  env={**os.environ, "RUNNER_TEMP": directory},
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("test_other.Fixture", run.stdout)
-            self.assertNotIn("test_workflows.Fixture", run.stdout)
+            self.assertTrue((Path(directory) / "other-ran").is_file())
             # The full route runs the workflow suite and fails on its failure.
             command = full["run"].replace(runner, str(ROOT / runner))
             run = subprocess.run(["bash", "-e", "-c", command], cwd=directory,

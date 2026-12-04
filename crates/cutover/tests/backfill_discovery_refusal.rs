@@ -48,7 +48,7 @@ static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn metadata_backfill_preflight_refuses_before_connecting() {
-    let cases: [(&str, &[&str], &str); 7] = [
+    let cases: [(&str, &[&str], &str); 10] = [
         ("0", &["--apply"], "is disabled"),
         ("1", &[], "is disabled"),
         ("1", &["--apply", "--channel=0"], "Invalid channel ID"),
@@ -56,6 +56,17 @@ fn metadata_backfill_preflight_refuses_before_connecting() {
         ("1", &["--apply"], "Discord token required"),
         ("0", &["--help"], "Usage:"),
         ("0", &["--apply", "--snapshot=roles"], "Snapshot activation"),
+        ("0", &["--protected-history=apply"], "requires dry-run mode"),
+        (
+            "0",
+            &["--protected-history=dry-run", "--max-rows=101"],
+            "Invalid row cap",
+        ),
+        (
+            "0",
+            &["--protected-history=dry-run", "--max-rows=1", "--channel=0"],
+            "Invalid channel ID",
+        ),
     ];
     for (enabled, args, expected) in cases {
         let mut scope = vec![format!("--guild={GUILD}")];

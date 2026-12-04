@@ -3,6 +3,26 @@ const utf8 = new TextEncoder();
 export const MAX_CONTROL_BODY = 64 * 1024;
 export const PLAY_ROUTE = "/internal/session/play";
 export const PLAY_WINDOW_MS = 50_000;
+export const SESSION_ROUTE = "/internal/session/control";
+export const SESSION_WINDOW_MS = 10_000;
+const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle"] as const;
+export type PlayerCommand =
+  | { action: typeof SIMPLE_ACTIONS[number] | "status" }
+  | { action: "remove"; from: number }
+  | { action: "move"; from: number; to: number }
+  | { action: "loop"; mode: "off" | "track" | "queue" };
+
+export function playerCommand(action: unknown, fields: Record<string, unknown>): PlayerCommand | undefined {
+  const { from, to, mode } = fields;
+  const count = Object.keys(fields).length;
+  const position = (value: unknown): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100;
+  if (action === "remove" && count === 1 && position(from)) return { action, from };
+  if (action === "move" && count === 2 && position(from) && position(to)) return { action, from, to };
+  if (action === "loop" && count === 1 && (mode === "off" || mode === "track" || mode === "queue")) return { action, mode };
+  const simple = SIMPLE_ACTIONS.find((name) => name === action);
+  if (count === 0 && simple) return { action: simple };
+}
 
 function hex(value: string | null, length: number): Uint8Array | undefined {
   if (value?.length !== length * 2 || !/^[0-9a-f]+$/.test(value)) return;

@@ -2,7 +2,7 @@ import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import type { Press } from "./interactions.ts";
-import { boundedBody } from "./control.ts";
+import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
@@ -23,6 +23,7 @@ const RECEIPT_MS = 125_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
+type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true };
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -149,7 +150,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
-  async enqueue(room: Session, member: string, recording: string, duration: number, expires: number): Promise<number> {
+  async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false): Promise<number> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
@@ -164,30 +165,50 @@ export class MusicBot extends Container<MusicEnv> {
       if (this.commandLaunch.epoch !== epoch) return 409;
       await this.commandLaunch.ready;
     }
+    const response = await MusicBot.#playerCommand(this, room, member,
+      { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member, ...(playNext && { play_next: true }) }, expires);
+    void response.body?.cancel().catch(() => {});
+    return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
+  }
+
+  /** Control a running lease without starting a stopped container. */
+  async command(room: Session, member: string, command: PlayerCommand, expires: number): Promise<Response> {
+    const { action, ...fields } = command;
+    const valid: PlayerCommand | undefined = action === "status" && !Object.keys(fields).length ? { action } : playerCommand(action, fields);
+    if (!valid) return new Response(null, { status: 400 });
+    return MusicBot.#playerCommand(this, room, member, valid, expires);
+  }
+
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
+    const { guild, channel, epoch, identity } = room;
+    const reject = (status: number) => new Response(null, { status });
+    const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];
+    if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
+      || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return reject(400);
+    const container = bot.ctx.container;
+    const live = (session: Stored | undefined) => session?.epoch === epoch && session.guild === guild && session.channel === channel
+      && session.identity === identity && session.phase === "running" && !session.qualification && bot.stopped < epoch && container?.running;
+    if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
-    if (left <= 0) return 408;
+    if (left <= 0) return reject(408);
     const read = AbortSignal.timeout(Math.min(left, 3_000));
     const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
       headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
     });
     const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
     if (!voice.ok) void voice.body?.cancel().catch(() => {});
-    if (!data || read.aborted) return voice.status === 404 ? 403 : 503;
+    if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
-    if (state?.user_id !== member || state.channel_id !== channel) return 403;
-    const session = await MusicBot.#session(this);
+    if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
-    if (remaining <= 0) return 408;
-    const container = this.ctx.container;
-    if (session?.epoch !== epoch || session.guild !== guild || session.channel !== channel || session.identity !== identity
-      || session.phase !== "running" || session.qualification || this.stopped >= epoch || !container?.running) return 409;
-    const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
+    if (remaining <= 0) return reject(408);
+    if (!session || !container || !live(session)) return reject(409);
+    return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
-      body: JSON.stringify({ action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member }),
+      body: JSON.stringify(command),
     });
-    void response.body?.cancel().catch(() => {});
-    return response.status === 204 || response.status === 409 ? response.status : 503;
   }
 
   /**

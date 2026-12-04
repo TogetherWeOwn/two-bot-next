@@ -2,9 +2,9 @@
 
 GitHub fires `pull_request` on opened/synchronize/reopened by default; label,
 assignment, review-request and close events never run this workflow. Draft
-heads run the affected-only selection and a ready head runs the full suite
-(the source a tree-identical main push reuses), so `ready_for_review` is
-added: it re-runs the final draft head as that full suite. check.yml never
+heads and eligible Markdown changes run the affected checks. Other ready,
+up-to-date heads run the full suite a tree-identical main push can reuse.
+`ready_for_review` lets an eligible head run that full suite. check.yml never
 reads the PR title or body, so adding `edited` would re-run (and, via
 cancel-in-progress, restart) the matrix on an unchanged SHA. Title re-lint on
 `edited` lives in supply-chain.yml, where it belongs.
@@ -83,8 +83,8 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
         self.assertFalse(set(self.pr_types()) & BANNED_PR_TYPES)
 
     def test_ready_for_review_runs_the_full_suite_on_the_final_head(self):
-        # Only an explicitly ready head can be a full-suite run, so the ready
-        # event's run is the full suite a tree-identical main push reuses.
+        # A ready event lets an up-to-date head run the full suite that a
+        # tree-identical main push can reuse.
         self.assertIn("ready_for_review", self.pr_types())
         self.assertIn('"$PR_DRAFT" == false', self.text)
 
@@ -133,6 +133,7 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
         group_line = next(line for line in concurrency_block if line.strip().startswith("group:"))
         group = group_line.split("group:", 1)[1]
         self.assertIn("github.event.pull_request.number", group)
+        self.assertIn("github.event_name", group)
         cancel_line = next(line for line in concurrency_block if line.strip().startswith("cancel-in-progress:"))
         # Cancel only PR runs: main pushes, the weekly schedule and manual
         # dispatches share this workflow and must never cancel each other.

@@ -1,6 +1,7 @@
 //! Container log contract; see docs/logging.md.
 
 use std::fmt;
+use std::time::Instant;
 
 use serde_json::{Map, Value};
 use tracing::{Event, Subscriber};
@@ -19,6 +20,25 @@ use tracing_subscriber::{
 };
 
 pub(crate) const GATEWAY_ENDPOINT_REFUSAL_EVENT: &str = "gateway_resume_endpoint_policy_refused";
+
+pub(crate) async fn time_startup<T>(
+    phase: &'static str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let started = Instant::now();
+    let output = work.await;
+    startup_phase(phase, started);
+    output
+}
+
+pub(crate) fn startup_phase(phase: &'static str, started: Instant) {
+    tracing::info!(
+        msg = "startup_phase_finished",
+        startup_phase = phase,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "startup phase finished"
+    );
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogFormat {

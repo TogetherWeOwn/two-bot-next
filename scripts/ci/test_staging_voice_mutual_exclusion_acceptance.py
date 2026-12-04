@@ -158,6 +158,8 @@ EXEMPT = {
     ("staging-privacy-verify-read.yml", "read"): "database read only",
     ("staging-recovery-capture.yml", "capture"): "read-only database recovery inventory",
     ("staging-retention-census.yml", "census"): "database read only",
+    ("test-site-sweep.yml", "sweep"): "isolated test-site Workers and bindings only",
+    ("test-site-sweep.yml", "sweep-db"): "isolated per-lane databases under their own locks",
 }
 STAGING_TOUCH = re.compile(r"STAGING_WORKER_URL|STAGING_OWNERSHIP_CONTROL_TOKEN|"
                            r"TWO_VOICE_SYNTHETIC_BOT_TOKEN|staging-use\.mjs")

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
-import { claimNonce, PLAY_ROUTE, PLAY_WINDOW_MS, verifiedNonce } from "./control.ts";
+import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import type { Press } from "./interactions.ts";
 import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
@@ -65,6 +65,8 @@ const STOP_CLAIM_MS = 2 * MINUTE;
 const STOP_TIMEOUT_MS = 30_000;
 export const LEASE_MS = 90_000; // music-core lease.rs; heartbeats renew every 30 s.
 export const SNOWFLAKE = /^[1-9]\d{16,19}$/;
+const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const PAGE_SIZE = 5;
 // Ephemeral refusals for a card press.
 export const ENDED = "This player has ended.";
 export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
@@ -410,11 +412,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
-    const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires } = data ?? {};
+    const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires, play_next = false, ...extra } = data ?? {};
     if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
       || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
-      || typeof recording !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(recording)
-      || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS || Object.keys(data).length !== 5) return reply(400);
+      || typeof recording !== "string" || !RECORDING.test(recording)
+      || typeof play_next !== "boolean" || Object.keys(extra).length
+      || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
     if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
@@ -427,8 +430,58 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
-      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration, Math.min(expires, slot.expires!)));
+      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration, Math.min(expires, slot.expires!), play_next));
     } catch { return reply(503); }
+  }
+
+  async #command(body: Uint8Array): Promise<Response> {
+    const headers = { "cache-control": "no-store" };
+    const reject = (status: number) => new Response(null, { status, headers });
+    let data;
+    try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
+    catch { return reject(400); }
+    try {
+      const { guild_id: guild, channel_id: channel, member_id: member, action, page, expires_at_ms: expires, ...extra } =
+        data ?? {};
+      const read = action === "np" || action === "queue";
+      const command = read && !Object.keys(extra).length ? { action: "status" as const } : playerCommand(action, extra);
+      if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
+        || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
+        || (action === "queue" ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
+        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
+      if (expires <= Date.now()) return reject(408);
+      this.#bind(guild);
+      const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
+      if (!slot) return read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
+      if (slot.expires! <= Date.now() || slot.stopping !== 0 || slot.identity > poolSize(this.env)) return reject(409);
+      const { identity, epoch } = slot;
+      const until = Math.min(expires, slot.expires!);
+      const response = await this.#bot(identity).command({ guild, channel, epoch, identity }, member, command, until);
+      if (read && response.status === 200) {
+        const remaining = until - Date.now();
+        const bytes = remaining > 0 ? await boundedBody(response, 8192, AbortSignal.timeout(remaining)) : undefined;
+        if (!bytes) return reject(503);
+        const { current, upcoming } = JSON.parse(new TextDecoder().decode(bytes));
+        const isRecording = (value: unknown) => typeof value === "string" && RECORDING.test(value);
+        if ((current !== null && !isRecording(current)) || !Array.isArray(upcoming) || upcoming.length > 100 || !upcoming.every(isRecording)) return reject(503);
+        return this.#sessionReply(action, page, current, upcoming, until);
+      }
+      void response.body?.cancel().catch(() => {});
+      return reject((response.status === 204 && !read) || [403, 408, 409, 410].includes(response.status) ? response.status : 503);
+    } catch (error) { return reject(error instanceof RangeError ? 400 : 503); }
+  }
+
+  async #sessionReply(action: "np" | "queue", requested: number, current: string | null, upcoming: string[], expires: number): Promise<Response> {
+    const song = async (mbid: string) => {
+      const metadata = await listenMetadata(this.env, mbid).catch(() => undefined);
+      return { mbid, title: metadata?.track.track_name.slice(0, 256) || mbid, artist: metadata?.track.artist_name.slice(0, 256) || "Unknown artist" };
+    };
+    const pages = Math.max(1, Math.ceil(upcoming.length / PAGE_SIZE));
+    const page = Math.min(pages, requested);
+    const result = action === "np" ? { kind: "now_playing", song: current ? await song(current) : null }
+      : { kind: "queue", page, pages, songs: await Promise.all(upcoming.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(song)) };
+    const headers = { "cache-control": "no-store" };
+    return Date.now() < expires ? Response.json(result, { headers }) : new Response(null, { status: 408, headers });
   }
 
   /**
@@ -438,10 +491,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "POST" || !["/internal/settings", RESERVE, PLAY_ROUTE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
+    if (request.method !== "POST" || !["/internal/settings", RESERVE, PLAY_ROUTE, SESSION_ROUTE].includes(url.pathname) || request.url.includes("?")) return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
     if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
     if (url.pathname === PLAY_ROUTE) return this.#play(signed.body);
+    if (url.pathname === SESSION_ROUTE) return this.#command(signed.body);
     if (url.pathname === RESERVE) {
       const body = new TextDecoder().decode(signed.body);
       let candidate;

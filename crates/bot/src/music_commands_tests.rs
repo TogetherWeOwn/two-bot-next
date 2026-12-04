@@ -180,6 +180,74 @@ fn text(sent: &Sent) -> &str {
 }
 
 #[tokio::test]
+async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        return;
+    };
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .unwrap();
+    let pool = db.pool();
+    let other_song = "a83810ff-10a9-4c62-9c2c-c89c4c0e0aba";
+    sqlx::raw_sql(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute');
+         INSERT INTO music_member_settings VALUES ('10', '7', true)",
+    )
+    .execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
+         VALUES ('10', '7', $1::uuid), ('10', '7', $2::uuid), ('10', '8', $1::uuid), ('11', '7', $1::uuid)",
+    )
+    .bind(MBID).bind(other_song).execute(pool).await.unwrap();
+    let favorites = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat_ws(':', guild_id, member_user_id, recording_mbid)
+             FROM music_favorites ORDER BY guild_id, member_user_id, recording_mbid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let mut music = SignedMusic::new(&"12".repeat(32)).unwrap();
+    music.member_store = Some(pool.clone());
+    let music = Arc::new(music);
+    let sub = json!({"name": "remove-favorite", "type": 1,
+        "options": [{"name": "song", "type": 3, "value": MBID}]});
+    let reply = answer(Arc::clone(&music) as _, Replies::default(), (None, 2), sub).await;
+    assert_eq!(
+        text(&reply.0.lock().unwrap()[0]),
+        "That song is no longer in your favorites."
+    );
+    let others = [format!("10:8:{MBID}"), format!("11:7:{MBID}")];
+    assert_eq!(
+        favorites().await,
+        [vec![format!("10:7:{other_song}")], others.to_vec()].concat()
+    );
+
+    // Opt-out removes the membership projection while preserving saved music.
+    sqlx::raw_sql(
+        "DELETE FROM members WHERE guild_id = '10' AND member_id = '7';
+         INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('10', '7')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let sub = json!({"name": "clear-favorites", "type": 1});
+    let reply = answer(music, Replies::default(), (None, 2), sub).await;
+    assert_eq!(
+        text(&reply.0.lock().unwrap()[0]),
+        "Your favorites list is empty."
+    );
+    assert_eq!(favorites().await, others);
+    let show_name: bool = sqlx::query_scalar("SELECT show_name FROM music_member_settings WHERE guild_id = '10' AND member_user_id = '7'")
+        .fetch_one(pool).await.unwrap();
+    assert!(show_name);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
     let (sent, calls) = reply(Fake::default(), None, 2, json!({"name": "skip", "type": 1})).await;
     assert_eq!(text(&sent), "Join a voice channel first.");
@@ -248,8 +316,12 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     let (away, searches) = reply(fake(), None, 4, sub.clone()).await;
     assert!(searches.is_empty(), "no catalogue search outside voice");
     assert_eq!(away.data.unwrap().choices.unwrap().len(), 0);
+    let mut removal = sub.clone();
+    removal["name"] = json!("remove-favorite");
+    let (removal, _) = reply(fake(), None, 4, removal).await;
     let (sent, _) = reply(fake(), Some(20), 4, sub).await;
     let choices = sent.data.unwrap().choices.unwrap();
+    assert_eq!(removal.data.unwrap().choices.unwrap(), choices);
     let id = CommandOptionChoiceValue::String(MBID.to_owned());
     assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 100));
     assert!(choices[0].value == id && sent.kind == ApplicationCommandAutocompleteResult);
@@ -323,7 +395,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     };
     assert_eq!(
         said("queue", paged, Some(page)).await,
-        format!("Queue, page 2 of 3\n- {loud}")
+        format!("Queue, page 2 of 3\n6. {loud}")
     );
     let empty = Reply::Queue {
         page: 1,
@@ -341,7 +413,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     );
     let idle = Some(Reply::NowPlaying(None));
     assert_eq!(said("np", Json::Null, idle).await, "Nothing is playing.");
-    let stopped = "Stopped. TWO Music left the channel.";
+    let stopped = "Stopping playback and leaving the channel.";
     for (name, done) in [
         ("pause", "Paused."),
         ("resume", "Resumed."),
@@ -369,7 +441,11 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         songs: (0..25).map(long).collect(),
     };
     let listed = said("queue", Json::Null, Some(full)).await;
-    assert!(listed.contains("\n- 24🎵") && listed.encode_utf16().count() <= 2000);
+    assert_eq!(listed.lines().count(), 26);
+    for (index, row) in listed.lines().skip(1).enumerate() {
+        assert!(row.starts_with(&format!("{}. {index}🎵", index + 1)));
+    }
+    assert!(listed.encode_utf16().count() <= 2000);
     let playing = said("np", Json::Null, Some(Reply::NowPlaying(Some(long(0))))).await;
     assert!(playing.ends_with('…') && playing.encode_utf16().count() <= 2000);
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
@@ -380,6 +456,53 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 }
 
 #[tokio::test]
+async fn queue_controls_sign_the_discord_options() {
+    let position = |name, value| json!({"name":name,"type":4,"value":value});
+    let text_option = |name, value| json!({"name":name,"type":3,"value":value});
+    for (name, options, expected) in [
+        (
+            "remove",
+            vec![position("from", 6)],
+            json!({"action":"remove","from":6}),
+        ),
+        (
+            "move",
+            vec![position("to", 1), position("from", 6)],
+            json!({"action":"move","from":6,"to":1}),
+        ),
+        (
+            "loop",
+            vec![text_option("mode", "queue")],
+            json!({"action":"loop","mode":"queue"}),
+        ),
+        ("shuffle", vec![], json!({"action":"shuffle"})),
+        (
+            "play-next",
+            vec![text_option("song", MBID)],
+            json!({"recording_mbid":MBID,"play_next":true}),
+        ),
+    ] {
+        let (music, served) = serve("204 No Content", String::new()).await;
+        let sub = json!({"name": name, "type": 1, "options": options});
+        answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let wire = served.await.unwrap();
+        let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
+        let route = if name == "play-next" {
+            "play"
+        } else {
+            "control"
+        };
+        assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
+        assert!(headers.contains("x-music-signature:"));
+        let mut body: Json = serde_json::from_str(body).unwrap();
+        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
+            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        }
+        assert_eq!(body, expected);
+    }
+}
+
+#[tokio::test]
 async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
     let key = hex::encode(rand::random::<[u8; 32]>());
     let upper = key.to_uppercase();
@@ -387,10 +510,10 @@ async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
         ("TWO_MUSIC_ENABLED", "1"),
         ("MUSIC_CONTROL_HMAC", key.as_str()),
     ]);
-    assert!(from_vars(10, "token".into(), music_only(), &on).is_some());
+    assert!(from_vars(10, "token".into(), music_only(), None, &on).is_some());
     for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
         let vars = HashMap::from([("TWO_MUSIC_ENABLED", gate), ("MUSIC_CONTROL_HMAC", key)]);
-        assert!(from_vars(10, "token".into(), music_only(), &vars).is_none());
+        assert!(from_vars(10, "token".into(), music_only(), None, &vars).is_none());
     }
 }
 
@@ -500,6 +623,80 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
             })
         );
     }
+}
+
+#[tokio::test]
+async fn signed_player_controls_require_acknowledgment_and_match_the_readback_kind() {
+    let at = Invocation {
+        guild_id: 1,
+        channel_id: 2,
+        member_id: 3,
+        roles: Vec::new(),
+    };
+    for (control, action, code, body, expected) in [
+        (
+            Control::Pause,
+            "pause",
+            "204 No Content",
+            "",
+            Ok(Reply::Done),
+        ),
+        (
+            Control::Resume,
+            "resume",
+            "204 No Content",
+            "",
+            Ok(Reply::Done),
+        ),
+        (Control::Skip, "skip", "204 No Content", "", Ok(Reply::Done)),
+        (
+            Control::Stop,
+            "stop",
+            "409 Conflict",
+            "",
+            Err(ControlError::Unavailable),
+        ),
+        (
+            Control::NowPlaying,
+            "np",
+            "200 OK",
+            r#"{"kind":"now_playing","song":null}"#,
+            Ok(Reply::NowPlaying(None)),
+        ),
+        (
+            Control::Queue(3),
+            "queue",
+            "200 OK",
+            r#"{"kind":"queue","page":2,"pages":2,"songs":[]}"#,
+            Ok(Reply::Queue {
+                page: 2,
+                pages: 2,
+                songs: vec![],
+            }),
+        ),
+        (
+            Control::Queue(3),
+            "queue",
+            "200 OK",
+            r#"{"kind":"now_playing","song":null}"#,
+            Err(ControlError::Unavailable),
+        ),
+    ] {
+        let (music, served) = serve(code, body.to_owned()).await;
+        assert_eq!(music.control(at.clone(), control.clone()).await, expected);
+        let wire = served.await.unwrap();
+        assert!(wire.starts_with("POST /internal/session/control HTTP/1.1\r\n"));
+        let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+        let body: Json = serde_json::from_str(body).unwrap();
+        assert_eq!(body["action"], action);
+        if let Control::Queue(page) = control {
+            assert_eq!(body["page"], page);
+        }
+    }
+    assert_eq!(
+        execute(&Stalled, at, Control::Skip).await,
+        "Couldn't confirm the skip. Check what's playing before trying again."
+    );
 }
 
 /// Write `reply`, then hold the connection open for `hold` before closing it.
