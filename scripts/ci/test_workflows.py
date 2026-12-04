@@ -6220,6 +6220,30 @@ class WorkflowTests(unittest.TestCase):
                 f"{job_id} races another writer on shared-key {shared_key}")
             seen.add(shared_key)
 
+    def test_fuzz_cache_keeps_the_compile_and_seed_replays(self):
+        job = self.workflows["check.yml"]["jobs"]["fuzz-compile"]
+        steps = job["steps"]
+        cache = next(step for step in steps if step.get("name") == "Restore cargo cache")
+        self.assertEqual(cache["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(cache["with"]["key"], "fuzz-compiled")
+        self.assertEqual(cache["with"]["workspaces"], "fuzz")
+        self.assertEqual(cache["with"]["cache-targets"], "true")
+        self.assertEqual(
+            cache["with"]["save-if"],
+            "${{ github.event_name == 'push' || github.event_name == 'schedule' "
+            "|| (github.event_name == 'pull_request' "
+            "&& github.event.pull_request.head.repo.full_name == github.repository) }}",
+        )
+        build = next(step for step in steps if step.get("name") == "Compile-only fuzz build (no execution)")
+        replays = [step for step in steps if step.get("name", "").startswith("Seed replay for ")]
+        self.assertEqual(len(replays), 8)
+        for step in [build, *replays]:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertEqual(step["working-directory"], "fuzz")
+        self.assertLess(steps.index(cache), steps.index(build))
+        self.assertTrue(all(steps.index(build) < steps.index(step) for step in replays))
+
     def test_rust_test_container_pins_disposable_database_service_address(self):
         job = self.workflows["check.yml"]["jobs"]["rust-tests"]
         prerequisites = next(

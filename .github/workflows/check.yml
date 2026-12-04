@@ -3692,16 +3692,21 @@ jobs:
           RUST_TOOLCHAIN: "nightly-2026-10-01" # Pinned nightly for libFuzzer; stable pin stays in rust-toolchain.toml.
           RUST_COMPONENTS: rust-src
         run: bash .github/scripts/install-rust-toolchain.sh
-      # Key and prune the per-job cache using the separate fuzz workspace.
-      # Keep the installed tool and registry data, and compile from source.
+      # Cache compiled dependencies from the separate fuzz workspace. The
+      # cache prunes fuzzer executables, so each run still builds and links
+      # them. Same-repository PR saves are confined to their merge ref.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
+          key: fuzz-compiled
           workspaces: fuzz
-          cache-targets: 'false'
-          save-if: ${{ github.event_name == 'push' }}
+          cache-targets: 'true'
+          save-if: >-
+            ${{ github.event_name == 'push' || github.event_name == 'schedule'
+            || (github.event_name == 'pull_request'
+            && github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Install pinned cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
