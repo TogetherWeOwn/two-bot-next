@@ -123,12 +123,14 @@ jobs:
             : > "$scratch/receipt"
             left=$(( deadline - $(date +%s) ))
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
-              curl --config - --silent --show-error --max-time $(( left < 180 ? left : 180 )) --max-filesize 4096 --output "$scratch/receipt" \
-                --write-out '%{http_code}' --request POST "https://$worker/smoke") || status=000
+              curl --config - --silent --max-time $(( left < 180 ? left : 180 )) --max-filesize 4096 --output "$scratch/receipt" \
+                --write-out '%{http_code}' --request POST "https://$worker/smoke" 2> /dev/null) || status=000
             # The body travels raw (at most 4 KiB) and only music_gate.py decodes it, strictly;
             # a failed transfer keeps none. Only the gate's typed fields reach the log.
-            # jq would replace invalid UTF-8, so such a body is dropped and counts unmeasured.
-            if [[ "$status" == 000 ]] || ! iconv -f UTF-8 -t UTF-8 "$scratch/receipt" > /dev/null 2>&1; then : > "$scratch/receipt"; fi
+            # jq would replace invalid UTF-8, so a body Python's strict decoder refuses is dropped.
+            if [[ "$status" == 000 ]] || ! python3 -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' < "$scratch/receipt" 2> /dev/null; then
+              : > "$scratch/receipt"
+            fi
             jq -nc --argjson join "$join" --arg status "$status" --rawfile body "$scratch/receipt" \
               '{join: $join, status: $status, at: (now | todate), body: $body}' >> "$scratch/receipts"
             echo "join $join: HTTP $status"

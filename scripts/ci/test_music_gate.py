@@ -56,7 +56,8 @@ class MusicGateTests(unittest.TestCase):
         del no_status[49]["status"]
         numeric[49]["status"] = 503
         oversized[49]["body"] = oversized[49]["body"][:-1] + ', "pad": "%s"}' % ("x" * 4096)
-        for rows in (unconfirmed, outer_twin, status_000, no_status, numeric, oversized):
+        nested = lines([DELIVERED] * 49 + ["[" * 200 + "]" * 200])
+        for rows in (unconfirmed, outer_twin, status_000, no_status, numeric, oversized, nested):
             self.assertFalse(gate(rows))
 
     def test_exactly_one_receipt_per_join(self):

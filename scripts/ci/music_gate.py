@@ -20,7 +20,7 @@ def strict(text) -> dict | None:
     """One JSON object, duplicate keys and non-finite numbers refused."""
     try:
         value = decode_json(text) if isinstance(text, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):  # past the nesting limit is unmeasured, not a crash
         return None
     return value if isinstance(value, dict) else None
 
