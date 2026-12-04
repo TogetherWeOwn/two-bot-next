@@ -1091,6 +1091,7 @@ enum ReceivedWork {
         acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
         /// Cold voice RESUME: reception waits for this commit before IDENTIFY.
         committed: Option<tokio::sync::oneshot::Sender<()>>,
+        restart_replay: Option<crate::gateway_restart::RestartReplay>,
     },
     Failed(sqlx::Error),
 }
@@ -2102,12 +2103,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let reconnect_seed = two_bot_core::jitter_seed();
     let resume_policy = store.resume_policy();
     let channel_activity = channel_activity.as_ref();
+    let restart = crate::gateway_restart::RestartObserver::for_startup(saved.as_ref(), &shard);
     let events = futures_util::stream::unfold(
         (
             shard,
             saved,
             CHECKPOINT_IO_MAX,
             crate::gateway_metrics::Observer::default(),
+            restart,
             None::<tokio::sync::oneshot::Receiver<()>>,
             live,
             seeding_tick,
@@ -2119,6 +2122,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut received,
             mut deadline,
             mut observer,
+            mut restart,
             mut bootstrap,
             live,
             mut seeding_tick,
@@ -2156,6 +2160,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         voice_disconnected(voice.as_ref());
                         // Twilight consumes the boot session from config on
                         // construction; the config clone starts a fresh IDENTIFY.
+                        restart.interrupted();
                         shard = Shard::with_config(shard.id(), shard.config().clone());
                         info!("cold resume committed; requesting voice snapshot via identify");
                     }
@@ -2183,12 +2188,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let item = match next {
                             Some(item) => item,
-                            None => break,
+                            None => {
+                                restart.interrupted();
+                                break;
+                            }
                         };
                         let received_at = tokio::time::Instant::now();
                         let message = match item {
                             Ok(message) => message,
                             Err(error) if matches!(error.kind(), twilight_gateway::error::ReceiveMessageErrorType::Reconnect) => {
+                                restart.interrupted();
                                 liveness.confirmed.store(false, Ordering::Release);
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
@@ -2212,6 +2221,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
                             // The next socket proves nothing until its own dispatch.
+                            restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                             crate::logging::shard_closed(&message);
@@ -2226,10 +2236,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
                         if matches!(header.op, 7 | 9) {
+                            restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                         }
                         if header.op == 10 {
+                            restart.interrupted();
                             // New connection: unconfirmed until its first dispatch.
                             liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
@@ -2320,7 +2332,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
                         }
-                        if missed > 0 || received.as_ref().is_none_or(|prev| prev.session_id != checkpoint.session_id) {
+                        let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
+                        let restart_replay = restart.dispatch(
+                            &checkpoint, header.t.as_deref(), same_session,
+                            shard.state() == twilight_gateway::ShardState::Active, missed,
+                        );
+                        if missed > 0 || !same_session {
                             disconnect_live(live.as_deref()).await;
                         }
                         let was_empty = activity.is_empty();
@@ -2555,11 +2572,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         } else {
                             liveness.covered();
                         }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
                     }
                     Ok(None)
                 }.await;
                 if work.is_err() {
+                    restart.interrupted();
                     disconnect_live(live.as_deref()).await;
                 }
                 let next = (
@@ -2567,6 +2585,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     received,
                     deadline,
                     observer,
+                    restart,
                     bootstrap,
                     live,
                     seeding_tick,
@@ -2720,31 +2739,42 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     generation: observed_generation,
                     acknowledgement,
                     committed,
-                } => apply_dispatch(
-                    &handle,
-                    &worker_state,
-                    &generation,
-                    &checkpoint_failures,
-                    &pipeline,
-                    &store,
-                    automod.clone(),
-                    command_runtime.clone(),
-                    worker_voice.clone(),
-                    writer_onboarding.clone(),
-                    Arc::clone(&writer_live),
-                    Arc::clone(&writer_signal),
-                    dispatch,
-                    edit,
-                    lifecycle_message,
-                    extra_capture,
-                    checkpoint,
-                    deadline,
-                    observed_generation,
-                    acknowledgement,
-                    committed,
-                    group,
-                    Some(&*writer_liveness),
-                ),
+                    restart_replay,
+                } => {
+                    let rebuild_snapshot = committed.is_some();
+                    let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
+                    let result = apply_dispatch(
+                        &handle,
+                        &worker_state,
+                        &generation,
+                        &checkpoint_failures,
+                        &pipeline,
+                        &store,
+                        automod.clone(),
+                        command_runtime.clone(),
+                        worker_voice.clone(),
+                        writer_onboarding.clone(),
+                        Arc::clone(&writer_live),
+                        Arc::clone(&writer_signal),
+                        dispatch,
+                        edit,
+                        lifecycle_message,
+                        extra_capture,
+                        checkpoint,
+                        deadline,
+                        observed_generation,
+                        acknowledgement,
+                        committed,
+                        group,
+                        Some(&*writer_liveness),
+                    );
+                    if let (Ok(()), Some(replay), Some(cursor)) =
+                        (&result, restart_replay, replay_cursor)
+                    {
+                        replay.committed(&cursor, rebuild_snapshot);
+                    }
+                    result
+                }
             };
 
             let operation = (|| {
