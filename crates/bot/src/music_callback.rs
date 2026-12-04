@@ -24,6 +24,7 @@ use twilight_model::{
     channel::ChannelType,
     id::{marker::ChannelMarker, Id},
 };
+use two_bot::music_commands::SignedMusic;
 use two_bot_core::{internal_actions::NonceCache, ClockGuard, Secret};
 use two_bot_cutover::music_member::{self, Candidate};
 use two_bot_discord::SharedCache;
@@ -45,7 +46,13 @@ pub(crate) struct Readback {
     cache: Arc<SharedCache>,
     replay: Mutex<(ClockGuard, NonceCache)>,
     capacity: Semaphore,
-    actor: Option<crate::music_commands::SignedMusic>,
+    actor: Option<Actor>,
+}
+
+enum Actor {
+    Worker(SignedMusic),
+    #[cfg(test)]
+    Fixture(fixture::Actor),
 }
 
 #[derive(Deserialize)]
@@ -82,7 +89,7 @@ impl Readback {
         // The Worker forwards this secret to the container only while music routing is enabled.
         let key = std::env::var("MUSIC_CONTROL_HMAC").ok()?;
         let mut readback = Self::new(guild.filter(|id| *id != 0)?, lowercase_hex(&key)?, cache);
-        readback.actor = crate::music_commands::SignedMusic::new(&key);
+        readback.actor = SignedMusic::new(&key).map(Actor::Worker);
         Some(readback)
     }
 
@@ -299,7 +306,7 @@ async fn member_data(
     }
     let input: Confirmation = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
     let version = lowercase_hex::<32>(&input.candidate_version).ok_or(Code::BAD_REQUEST)?;
-    // The attempt is the envelope's single-use nonce, even if a retry is re-signed.
+    // The attempt and the envelope nonce are the same single-use value.
     if snowflake(&input.guild_id) != Some(readback.guild)
         || snowflake(&input.user_id).is_none()
         || headers
@@ -325,7 +332,13 @@ async fn member_data(
         input.user_id,
         &input.recording_mbid,
         |row| readback.version(row).verify_slice(&version).is_ok(),
-        actor.reserve_autoplay(bytes, &input.attempt_id),
+        async {
+            match actor {
+                Actor::Worker(worker) => worker.reserve_autoplay(bytes, &input.attempt_id).await,
+                #[cfg(test)]
+                Actor::Fixture(actor) => actor.reserve(&input.attempt_id).await,
+            }
+        },
     )
     .await
     .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
@@ -355,7 +368,7 @@ mod tests {
         let reader = Readback::new(100, key, Arc::default());
         let body = br#"{"guild_id":"100","channel_id":"200"}"#;
         let mut headers = HeaderMap::new();
-        let nonce = [2; 16];
+        let nonce = rand::random::<[u8; 16]>();
         let envelope = Envelope {
             method: "POST",
             target: PATH,
@@ -391,15 +404,10 @@ mod tests {
         let pool = db.pool();
         fixture::save(pool).await;
 
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = rand::random();
+        let [lookup, anonymous, refused, named, erased, readded, stale] = rand::random();
         let mut reader = Readback::new(100, key, Arc::default());
-        reader.actor = Some(
-            crate::music_commands::SignedMusic::new(&hex::encode(key))
-                .unwrap()
-                .at_fixture(socket.local_addr().unwrap()),
-        );
-        let actor = fixture::actor(socket, pool.clone());
+        reader.actor = Some(Actor::Fixture(fixture::Actor::new(pool.clone(), refused)));
         let app = router(
             Some(Arc::new(reader)),
             Arc::new(RwLock::new(GatewayState::Connected)),
@@ -407,11 +415,11 @@ mod tests {
         );
         let call = |path, input: serde_json::Value, nonce| {
             app.clone()
-                .oneshot(fixture::signed(path, input.to_string(), &key, [nonce; 16]))
+                .oneshot(fixture::signed(path, input.to_string(), &key, nonce))
         };
         let list = || json!({"guild_id":"100","user_ids":["200"]});
         let read = fixture::json_response;
-        let response = call(FAVORITES, list(), 10).await.unwrap();
+        let response = call(FAVORITES, list(), lookup).await.unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let rows = read(response).await;
         let version = &rows["favorites"][0]["candidate_version"];
@@ -422,39 +430,32 @@ mod tests {
         assert_eq!(version.as_str().unwrap().len(), 64);
         let pick = |nonce| {
             json!({"guild_id":"100","user_id":"200","recording_mbid":fixture::SONG,
-            "candidate_version":version,"attempt_id":hex::encode([nonce; 16])})
+            "candidate_version":version,"attempt_id":hex::encode(nonce)})
         };
         assert_eq!(
-            read(call(CONFIRM, pick(11), 11).await.unwrap()).await["show_name"],
+            read(call(CONFIRM, pick(anonymous), anonymous).await.unwrap()).await["show_name"],
             false
         );
         let status =
-            |body, nonce| async move { call(CONFIRM, body, nonce).await.unwrap().status() };
-        assert_eq!(status(pick(11), 11).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(pick(16), 16).await, StatusCode::SERVICE_UNAVAILABLE);
-        sqlx::query(
-            "INSERT INTO music_member_settings (guild_id, member_user_id, show_name)
-            VALUES ('100', '200', true)",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+            |nonce| async move { call(CONFIRM, pick(nonce), nonce).await.unwrap().status() };
+        assert_eq!(status(anonymous).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(refused).await, StatusCode::SERVICE_UNAVAILABLE);
+        fixture::enable_name(pool).await;
         assert_eq!(
-            read(call(CONFIRM, pick(12), 12).await.unwrap()).await["show_name"],
+            read(call(CONFIRM, pick(named), named).await.unwrap()).await["show_name"],
             true
         );
         music_member::erase_departed_member(pool, "100", "200")
             .await
             .unwrap();
-        assert_eq!(status(pick(13), 13).await, StatusCode::CONFLICT);
+        assert_eq!(status(erased).await, StatusCode::CONFLICT);
         fixture::save(pool).await;
         assert_ne!(
-            read(call(FAVORITES, list(), 14).await.unwrap()).await["favorites"][0]
+            read(call(FAVORITES, list(), readded).await.unwrap()).await["favorites"][0]
                 ["candidate_version"],
             *version
         );
-        assert_eq!(status(pick(15), 15).await, StatusCode::CONFLICT);
-        actor.abort();
+        assert_eq!(status(stale).await, StatusCode::CONFLICT);
         db.close().await.unwrap();
     }
 

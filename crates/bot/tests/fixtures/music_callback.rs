@@ -3,14 +3,11 @@ use axum::{
     extract::Request,
     http::StatusCode,
     response::Response,
-    routing::post,
-    serve, Json, Router,
 };
 use music_core::control::{Direction, Envelope};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::{net::TcpListener, task::JoinHandle};
 
 pub(super) fn signed(path: &str, body: String, key: &[u8; 32], nonce: [u8; 16]) -> Request {
     let timestamp = SystemTime::now()
@@ -34,29 +31,31 @@ pub(super) fn signed(path: &str, body: String, key: &[u8; 32], nonce: [u8; 16]) 
 }
 
 /// Provisional actor that checks whether a concurrent naming writer could enter.
-pub(super) fn actor(socket: TcpListener, pool: PgPool) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let app = Router::new().route(
-            "/internal/autoplay/reserve",
-            post(move |Json(input): Json<Value>| async move {
-                let mut tx = pool.begin().await.unwrap();
-                let blocked =
-                    sqlx::query("LOCK TABLE music_member_settings IN ROW EXCLUSIVE MODE NOWAIT")
-                        .execute(&mut *tx)
-                        .await
-                        .unwrap_err();
-                assert_eq!(
-                    blocked.as_database_error().unwrap().code().as_deref(),
-                    Some("55P03")
-                );
-                if input["attempt_id"] == hex::encode([16; 16]) {
-                    return Json(Value::Null);
-                }
-                Json(input["attempt_id"].clone())
-            }),
+pub(super) struct Actor {
+    pool: PgPool,
+    refused: String,
+}
+
+impl Actor {
+    pub(super) fn new(pool: PgPool, refused: [u8; 16]) -> Self {
+        Self {
+            pool,
+            refused: hex::encode(refused),
+        }
+    }
+
+    pub(super) async fn reserve(&self, attempt: &str) -> bool {
+        let mut tx = self.pool.begin().await.unwrap();
+        let blocked = sqlx::query("LOCK TABLE music_member_settings IN ROW EXCLUSIVE MODE NOWAIT")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            blocked.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
         );
-        serve(socket, app).await.unwrap();
-    })
+        attempt != self.refused
+    }
 }
 
 pub(super) async fn json_response(response: Response) -> Value {
@@ -83,4 +82,14 @@ pub(super) async fn save(pool: &PgPool) {
     sqlx::query("INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
         SELECT guild, member, $1::uuid FROM (VALUES ('100', '200'), ('100', '201'), ('101', '200')) ids(guild, member)
         ON CONFLICT DO NOTHING").bind(SONG).execute(pool).await.unwrap();
+}
+
+pub(super) async fn enable_name(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO music_member_settings (guild_id, member_user_id, show_name)
+        VALUES ('100', '200', true)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
