@@ -1,7 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, SESSION_ROUTE, verifiedNonce } from "./control.ts";
 import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
-import { interaction } from "./interactions.ts";
+import { interaction, type InteractionEnv } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 import { withRequestId } from "../worker-request-id.ts";
@@ -21,6 +21,7 @@ interface Env extends NntuneEnv {
 
 const HOUR = 60 * 60 * 1000;
 const RETRY = 60 * 1000;
+const CATALOGUE_PAGE_SIZE = 100;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
 
@@ -41,10 +42,10 @@ function route({ url, method }: Request) {
 // only each identity's signed Interactions Endpoint and, while a staging
 // qualification run holds its key, the keyed /smoke join (staging.ts).
 export default {
-  fetch: (request: Request, env: SmokeEnv, ctx: ExecutionContext) =>
+  fetch: (request: Request, env: SmokeEnv & InteractionEnv, ctx: ExecutionContext) =>
     withRequestId(request, (incoming, requestId) => isSmoke(incoming)
       ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId)),
-} satisfies ExportedHandler<SmokeEnv>;
+} satisfies ExportedHandler<SmokeEnv & InteractionEnv>;
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {
@@ -106,6 +107,8 @@ function trackRow(value: Record<string, unknown>) {
 async function page(env: Env, cursor: string | null) {
   const { base, headers } = nntuneApi(env);
   const url = new URL("/v1/tracks", base);
+  // The unpaginated endpoint returns an array; limit opts into cursor pages.
+  url.searchParams.set("limit", String(CATALOGUE_PAGE_SIZE));
   if (cursor !== null) url.searchParams.set("cursor", cursor);
   const response = await fetch(url, {
     headers,
@@ -125,10 +128,10 @@ async function page(env: Env, cursor: string | null) {
   } finally {
     await reader.cancel();
   }
-  const { tracks, next_cursor: next } = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer.subarray(0, size)));
-  if (!Array.isArray(tracks) || tracks.length > 100 || !(next === null
+  const { items, next_cursor: next } = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer.subarray(0, size)));
+  if (!Array.isArray(items) || items.length > CATALOGUE_PAGE_SIZE || !(next === null
     || (typeof next === "string" && /^[\x21-\x7e]{1,2048}$/.test(next)))) throw Error("invalid catalogue page");
-  return { rows: tracks.map(trackRow), next: next as string | null };
+  return { rows: items.map(trackRow), next: next as string | null };
 }
 
 export class Catalogue extends DurableObject<Env> {

@@ -4,7 +4,7 @@ import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "
 import type { Press } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
-import { nntuneContainerEnv } from "./nntune.ts";
+import { nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
@@ -105,6 +105,11 @@ export class MusicBot extends Container<MusicEnv> {
       ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
       : "state";
     const card = session.qualification ? undefined : cardEnv(bot.env, session.identity, accent);
+    const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
+    const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
+    if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
+      nntune.NNTUNE_PLAYBACK_SESSION_ID = await nntunePlaybackSession(nntune.NNTUNE_API_KEY, app, session.guild);
+    }
     if ((await bot.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || bot.stopped >= session.epoch) throw RangeError("stale epoch");
     if (bot.launching || bot.ctx.container?.running) throw Error("previous container still running");
     const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -129,7 +134,8 @@ export class MusicBot extends Container<MusicEnv> {
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
-        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : nntuneContainerEnv(bot.env)),
+        ...nntune,
+        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : {}),
       } },
     });
     bot.launching = run.catch(() => {});

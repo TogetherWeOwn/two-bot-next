@@ -175,6 +175,8 @@ can remove them on request.
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
+The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
+analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,
