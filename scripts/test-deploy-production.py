@@ -350,7 +350,10 @@ class StaticGuardTests(unittest.TestCase):
         # Unknown inputs are rejected by GitHub before a production run.
         self.assertEqual(set(inputs), {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
                                        "release_plan_run_id", "release_pins", "release_recovery_run_id",
-                                       "enable_event_social"})
+                                       "enable_event_social", "enable_statbot_capture"})
+        capture = children(inputs["enable_statbot_capture"][1:], 8)
+        self.assertEqual(value(capture["type"]), "boolean")
+        self.assertEqual(value(capture["default"]), "false")
         enable_event_social = children(inputs["enable_event_social"][1:], 8)
         self.assertEqual(value(enable_event_social["type"]), "boolean")
         self.assertEqual(value(enable_event_social["default"]), "false")
@@ -370,7 +373,7 @@ class StaticGuardTests(unittest.TestCase):
         # new schema and waives the ledger check inside the reviewed gate
         # script, never here.
         self.assertEqual(value(production["needs"]), "[guard, soak, recheck, schema-gate, roles-gate, "
-                         "staging-soak-evidence, release-plan, release-prepare, release-apply]")
+                         "staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index, capture-budget]")
         for gate in ("schema-gate", "roles-gate"):
             condition = value(children(JOBS[gate][1:], 4)["if"])
             self.assertEqual(condition, '"!cancelled() && needs.guard.result == \'success\' '
@@ -419,7 +422,7 @@ class StaticGuardTests(unittest.TestCase):
 
     def test_every_job_uses_explicit_public_hosted_runner(self):
         # scripts/test-runner-routing.py also rejects dormant/indirect routes.
-        self.assertEqual(list(JOBS), ["guard", "schema-gate", "roles-gate", "soak",
+        self.assertEqual(list(JOBS), ["guard", "schema-gate", "capture-index", "capture-budget", "roles-gate", "soak",
                                       "staging-soak-evidence", "recheck",
                                       "promotion-skipped", "release-plan", "release-prepare", "release-apply",
                                       "production", "release-recover", "release-reconcile"])
@@ -3155,6 +3158,31 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(rendered["env"]["production"]["vars"]["CONTAINER_RELEASE"], SHA)
         self.assertNotIn("image_vars", rendered["env"]["staging"]["containers"][0])
         self.assertNotIn("image_vars", rendered["containers"][0])
+
+    def test_pinned_capture_vars_cannot_silently_enable_an_ordinary_deploy(self):
+        config = WRANGLER_TOML.read_text().replace(
+            "[env.production.vars]", '[env.production.vars]\nTWO_EVENT_STORE_CAPTURE = "1"')
+        code, rendered = self.render(config=config)
+        self.assertEqual(code, 0)
+        self.assertNotIn("TWO_EVENT_STORE_CAPTURE", rendered["env"]["production"]["vars"])
+
+    def test_capture_budget_refuses_excess_and_missing_capture(self):
+        sys.path.insert(0, str(ROOT / "scripts/ci"))
+        from statbot_capture_gate import verify_budget
+
+        def replay(enabled, trips):
+            return {"backend": "pg", "disposable_databases_dropped": True,
+                    "capture": dict.fromkeys(("channel_activity", "voice_presence", "member_update"), enabled),
+                    "total": {"events": 960, "db_round_trips": trips, "db_round_trips_per_event": trips / 960,
+                              "sqlx_statements": trips - 960, "dispatch_commits": 960,
+                              "capture_worker_commits": 0}}
+
+        self.assertIn("15.6365", verify_budget(replay(False, 12527), replay(True, 15011)))
+        for off, on in ((12527, 15033), (13000, 15361)):
+            with self.assertRaises(ValueError):
+                verify_budget(replay(False, off), replay(True, on))
+        with self.assertRaises(ValueError):
+            verify_budget(replay(False, 12527), replay(False, 15011))
 
     def test_render_changes_only_paths_and_the_build_arguments(self):
         code, rendered = self.render()

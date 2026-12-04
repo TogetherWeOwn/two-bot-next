@@ -46,6 +46,11 @@ MAX_STARTUP_EVIDENCE_BYTES = 1024
 # Well below CPython's default recursion limit (1000): any report deeper
 # than this is refused up front with an explicit stack instead of recursing.
 MAX_READYZ_DEPTH = 100
+CAPTURE_FLAGS = (
+    "TWO_EVENT_STORE_CAPTURE", "TWO_EVENT_STORE_LIFECYCLE", "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
+    "TWO_EVENT_STORE_GUILD_METADATA", "TWO_EVENT_STORE_POLLS", "TWO_EVENT_STORE_TYPING",
+    "TWO_EVENT_STORE_VOICE_STATUS", "TWO_EVENT_STORE_PREMIUM", "TWO_VOICE_PRESENCE_CAPTURE",
+)
 
 class DuplicateKeyError(ValueError):
     """A JSON object repeats a key; the message never carries key/value data."""
@@ -129,6 +134,14 @@ def render(args):
     if not isinstance(production_vars, dict):
         sys.exit("render: production vars have the wrong shape")
     production_vars["CONTAINER_RELEASE"] = args.sha
+    capture = getattr(args, "enable_statbot_capture", False)
+    if capture and (not artifact or production_vars.get("TWO_RETENTION_MODE") != "execute"):
+        return reject("render: Statbot capture requires a staged artifact and retention Execute")
+    for flag in CAPTURE_FLAGS:
+        if capture:
+            production_vars[flag] = "1"
+        else:
+            production_vars.pop(flag, None)
     Path(args.out).write_text(json.dumps(config, indent=2) + "\n")
     return 0
 
@@ -517,6 +530,7 @@ def main(argv=None):
     render_cmd.add_argument("--attempt", required=True)
     render_cmd.add_argument("--deploy-id", required=True)
     render_cmd.add_argument("--artifact", help="admitted immutable staging artifact; never rebuild")
+    render_cmd.add_argument("--enable-statbot-capture", action="store_true")
 
     readyz_cmd = commands.add_parser("readyz", help="judge one /readyz answer against the revision")
     readyz_cmd.add_argument("--status", required=True)

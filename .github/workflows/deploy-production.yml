@@ -103,6 +103,10 @@ on:
         required: false
         type: boolean
         default: false
+      enable_statbot_capture:
+        description: Enable the Statbot event-store capture flags for this exact staged production deployment
+        type: boolean
+        default: false
 
       release_plan_run_id:
         description: "Protected attendance release only: attempt-one reviewed production plan run ID"
@@ -160,6 +164,7 @@ jobs:
       staging_attempt: ${{ steps.guard.outputs.staging_attempt }}
       protected_release: ${{ steps.guard.outputs.protected_release }}
       enable_event_social: ${{ steps.guard.outputs.enable_event_social }}
+      enable_statbot_capture: ${{ steps.guard.outputs.enable_statbot_capture }}
     steps:
       - name: Refuse unverified SHA or unprotected Environment
         id: guard
@@ -180,6 +185,7 @@ jobs:
           # B4 cutover hold: the only way a deploy skips the takeover.
           CUTOVER_HOLD: ${{ inputs.cutover_hold }}
           ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}
+          ENABLE_STATBOT_CAPTURE: ${{ inputs.enable_statbot_capture }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -320,7 +326,8 @@ jobs:
           release_pins = os.environ.get("RELEASE_PINS", "")
           recovery_run = os.environ.get("RELEASE_RECOVERY_RUN_ID", "")
           enable_event_social = os.environ.get("ENABLE_EVENT_SOCIAL") == "true"
-          if enable_event_social and (
+          enable_statbot_capture = os.environ.get("ENABLE_STATBOT_CAPTURE") == "true"
+          if (enable_event_social or enable_statbot_capture) and (
               event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
               or os.environ.get("GITHUB_REPOSITORY_ID") != "1396224242"
               or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -331,7 +338,10 @@ jobs:
               or version or image or allow_unstaged != "false" or takeover != "true"
               or cutover_hold != "false" or release_plan or release_pins or recovery_run
           ):
-              refuse("event-social requires a fresh protected, staged, exact-SHA deploy with automatic promotion disabled")
+              control = "event-social" if enable_event_social else "Statbot capture"
+              refuse(f"{control} requires a fresh protected, staged, exact-SHA deploy with automatic promotion disabled")
+          if enable_statbot_capture and enable_event_social:
+              refuse("Statbot capture requires a dedicated deployment")
           if recovery_run:
               mode = "interrupted-recovery"
               if (event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
@@ -974,6 +984,8 @@ jobs:
                         f"staging_attempt={staging_run.get('run_attempt', '') if staging_run else ''}\n")
               if enable_event_social:
                   out.write("enable_event_social=true\n")
+              if enable_statbot_capture:
+                  out.write("enable_statbot_capture=true\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(
                   f"### Production {mode} guard passed\n\n"
@@ -1095,6 +1107,76 @@ jobs:
           python3 tooling/scripts/ci/production_schema_gate.py \
             --binary ./target/debug/staging-migrate --source-sha "$SOURCE_SHA" \
             --mode "$MODE" --allow-unstaged "$ALLOW_UNSTAGED"
+
+  capture-index:
+    needs: guard
+    if: needs.guard.outputs.enable_statbot_capture == 'true'
+    environment: production-migrate-plan
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the valid production member identity index
+        env:
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          TWO_BOT_PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          TWO_BOT_PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+        run: python3 scripts/ci/statbot_capture_gate.py index
+
+  capture-budget:
+    needs: guard
+    if: needs.guard.outputs.enable_statbot_capture == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+    services:
+      agent-testdb:
+        image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+        env:
+          POSTGRES_USER: agent_test
+          POSTGRES_DB: two_bot_test_pipeline_bench
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: >-
+            -c shared_preload_libraries=pg_stat_statements -c autovacuum=off
+            -c logging_collector=on -c log_destination=jsonlog
+            -c log_min_duration_statement=0 -c log_rotation_age=0 -c log_rotation_size=0
+        options: --health-cmd "pg_isready -U agent_test -d two_bot_test_pipeline_bench"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: tooling
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Measure capture-off and capture-on SQL exchanges
+        env:
+          SOURCE_SHA: ${{ needs.guard.outputs.sha }}
+          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_pipeline_bench
+          TWO_RETENTION_MODE: execute
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
+          cargo build -p two-bot --example pipeline_capture_bench --locked
+          bench=target/debug/examples/pipeline_capture_bench
+          "$bench" > "$RUNNER_TEMP/capture-off.json"
+          TWO_EVENT_STORE_CAPTURE=1 TWO_EVENT_STORE_CHANNEL_ACTIVITY=1 TWO_VOICE_PRESENCE_CAPTURE=1 \
+            "$bench" > "$RUNNER_TEMP/capture-on.json"
+          python3 tooling/scripts/ci/statbot_capture_gate.py budget \
+            "$RUNNER_TEMP/capture-off.json" "$RUNNER_TEMP/capture-on.json" >> "$GITHUB_STEP_SUMMARY"
 
   # Pre-deploy role-drift gate: a production database whose grants lag the
   # migrations fails this job (and, through `needs`, the deploy below)
@@ -1695,13 +1777,13 @@ jobs:
 
   production:
     name: wrangler ${{ needs.guard.outputs.mode }} + readyz gate
-    needs: [guard, soak, recheck, schema-gate, roles-gate, staging-soak-evidence, release-plan, release-prepare, release-apply]
+    needs: [guard, soak, recheck, schema-gate, roles-gate, staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index, capture-budget]
     # `!cancelled()` (not `always()`): a cancelled run must never deploy, while
     # skipped gates still bypass for rollback and live-SHA redeploys. The soak
     # must have succeeded or been skipped (a failed soak fails closed: no bake,
     # no deploy), and a skipped recheck counts only for manual runs — an
     # automatic run always needs a fresh recheck pass with no skip.
-    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mode != 'interrupted-recovery' && needs.guard.outputs.skip == '' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && ((needs.guard.outputs.auto != 'true' && needs.recheck.result == 'skipped') || (needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && (needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || (needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == ''))"
+    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mode != 'interrupted-recovery' && needs.guard.outputs.skip == '' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && ((needs.guard.outputs.auto != 'true' && needs.recheck.result == 'skipped') || (needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && (needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || (needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && (needs.guard.outputs.enable_statbot_capture != 'true' || (needs.capture-index.result == 'success' && needs.capture-budget.result == 'success'))"
     # The protected status read shares the deploy-production lane.
     # Outside this job, the guard, gates, soak and recheck
     # jobs carry no concurrency, so recovery
@@ -1743,6 +1825,7 @@ jobs:
       TAKEOVER: ${{ needs.guard.outputs.takeover }}
       ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
       ENABLE_EVENT_SOCIAL: ${{ needs.guard.outputs.enable_event_social }}
+      ENABLE_STATBOT_CAPTURE: ${{ needs.guard.outputs.enable_statbot_capture }}
     defaults:
       run:
         working-directory: wrangler
@@ -1953,6 +2036,9 @@ jobs:
           artifact_arg=()
           if [ "$ALLOW_UNSTAGED" != "true" ]; then
             artifact_arg=(--artifact "$RUNNER_TEMP/bot-promotion/admitted.json")
+          fi
+          if [ "$ENABLE_STATBOT_CAPTURE" = true ]; then
+            artifact_arg+=(--enable-statbot-capture)
           fi
           python3 ../tooling/scripts/production_deploy.py render \
             --config wrangler.toml --out "$config" \

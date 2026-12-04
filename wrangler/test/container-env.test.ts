@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  EVENT_STORE_CAPTURE_FLAGS,
   FORWARDED_DISCORD_IDS,
   FORWARDED_FLAGS,
   NOT_FORWARDED,
@@ -19,6 +20,7 @@ import {
   isSnowflake,
   isSnowflakeList,
 } from "../src/container-env.ts";
+import { parseConfigPut } from "../src/ops-control.ts";
 import { TwoBotContainer, type Env } from "../src/index.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -77,6 +79,14 @@ test("allowlisted names are forwarded verbatim", () => {
     env[name] = i % 3 === 0 ? ` value ${i}, with "quotes" ` : i % 3 === 1 ? "1" : "";
   });
   assert.deepEqual(forwardedFlagVars(env), env);
+});
+
+test("event-store capture bindings reach managed Containers but cannot be set by ops PUT", () => {
+  for (const flag of EVENT_STORE_CAPTURE_FLAGS) {
+    assert.equal(containerEnv({ [flag]: "1" })[flag], "1");
+    assert.equal(containerEnv({})[flag], undefined);
+    assert.equal(parseConfigPut({ overrides: { [flag]: "1" }, expectedEpoch: 0, actor: "fixture" }), null);
+  }
 });
 
 test("unlisted names, secrets and non-string values are dropped", () => {
