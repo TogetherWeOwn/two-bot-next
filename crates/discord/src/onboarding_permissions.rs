@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use twilight_model::channel::ChannelFlags;
 
 use crate::ActionExecutor;
 
@@ -214,16 +213,8 @@ impl MemberAccess {
         let Some(channel) = Self::fetch_channel(executor, channel_id).await? else {
             return Ok(false);
         };
-        let flags = match channel.get("flags") {
-            None => 0,
-            Some(value) => value.as_u64().ok_or(AccessUnavailable)?,
-        };
-        if channel["type"].as_u64() != Some(kind)
-            || flags & ChannelFlags::CHANNEL_OBFUSCATED.bits() != 0
-        {
-            return Ok(false);
-        }
-        self.permits_channel(&channel, channel_id, false)
+        Ok(channel["type"].as_u64() == Some(kind)
+            && self.permits_channel(&channel, channel_id, false)?)
     }
 
     fn permits_channel(

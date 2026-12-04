@@ -1793,6 +1793,7 @@ mod tests {
             "command-remove",
             "schedule",
             "rsvp",
+            "next-event",
         ] {
             let mut input = put_input(reserved);
             input.text_trigger = None;

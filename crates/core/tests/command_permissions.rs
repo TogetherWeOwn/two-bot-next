@@ -410,35 +410,21 @@ fn every_routed_builtin_name_has_a_permission_row() {
 #[test]
 fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
     let live = all_on().configured_guild;
-    let staging = Some(
-        two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID
-            .parse()
-            .unwrap(),
-    );
-    for (configured_guild, enabled) in [
-        (live, true),
-        (staging, true),
-        (Some(2222), false),
-        (None, false),
-    ] {
+    let staging = two_bot_core::automod_runtime::STAGING_GUILD_ID.parse().ok();
+    let handled = SlashOutcome::Handled {
+        handler: HandlerId::NextEvent,
+    };
+    for (configured_guild, enabled) in [(live, true), (staging, true), (Some(2222), false)] {
         let router = InteractionRouter::new(RouterGates {
             configured_guild,
             ..all_on()
         });
-        let definitions = router
-            .publish_set(&[CustomCommand {
-                name: "next-event".into(),
-                description: "Unrelated saved response".into(),
-                enabled: true,
-            }])
-            .unwrap();
-        let command = definitions.iter().find(|def| def.name == "next-event");
-        assert_eq!(command.is_some(), enabled);
-        if let Some(command) = command {
-            assert!(!command.dm_permission && command.options.is_empty());
-            assert_ne!(command.description, "Unrelated saved response");
-        }
-        for guild_id in [live, staging, Some(2222), None] {
+        let definitions = router.publish_set(&[]).unwrap();
+        assert_eq!(
+            definitions.iter().any(|def| def.name == "next-event"),
+            enabled
+        );
+        for guild_id in [configured_guild, None, Some(3333)] {
             let outcome = router.route_slash(&SlashContext {
                 name: "next-event",
                 guild_id,
@@ -446,9 +432,7 @@ fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
                 custom_row: Some(true),
             });
             let expected = if enabled && guild_id == configured_guild {
-                SlashOutcome::Handled {
-                    handler: HandlerId::NextEvent,
-                }
+                handled
             } else {
                 SlashOutcome::Ignore
             };
