@@ -27,7 +27,6 @@ use tokio::{
 use two_bot_core::Secret;
 
 const IDLE: Duration = Duration::from_secs(300);
-const MAX_TRACK: Duration = Duration::from_secs(20 * 60);
 const SESSION: &str = "x-music-session";
 
 #[derive(Deserialize)]
@@ -63,7 +62,7 @@ impl Session {
         Self {
             queue: Queue::new(Limits {
                 per_member: 10,
-                max_track_length: MAX_TRACK,
+                max_track_length: Duration::from_secs(20 * 60),
                 fair: true,
             }),
             paused: false,
@@ -120,23 +119,22 @@ impl Session {
     }
 
     fn frame(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) -> Frame {
-        use mpsc::error::TryRecvError::{Disconnected, Empty};
         if self.stopped || self.activity.elapsed() >= IDLE {
             self.stop();
             return Frame::End;
         }
         if let Some(job) = &mut self.job {
-            if let Some(frames) = job.frames.as_mut().filter(|_| !self.paused) {
-                match frames.try_recv() {
-                    Ok(packet) => {
-                        self.activity = Instant::now();
-                        if let Some(position) = self.queue.position() {
-                            self.queue.seek(position + Duration::from_millis(20));
-                        }
-                        return Frame::Audio(packet);
-                    }
-                    Err(Empty | Disconnected) => {}
+            let packet = job
+                .frames
+                .as_mut()
+                .filter(|_| !self.paused)
+                .and_then(|frames| frames.try_recv().ok());
+            if let Some(packet) = packet {
+                self.activity = Instant::now();
+                if let Some(position) = self.queue.position() {
+                    self.queue.seek(position + Duration::from_millis(20));
                 }
+                return Frame::Audio(packet);
             }
             match (&mut job.done).now_or_never() {
                 Some(Ok(Ok(()))) => {}
@@ -263,8 +261,26 @@ pub async fn serve(
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| Failure::Config)?;
+    let beats = async {
+        loop {
+            sleep(Duration::from_secs(30)).await;
+            let result = http
+                .post("http://music.internal/heartbeat")
+                .header("x-music-epoch", epoch.clone())
+                .header(SESSION, shared.key.expose().clone())
+                .send()
+                .await;
+            if !result.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT) {
+                return;
+            }
+        }
+    };
     let run = async {
-        let ready = timeout(IDLE, shared.ready.notified()).await.is_ok();
+        tokio::pin!(beats);
+        let ready = tokio::select! {
+            ready = timeout(IDLE, shared.ready.notified()) => ready.is_ok(),
+            () = &mut beats => false,
+        };
         if shared.session.lock().map_or(true, |mut s| {
             if !ready {
                 s.stop();
@@ -294,26 +310,9 @@ pub async fn serve(
                 false,
             ))
         });
-        let beats = async {
-            loop {
-                sleep(Duration::from_secs(30)).await;
-                let result = http
-                    .post("http://music.internal/heartbeat")
-                    .header("x-music-epoch", epoch.clone())
-                    .header(SESSION, shared.key.expose().clone())
-                    .send()
-                    .await;
-                if !result.is_ok_and(|response| response.status() == StatusCode::NO_CONTENT) {
-                    return;
-                }
-            }
-        };
         tokio::select! {
-            result = &mut voice => {
-                let result = result.unwrap_or(Err(Failure::Gateway));
-                tracing::info!(?result, "music transport ended");
-            }
-            () = beats => {
+            result = &mut voice => tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended"),
+            () = &mut beats => {
                 if let Ok(mut session) = shared.session.lock() { session.stop(); }
                 let _ = voice.await;
             }
@@ -376,8 +375,7 @@ async fn stop_ends_playback_and_idle_listener() {
         Frame::Audio(_)
     ));
     session.stop();
-    session.job.take().unwrap().done.await.unwrap().unwrap();
-    assert_eq!(ended.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(fixture::join_stream(&mut session, &ended).await, 1);
     let (status, result) = fixture::stop_listener().await;
     assert_eq!(status, 204);
     assert!(result.is_ok());

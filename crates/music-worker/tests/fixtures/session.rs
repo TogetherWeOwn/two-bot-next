@@ -84,5 +84,13 @@ pub(super) fn player() -> (Session, Arc<Client>, Arc<std::sync::atomic::AtomicUs
     (session, client, ended)
 }
 
+pub(super) async fn join_stream(
+    session: &mut Session,
+    ended: &std::sync::atomic::AtomicUsize,
+) -> usize {
+    session.job.take().unwrap().done.await.unwrap().unwrap();
+    ended.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[path = "nntune.rs"]
 pub(super) mod nntune;
