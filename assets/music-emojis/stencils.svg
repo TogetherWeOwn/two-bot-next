@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="120" viewBox="0 0 168 48">
+  <title>TWO Music application emoji stencils</title>
+  <defs>
+    <path id="previous" d="M5 5h2.5v14H5z M19 5v14L9.5 12z"/>
+    <path id="skip" d="M16.5 5H19v14h-2.5z M5 5v14l9.5-7z"/>
+    <path id="play" d="M7 4.5v15l13-7.5z"/>
+    <path id="pause" d="M7 5h2a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M15 5h2a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/>
+    <path id="shuffle" d="M3 6h2c5 0 9 12 14 12h2m-3-3 3 3-3 3M3 18h2c5 0 9-12 14-12h2m-3-3 3 3-3 3"/>
+    <path id="loop" d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/>
+    <path id="track" d="m10.5 11 1.5-1v4"/>
+    <path id="heart" d="M12 20.5C7 16.5 3 13.2 3 9.3 3 6.4 5.2 4.5 7.7 4.5c1.7 0 3.3.9 4.3 2.4 1-1.5 2.6-2.4 4.3-2.4 2.5 0 4.7 1.9 4.7 4.8 0 3.9-4 7.2-9 11.2z"/>
+    <rect id="stop" x="5" y="5" width="14" height="14" rx="2"/>
+    <path id="queue" d="M3.5 6h11m-11 4h7m-7 4h9m-9 4h7M18 18V8l3 2"/>
+    <circle id="note" cx="16" cy="18" r="2"/>
+
+    <g id="nt_previous"><use href="#previous" fill="#252c50" stroke="#252c50" stroke-width="2.2"/><use href="#previous" fill="#f2f3f5"/></g>
+    <g id="nt_skip"><use href="#skip" fill="#252c50" stroke="#252c50" stroke-width="2.2"/><use href="#skip" fill="#f2f3f5"/></g>
+    <g id="nt_play"><use href="#play" fill="#252c50" stroke="#252c50" stroke-width="2.2"/><use href="#play" fill="#f2f3f5"/></g>
+    <g id="nt_pause"><use href="#pause" fill="#252c50" stroke="#252c50" stroke-width="2.2"/><use href="#pause" fill="#f2f3f5"/></g>
+    <g id="nt_shuffle_off" fill="none"><use href="#shuffle" stroke="#252c50" stroke-width="4"/><use href="#shuffle" stroke="#f2f3f5" stroke-width="2"/></g>
+    <g id="nt_shuffle_on" fill="none"><use href="#shuffle" stroke="#252c50" stroke-width="4.8"/><use href="#shuffle" stroke="#7c9aff" stroke-width="2.8"/></g>
+    <g id="nt_loop_off" fill="none"><use href="#loop" stroke="#252c50" stroke-width="3.8"/><use href="#loop" stroke="#f2f3f5" stroke-width="2"/></g>
+    <g id="nt_loop_track" fill="none"><use href="#loop" stroke="#252c50" stroke-width="3.8"/><use href="#track" stroke="#252c50" stroke-width="3.8"/><use href="#loop" stroke="#7c9aff" stroke-width="2"/><use href="#track" stroke="#f2f3f5" stroke-width="2"/></g>
+    <g id="nt_loop_queue" fill="none"><use href="#loop" stroke="#252c50" stroke-width="3.8"/><use href="#loop" stroke="#7c9aff" stroke-width="2"/></g>
+    <g id="nt_favorite" fill="none"><use href="#heart" stroke="#252c50" stroke-width="4.4"/><use href="#heart" stroke="#f2f3f5" stroke-width="2.4"/></g>
+    <g id="nt_stop"><use href="#stop" fill="#252c50" stroke="#252c50" stroke-width="2.2"/><use href="#stop" fill="#f2f3f5"/></g>
+    <g id="nt_queue"><use href="#queue" fill="none" stroke="#252c50" stroke-width="4"/><use href="#note" fill="#252c50" stroke="#252c50" stroke-width="2"/><use href="#queue" fill="none" stroke="#f2f3f5" stroke-width="2"/><use href="#note" fill="#f2f3f5"/></g>
+
+    <path id="pose_0" d="M6 11v6m6-11v11m6-8v8"/>
+    <path id="pose_1" d="M6 9.5V17m6-11.5V17m6-6.5V17"/>
+    <path id="pose_2" d="M6 8V17m6-9v9m6-6v6"/>
+    <path id="pose_3" d="M6 7.5V17m6-6v6m6-6.5V17"/>
+    <path id="pose_4" d="M6 8.5V17m6-4.5V17m6-7.5V17"/>
+    <path id="pose_5" d="M6 10V17m6-6v6m6-9v9"/>
+    <path id="pose_6" d="M6 12v5m6-8v8m6-10v10"/>
+    <path id="pose_7" d="M6 12v5m6-10v10m6-9v9"/>
+    <g id="nt_playing_still" fill="none"><use href="#pose_0" stroke="#252c50" stroke-width="5"/><use href="#pose_0" stroke="#7c9aff" stroke-width="3"/></g>
+  </defs>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <use href="#nt_previous"/>
+    <use x="24" href="#nt_play"/>
+    <use x="48" href="#nt_pause"/>
+    <use x="72" href="#nt_skip"/>
+    <use x="96" href="#nt_stop"/>
+    <use x="120" href="#nt_queue"/>
+    <use x="144" href="#nt_favorite"/>
+    <use y="24" href="#nt_shuffle_off"/>
+    <use x="24" y="24" href="#nt_shuffle_on"/>
+    <use x="48" y="24" href="#nt_loop_off"/>
+    <use x="72" y="24" href="#nt_loop_track"/>
+    <use x="96" y="24" href="#nt_loop_queue"/>
+    <use x="120" y="24" href="#nt_playing_still"/>
+  </g>
+</svg>

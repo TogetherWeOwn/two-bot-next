@@ -61,6 +61,17 @@ class MusicEmojiProvisioningTests(unittest.TestCase):
             emojis.provision(APP, self.discord)
         self.assertEqual(self.posts, [])
 
+    def test_checked_in_assets_are_ready_for_each_application(self):
+        assets = Path(__file__).resolve().parents[2] / "assets" / "music-emojis"
+        expected = {f"{name}.{'gif' if name == emojis.ANIMATED else 'png'}" for name in emojis.ASSETS}
+        self.assertEqual({path.name for path in assets.iterdir() if path.suffix in {".gif", ".png"}}, expected)
+        self.records.clear()
+        self.assertEqual(set(emojis.provision(APP, self.discord, assets)[APP]), set(emojis.ASSETS))
+        for post in self.posts:
+            data = base64.b64decode(post["image"].split(",", 1)[1], validate=True)
+            suffix = "gif" if post["name"] == emojis.ANIMATED else "png"
+            self.assertEqual(data, (assets / f"{post['name']}.{suffix}").read_bytes())
+
     def test_invalid_assets_are_refused_before_any_upload(self):
         del self.records["nt_favorite"], self.records[emojis.ANIMATED]
         with tempfile.TemporaryDirectory() as directory:
