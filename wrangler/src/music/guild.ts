@@ -65,15 +65,18 @@ export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
 }
 
-/** Exactly a guild and one setting; anything else is refused. */
+/**
+ * Exactly a guild then one setting, byte for byte as two-bot writes it, so a
+ * repeated or escaped key can't hide a second value. Anything else is refused.
+ */
 function settingsChange(body: Uint8Array): ({ guild_id: string } & Partial<MusicSettings>) | undefined {
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+    const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    const keys = Object.keys(parsed).sort().join();
-    if (keys !== "autoplay,guild_id" && keys !== "accent,guild_id") return;
-    const { guild_id: guild } = parsed as { guild_id: unknown };
-    if (typeof guild === "string") return parsed as { guild_id: string } & Partial<MusicSettings>;
+    const { guild_id: guild, autoplay, accent } = parsed as Record<string, unknown>;
+    const change = autoplay === undefined ? { guild_id: guild, accent } : { guild_id: guild, autoplay };
+    if (typeof guild === "string" && (autoplay ?? accent) !== undefined && JSON.stringify(change) === text) return change as { guild_id: string } & Partial<MusicSettings>;
   } catch { /* malformed */ }
 }
 
@@ -323,7 +326,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    */
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/internal/settings" || url.search) return new Response(null, { status: 404 });
+    if (request.method !== "POST" || url.pathname !== "/internal/settings" || request.url.includes("?")) return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC ?? "", Math.floor(Date.now() / 1000));
     if (!signed || !claimNonce(this.ctx.storage, signed)) return new Response(null, { status: 401 });
     const change = settingsChange(signed.body);

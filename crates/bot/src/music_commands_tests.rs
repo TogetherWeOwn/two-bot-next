@@ -748,7 +748,7 @@ async fn staff(permissions: Option<&str>, sub: Json) -> (Option<String>, Vec<(u6
 async fn only_manage_server_changes_guild_settings_and_needs_no_voice() {
     let autoplay = json!({"name": "autoplay", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
     let accent = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "cover"}]});
-    let saved = "Saved. Favorites autoplay is on; the card accent follows the cover color.";
+    let saved = "Saved: favorites autoplay on, card accent cover color.";
     for (permissions, sub, setting) in [
         ("32", &autoplay, Setting::Autoplay(true)),
         ("8", &accent, Setting::Accent(Accent::Cover)),
@@ -775,23 +775,21 @@ async fn only_manage_server_changes_guild_settings_and_needs_no_voice() {
 
 #[tokio::test]
 async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
-    let (music, served) = serve("200 OK", r#"{"autoplay":false,"accent":"state"}"#.into()).await;
+    let (music, served) = serve("200 OK", r#"{"autoplay":false,"accent":"cover"}"#.into()).await;
     let answer = music.configure(10, Setting::Accent(Accent::Cover)).await;
-    assert_eq!(
-        answer,
-        Ok(Settings {
-            autoplay: false,
-            accent: Accent::State
-        })
-    );
+    assert_eq!(answer.map(|saved| saved.accent), Ok(Accent::Cover));
     let request = served.await.unwrap();
     assert!(request.starts_with("POST /internal/settings HTTP/1.1\r\n"));
     assert!(request.contains("x-music-signature: "));
     let (_, body) = request.split_once("\r\n\r\n").unwrap();
-    let body: Json = serde_json::from_str(body).unwrap();
-    assert_eq!(body, json!({"guild_id": "10", "accent": "cover"}));
-    // An unknown, missing or out-of-range field fails closed, never defaults.
+    // The Worker accepts only these exact bytes: guild first, then the one setting.
+    assert_eq!(body, r#"{"guild_id":"10","accent":"cover"}"#);
+    // A positional, repeated, unknown, missing or out-of-range field fails
+    // closed, and so does an answer that doesn't show the requested change.
     for body in [
+        r#"[true,"state"]"#,
+        r#"{"autoplay":false,"accent":"state"}"#,
+        r#"{"autoplay":true,"autoplay":true,"accent":"state"}"#,
         r#"{"autoplay":true,"accent":"red"}"#,
         r#"{"autoplay":true}"#,
         r#"{"autoplay":true,"accent":"state","actor":"7"}"#,

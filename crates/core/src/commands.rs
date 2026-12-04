@@ -310,6 +310,10 @@ pub fn music_commands() -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
         CommandOption::new(name, description, CommandOptionType::SubCommand)
     };
+    let choice = |name: &str, value: &str| CommandChoice {
+        name: name.into(),
+        value: value.into(),
+    };
     vec![
         CommandDefinition::new("music", "Play music in your voice channel").options(vec![
             sub("play", "Add a song to the queue").sub_options(vec![CommandOption::new(
@@ -350,14 +354,8 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 )
                 .required()
                 .choices(vec![
-                    CommandChoice {
-                        name: "Playback state".into(),
-                        value: "state".into(),
-                    },
-                    CommandChoice {
-                        name: "Cover color".into(),
-                        value: "cover".into(),
-                    },
+                    choice("Playback state", "state"),
+                    choice("Cover color", "cover"),
                 ]),
             ]),
         ]),

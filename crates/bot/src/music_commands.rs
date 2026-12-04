@@ -269,7 +269,18 @@ impl MusicControl for SignedMusic {
             let body =
                 tokio::time::timeout(TIMEOUT, self.post("/internal/settings", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
-            serde_json::from_slice(&body).map_err(|_| ControlError::Unavailable)
+            // Only an object: a positional array would fill the fields unnamed.
+            let object = body.first() == Some(&b'{');
+            let settings: Settings = serde_json::from_slice(&body)
+                .ok()
+                .filter(|_| object)
+                .ok_or(ControlError::Unavailable)?;
+            // An answer that doesn't show the change was not a save.
+            let saved = match setting {
+                Setting::Autoplay(on) => settings.autoplay == on,
+                Setting::Accent(accent) => settings.accent == accent,
+            };
+            saved.then_some(settings).ok_or(ControlError::Unavailable)
         })
     }
 
@@ -521,7 +532,8 @@ fn is_mbid(value: &str) -> bool {
 
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
     let Ok(Settings { autoplay, accent }) = music.configure(guild_id, setting).await else {
-        return UNAVAILABLE.to_owned();
+        // A late answer may still save it; repeating the change is harmless.
+        return "Couldn't confirm the change. Try again.".to_owned();
     };
     let autoplay = if autoplay { "on" } else { "off" };
     let accent = if accent == Accent::Cover {
@@ -529,7 +541,7 @@ async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) ->
     } else {
         "playback state"
     };
-    format!("Saved. Favorites autoplay is {autoplay}; the card accent follows the {accent}.")
+    format!("Saved: favorites autoplay {autoplay}, card accent {accent}.")
 }
 
 async fn execute(music: &dyn MusicControl, at: Invocation, control: Control) -> String {
