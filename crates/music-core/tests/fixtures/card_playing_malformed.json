@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "<a:nt_playing:9001> Playing · ends <t:1800000245:R>"
+          "content": "<a:nt_playing:9001> Playing\n-# 4:05"
         },
         {
           "type": 10,
@@ -18,7 +18,7 @@
         },
         {
           "type": 10,
-          "content": "Long Roads · 2024 · Track 3/11 · 4:05"
+          "content": "Long Roads · 2024 · Track 3/11"
         },
         {
           "type": 10,

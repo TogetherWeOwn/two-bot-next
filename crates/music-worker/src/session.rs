@@ -573,6 +573,7 @@ async fn control(
         return Ok(Json(json!({
             "current": session.queue.current().map(|track| &track.recording_mbid),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
+            "duration_ms": session.queue.current().map(|track| track.duration.as_millis()),
             "paused": session.paused,
             "queue_revision": session.queue.autoplay_revision(),
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
