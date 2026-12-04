@@ -43,6 +43,9 @@ CHECK_RUNNERS = {
 
 
 def expected_runner(workflow, job_id):
+    # Bubblewrap's UID-map preflight fails on the Ubuntu 26.04 runner image.
+    if (workflow, job_id) == ("trusted-codeql-canary.yml", "scan"):
+        return "ubuntu-24.04"
     if workflow == "check.yml":
         return CHECK_RUNNERS.get(job_id, PUBLIC_RUNNER)
     if workflow == "supply-chain.yml" and job_id in SUPPLY_CHAIN_PR_GATES:
