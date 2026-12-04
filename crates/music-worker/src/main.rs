@@ -3,7 +3,7 @@ use std::future::Future;
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
-    playback::{play_fixture, Played},
+    playback::{listen, play_fixture, Played},
     Failure, LOG_FILTER,
 };
 
@@ -13,6 +13,12 @@ async fn main() -> Result<(), Failure> {
         .with_env_filter(LOG_FILTER)
         .json()
         .init();
+    // The qualification listener runs on the CI runner, not behind MusicBot: no receipt server.
+    if std::env::var("MUSIC_ROLE").as_deref() == Ok("listen") {
+        let line = listener_line(listen(|key| std::env::var(key).ok()).await);
+        std::io::Write::write_all(&mut std::io::stdout().lock(), line.as_bytes())?;
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
@@ -20,6 +26,17 @@ async fn main() -> Result<(), Failure> {
     let playback = play_fixture(|key| std::env::var(key).ok());
     axum::serve(listener, receipt_app(epoch, playback)).await?;
     Ok(())
+}
+
+/// The one line the workflow's gate reads from the listener's stdout.
+fn listener_line((result, stats): Played) -> String {
+    let line = serde_json::json!({"listener": {
+        "ok": result.is_ok(), "failure": result.err().map(|failure| format!("{failure:?}")),
+        "media_datagrams": stats.map(|stats| stats.media_datagrams),
+        "close_4017": stats.map(|stats| stats.close_4017),
+        "joins_heard": stats.map(|stats| stats.heard),
+    }});
+    format!("{line}\n")
 }
 
 /// A positive decimal of at most 16 digits, as `MusicBot`'s heartbeat accepts.
@@ -48,6 +65,7 @@ fn receipt_app(
             let status = result.map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK);
             let receipt = serde_json::json!({
                 "self_deaf": true, "opus_frames_sent": result.unwrap_or(0),
+                "failure": result.err().map(|failure| format!("{failure:?}")),
                 "close_4017": stats.map(|stats| stats.close_4017),
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
             });
@@ -74,6 +92,7 @@ mod tests {
         let counted = Some(Stats {
             close_4017: 1,
             media_datagrams: 2,
+            heard: 0,
             unobserved: false,
         });
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
@@ -105,10 +124,29 @@ mod tests {
             let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(receipt["self_deaf"], true);
             assert_eq!(receipt["opus_frames_sent"], frames);
+            assert_eq!(receipt["failure"].is_null(), status == StatusCode::OK);
             // `get`: a missing key must not pass as an explicit null.
             assert_eq!(receipt.get("close_4017"), Some(&closes));
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
         }
+    }
+
+    #[test]
+    fn listener_line_is_one_json_line_with_its_counters() {
+        let stats = Stats {
+            media_datagrams: 3,
+            heard: 2,
+            ..Stats::default()
+        };
+        let heard: serde_json::Value =
+            serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
+        let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2});
+        assert_eq!(heard, json!({"listener": expected}));
+        let lost = listener_line((Err(Failure::Gateway), None));
+        assert!(lost.ends_with("}\n") && lost.matches('\n').count() == 1);
+        let lost: serde_json::Value = serde_json::from_str(&lost).unwrap();
+        assert_eq!(lost["listener"]["failure"], "Gateway");
+        assert!(lost["listener"]["media_datagrams"].is_null());
     }
 
     #[test]

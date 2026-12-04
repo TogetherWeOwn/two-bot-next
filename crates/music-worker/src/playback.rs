@@ -1,7 +1,9 @@
 //! The synthetic qualification playback: a fixture tone, encoded once and
 //! played through the gateway in one voice channel.
 
-use std::io;
+use std::{io, time::Duration};
+
+use tokio::signal::unix::{signal, SignalKind};
 
 use two_bot_core::Secret;
 use two_bot_music_audio::{OpusEncoder, Playback, RangeReader, FRAME_SAMPLES, MAX_PACKET_BYTES};
@@ -70,6 +72,83 @@ pub(crate) async fn play_fixture_with(
             .build()
             .map_err(Failure::from)
             .and_then(|runtime| runtime.block_on(play(&token, guild, channel, &opus, &mut stats)));
+        (
+            result,
+            (result.is_ok() && !stats.unobserved).then_some(stats),
+        )
+    })
+    .await
+    .unwrap_or((Err(Failure::Gateway), None))
+}
+
+/// The qualification listener: joins `MUSIC_CHANNEL_ID` as a silent DAVE
+/// member so each player join has a group to key with. It leaves after
+/// `MUSIC_LISTEN_SECONDS` or on SIGTERM, whichever comes first. Only media
+/// from the `MUSIC_LISTEN_FOR` user's announced SSRC counts.
+pub async fn listen(env: impl Fn(&str) -> Option<String>) -> Played {
+    listen_with(env, async |token, guild, channel, stop, player, stats| {
+        gateway::listen(token, guild, channel, stop, player, stats).await
+    })
+    .await
+}
+
+/// `listen` stands in for `gateway::listen`; only tests pass anything else.
+pub(crate) async fn listen_with(
+    env: impl Fn(&str) -> Option<String>,
+    listen: impl AsyncFnOnce(
+            &Secret<String>,
+            u64,
+            u64,
+            tokio::sync::watch::Receiver<bool>,
+            u64,
+            &mut Stats,
+        ) -> Result<usize, Failure>
+        + Send
+        + 'static,
+) -> Played {
+    let number = |key| {
+        env(key)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(Failure::Config)
+    };
+    let prepared = (|| {
+        let seconds = number("MUSIC_LISTEN_SECONDS")?;
+        let token = Secret::new(env("MUSIC_DISCORD_TOKEN").ok_or(Failure::Config)?);
+        let player = number("MUSIC_LISTEN_FOR")?;
+        let target = (
+            number("MUSIC_GUILD_ID")?,
+            number("MUSIC_CHANNEL_ID")?,
+            player,
+        );
+        Ok((target, token, seconds))
+    })();
+    let ((guild, channel, player), token, seconds) = match prepared {
+        Ok(prepared) => prepared,
+        Err(failure) => return (Err(failure), Some(Stats::default())),
+    };
+    // libdave requires the MLS signaling calls to stay on one native thread.
+    tokio::task::spawn_blocking(move || {
+        let mut stats = Stats::default();
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(Failure::from)
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    let (stopper, stop) = tokio::sync::watch::channel(false);
+                    let mut term = signal(SignalKind::terminate())?;
+                    let _stopper = tokio::spawn(async move {
+                        tokio::select! {
+                            _ = term.recv() => {}
+                            () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                        }
+                        let _ = stopper.send(true);
+                        // Keep the sender alive: a dropped one would also read as stop.
+                        std::future::pending::<()>().await;
+                    });
+                    listen(&token, guild, channel, stop, player, &mut stats).await
+                })
+            });
         (
             result,
             (result.is_ok() && !stats.unobserved).then_some(stats),

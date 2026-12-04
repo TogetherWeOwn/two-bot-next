@@ -120,7 +120,10 @@ async fn ingress_counts_an_injected_media_datagram_only() {
         for _ in 0..5 {
             kinds.push(udp.ingress().await.unwrap());
         }
-        assert_eq!(kinds, [false, false, true, true, true]);
+        let media: Vec<_> = kinds.iter().map(Option::is_some).collect();
+        assert_eq!(media, [false, false, true, true, true]);
+        // Only the clear RTP header's SSRC is read; a shorter datagram has none.
+        assert_eq!(kinds[2..4], [Some(0), Some(0x8080_8080)]);
     };
     timeout(Duration::from_secs(5), async {
         tokio::join!(server, worker)
@@ -516,6 +519,43 @@ async fn voice_session_failures_end_with_their_cause() {
 }
 
 #[tokio::test]
+async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
+    use voice_server::{keyed, speaking, Step::*};
+    // Keyed, it neither speaks nor stalls out (the player's 1 s stall) before its stop.
+    // Only media from the player's latest announced SSRC counts; each SSRC is one join heard.
+    let script = |ready| {
+        let gap = || Quiet(100);
+        let then = [
+            Media,
+            MediaFrom(5),
+            gap(),
+            speaking(5),
+            gap(),
+            MediaFrom(6),
+            MediaFrom(5),
+        ];
+        let next = [
+            MediaFrom(5),
+            gap(),
+            speaking(9),
+            gap(),
+            MediaFrom(9),
+            Quiet(1200),
+            Until,
+        ];
+        keyed(ready, then.into_iter().chain(next))
+    };
+    let run = voice_server::listen(script, 1800).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!((run.stats.media_datagrams, run.stats.heard), (3, 2));
+    assert!(!run.stats.unobserved);
+    assert_eq!(run.updates, [false]);
+    let seen = run.server.await.unwrap();
+    assert_eq!(seen.frames, 0);
+    assert!(!seen.ops.contains(&5), "a listener never sends speaking");
+}
+
+#[tokio::test]
 async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
     use voice_server::{keyed, Step::*};
     // Ingress during the drain is counted; then the voice server drops the session,
@@ -693,6 +733,47 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
+}
+
+#[tokio::test]
+async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
+    use gateway_server::{After, Gateway, CHANNEL, GUILD};
+    use voice_server::{keyed, speaking, Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let url = gateway.url.clone();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
+    // Keyed, one inbound datagram, then nothing sent until the deadline's leave closes it.
+    let script = keyed(
+        voice.ready(),
+        [speaking(5), Quiet(100), MediaFrom(5), Until],
+    );
+    let voice = tokio::spawn(voice.run(script));
+    let env = |key: &str| match key {
+        "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
+        "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
+        "MUSIC_LISTEN_SECONDS" => Some("1".into()),
+        "MUSIC_LISTEN_FOR" => Some(voice_server::PLAYER.to_string()),
+        _ => Some("token".into()),
+    };
+    let heard = playback::listen_with(env, async move |token, guild, channel, stop, stats| {
+        let config = gateway::config(token).proxy_url(url).build();
+        gateway::listen_with(config, guild, channel, stop, stats).await
+    })
+    .await;
+    assert!(matches!(heard.0, Ok(0)), "{heard:?}");
+    let stats = heard.1.unwrap();
+    assert_eq!(
+        (stats.close_4017, stats.media_datagrams, stats.heard),
+        (0, 1, 1)
+    );
+    assert_eq!(voice.await.unwrap().frames, 0);
+    assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
+    // A missing setting connects nothing: a zero measurement.
+    let missing = playback::listen(|_| None).await;
+    assert!(matches!(missing, (Err(Failure::Config), Some(_))));
 }
 
 #[test]
