@@ -1,6 +1,9 @@
+use std::{fs::OpenOptions, io::Write};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
-    backfill_metadata::{HistoryChannel, PAGE_SIZE},
+    backfill_metadata::{HistoryChannel, HistoryError, PAGE_SIZE},
+    backfill_metadata_restore::{self, PageChange, PageReceipt},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
     RestClient,
@@ -86,8 +89,12 @@ async fn run() -> Result<(), String> {
 }
 
 async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
-    if mode != "dry-run" || args.has("snapshot") {
-        return Err("Protected history currently requires dry-run mode.".into());
+    if !matches!(mode, "dry-run" | "apply" | "restore")
+        || args.has("snapshot")
+        || (mode != "dry-run"
+            && std::env::var("TWO_ANALYTICS_BACKFILL_ENABLED").as_deref() != Ok("1"))
+    {
+        return Err("Invalid or inactive protected history mode.".into());
     }
     let rows = args
         .get("max-rows")
@@ -103,6 +110,15 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .ok_or("Invalid channel ID.")?;
     let scope = HistoryChannel { guild, channel };
     let live = open_db(args, true).await;
+    if mode == "restore" {
+        let receipt = parse_receipt(args.get("restore-receipt").unwrap_or_default())?;
+        let copy = isolated_copy().await?;
+        backfill_metadata_restore::restore(live.pool(), copy.pool(), scope, &receipt)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("Scoped backfill restore verified.");
+        return Ok(());
+    }
     let cursor = scope.cursor(live.pool()).await.map_err(|e| e.to_string())?;
     let expected = args.get("expected-cursor").unwrap_or("resume");
     if expected != "resume"
@@ -122,6 +138,91 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
     let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, before, rows)
         .await
         .map_err(|e| e.to_string())?;
-    println!("{mode}: {} source rows, no history writes.", page.len());
+    if mode == "dry-run" || page.is_empty() {
+        println!("{mode}: {} source rows, no history writes.", page.len());
+        return Ok(());
+    }
+    let copy = isolated_copy().await?;
+    let receipt = backfill_metadata_restore::rehearse_and_apply(
+        live.pool(),
+        copy.pool(),
+        scope,
+        cursor,
+        &page,
+        record_pending_receipt,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let instant = receipt
+        .at
+        .format(&Rfc3339)
+        .map_err(|_| "Cannot format receipt.")?;
+    println!(
+        "Scoped restore rehearsed. Committed {} source rows. Restore receipt: {} {} {} {}",
+        page.len(),
+        instant,
+        receipt.baseline,
+        receipt.change.raw,
+        receipt.change.days
+    );
     Ok(())
+}
+
+fn record_pending_receipt(receipt: &PageReceipt) -> Result<(), HistoryError> {
+    let path = std::env::var_os("GITHUB_STEP_SUMMARY").ok_or(HistoryError::Invalid)?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|_| HistoryError::Invalid)?;
+    let instant = receipt
+        .at
+        .format(&Rfc3339)
+        .map_err(|_| HistoryError::Invalid)?;
+    writeln!(
+        file,
+        "Pending restore receipt. Verify the cursor timestamp before restoring.\n\n`{} {} {} {}`",
+        instant, receipt.baseline, receipt.change.raw, receipt.change.days
+    )
+    .and_then(|()| file.sync_data())
+    .map_err(|_| HistoryError::Invalid)
+}
+
+async fn isolated_copy() -> Result<two_bot_cutover::CutoverDb, String> {
+    let url =
+        std::env::var("STATBOT_COPY_DATABASE_URL").map_err(|_| "Restore copy is required.")?;
+    if std::env::var("TWO_DATABASE_URL").as_deref() == Ok(url.as_str()) {
+        return Err("Restore copy must be isolated.".into());
+    }
+    two_bot_cutover::connect(&url, 1, true)
+        .await
+        .map_err(|_| "Restore copy is unavailable.".into())
+}
+
+fn parse_receipt(input: &str) -> Result<PageReceipt, &'static str> {
+    let mut fields = input.split_ascii_whitespace();
+    let at = fields
+        .next()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+    let hash = fields
+        .next()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let bounded = |s: &str| {
+        s.parse::<i64>()
+            .ok()
+            .filter(|n| (0..=i64::from(PAGE_SIZE)).contains(n))
+    };
+    match (
+        at,
+        hash,
+        fields.next().and_then(bounded),
+        fields.next().and_then(bounded),
+        fields.next(),
+    ) {
+        (Some(at), Some(baseline), Some(raw), Some(days), None) => Ok(PageReceipt {
+            at,
+            baseline: baseline.into(),
+            change: PageChange { raw, days },
+        }),
+        _ => Err("Invalid scoped restore receipt."),
+    }
 }

@@ -2,6 +2,7 @@ use time::{Duration, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError},
+    backfill_metadata_restore::{rehearse_and_apply, restore},
     date_to_snowflake,
     privacy::{opt_back_in, opt_out_member},
     staging_migrate::MIGRATOR,
@@ -16,6 +17,78 @@ fn message(at: OffsetDateTime, sequence: u64, author: Option<u64>) -> Historical
         id: Id::new(id),
         author: author.map(Id::new),
     }
+}
+
+#[tokio::test]
+async fn protected_page_rehearses_and_restores_only_its_changes() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
+    let live = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+    let copy = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+    let scope = HistoryChannel {
+        guild: Id::new(10),
+        channel: Id::new(20),
+    };
+    let unrelated = HistoryChannel {
+        guild: scope.guild,
+        channel: Id::new(21),
+    };
+    let now = OffsetDateTime::now_utc();
+    // Both targets have a prior checkpoint and a daily bucket written before
+    // the provider copy. The fresh raw insert should exist only on live.
+    let rows = [
+        message(now - Duration::days(1), 0, Some(40)),
+        message(now - Duration::days(31), 0, Some(41)),
+    ];
+    let before = message(now - Duration::minutes(1), 0, None).id;
+    for db in [&live, &copy] {
+        sqlx::query("INSERT INTO backfill_cursors VALUES ('history-metadata:10:20', $1, $2)")
+            .bind(before.to_string())
+            .bind(now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO backfill_metadata_daily_counts VALUES ('10', '20', $1, 10, $2)")
+            .bind((now - Duration::days(31)).date())
+            .bind(now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    let other = unrelated
+        .record_page(live.pool(), None, &rows)
+        .await
+        .unwrap();
+    let receipt = rehearse_and_apply(live.pool(), copy.pool(), scope, Some(before), &rows, |_| {
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!((receipt.change.raw, receipt.change.days), (1, 1));
+    assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(rows[1].id));
+    assert_eq!(scope.cursor(copy.pool()).await.unwrap(), Some(before));
+    restore(live.pool(), copy.pool(), scope, &receipt)
+        .await
+        .unwrap();
+    assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(before));
+    assert_eq!(unrelated.cursor(live.pool()).await.unwrap(), Some(other));
+    let raw: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store WHERE channel_id = '20'")
+        .fetch_one(live.pool())
+        .await
+        .unwrap();
+    assert_eq!(raw, 0);
+    let day: i64 = sqlx::query_scalar(
+        "SELECT message_count FROM backfill_metadata_daily_counts WHERE channel_id = '20'",
+    )
+    .fetch_one(live.pool())
+    .await
+    .unwrap();
+    assert_eq!(day, 10);
+    assert!(matches!(
+        restore(live.pool(), copy.pool(), scope, &receipt).await,
+        Err(HistoryError::Concurrent)
+    ));
+    live.close().await.unwrap();
+    copy.close().await.unwrap();
 }
 
 #[tokio::test]
