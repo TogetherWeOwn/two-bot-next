@@ -12,7 +12,8 @@ pub const UNVERIFIED_LIMIT: u64 = 120_000;
 /// The three-state `humans-present` answer. two-bot answers `Unverifiable` unless its voice
 /// snapshot is complete and its event stream unbroken, and counts a bot-only channel as
 /// `Empty`. A failed request counts as `Unverifiable`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Presence {
     Occupied,
     Empty,

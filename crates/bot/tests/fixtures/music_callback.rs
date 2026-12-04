@@ -1,13 +1,21 @@
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
-    http::StatusCode,
+    http::{header, StatusCode},
     response::Response,
 };
 use music_core::control::{Direction, Envelope};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::RwLock;
+use tower::ServiceExt;
+use two_bot_cutover::music_member;
+
+use super::{router, GatewayState, Readback, FAVORITE};
 
 pub(super) fn signed(path: &str, body: String, key: &[u8; 32], nonce: [u8; 16]) -> Request {
     let timestamp = SystemTime::now()
@@ -92,4 +100,114 @@ pub(super) async fn enable_name(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+pub(super) async fn exercise_favorite_actions() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    save(pool).await;
+    sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ('100', '200', now() - interval '1 day')")
+        .execute(pool).await.unwrap();
+    let key = rand::random();
+    let app = router(
+        Some(Arc::new(Readback::new(100, key, Arc::default()))),
+        Arc::new(RwLock::new(GatewayState::Connected)),
+        Some(pool.clone()),
+    );
+    let post = |body: serde_json::Value, nonce| {
+        app.clone()
+            .oneshot(signed(FAVORITE, body.to_string(), &key, nonce))
+    };
+    let interaction = |offset: u64| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        ((now + offset - 1_420_070_400_000) << 22).to_string()
+    };
+    let early = interaction(0);
+    let action = |op, interaction_id: &str| {
+        json!({
+            "guild_id":"100", "user_id":"200", "recording_mbid":SONG,
+            "interaction_id":interaction_id, "action":op
+        })
+    };
+    let owners = || {
+        sqlx::query_scalar::<_, String>(
+        "SELECT guild_id || ':' || member_user_id FROM music_favorites ORDER BY guild_id, member_user_id",
+    ).fetch_all(pool)
+    };
+
+    let nonce = rand::random();
+    let remove = action("remove", &early);
+    let response = post(remove.clone(), nonce).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(owners().await.unwrap(), ["100:201", "101:200"]);
+    assert_eq!(
+        post(remove, nonce).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(action("remove", &early), rand::random())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(action("add", &early), rand::random())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    music_member::erase_departed_member(pool, "100", "200")
+        .await
+        .unwrap();
+    assert_eq!(owners().await.unwrap(), ["100:201", "101:200"]);
+    assert_eq!(
+        post(action("add", &interaction(2000)), rand::random())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE members SET joined_at = now(), left_at = NULL WHERE guild_id = '100' AND member_id = '200'")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        post(action("add", &interaction(2000)), rand::random())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for op in ["add", "remove"] {
+        assert_eq!(
+            post(action(op, &early), rand::random())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    for (field, invalid) in [
+        ("guild_id", "101"),
+        ("user_id", "0200"),
+        ("interaction_id", "0"),
+        ("action", "clear"),
+        ("recording_mbid", "invalid"),
+    ] {
+        let mut input = action("add", &early);
+        input[field] = json!(invalid);
+        assert_eq!(
+            post(input, rand::random()).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(owners().await.unwrap(), ["100:200", "100:201", "101:200"]);
+    db.close().await.unwrap();
 }

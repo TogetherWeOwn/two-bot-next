@@ -1258,6 +1258,12 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.pipeline.cache()
     }
 
+    /// The coherency fence for gateway voice projections.
+    #[must_use]
+    pub fn shared_cache(&self) -> &crate::pipeline::SharedCache {
+        self.pipeline.shared_cache()
+    }
+
     /// Register the post-funnel join observer (raid watch). First wins.
     pub fn set_join_observer(&self, observer: std::sync::Arc<dyn crate::pipeline::JoinObserver>) {
         self.pipeline.set_join_observer(observer);
