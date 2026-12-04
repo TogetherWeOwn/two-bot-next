@@ -206,7 +206,7 @@ async fn read_fixture() -> ReadFixture {
         }));
     // Neither caller has to be in voice to discover what they own.
     live.publish(guild);
-    live.set_member_access(399, &[], false, None);
+    live.set_lobby_member_access(399, LobbyMemberAccess::default());
     let worker = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace.clone()))
         .await
         .unwrap();
@@ -445,18 +445,34 @@ async fn myroom_lobby_requires_live_creator_and_both_permissions() {
     let lobby = || worker.live_myrooms(MEMBER).unwrap().creator_lobby;
 
     assert_eq!(lobby(), None, "no current member evidence");
-    live.set_member_access(MEMBER, &[Id::new(805)], false, None);
-    assert_eq!(lobby(), None, "unknown role");
-    live.set_member_access(MEMBER, &[], true, None);
-    assert_eq!(lobby(), None, "membership screening pending");
-    live.set_member_access(MEMBER, &[], false, Some(i64::MAX));
-    assert_eq!(lobby(), None, "timed out member");
-    live.set_member_access(MEMBER, &[], false, None);
-    assert_eq!(
-        lobby(),
-        Some(CREATOR),
-        "lowest eligible configured voice channel"
+    for access in [
+        LobbyMemberAccess {
+            roles: vec![Id::new(805)],
+            ..Default::default()
+        },
+        LobbyMemberAccess {
+            timeout_until: Some("2099-01-01T00:00:00Z".parse().unwrap()),
+            ..Default::default()
+        },
+        LobbyMemberAccess {
+            pending: true,
+            from_member_update: true,
+            ..Default::default()
+        },
+        // A later partial interaction cannot clear the pending flag.
+        LobbyMemberAccess::default(),
+    ] {
+        live.set_lobby_member_access(MEMBER, access);
+        assert_eq!(lobby(), None);
+    }
+    live.set_lobby_member_access(
+        MEMBER,
+        LobbyMemberAccess {
+            from_member_update: true,
+            ..Default::default()
+        },
     );
+    assert_eq!(lobby(), Some(CREATOR));
     let mut creator = channel(CREATOR, 2, Some(CATEGORY));
     for (kind, id, deny) in [
         (
@@ -482,11 +498,7 @@ async fn myroom_lobby_requires_live_creator_and_both_permissions() {
     creator.permission_overwrites = None;
     live.upsert_channel(creator);
     live.remove_channel(second);
-    assert_eq!(
-        lobby(),
-        None,
-        "no eligible live channel with known overwrites"
-    );
+    assert_eq!(lobby(), None);
 }
 
 #[tokio::test]
@@ -519,6 +531,7 @@ async fn myroom_gateway_uses_out_of_voice_member_and_observes_departure_before_d
         worker.live_myrooms(MEMBER).unwrap().creator_lobby,
         Some(CREATOR)
     );
+    assert!(worker.live.read_state().member_roles.is_empty());
     let event = Event::MemberRemove(MemberRemove {
         guild_id: Id::new(GUILD),
         user: test_user(MEMBER),

@@ -52,6 +52,7 @@ use twilight_model::{
         marker::{AttachmentMarker, GuildMarker, RoleMarker, UserMarker},
         Id,
     },
+    util::Timestamp,
 };
 use two_bot_core::voice_presence::MemberPresence;
 use two_bot_core::{
@@ -1706,10 +1707,12 @@ struct MemberState {
     joined_at_ms: u64,
 }
 
-#[derive(Debug)]
-struct MemberAccessSnapshot {
+#[derive(Debug, Default)]
+struct LobbyMemberAccess {
     roles: Vec<Id<RoleMarker>>,
-    lobby_allowed: bool,
+    pending: bool,
+    timeout_until: Option<Timestamp>,
+    from_member_update: bool,
 }
 
 /// Wall-clock millis for V2 tenure stamps. Coarse ordering only: equal
@@ -1738,7 +1741,8 @@ pub(crate) struct LiveState {
     members: HashMap<Snowflake, MemberState>,
     /// Guild-scoped role IDs per member, mirrored from the gateway cache.
     /// Missing entries fail closed for target-authority checks.
-    member_roles: HashMap<Snowflake, MemberAccessSnapshot>,
+    member_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    lobby_members: HashMap<Snowflake, LobbyMemberAccess>,
     bot: Option<BotAccess>,
     protected_channels: HashSet<Snowflake>,
     /// Join-to-create creator channels plus the generator channel: joins into
@@ -1945,12 +1949,13 @@ impl LiveState {
     /// list is incomplete, and the caller must fail closed.
     fn guild_member_permissions(&self, guild: Snowflake, member: Snowflake) -> Option<Permissions> {
         let bot = self.bot.as_ref()?;
-        let access = self.member_roles.get(&member)?;
+        let roles = self.member_roles.get(&member)?;
+        let member_roles: Vec<Id<RoleMarker>> = roles.iter().map(|id| Id::new(*id)).collect();
         effective_permissions(
             guild,
             bot.guild_owner_id,
             member,
-            &access.roles,
+            &member_roles,
             &bot.roles,
             &[],
         )
@@ -2126,20 +2131,8 @@ impl LiveGuild {
                 )
             })
             .collect();
-        live.member_roles = snapshot
-            .member_roles
-            .into_iter()
-            .map(|(id, roles)| {
-                let roles = roles.into_iter().map(Id::new).collect();
-                (
-                    id,
-                    MemberAccessSnapshot {
-                        roles,
-                        lobby_allowed: false,
-                    },
-                )
-            })
-            .collect();
+        live.member_roles = snapshot.member_roles;
+        live.lobby_members.clear();
         live.bot = Some(snapshot.bot);
         live.empty_since.clear();
         let channels: Vec<_> = live.channels.keys().copied().collect();
@@ -2303,36 +2296,31 @@ impl LiveGuild {
         let mut live = self.write_state();
         match roles {
             Some(roles) => {
-                live.member_roles
-                    .entry(member)
-                    .or_insert_with(|| MemberAccessSnapshot {
-                        roles: Vec::new(),
-                        lobby_allowed: false,
-                    })
-                    .roles = roles.into_iter().map(Id::new).collect();
+                live.member_roles.insert(member, roles);
             }
             None => {
                 live.member_roles.remove(&member);
+                live.lobby_members.remove(&member);
             }
         }
     }
 
-    fn set_member_access(
-        &self,
-        member: Snowflake,
-        roles: &[Id<RoleMarker>],
-        pending: bool,
-        timeout_until_ms: Option<i64>,
-    ) {
-        self.write_state().member_roles.insert(
-            member,
-            MemberAccessSnapshot {
-                roles: roles.to_vec(),
-                lobby_allowed: !pending
-                    && timeout_until_ms
-                        .is_none_or(|until| i128::from(until) <= i128::from(wall_ms())),
-            },
-        );
+    fn set_lobby_member_access(&self, member: Snowflake, access: LobbyMemberAccess) {
+        let mut live = self.write_state();
+        if access.from_member_update {
+            live.member_roles
+                .insert(member, access.roles.iter().map(|role| role.get()).collect());
+        }
+        // A partial interaction member can seed an off-voice caller. A full
+        // member update in this generation takes precedence over that seed.
+        if access.from_member_update
+            || live
+                .lobby_members
+                .get(&member)
+                .is_none_or(|known| !known.from_member_update)
+        {
+            live.lobby_members.insert(member, access);
+        }
     }
 
     /// Validate logging targets against the live cache, not resolved picker data.
@@ -3991,8 +3979,17 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         rooms
     }
 
-    /// Read the caller's owned rooms and the empty-state lobby from one
-    /// authoritative gateway snapshot. Uses only in-memory state.
+    /// The member's currently owned live rooms for `/myroom`, as channel
+    /// references in channel order. `None` unless live evidence is
+    /// authoritative (gateway connected, snapshot ready, worker not halted),
+    /// matching `kick_room_of`: a disconnected or just-loaded worker may
+    /// track rooms Discord no longer has, so it must not call them live.
+    /// Ownership is the current `owner_id`, never the original creator; a
+    /// channel absent from this one live snapshot (already deleted on
+    /// Discord) is excluded. Channel references only — no privacy label or
+    /// ACL classification is part of this read.
+    /// An empty list can include a joinable creator from the same snapshot.
+    /// Pure in-memory read: no store, queue or Discord touch.
     fn live_myrooms(&self, member: Snowflake) -> Option<MyRoomsReply> {
         let live = self.live.read_state();
         if !live.ready || self.halted {
@@ -4019,11 +4016,28 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     }
 
     fn joinable_creator_lobby(&self, live: &LiveState, member: Snowflake) -> Option<Snowflake> {
-        let access = live.member_roles.get(&member)?;
+        let access = live.lobby_members.get(&member)?;
         let bot = live.bot.as_ref()?;
         let guild = self.live.guild_id;
-        let guild_permissions = live.guild_member_permissions(guild, member)?;
-        if !access.lobby_allowed
+        if live.member_roles.get(&member).is_some_and(|known| {
+            known.len() != access.roles.len()
+                || access.roles.iter().any(|id| !known.contains(&id.get()))
+        }) {
+            return None;
+        }
+        let guild_permissions = effective_permissions(
+            guild,
+            bot.guild_owner_id,
+            member,
+            &access.roles,
+            &bot.roles,
+            &[],
+        )?;
+        if access.pending
+            || access.timeout_until.is_some_and(|until| {
+                !guild_permissions.contains(Permissions::ADMINISTRATOR)
+                    && i128::from(until.as_micros()) > i128::from(wall_ms()) * 1_000
+            })
             || may_use_command(
                 &self.access,
                 &AccessMember {
@@ -9826,13 +9840,14 @@ where
                     })
                     .unwrap_or_else(|| updated.user.name.clone());
                 if let Some(actor) = self.live_actor(guild_id) {
-                    actor.live.set_member_access(
+                    actor.live.set_lobby_member_access(
                         member_id,
-                        &updated.roles,
-                        updated.pending,
-                        updated
-                            .communication_disabled_until
-                            .map(|time| time.as_micros() / 1000),
+                        LobbyMemberAccess {
+                            roles: updated.roles.clone(),
+                            pending: updated.pending,
+                            timeout_until: updated.communication_disabled_until,
+                            from_member_update: true,
+                        },
                     );
                     let _ = actor.try_send_command(ActorCommand::Display { member_id, display });
                 }
@@ -16429,13 +16444,14 @@ where
                             .member(Id::new(guild), user.id)
                             .is_none_or(|cached| cached.pending());
                         self.runtime.update_live(guild, |live| {
-                            live.set_member_access(
+                            live.set_lobby_member_access(
                                 user.id.get(),
-                                &member.roles,
-                                pending,
-                                member
-                                    .communication_disabled_until
-                                    .map(|time| time.as_micros() / 1000),
+                                LobbyMemberAccess {
+                                    roles: member.roles.clone(),
+                                    pending,
+                                    timeout_until: member.communication_disabled_until,
+                                    from_member_update: false,
+                                },
                             );
                         });
                     }

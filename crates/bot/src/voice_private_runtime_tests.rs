@@ -1378,7 +1378,9 @@ async fn myroom_read_excludes_deleted_channels_before_reconciliation() {
 async fn myroom_empty_reply_shows_join_guidance_only_when_creation_is_open() {
     let (live, store, http, _) = parts();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    worker.live.set_member_access(GUEST, &[], false, None);
+    worker
+        .live
+        .set_lobby_member_access(GUEST, LobbyMemberAccess::default());
     let lobby = |worker: &Worker| worker.live_myrooms(GUEST).unwrap().creator_lobby;
     assert_eq!(lobby(&worker), Some(CREATOR));
     worker.access.room_creation_enabled = false;
