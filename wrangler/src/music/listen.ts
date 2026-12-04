@@ -5,7 +5,6 @@ import type { Track } from "./scrobbler.ts";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export type PlaybackReport = { recording_mbid: string; play: number; started_at: number; played_ms?: number };
-
 export async function playbackReport(request: Request): Promise<PlaybackReport | undefined> {
   const body = await boundedBody(request, 256, AbortSignal.timeout(2_000));
   if (!body) return;
@@ -21,7 +20,6 @@ export async function playbackReport(request: Request): Promise<PlaybackReport |
     return { recording_mbid, play, started_at, ...(played_ms === undefined ? {} : { played_ms }) };
   } catch { /* malformed report */ }
 }
-
 /** Build only ListenBrainz's track fields from NNTune's recording response. */
 export async function listenMetadata(env: NntuneEnv, recording: string): Promise<{ track: Track; durationMs: number } | undefined> {
   if (!MBID.test(recording)) return;
@@ -47,7 +45,6 @@ export async function listenMetadata(env: NntuneEnv, recording: string): Promise
     },
   }, durationMs: typeof duration_ms === "number" ? duration_ms : 0 };
 }
-
 /** A stable outbox key scoped to one play in a lease; never part of the public payload. */
 export async function playbackUuid(identity: number, epoch: number, play: number): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${identity}:${epoch}:${play}`)));

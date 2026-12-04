@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) const KEY: &str = "0123456789abcdef0123456789abcdef";
 pub(super) const REQUESTER: &str = "123456789012345678";
-pub(super) const RECORDING: &str = "10000000-0000-4000-8000-000000000001";
+const RECORDING: &str = "10000000-0000-4000-8000-000000000001";
 
 pub(super) fn enqueue_body() -> String {
     json!({
@@ -25,6 +25,18 @@ pub(super) fn queued_session() -> Session {
         .apply(serde_json::from_str(&enqueue_body()).unwrap())
         .unwrap();
     session
+}
+
+pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Option<usize>) {
+    let listen = reports.try_recv().unwrap();
+    assert_eq!(
+        (
+            listen.recording_mbid.as_str(),
+            listen.play,
+            listen.played_ms
+        ),
+        (RECORDING, 1, played_ms)
+    );
 }
 
 pub(super) fn router() -> Router {
@@ -99,6 +111,7 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         ),
     );
     let server = tokio::spawn(async move { axum::serve(listener, callback).await });
+    let (client, _, _) = nntune::playback();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let (mut reporter, task) = PlaybackReports::start(
         http,
@@ -106,11 +119,26 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         HeaderValue::from_static("7"),
         HeaderValue::from_static(KEY),
     );
-    let session = queued_session();
+    let (packets, frames) = mpsc::channel(2);
+    packets.try_send(vec![1]).unwrap();
+    packets.try_send(vec![2]).unwrap();
+    let mut session = queued_session();
+    session.job = Some(Job {
+        frames: Some(frames),
+        done: tokio::spawn(async { Ok(()) }),
+    });
+    let shared = Shared {
+        session: Mutex::new(session),
+        ready: Notify::new(),
+        key: Secret::new(HeaderValue::from_static(KEY)),
+    };
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
-    reporter.observe(0, &session, &Frame::Audio(vec![1]));
-    reporter.observe(1, &session, &Frame::Audio(vec![2]));
+    let runner = tokio::runtime::Handle::current();
+    for (sent, packet) in [vec![1], vec![2]].into_iter().enumerate() {
+        let frame = shared.playback_frame(&client, &runner, Some(&mut reporter), sent);
+        assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
+    }
     reporter.finish(2);
     drop(reporter);
     timeout(Duration::from_secs(3), task)

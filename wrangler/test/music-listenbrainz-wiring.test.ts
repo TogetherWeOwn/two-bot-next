@@ -15,7 +15,6 @@ const track = {
   track_name: "Track", artist_name: "Artist", release_name: "Album",
   additional_info: { recording_mbid: RECORDING, release_mbid: RELEASE, artist_mbids: [ARTIST] },
 };
-
 function guild(t: TestContext, token?: string) {
   t.mock.method(Date, "now", () => STARTED * 1_000);
   const db = new DatabaseSync(":memory:");
@@ -43,7 +42,6 @@ function guild(t: TestContext, token?: string) {
   const music = new GuildMusic(ctx as unknown as DurableObjectState, env);
   return { music, background, alarm: () => alarm, fire: async () => { alarm = null; await music.alarm(); } };
 }
-
 test("GuildMusic sends ListenBrainz track payloads without member identity or requester", async (t) => {
   const { music, background, alarm, fire } = guild(t, "fixture-listenbrainz");
   const outbound: unknown[] = [];

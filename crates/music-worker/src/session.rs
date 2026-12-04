@@ -278,15 +278,13 @@ impl PlaybackReports {
 
     fn finish(&mut self, sent: usize) {
         self.announce(sent);
-        if let Some(active) = self.active.take().filter(|active| active.announced) {
-            let mut listen = active.listen;
-            listen.played_ms = Some((sent - active.first_frame) * 20);
-            let _ = self.sender.try_send(listen);
+        if let Some(mut active) = self.active.take().filter(|active| active.announced) {
+            active.listen.played_ms = Some((sent - active.first_frame) * 20);
+            let _ = self.sender.try_send(active.listen);
         }
     }
 }
 
-#[cfg(test)]
 #[test]
 fn playback_reports_only_advance_with_sent_audio_frames() {
     let (sender, mut reports) = mpsc::channel(16);
@@ -295,18 +293,13 @@ fn playback_reports_only_advance_with_sent_audio_frames() {
     reporter.observe(0, &session, &Frame::Audio(vec![1]));
     assert!(reports.try_recv().is_err(), "frame is not sent yet");
     reporter.observe(1, &session, &Frame::Idle);
-    let start = reports.try_recv().unwrap();
-    assert_eq!((start.play, start.played_ms), (1, None));
+    fixture::assert_listen(&mut reports, None);
     reporter.observe(1, &session, &Frame::Idle);
     assert!(reports.try_recv().is_err(), "no extra reports while paused");
     reporter.observe(1, &session, &Frame::Audio(vec![2]));
     session.apply(Control::Skip).unwrap();
     reporter.observe(2, &session, &Frame::Idle);
-    let end = reports.try_recv().unwrap();
-    assert_eq!(
-        (end.recording_mbid.as_str(), end.play, end.played_ms),
-        (fixture::RECORDING, 1, Some(40))
-    );
+    fixture::assert_listen(&mut reports, Some(40));
     assert!(reports.try_recv().is_err());
 }
 
@@ -314,6 +307,25 @@ struct Shared {
     session: Mutex<Session>,
     ready: Notify,
     key: Secret<HeaderValue>,
+}
+
+impl Shared {
+    fn playback_frame(
+        &self,
+        client: &Arc<Client>,
+        runner: &tokio::runtime::Handle,
+        reports: Option<&mut PlaybackReports>,
+        sent: usize,
+    ) -> Frame {
+        let Ok(mut session) = self.session.lock() else {
+            return Frame::End;
+        };
+        let frame = session.frame(client, runner);
+        if let Some(reports) = reports {
+            reports.observe(sent, &session, &frame);
+        }
+        frame
+    }
 }
 
 fn app(shared: Arc<Shared>) -> Router {
@@ -502,16 +514,7 @@ pub async fn serve(
                 gateway::config(&token).build(),
                 guild,
                 channel,
-                |sent| {
-                    let Ok(mut session) = state.session.lock() else {
-                        return Frame::End;
-                    };
-                    let frame = session.frame(&client, &runner);
-                    if let Some(reports) = &mut reports {
-                        reports.observe(sent, &session, &frame);
-                    }
-                    frame
-                },
+                |sent| state.playback_frame(&client, &runner, reports.as_mut(), sent),
                 &mut stats,
                 false,
             ));
