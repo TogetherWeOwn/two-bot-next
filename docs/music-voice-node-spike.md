@@ -240,6 +240,10 @@ the recording and its duration with NNTune before it leases a player. Only
 the recording MBID goes to NNTune. The player checks the caller's current
 Discord voice channel after any cold start. It receives the requester ID for
 the in-memory queue cap and refuses commands past their signed deadline.
+Pause, resume, skip, stop, now playing and queue use the same voice and epoch
+checks over `POST /internal/session/control`. They never start a player. Queue
+pages contain up to five upcoming songs. NNTune receives only the recording
+MBIDs for that page or the current song.
 
 Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 `wrangler.toml` may commit only `"0"` (`wrangler/scripts/check-env-bindings.py`).

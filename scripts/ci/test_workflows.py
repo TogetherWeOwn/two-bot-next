@@ -77,6 +77,7 @@ JOB_INVENTORY = {
                               "release-reconcile"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
+    "test-site-sweep.yml": {"sweep", "sweep-db"},
     "deploy-staging.yml": {"deploy", "schema-gate", "roles-gate", "soak-hold", "voice-synthetic", "help-embed-synthetic",
                            "user-flow-synthetic", "pinned-history-guard", "certify-promotion",
                            "staging-use-release"},
@@ -5366,6 +5367,11 @@ def workflow_policy_errors(workflows):
             # staging-deploy policy. The generic environment/marker scan
             # below would flag its production-migrate Environment binding.
             errors.extend(production_migrate_errors(workflow))
+            continue
+        if name == "test-site-sweep.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "339b778c7a57363bb481ff3a8b303319bef31d53b44dd0166982cbebc4783043":
+                errors.append(f"{name}: protected test-site sweep graph changed")
             continue
         if name in MUSIC_GRAPHS:
             if hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest() != MUSIC_GRAPHS[name]:
@@ -13226,6 +13232,8 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("check.yml", "job-inputs"):
                         # Main-push tree-reuse lookup reads the merged PR and its run.
                         expected = {"contents": "read", "actions": "read", "pull-requests": "read"}
+                    elif (name, job_id) == ("test-site-sweep.yml", "sweep"):
+                        expected["pull-requests"] = "read"  # Check whether a site's PR is closed.
                     elif (name, job_id) == ("dora-metrics.yml", "publish"):
                         # Weekly DORA publish: commits the computed JSON and
                         # summary to the automation branch. This main-only
