@@ -149,7 +149,21 @@ pub fn connect_lazy_pool_with_tls(
 
 /// Ping the database: `true` when a trivial query answers.
 pub async fn ping(pool: &Pool<Postgres>) -> bool {
-    sqlx::query("SELECT 1").fetch_one(pool).await.is_ok()
+    // The simple query is both the health check and a single wire exchange.
+    // try_acquire preserves pool fairness and skips the checkout ping.
+    if let Some(mut conn) = pool.try_acquire() {
+        if sqlx::raw_sql("SELECT 1")
+            .fetch_one(&mut *conn)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        // Let normal acquisition replace a stale socket within the caller's
+        // existing probe deadline. Do not send it through the return ping.
+        conn.close_on_drop();
+    }
+    sqlx::raw_sql("SELECT 1").fetch_one(pool).await.is_ok()
 }
 
 fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, ConnectError> {
@@ -168,3 +182,6 @@ fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions
     Ok(database_tls::apply(parsed, tls)
         .options([("statement_timeout", format!("{STATEMENT_TIMEOUT_MS}ms"))]))
 }
+
+#[cfg(test)]
+mod tests;
