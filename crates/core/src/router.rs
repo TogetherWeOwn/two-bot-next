@@ -1328,7 +1328,6 @@ impl InteractionRouter {
             Vec::new()
         };
         let mut merged = merge_registry(&extra, &visible)?;
-        // The overview uses a spare slot in the existing guild registry.
         if self.home_stats.get().is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
             merged.commands.push(crate::commands::home_stats_command());
         }
