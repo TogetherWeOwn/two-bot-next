@@ -772,20 +772,13 @@ async fn paused_track_can_idle_out_without_starting_a_producer() {
 #[tokio::test(start_paused = true)]
 async fn reconciliation_holds_empty_voice_and_ends_on_lost_presence() {
     let shared = shared(queued_session(), String::new());
-    let checks = std::cell::Cell::new(0);
-    let check = async || {
-        let turn = checks.get();
-        checks.set(turn + 1);
-        let presence = match turn {
-            0 | 1 => Presence::Empty,
-            2 => Presence::Occupied,
-            _ => return None,
-        };
-        Some(RoomStatus {
+    let mut answers = [Presence::Empty, Presence::Empty, Presence::Occupied].into_iter();
+    let check = || {
+        std::future::ready(answers.next().map(|presence| RoomStatus {
             stay_247: true,
             pause_when_empty: true,
             presence,
-        })
+        }))
     };
     let verify = async {
         sleep(Duration::from_millis(1)).await;
@@ -803,12 +796,12 @@ async fn default_empty_room_ends_after_grace() {
     let shared = shared(queued_session(), String::new());
     let start = TurnDeadline::now();
     shared
-        .reconcile_room(7, async || {
-            Some(RoomStatus {
+        .reconcile_room(7, || {
+            std::future::ready(Some(RoomStatus {
                 stay_247: false,
                 pause_when_empty: true,
                 presence: Presence::Empty,
-            })
+            }))
         })
         .await;
     assert!(shared.lock().unwrap().stopped);

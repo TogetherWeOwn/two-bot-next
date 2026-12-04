@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     num::NonZeroU64,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -754,7 +755,10 @@ impl Shared {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
-    async fn reconcile_room(&self, lease: u64, check_room: impl AsyncFn() -> Option<RoomStatus>) {
+    async fn reconcile_room<F>(&self, lease: u64, mut check_room: impl FnMut() -> F)
+    where
+        F: Future<Output = Option<RoomStatus>> + Send,
+    {
         let start = TurnDeadline::now();
         let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut room = Occupancy::start(lease, 0);
@@ -1029,17 +1033,15 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
-        let occupancy = shared.reconcile_room(lease, async || {
-            let response = http
+        let occupancy = shared.reconcile_room(lease, || {
+            let request = http
                 .post("https://music.internal/occupancy")
                 .header(SESSION, shared.key.expose().clone())
-                .header("x-music-epoch", epoch.clone())
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            autoplay::decode(response, 256).await
+                .header("x-music-epoch", epoch.clone());
+            async move {
+                let response = request.send().await.ok()?.error_for_status().ok()?;
+                autoplay::decode(response, 256).await
+            }
         });
         let autoplay = tokio::spawn(shared.clone().run_autoplay(client.clone()));
         let publisher = cards.clone().map(|config| {
