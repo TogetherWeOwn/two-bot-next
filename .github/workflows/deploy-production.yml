@@ -2012,7 +2012,7 @@ jobs:
           if [ "$ALLOW_UNSTAGED" != "true" ]; then
             artifact_arg=(--artifact "$RUNNER_TEMP/bot-promotion/admitted.json")
           fi
-          if [ "$ENABLE_STATBOT_CAPTURE" = true ]; then
+          if [ "${ENABLE_STATBOT_CAPTURE:-false}" = true ]; then
             artifact_arg+=(--enable-statbot-capture)
           fi
           python3 ../tooling/scripts/production_deploy.py render \
@@ -2334,7 +2334,7 @@ jobs:
           # The same explicit agent name the staging gate sends (scripts/staging_rollout.py).
           agent="two-bot-next-production-rollout/1.0"
           capture_args=()
-          if [ "$ENABLE_STATBOT_CAPTURE" = true ]; then
+          if [ "${ENABLE_STATBOT_CAPTURE:-false}" = true ]; then
             capture_args+=(--require-statbot-capture)
           fi
           if [ -f "$RUNNER_TEMP/statbot-fresh-required" ]; then
