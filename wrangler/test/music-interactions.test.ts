@@ -210,9 +210,9 @@ function guild(t: TestContext, voice: () => Response) {
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
   let next = 1n; // each press is a new interaction
   const fresh = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), ...change });
-  const voice = { status: 200, channel: CHANNEL, during: () => {} };
+  const voice = { status: 200, channel: CHANNEL, member: USER, during: () => {} };
   const { music, forwarded, lookups } = guild(t, () => (voice.during(), voice.status === 200)
-    ? Response.json({ user_id: USER, channel_id: voice.channel }) : status(voice.status)());
+    ? Response.json({ user_id: voice.member, channel_id: voice.channel }) : status(voice.status)());
   assert.equal(await music.press(fresh()), ENDED); // no session yet
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
   assert.equal(await music.press(fresh()), STALE); // the card has not been posted
@@ -233,6 +233,9 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
     Object.assign(voice, { status: code, channel });
     assert.equal(await music.press(fresh()), refusal);
   }
+  Object.assign(voice, { status: 200, channel: CHANNEL, member: OTHER });
+  assert.equal(await music.press(fresh()), NOT_LISTENING);
+  voice.member = USER;
   await assert.rejects(music.press(fresh({ guild: "100000000000000002" })), /invalid guild/);
   // The lease lapses while Discord answers the voice lookup: the old process is never reached.
   const time = { now: Date.now() };

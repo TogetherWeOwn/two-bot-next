@@ -19,7 +19,7 @@ export interface InteractionEnv extends MusicEnv {
   DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
 }
 
-/** A verified card button press, everything the session needs to apply or refuse it. */
+/** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
 export type PressResult = string | { message: string } | null;

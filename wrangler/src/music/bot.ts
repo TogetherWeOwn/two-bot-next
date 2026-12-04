@@ -317,7 +317,7 @@ export class MusicBot extends Container<MusicEnv> {
       const body = await boundedBody(response, 1024, signal);
       if (!body) return UNAVAILABLE;
       const result = JSON.parse(new TextDecoder().decode(body));
-      if (button.action === "queue") return await MusicBot.#queueReply(this.env, result);
+      if (button.action === "queue") return await MusicBot.#queueReply(this.env, result, signal);
       const recording = result?.recording_mbid;
       const callback = this.env.TWO_BOT;
       if (typeof recording !== "string" || !RECORDING.test(recording) || !callback || signal.aborted) return UNAVAILABLE;
@@ -331,17 +331,18 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  static async #queueReply(env: MusicEnv, result: { count: number; upcoming: unknown }): Promise<PressResult> {
+  static async #queueReply(env: MusicEnv, result: { count: number; upcoming: unknown }, signal: AbortSignal): Promise<PressResult> {
     const { count, upcoming } = result;
     if (!Number.isInteger(count) || count < 0 || count > 100 || !Array.isArray(upcoming)
       || upcoming.length !== Math.min(count, 5) || upcoming.some((id) => typeof id !== "string" || !RECORDING.test(id))) return UNAVAILABLE;
     if (!count) return { message: "The queue is empty." };
     const tracks = await Promise.all(upcoming.map(async (id: string, index) => {
-      const track = await listenMetadata(env, id).catch(() => undefined);
+      const track = await listenMetadata(env, id, signal).catch(() => undefined);
       const title = track?.track.track_name.replace(/\s+/gu, " ").trim().slice(0, 100) || "Unknown track";
       return `${index + 1}. ${title.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&")}`;
     }));
-    return { message: [`${count} queued`, ...tracks, ...(count > tracks.length ? ["Use /music queue to see the rest."] : [])].join("\n") };
+    return signal.aborted ? UNAVAILABLE
+      : { message: [`${count} queued`, ...tracks, ...(count > tracks.length ? ["Use /music queue to see the rest."] : [])].join("\n") };
   }
 
   /** The container supplies a selected candidate bound to its launch. */
