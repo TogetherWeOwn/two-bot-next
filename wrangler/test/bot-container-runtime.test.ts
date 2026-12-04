@@ -49,8 +49,26 @@ function harness(t: TestContext) {
     },
     deleteAlarm: async () => { state.alarm = null; },
   } } as unknown as DurableObjectState;
-  return { open: () => new Fixture(ctx, {}), state };
+  return { open: () => new Fixture(ctx, {}), state, container };
 }
+
+test("a live caller retries when a caller sharing startup aborts", async t => {
+  const { open, state, container } = harness(t);
+  const cancelled = new AbortController();
+  const start = container.start.bind(container);
+  t.mock.method(container, "start", () => {
+    start();
+    if (state.placements === 1) {
+      container.running = false;
+      cancelled.abort();
+    }
+  });
+  const bot = open();
+  const first = assert.rejects(bot.start(undefined, { signal: cancelled.signal }));
+  await Promise.all([first, bot.start()]);
+  assert.equal(state.placements, 2);
+  assert.equal((await bot.getState()).status, "running");
+});
 
 test("native allocation retries and reuses a running container", async t => {
   const { open, state } = harness(t);

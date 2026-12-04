@@ -42,6 +42,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   protected abstract onStop(): void;
   protected abstract onError(error: unknown): void;
   protected abstract runContainerTask(task: ContainerTask): Promise<void>;
+  /** Restore scheduling for an already-running process after a backstop wake. */
   protected abstract recoverContainerAlarms(): Promise<void>;
   protected abstract configureContainer(container: NonNullable<DurableObjectState["container"]>): Promise<void>;
   private starting: Promise<void> | undefined;
@@ -281,6 +282,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   }
 
   private async runDueTasks(): Promise<void> {
+    // Fail closed on unfinished staging teardown before any keepalive can start.
     const due = [...this.ctx.storage.sql.exec<ContainerTask>(
       "SELECT * FROM container_schedules WHERE time <= ? ORDER BY callback = 'stagingExpiry' DESC, time, id",
       Math.floor(Date.now() / 1000),
@@ -288,20 +290,23 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
     if (due.length === 0 && this.ctx.container?.running) await this.recoverContainerAlarms();
     for (const task of due) {
       // A prior callback can delete other rows in the same alarm snapshot.
-      const current = [...this.ctx.storage.sql.exec("SELECT id FROM container_schedules WHERE id = ?", task.id)];
-      if (current.length === 0) continue;
+      if (!this.hasTask(task.id)) continue;
       try {
         await this.runContainerTask(task);
       } catch {
         console.warn(JSON.stringify({ event: "container_alarm_task_failed" }));
         // A callback that has replaced its row already has a successor.
-        const [pending] = await this.listSchedules(task.callback);
-        if (pending?.taskId === task.id) throw new Error("container alarm task failed");
+        if (this.hasTask(task.id)) throw new Error("container alarm task failed");
       }
       this.ctx.storage.sql.exec("DELETE FROM container_schedules WHERE id = ?", task.id);
     }
     // Return the current alarm immediately. The next check is a durable alarm
     // and there is no long-lived monitor promise or JavaScript timer.
     await this.armNextAlarm();
+  }
+
+  private hasTask(id: string): boolean {
+    const [task] = this.ctx.storage.sql.exec("SELECT id FROM container_schedules WHERE id = ?", id);
+    return task !== undefined;
   }
 }

@@ -9,21 +9,25 @@ The singleton Durable Object's existing keepalive probes `/readyz` on each tick
 and records the result in its own durable storage (not the bot database).
 Non-2xx responses and exceptions/timeouts count as failures. A 2xx result resets
 the streak. Each probe's fetch and body read share one end-to-end six-second
-deadline that does not rely on the SDK honoring abort, and body cancellation
+deadline that holds even if the upstream ignores abort, and body cancellation
 is best-effort: a probe that stalls, or a valid answer that only arrives after
 the deadline, is recorded as a failed sample — never as readiness or recovery
 — and the tick still rearms. Inbound `/health` and `/readyz` requests do **not** count as monitoring
 samples; the keepalive loop is the single sampling source. Arming checks the
-SDK's persisted schedule before inserting a task and coalesces concurrent
+persisted schedule before inserting a task and coalesces concurrent
 callers. Container startup, health traffic and DO reconstruction reuse the
 pending task without postponing it. Each firing replaces its task (and any old
-duplicate chains) with one successor; stale callbacks from the SDK's due-task
-snapshot do not probe or record another sample. Nonempty readiness JSON is
-drained, not cancelled, so the SDK's response proxy can settle cleanly.
+duplicate chains) with one successor. A deleted task cannot record another
+sample. The alarm drains small readiness bodies and finishes after setting the
+next alarm. Cloudflare's native Container inactivity timeout keeps the Rust
+process and its Discord connection running between Durable Object invocations.
+If the keepalive chain disappears, a three-minute backstop checks ownership
+and re-arms the chain for a running production process. A failing callback
+keeps its task row and gets a new alarm after the platform retry budget.
 
 A schedule lookup or insertion failure emits the sanitized structured event
 `container_keepalive_arm_failed` without error details. It does not reject
-inbound health/readiness forwarding or the SDK's `onStart` startup hook; these
+inbound health/readiness forwarding or the `onStart` startup hook. These
 still return the Container's own status/body. The coalesced arming attempt is
 released so later requests or startup can retry. This log is a monitoring outage
 signal, not a readiness sample or proof that a successor has been scheduled.
@@ -132,12 +136,11 @@ python3 wrangler/scripts/check-env-bindings.py wrangler/wrangler.toml
 python3 wrangler/scripts/test-env-bindings.py
 ```
 
-Worker tests use the installed Container SDK with in-memory runtime/KV, real
-in-memory SQLite for schedule persistence, and synthetic probe/webhook responses.
-Fake-clock regressions invoke the SDK's actual alarm handler to prove one sample
-per interval through concurrent traffic, startup, eviction and old duplicate
-chains; nonempty JSON exercises its real response pipe. They never contact
-Discord or deployed Workers, and never use staging/production databases.
+Worker tests use a simulated native Container binding, real in-memory SQLite
+for schedules, and synthetic probe and webhook responses. Fake-clock tests
+invoke the alarm handler before advancing to the next tick. They cover one
+sample per interval through concurrent traffic, startup, eviction and old
+duplicate chains. They use local fixtures for all external services.
 The protected notification-budget acceptance covers a six-notification burst
 with 5.5-second probes/replies, uncooperative fetch, stuck/rejecting cleanup,
 late settlement, fast delivery, no replay, durable logs/state and exactly one
@@ -147,13 +150,9 @@ live webhook delivery.
 
 ### API references
 
-- Container subclasses retain Durable Object storage and use `schedule()`, not
-  an overridden `alarm()`: <https://developers.cloudflare.com/containers/api/container-class/#schedule>.
-- Pinned SDK 0.3.7 source (`schedule`, `listSchedules`, `deleteSchedules`,
-  due-task snapshots and the HTTP response pipe):
-  <https://github.com/cloudflare/containers/blob/v0.3.7/src/lib/container.ts>.
-  The public API docs do not describe deduplication; tests exercise the pinned
-  implementation rather than assuming that identical callbacks coalesce.
+- The native Container timeout and DO alarm control the process between ticks.
+  The bot keeps the existing SDK schedule rows readable for upgrades and
+  rollback. [Container timeout](https://developers.cloudflare.com/containers/api/durable-object-container/#setinactivitytimeout) · [DO alarms](https://developers.cloudflare.com/durable-objects/api/alarms/)
 - Storage input/output gates protect the persisted state transition:
   <https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#access-storage>.
 - Discord webhook JSON supports `content` and `allowed_mentions`:
