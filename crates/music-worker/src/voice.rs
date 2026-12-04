@@ -100,6 +100,8 @@ async fn session(
 ) -> Result<usize, Failure> {
     let uri = voice_url(&join.endpoint)?;
     let mut socket = connect(&uri).await?;
+    // Stage milestones (no credentials): the last one logged locates a failed join.
+    tracing::info!("music voice socket open");
     send(&mut socket, json_message(0, json!({
         "server_id": join.server.to_string(), "user_id": join.user.to_string(),
         "session_id": join.session.expose(), "token": join.token.expose(), "max_dave_protocol_version": 1,
@@ -151,6 +153,7 @@ async fn session(
                             return Err(Failure::Socket);
                         }
                         resumed_once = true;
+                        tracing::info!(?code, "music voice resuming");
                         resuming = true;
                         voice_state(true)?;
                         socket = connect(&uri).await?;
@@ -173,7 +176,9 @@ async fn session(
                                 return Err(Failure::Protocol);
                             }
                             send(&mut socket, json_message(15, json!({"any": 0}))).await?;
-                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
+                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await
+                                .inspect_err(|failure| tracing::info!(?failure, "music voice udp discovery failed"))?;
+                            tracing::info!("music voice udp discovered");
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
                                 "address": address.ip().to_string(), "port": address.port(), "mode": MODE,
@@ -185,6 +190,7 @@ async fn session(
                             let key = serde_json::from_value::<[u8; 32]>(d["secret_key"].clone()).map_err(|_| Failure::Protocol)?;
                             udp.install_key(&key)?;
                             keyed = true;
+                            tracing::info!("music voice session description");
                             send(&mut socket, dave.start(join.user, join.channel, udp.ssrc)?).await?;
                         }
                         6 if d["t"].as_u64() == Some(nonce) => {
@@ -193,6 +199,7 @@ async fn session(
                         }
                         8 if !hello => {
                             hello = true;
+                            tracing::info!(resuming, "music voice hello");
                             let ms = d["heartbeat_interval"].as_f64().filter(|ms| (100.0..=120_000.0).contains(ms)).ok_or(Failure::Protocol)?;
                             heartbeat = timer(Duration::from_secs_f64(ms / 1000.0));
                         }
@@ -246,10 +253,13 @@ async fn session(
                 stats.unobserved = true;
                 return Ok(opus.len());
             }
-            () = &mut stall, if !*draining => return Err(Failure::Timeout),
+            () = &mut stall, if !*draining => {
+                tracing::info!(hello, keyed, udp = udp.is_some(), dave = dave.ready(), resuming, sent, "music voice stalled");
+                return Err(Failure::Timeout);
+            }
             _ = frame.tick(), if !resuming && !*draining && dave.ready() => {
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
-                if sent == 0 { send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
+                if sent == 0 { tracing::info!("music voice first frame"); send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?; }
                 let payload = opus.get(sent).map_or(&[0xF8, 0xFF, 0xFE][..], Vec::as_slice);
                 udp.send_opus(dave.active_session()?, payload).await?;
                 sent += 1;

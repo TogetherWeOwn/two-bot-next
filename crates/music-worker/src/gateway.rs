@@ -103,7 +103,10 @@ pub(crate) async fn play_with(
     };
     let user = timeout(JOIN_DEADLINE, ready)
         .await
-        .map_err(|_| Failure::Timeout)??;
+        .map_err(|_| Failure::Timeout)
+        .and_then(|ready| ready)
+        .inspect_err(|failure| tracing::info!(?failure, "music gateway ready failed"))?;
+    tracing::info!("music gateway ready");
     let target = Target {
         guild,
         channel,
@@ -124,6 +127,7 @@ pub(crate) async fn play_with(
                 Ok(Err(failure)) => (Err(failure), false, false),
                 Err(_) => (Err(Failure::Timeout), false, false),
             };
+        tracing::info!(failure = ?result.as_ref().err(), paired, confirmed, retried, "music voice attempt ended");
         // Every exit after a join leaves; only a confirmed leave is evidence.
         let confirmed = confirmed || leave(&mut link, &target).await;
         // A failed attempt stays unobserved after a retry.
