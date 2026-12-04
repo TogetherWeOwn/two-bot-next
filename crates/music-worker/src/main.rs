@@ -92,6 +92,7 @@ mod tests {
         let counted = Some(Stats {
             close_4017: 1,
             media_datagrams: 2,
+            heard: 0,
             unobserved: false,
         });
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
