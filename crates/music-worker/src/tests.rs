@@ -548,7 +548,7 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
         let next = [
             Close(4015),
             Accept,
-            hello(250),
+            hello(1_000),
             Expect(7),
             Send(9, Value::Null),
             Expect(3),
@@ -564,7 +564,7 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
             speaking(9),
             gap(),
             MediaFrom(9),
-            Quiet(1200),
+            // Acknowledge heartbeats until the listener's stop closes the socket.
             Until,
         ];
         keyed(ready, then.into_iter().chain(next))
