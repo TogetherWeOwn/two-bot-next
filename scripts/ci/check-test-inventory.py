@@ -18,7 +18,9 @@ Coverage rules, in order:
    route, and the target is orphaned.
 2. Integration targets without ``#[ignore]`` are blanket-covered by the
    workspace ``--test '*'`` integration run (asserted present in an
-   executable ``run:`` command in ``check.yml``).
+   executable ``run:`` command in ``check.yml``). A crate with Cargo
+   autodiscovery disabled must register each suite as a standalone target
+   or a module of the shared integration harness.
 3. Every fuzz target in ``fuzz/Cargo.toml`` must have a matching
    ``fuzz_targets/<name>.rs`` and the ``fuzz-compile`` job must build them.
 4. The workspace lib/bins unit run, the doc-test run and an ``--all-targets``
@@ -340,6 +342,44 @@ def routed_targets(*workflow_texts):
     return routed, executable_texts
 
 
+def consolidated_layout(tests, targets):
+    """Validate the shared harness entry point and its unconditional modules."""
+    harness = {"name": "it", "path": "tests/it/main.rs"}
+    if targets.count(harness) != 1:
+        raise ValueError("missing or conditional shared integration target")
+    if any(path != tests / "it/main.rs" for path in tests.glob("*/main.rs")):
+        raise ValueError("unregistered folder-style integration target")
+    entry = (tests / harness["path"].removeprefix("tests/")).read_text()
+    if entry.strip() != '#[path = "../integration_tests.rs"]\nmod suites;':
+        raise ValueError("shared integration target must load the suite registry")
+    registry = tests / "integration_tests.rs"
+    modules = set()
+    for line in registry.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue
+        match = re.fullmatch(r"mod ([a-z_][a-z0-9_]*);", line)
+        if not match or match[1] in modules:
+            raise ValueError(f"invalid or duplicate integration module: {line}")
+        modules.add(match[1])
+    standalone = set()
+    for target in targets:
+        if target == harness:
+            continue
+        name = target.get("name", "")
+        if target != {"name": name, "path": f"tests/{name}.rs"} or name in standalone:
+            raise ValueError(f"invalid or duplicate standalone integration target: {name}")
+        standalone.add(name)
+    if modules & standalone or "integration_tests" in modules | standalone:
+        raise ValueError("shared and standalone integration targets must be disjoint")
+    sources = {path.stem for path in tests.glob("*.rs")} - {registry.stem}
+    if not modules or sources != modules | standalone:
+        unregistered = sorted(sources - (modules | standalone))
+        missing = sorted((modules | standalone) - sources)
+        raise ValueError(f"invalid integration inventory: unregistered={unregistered}, missing={missing}")
+    return modules
+
+
 def check(root=ROOT):
     errors = []
     try:
@@ -358,22 +398,39 @@ def check(root=ROOT):
     blanket_routed = bool(_BLANKET_RE.search(check_exec))
     sweeps = sweep_skip_lists(check_yml)
 
+    manifests = {}
+    modules = {}
+    for tests in sorted(root.glob("crates/*/tests")):
+        manifest = tests.parent / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        try:
+            cargo = tomllib.loads(manifest.read_text())
+            manifests[tests] = cargo
+            if cargo.get("package", {}).get("autotests") is False:
+                modules[tests] = consolidated_layout(tests, cargo.get("test", []))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{tests.relative_to(root)}: {exc}")
+
     for path in sorted(root.glob("crates/*/tests/*.rs")):
         name = path.stem
+        shared = modules.get(path.parent)
+        if shared is not None and name == "integration_tests":
+            continue
         source = path.read_text(errors="replace")
         has_ignored = bool(re.search(r"#\[ignore", source))
         if name in EXEMPT:
             if not EXEMPT[name].strip():
                 errors.append(f"{name}: exemption reason is empty")
             continue
-        if name in routed:
+        if name in routed and (shared is None or name not in shared):
             continue
-        try:  # credit only auto-discovered targets: Cargo builds every tests/*.rs
-            cargo = tomllib.loads((path.parents[1] / "Cargo.toml").read_text())
-        except (OSError, tomllib.TOMLDecodeError):
-            cargo = {"test": []}
-        if (has_ignored and "test" not in cargo and "autotests" not in cargo.get("package", {})
-                and any(sweep_runs_ignored_test(source, skips) for skips in sweeps)):
+        cargo = manifests.get(path.parent, {"test": []})
+        discovered = "test" not in cargo and "autotests" not in cargo.get("package", {})
+        module = shared is not None and name in shared
+        if (has_ignored and (discovered or shared is not None)
+                and any((not module or not any(skip in f"suites::{name}::" for skip in skips))
+                        and sweep_runs_ignored_test(source, skips) for skips in sweeps)):
             continue
         if not has_ignored and blanket_routed:
             continue

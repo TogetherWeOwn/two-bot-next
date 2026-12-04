@@ -1845,7 +1845,6 @@ pub(crate) struct DispatchCapture {
     polls: bool,
     typing: bool,
     voice_status: bool,
-    premium: bool,
 }
 
 impl DispatchCapture {
@@ -1862,7 +1861,6 @@ impl DispatchCapture {
             polls: enabled("TWO_EVENT_STORE_POLLS"),
             typing: enabled("TWO_EVENT_STORE_TYPING"),
             voice_status: enabled("TWO_EVENT_STORE_VOICE_STATUS"),
-            premium: enabled("TWO_EVENT_STORE_PREMIUM"),
         }
     }
 
@@ -1890,9 +1888,6 @@ impl DispatchCapture {
             "MESSAGE_CREATE" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => self.polls,
             "TYPING_START" => self.typing,
             "VOICE_CHANNEL_STATUS_UPDATE" => self.voice_status,
-            kind if kind.starts_with("ENTITLEMENT_") || kind.starts_with("SUBSCRIPTION_") => {
-                self.premium
-            }
             _ => self.metadata,
         };
         enabled.then_some(self.guild)
@@ -3587,11 +3582,32 @@ mod tests {
         assert_eq!(flags.guild_for("MESSAGE_POLL_VOTE_ADD"), Some(1));
         assert_eq!(flags.guild_for("TYPING_START"), Some(1));
         assert_eq!(flags.guild_for("VOICE_CHANNEL_STATUS_UPDATE"), None);
-        assert_eq!(flags.guild_for("ENTITLEMENT_CREATE"), None);
         assert_eq!(
             state.intents(base).bits() ^ base.bits(),
             (1 << 11) | (1 << 24)
         );
+    }
+
+    #[test]
+    fn metadata_capture_ignores_app_purchase_dispatches() {
+        let flags = DispatchCapture {
+            guild: 1,
+            metadata: true,
+            ..DispatchCapture::default()
+        };
+        let packet = r#"{"d":{"guild_id":"1","user_id":"2","id":"3","sku_id":"4","status":0,"deleted":false}}"#;
+        for kind in [
+            "ENTITLEMENT_CREATE",
+            "ENTITLEMENT_UPDATE",
+            "ENTITLEMENT_DELETE",
+            "SUBSCRIPTION_CREATE",
+            "SUBSCRIPTION_UPDATE",
+            "SUBSCRIPTION_DELETE",
+        ] {
+            assert!(!is_activity(kind));
+            let guild = flags.guild_for(kind).expect("metadata capture is enabled");
+            assert!(GuildDispatchCapture::project(guild, kind, packet).is_none());
+        }
     }
 
     #[test]

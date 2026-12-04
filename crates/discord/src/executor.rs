@@ -4753,29 +4753,50 @@ impl ActionExecutor {
         interaction_token: &str,
         embed: &twilight_model::channel::message::embed::Embed,
     ) -> Result<(), DiscordError> {
+        self.edit_interaction_response_embed_and_components_with_blocked_retry(
+            application_id,
+            interaction_token,
+            embed,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn edit_interaction_response_embed_and_components_with_blocked_retry(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        embed: &twilight_model::channel::message::embed::Embed,
+        components: Option<&[twilight_model::channel::message::Component]>,
+    ) -> Result<(), DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
         let response = twilight_model::http::interaction::InteractionResponse {
             kind: twilight_model::http::interaction::InteractionResponseType::UpdateMessage,
             data: Some(twilight_model::http::interaction::InteractionResponseData {
+                components: components.map(<[_]>::to_vec),
                 embeds: Some(vec![embed.clone()]),
                 ..Default::default()
             }),
         };
         let safe = crate::message_safety::interaction_response(&response)?;
-        let embeds = safe.data.and_then(|data| data.embeds).unwrap_or_default();
+        let (embeds, components) = safe
+            .data
+            .map(|data| (data.embeds.unwrap_or_default(), data.components))
+            .unwrap_or_default();
         let content = crate::flow::reply_content("");
         let mentions = AllowedMentions::default();
         self.retry_admission_blocked(|_| async {
-            let req = Self::request_of(
-                self.inner
-                    .factory
-                    .interaction(application)
-                    .update_response(interaction_token)
-                    .content(Some(&content))
-                    .embeds(Some(&embeds))
-                    .allowed_mentions(Some(&mentions)),
-            )?;
+            let interaction = self.inner.factory.interaction(application);
+            let mut update = interaction
+                .update_response(interaction_token)
+                .content(Some(&content))
+                .embeds(Some(&embeds))
+                .allowed_mentions(Some(&mentions));
+            if let Some(components) = components.as_deref() {
+                update = update.components(Some(components));
+            }
+            let req = Self::request_of(update)?;
             let req = Self::explicit_mentions(req, &mentions)?;
             let mut res = self.call_once_raw(req, &[200]).await?;
             mutation_receipt_id(&res.body)?;

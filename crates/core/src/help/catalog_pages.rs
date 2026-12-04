@@ -2,7 +2,7 @@
 
 use super::pages::{plan, Block, Page, PlanError};
 use super::{help_catalog, HelpCatalog, HelpSection};
-use crate::commands::{CommandDefinition, GUILD_COMMAND_LIMIT};
+use crate::commands::{CommandDefinition, GUILD_COMMAND_LIMIT, PERM_MANAGE_CHANNELS};
 use crate::custom_commands::{escape_inspect_text, MAX_COMMAND_NAME_CHARS};
 use crate::message_safety::{
     neutralize_mentions, text_len, EMBED_FIELD_NAME_LIMIT, EMBED_FIELD_VALUE_LIMIT,
@@ -23,13 +23,44 @@ pub fn plan_discovery(defs: &[CommandDefinition], reserved: usize) -> Result<Vec
     {
         return Err(PlanError);
     }
-    plan_catalog(&help_catalog(defs), reserved)
+    plan_catalog(&help_catalog(defs), &task_instructions(defs), reserved)
 }
 
-fn plan_catalog(catalog: &HelpCatalog<'_>, reserved: usize) -> Result<Vec<Page>, PlanError> {
+fn task_instructions(defs: &[CommandDefinition]) -> String {
+    let member_command = |name| {
+        defs.iter()
+            .any(|def| def.name == name && def.default_member_permissions.is_none())
+    };
+    let mut tasks = Vec::new();
+    if member_command("rank") {
+        tasks.push("**Check your progress** · Run `/rank` to see your XP, level, and server rank.");
+    }
+    // The catalog uses /textchannels to identify the voice set. Check its
+    // permission too, since an older custom row can share either name.
+    let manage_channels = PERM_MANAGE_CHANNELS.to_string();
+    let voice_published = defs.iter().any(|def| {
+        def.name == "textchannels"
+            && def.default_member_permissions.as_deref() == Some(manage_channels.as_str())
+    });
+    if voice_published && member_command("name") {
+        tasks.push("**Rename your voice room** · In your temporary room, run `/name` and choose **Custom name**.");
+    }
+    tasks.join("\n")
+}
+
+fn plan_catalog(
+    catalog: &HelpCatalog<'_>,
+    tasks: &str,
+    reserved: usize,
+) -> Result<Vec<Page>, PlanError> {
     let description = format!("{}\n{}", catalog.heading, catalog.closing_note);
     let groups: Vec<_> = catalog.sections.iter().flat_map(group_fragments).collect();
-    let blocks: Vec<_> = groups.iter().map(Fragment::block).collect();
+    // The planner keeps this fragment whole and places it before the groups.
+    let blocks: Vec<_> = (!tasks.is_empty())
+        .then_some(Block::DescriptionFragment(tasks))
+        .into_iter()
+        .chain(groups.iter().map(Fragment::block))
+        .collect();
     let has_fallback = blocks
         .iter()
         .any(|b| matches!(b, Block::DescriptionFragment(_)));
@@ -135,7 +166,15 @@ mod tests {
         let pages = plan_discovery(&defs, 150).expect("bounded discovery");
         assert!(pages.len() > 1);
         let expected_description = format!("{}\n{}", catalog.heading, catalog.closing_note);
-        assert!(pages
+        assert_eq!(
+            pages[0].description,
+            format!(
+                "{expected_description}\n\n\
+                 **Check your progress** · Run `/rank` to see your XP, level, and server rank.\n\
+                 **Rename your voice room** · In your temporary room, run `/name` and choose **Custom name**."
+            )
+        );
+        assert!(pages[1..]
             .iter()
             .all(|page| page.description == expected_description));
         let mut actual = pages.iter().flat_map(|page| &page.fields).peekable();
@@ -169,6 +208,35 @@ mod tests {
         }
         assert_eq!(actual.next(), None);
         assert!(catalog.sections.iter().any(|group| !group.notes.is_empty()));
+    }
+
+    #[test]
+    fn tasks_follow_member_publication_and_reject_custom_voice_names() {
+        let rank = CommandDefinition::new("rank", "Check XP");
+        let name = CommandDefinition::new("name", "Rename a room");
+        let anchor = CommandDefinition::new("textchannels", "Manage companion channels");
+        let voice = anchor.clone().permissions(PERM_MANAGE_CHANNELS);
+        let cases = [
+            (vec![rank.clone()], true, false),
+            (vec![voice.clone(), name.clone()], false, true),
+            (vec![voice.clone()], false, false),
+            (vec![name.clone()], false, false),
+            (vec![anchor, name.clone()], false, false),
+            (
+                vec![
+                    voice,
+                    name.permissions(PERM_MANAGE_CHANNELS),
+                    rank.permissions(PERM_MANAGE_CHANNELS),
+                ],
+                false,
+                false,
+            ),
+        ];
+        for (defs, progress, room) in cases {
+            let pages = plan_discovery(&defs, 150).expect("bounded discovery");
+            assert_eq!(pages[0].description.contains("`/rank`"), progress);
+            assert_eq!(pages[0].description.contains("`/name`"), room);
+        }
     }
 
     #[test]
@@ -260,7 +328,7 @@ mod tests {
                 notes: &notes,
             }],
         };
-        let pages = plan_catalog(&catalog, 150).expect("bounded fallback");
+        let pages = plan_catalog(&catalog, "", 150).expect("bounded fallback");
         assert_eq!(pages.len(), 2);
         assert_eq!(
             pages[0].fields,
@@ -274,7 +342,7 @@ mod tests {
             )
         );
         catalog.heading = "x".repeat(3500);
-        assert_eq!(plan_catalog(&catalog, 150), Err(PlanError));
+        assert_eq!(plan_catalog(&catalog, "", 150), Err(PlanError));
         assert_eq!(
             pages[1].fields,
             [(

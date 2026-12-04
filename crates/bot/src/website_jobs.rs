@@ -7,12 +7,13 @@ use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::{watch, Mutex, OnceCell};
 use two_bot_core::{
+    backup::guild_config::LIVE_GUILD_ID,
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
     diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, plan_rank_heal,
     read_raid_windows, replace_events, write_counter, write_rank_snapshot, Config, JobGate,
-    RankHeal, RankRungProblem, RawScheduledEvent, RosterMember, ScheduledEventsSkip,
-    WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS,
+    RankHeal, RankKey, RankRole, RankRungProblem, RawScheduledEvent, RosterMember,
+    ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS,
     SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
@@ -95,7 +96,7 @@ impl Kind {
             guild,
             observation,
             shutdown,
-            rank_heal,
+            RankLadderConfig::ByName { rank_heal },
         )
         .await
     }
@@ -843,6 +844,132 @@ pub(crate) const MAX_RANK_SELF_HEAL_GRANTS_PER_TICK: usize = 25;
 pub(crate) const RANK_SELF_HEAL_AUDIT_REASON: &str =
     "rank ladder self-heal: grant missing lower rank roles";
 
+const HOME_RANK_ROLE_IDS: &str = "TWO_HOME_RANK_ROLE_IDS";
+
+#[derive(Clone, Copy)]
+enum RankLadderConfig<'a> {
+    ByName { rank_heal: bool },
+    HomeRoleIds(&'a str),
+}
+
+impl<'a> RankLadderConfig<'a> {
+    fn for_guild(guild: &str, configured: Option<&'a str>, rank_heal: bool) -> Self {
+        match (guild, configured) {
+            (LIVE_GUILD_ID, Some(ids)) => Self::HomeRoleIds(ids),
+            _ => Self::ByName { rank_heal },
+        }
+    }
+
+    fn resolve(self, guild: &str, guild_object: &Value) -> Result<Vec<RankRole>, ErrorClass> {
+        let roles = guild_object["roles"].as_array().ok_or(ErrorClass::Rest)?;
+        match self {
+            Self::HomeRoleIds(ids) => {
+                if guild != LIVE_GUILD_ID || guild_object["id"].as_str() != Some(guild) {
+                    return Err(ErrorClass::Rest);
+                }
+                resolve_home_rank_roles(ids, roles)
+            }
+            Self::ByName { .. } => resolve_named_rank_roles(roles),
+        }
+    }
+
+    fn may_heal(self) -> bool {
+        matches!(self, Self::ByName { rank_heal: true })
+    }
+}
+
+/// Require a complete, one-to-one binding for the home read path. A new role
+/// with the same name cannot stand in for a missing configured role.
+fn configured_home_rank_roles(configured: &str) -> Option<Vec<RankRole>> {
+    let mut entries = configured.split(',');
+    let mut ladder: Vec<RankRole> = Vec::with_capacity(RankKey::ALL.len());
+    for key in RankKey::ALL {
+        let (label, role_id) = entries.next()?.split_once('=')?;
+        let snowflake = role_id.parse::<u64>().ok()?;
+        if label != key.key()
+            || snowflake == 0
+            || snowflake.to_string() != role_id
+            || role_id == LIVE_GUILD_ID
+            || ladder.iter().any(|rung| rung.role_id == role_id)
+        {
+            return None;
+        }
+        ladder.push(RankRole {
+            key,
+            role_id: role_id.to_owned(),
+        });
+    }
+    entries.next().is_none().then_some(ladder)
+}
+
+fn resolve_home_rank_roles(configured: &str, roles: &[Value]) -> Result<Vec<RankRole>, ErrorClass> {
+    let Some(ladder) = configured_home_rank_roles(configured) else {
+        tracing::warn!(
+            job = "rank",
+            "configured rank ladder invalid; publication skipped"
+        );
+        return Err(ErrorClass::Configuration);
+    };
+    let mut failures = Vec::new();
+    for rung in &ladder {
+        let mut matches = roles
+            .iter()
+            .filter(|role| role["id"].as_str() == Some(rung.role_id.as_str()));
+        let failure = match (matches.next(), matches.next()) {
+            (None, _) => "missing",
+            (Some(_), Some(_)) => "duplicated",
+            (Some(role), None) if role["managed"].as_bool() != Some(false) => {
+                "unverified role type"
+            }
+            (Some(_), None) => continue,
+        };
+        failures.push(format!("{} {failure}", rung.key.label()));
+    }
+    if failures.is_empty() {
+        return Ok(ladder);
+    }
+    tracing::warn!(
+        job = "rank",
+        failures = %failures.join("; "),
+        "configured rank ladder unusable; publication skipped"
+    );
+    Err(ErrorClass::Configuration)
+}
+
+fn resolve_named_rank_roles(roles: &[Value]) -> Result<Vec<RankRole>, ErrorClass> {
+    let roles = roles
+        .iter()
+        .map(|role| {
+            let id = snowflake(&role["id"])?;
+            let name = role["name"].as_str().ok_or(ErrorClass::Rest)?;
+            Ok((id.to_string(), name.to_owned()))
+        })
+        .collect::<Result<Vec<_>, ErrorClass>>()?;
+    if let Some(ladder) = match_rank_roles(&roles) {
+        return Ok(ladder);
+    }
+    // Report only fixed labels and bounded match counts, never wire values.
+    let detail = diagnose_rank_roles(&roles)
+        .iter()
+        .map(|failure| {
+            let (outcome, count) = match failure.problem {
+                RankRungProblem::Missing => ("missing", 0),
+                RankRungProblem::Ambiguous { matches } => {
+                    ("ambiguous", matches.min(RANK_LADDER_MATCH_LOG_CAP))
+                }
+            };
+            format!("{} {outcome} matches={count}", failure.key.label())
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::warn!(
+        job = "rank",
+        failures = %if detail.is_empty() { "unknown" } else { &detail },
+        "rank ladder unusable; publication skipped"
+    );
+    Err(ErrorClass::Configuration)
+}
+
 /// Heal-phase Discord failures keep precise classes: a confirmed refusal
 /// (hierarchy, permissions, unknown role) proves the ladder cannot be healed
 /// and reads as [`ErrorClass::Configuration`]; wire uncertainty stays
@@ -1007,10 +1134,22 @@ pub async fn run_once(
     shutdown: &watch::Receiver<bool>,
     rank_heal: bool,
 ) -> Result<(), ErrorClass> {
+    let home_roles = if matches!(kind, Kind::Rank) && guild == LIVE_GUILD_ID {
+        std::env::var_os(HOME_RANK_ROLE_IDS)
+    } else {
+        None
+    };
+    let rank_config = RankLadderConfig::for_guild(
+        guild,
+        home_roles
+            .as_ref()
+            .map(|value| value.to_str().unwrap_or_default()),
+        rank_heal,
+    );
     tokio::select! {
         biased;
         _ = server::shutdown_requested(shutdown.clone()) => Ok(()),
-        result = snapshot_once(kind, pool, rest, guild, observation, shutdown, rank_heal) => result,
+        result = snapshot_once(kind, pool, rest, guild, observation, shutdown, rank_config) => result,
     }
 }
 
@@ -1115,7 +1254,7 @@ async fn snapshot_once(
     guild: &str,
     observation: &Mutex<()>,
     shutdown: &watch::Receiver<bool>,
-    rank_heal: bool,
+    rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
         // Stamp the snapshot before the GET, not after: the mirror's
@@ -1178,45 +1317,7 @@ async fn snapshot_once(
             .map_err(|_| ErrorClass::Database);
     }
     let guild_object = get(rest, &format!("/guilds/{guild}")).await?;
-    let roles = guild_object["roles"]
-        .as_array()
-        .ok_or(ErrorClass::Rest)?
-        .iter()
-        .map(|role| {
-            let id = snowflake(&role["id"])?;
-            let name = role["name"].as_str().ok_or(ErrorClass::Rest)?;
-            Ok((id.to_string(), name.to_owned()))
-        })
-        .collect::<Result<Vec<_>, ErrorClass>>()?;
-    // A missing or ambiguous ladder is genuinely invalid: fail closed, but
-    // name each failing rung by its fixed label plus the outcome and the
-    // capped match count. Never logs a Discord role name or id: the
-    // diagnostic carries only rung labels.
-    let ladder = match match_rank_roles(&roles) {
-        Some(ladder) => ladder,
-        None => {
-            let failures = diagnose_rank_roles(&roles);
-            let detail = failures
-                .iter()
-                .map(|failure| {
-                    let (outcome, count) = match failure.problem {
-                        RankRungProblem::Missing => ("missing", 0),
-                        RankRungProblem::Ambiguous { matches } => {
-                            ("ambiguous", matches.min(RANK_LADDER_MATCH_LOG_CAP))
-                        }
-                    };
-                    format!("{} {outcome} matches={count}", failure.key.label())
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            tracing::warn!(
-                job = "rank",
-                failures = %if detail.is_empty() { "unknown".to_owned() } else { detail },
-                "rank ladder unusable; publication skipped"
-            );
-            return Err(ErrorClass::Configuration);
-        }
-    };
+    let ladder = rank_config.resolve(guild, &guild_object)?;
     let mut members = members;
     let mut snapshot =
         build_community_snapshot(&members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
@@ -1226,7 +1327,7 @@ async fn snapshot_once(
         // bounded and hierarchy-fenced, then rebuild and re-verify. The heal
         // grants roles under the bot identity, so a refused identity keeps
         // the old refusal and never touches the wire.
-        if !rank_heal {
+        if !rank_config.may_heal() {
             tracing::warn!(
                 job = "rank",
                 "rank ladder not nested; self-heal refused for this identity; publication skipped"

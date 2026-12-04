@@ -16,6 +16,7 @@
 
 pub mod backfill_history;
 pub mod backfill_metadata;
+pub mod backfill_metadata_restore;
 pub mod backfill_plan;
 pub mod backfill_snapshot;
 pub mod channel_activity_rollups;

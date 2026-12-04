@@ -28,8 +28,6 @@ async fn exercise(pool: PgPool) {
     let store = GatewaySessionStore::new(pool.clone(), guild.into(), 0);
     let frames: Vec<(String, Value, Option<String>, Value)> =
         serde_json::from_str(include_str!("fixtures/guild_dispatch_capture.json")).unwrap();
-    sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ('100000000000000001', '200000000000000003', now()), ('100000000000000001', '200000000000000013', now()), ('100000000000000009', '200000000000000004', now())")
-        .execute(&pool).await.unwrap();
     let suppress = |user| opt_out_member(&db, guild, user, "fixture");
     let rows = || {
         sqlx::query_as::<_, (String, Option<String>, Value)>(
@@ -92,9 +90,7 @@ async fn exercise(pool: PgPool) {
         }
         let mut expected = frames
             .iter()
-            .filter(|(_, _, user, _)| {
-                user.as_deref() != Some("200000000000000004") && (!after_purge || user.is_none())
-            })
+            .filter(|(_, _, user, _)| !after_purge || user.is_none())
             .map(|(kind, _, user, metadata)| {
                 let event_type = match kind.as_str() {
                     "MESSAGE_CREATE" => "MESSAGE_POLL_CREATE",

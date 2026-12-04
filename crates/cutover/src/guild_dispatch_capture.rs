@@ -66,7 +66,6 @@ pub struct GuildDispatchCapture {
     user: Option<Snowflake>,
     channel: Option<Snowflake>,
     metadata: Metadata,
-    require_member: bool,
     typing_seconds: Option<i64>,
 }
 
@@ -133,7 +132,6 @@ impl GuildDispatchCapture {
             user,
             channel,
             metadata,
-            require_member: false,
             typing_seconds: None,
         }))
     }
@@ -157,10 +155,8 @@ impl GuildDispatchCapture {
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
                                       dedup_key, dispatch_ids, dispatch_trigger_type, action_type,
                                       dispatch_count)
-             SELECT $1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6,
-                    $7::text[]::numeric(20,0)[], $8, $9, $10
-             WHERE NOT $11 OR EXISTS (SELECT 1 FROM members WHERE guild_id = $2 AND member_id = $3
-                                        AND joined_at IS NOT NULL AND left_at IS NULL)
+             VALUES ($1, $2, $3, $4, to_timestamp($5::double precision / 1000), $6,
+                     $7::text[]::numeric(20,0)[], $8, $9, $10)
              ON CONFLICT (dedup_key) DO NOTHING",
         )
         .bind(self.kind)
@@ -177,7 +173,6 @@ impl GuildDispatchCapture {
         .bind(self.metadata.trigger_type)
         .bind(self.metadata.action_type)
         .bind(self.metadata.count)
-        .bind(self.require_member)
         .execute(tx)
         .await?;
         Ok(())

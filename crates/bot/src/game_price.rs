@@ -15,13 +15,15 @@ use tokio::{
     sync::Mutex,
     time::{timeout, Instant},
 };
-use two_bot_core::Secret;
+use two_bot_core::{
+    commands::GAME_PRICE_TITLE_LIMIT, voice_alias_core::normalize_game_name, Secret,
+};
 use url::Url;
 
 const ORIGIN: &str = "https://game-data-api-production.5150.workers.dev";
 const TIMEOUT: Duration = Duration::from_secs(3);
 const TTL: Duration = Duration::from_secs(60);
-pub const TITLE_LIMIT: u32 = 128;
+const MISS_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -45,7 +47,7 @@ impl Failure {
 type Answer = Result<String, Failure>;
 type Http = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
-trait Gda: Send + Sync {
+trait Gda: std::fmt::Debug + Send + Sync {
     fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, Failure>>;
 }
 
@@ -70,8 +72,8 @@ impl Gda for LiveGda {
                     .await
                     .map(|body| body.to_bytes())
                     .map_err(|_| Failure::Unavailable),
-                StatusCode::NOT_FOUND => Err(Failure::NotFound),
                 StatusCode::TOO_MANY_REQUESTS => Err(Failure::Limited),
+                // Search returns a successful empty list for an unmatched title.
                 _ => Err(Failure::Unavailable),
             }
         })
@@ -81,7 +83,14 @@ impl Gda for LiveGda {
 /// Process-wide lookup budget and short-lived response cache shared by all guild requests.
 pub struct PriceLookup {
     gda: Box<dyn Gda>,
-    cache: Mutex<HashMap<String, (Instant, Answer)>>,
+    cache: Mutex<Cache>,
+    in_flight: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Cache {
+    replies: HashMap<String, (Instant, Answer)>,
+    next_miss: Option<Instant>,
 }
 
 impl PriceLookup {
@@ -110,41 +119,60 @@ impl PriceLookup {
                 bearer: Secret::new(bearer),
             }),
             cache: Mutex::default(),
+            in_flight: Mutex::default(),
         })
     }
 
     /// Answer a title lookup with currency and store attribution. Only title text crosses this boundary.
     pub async fn reply(&self, title: &str) -> String {
+        const CORRECTION: &str = "Enter a game title, without Discord mentions or IDs.";
         let title = title.trim();
+        if title.is_empty() || title.encode_utf16().count() > GAME_PRICE_TITLE_LIMIT as usize {
+            return CORRECTION.into();
+        }
+        let key = normalize_game_name(title);
         // Discord IDs are long decimal runs. Reject pasted mentions and IDs as well as control characters.
-        if title.is_empty()
-            || title.encode_utf16().count() > TITLE_LIMIT as usize
-            || title
+        if key.is_empty()
+            || key
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '@' | '<' | '>'))
-            || title
+            || key
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|run| run.len() >= 17)
         {
-            return "Enter a game title, without Discord mentions or IDs.".into();
+            return CORRECTION.into();
         }
-        let reply = self.cached(title).await;
+        let reply = self.cached(title, &key).await;
         reply.unwrap_or_else(|error| error.message().into())
     }
 
-    async fn cached(&self, title: &str) -> Answer {
-        // One upstream lookup at a time, including on cache misses for different titles.
-        let mut cache = self.cache.try_lock().map_err(|_| Failure::Limited)?;
-        let key = title.to_lowercase();
-        cache.retain(|_, (at, _)| at.elapsed() < TTL);
-        if let Some((_, reply)) = cache.get(&key) {
+    async fn cached(&self, title: &str, normalized_title: &str) -> Answer {
+        let mut cache = self.cache.lock().await;
+        cache.replies.retain(|_, (at, _)| at.elapsed() < TTL);
+        if let Some((_, reply)) = cache.replies.get(title) {
             return reply.clone();
         }
-        let result = timeout(TIMEOUT, self.fetch(title, &key))
+        let now = Instant::now();
+        if cache.next_miss.is_some_and(|next| next > now) {
+            return Err(Failure::Limited);
+        }
+        let _lookup = self.in_flight.try_lock().map_err(|_| Failure::Limited)?;
+        cache.next_miss = Some(now + MISS_INTERVAL);
+        drop(cache);
+        let result = timeout(TIMEOUT, self.fetch(title, normalized_title))
             .await
             .unwrap_or(Err(Failure::Timeout));
-        if cache.len() < 128 && (result.is_ok() || result == Err(Failure::NotFound)) {
-            cache.insert(key, (Instant::now(), result.clone()));
+        if let Err(failure @ (Failure::Unavailable | Failure::Timeout | Failure::Limited)) = &result
+        {
+            tracing::warn!(?failure, "Game Data API lookup failed");
+        }
+        if result.is_ok() || result == Err(Failure::NotFound) {
+            let mut cache = self.cache.lock().await;
+            if cache.replies.len() < 128 {
+                cache
+                    .replies
+                    .insert(title.to_owned(), (Instant::now(), result.clone()));
+            }
         }
         result
     }
@@ -155,7 +183,12 @@ impl PriceLookup {
         let matches: Data<Vec<Game>> = serde_json::from_slice(&self.gda.get(search).await?)
             .map_err(|_| Failure::Unavailable)?;
         // The display-entitled search is used only for matching. No catalog title or metadata enters a reply.
-        let matches_title = |game: &Game| game.display.name.to_lowercase() == key;
+        let matches_title = |game: &Game| {
+            game.display
+                .as_ref()
+                .and_then(|display| display.name.as_deref())
+                .is_some_and(|name| normalize_game_name(name) == key)
+        };
         let mut exact = matches.data.into_iter().filter(matches_title);
         let game = exact.next().ok_or(Failure::NotFound)?;
         if exact.next().is_some() {
@@ -179,12 +212,12 @@ struct Data<T> {
 #[derive(Deserialize)]
 struct Game {
     id: String,
-    display: DisplayName,
+    display: Option<DisplayName>,
 }
 
 #[derive(Deserialize)]
 struct DisplayName {
-    name: String,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -249,7 +282,7 @@ impl Prices {
             || !offer
                 .store_name
                 .chars()
-                .all(|c| c.is_alphanumeric() || " .&'-".contains(c))
+                .all(|c| c.is_ascii_alphanumeric() || " .&'-".contains(c))
         {
             return Err(Failure::Unavailable);
         }

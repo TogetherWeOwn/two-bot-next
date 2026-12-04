@@ -61,7 +61,15 @@ except for the rank self-heal below, the one tick that writes to Discord:
 - Counter and rank ticks publish nothing when historical raid windows cannot
   be grounded in imported funnel history. A deliberate skip is a successful
   attempt, not evidence that a fresh snapshot was written.
-- Missing/ambiguous ladder roles refuse rank publication. A ladder refusal
+- TWO production uses `TWO_HOME_RANK_ROLE_IDS` from its Worker configuration.
+  The value specifies `prospect`, `member`, `soldier`, `veteran` and `legend`
+  in order as comma-separated `key=id` pairs. Each ID must identify a distinct,
+  unmanaged role in the current home guild response. The rank job keeps the
+  website labels fixed through Discord display name changes. Missing configured
+  roles refuse publication even if another role has the old name. This mode
+  cannot grant Discord roles. Guilds outside TWO ignore this setting.
+- Missing or ambiguous name matches refuse rank publication in the default mode.
+  A ladder refusal
   logs one `rank ladder unusable` warn naming each failing rung by its fixed
   label plus the outcome and capped match count (for example
   `Legend missing matches=0`); it never logs a Discord role name or id and
