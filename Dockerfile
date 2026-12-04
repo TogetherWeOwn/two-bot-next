@@ -9,7 +9,7 @@
 # making both stages immutable. The builder and distroless runtime are both
 # Debian 13 (trixie), so the binary links against the same glibc it runs on.
 FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
-ENV AWS_LC_SYS_USE_SYSTEM=0
+
 WORKDIR /app
 
 # Dependency layer first: manifests alone maximise cache hits.
@@ -45,9 +45,9 @@ RUN mkdir -p src crates/core/src crates/discord/src crates/bot/src crates/cutove
     && echo '' > crates/sqlx/src/lib.rs \
     && cargo fetch --locked
 
-# Real sources; the release profile (opt-level=z, lto, strip) targets the
-# `lite` 256 MiB ceiling from ADR 0001.
+# Real sources; release profile (opt-level=z, lto, strip) fits `lite` 256 MiB (ADR 0001).
 COPY . .
+ENV AWS_LC_SYS_USE_SYSTEM=0
 # Non-secret build provenance, compiled into readiness (not a runtime override).
 ARG BOT_BUILD_REVISION=unknown
 ARG BOT_BUILD_ID=unknown
