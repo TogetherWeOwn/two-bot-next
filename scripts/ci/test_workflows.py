@@ -8648,7 +8648,7 @@ for (const optIn of ["false", "true"]) {
             if step is voice and token:
                 env["TWO_VOICE_SYNTHETIC_BOT_TOKEN"] = token
             fake = ('date() { printf "%s\n" "$NOW"; }; '
-                    'timeout() { printf "voice invoked\n"; };\n')
+                    'timeout() { printf "%s\n" "voice invoked" "$@"; };\n')
             return subprocess.run(["/bin/bash", "-c", fake + step["run"]], env=env,
                                   capture_output=True, text=True, timeout=5, check=False)
 
@@ -8660,7 +8660,10 @@ for (const optIn of ["false", "true"]) {
         started = admitted.stdout.strip().removeprefix("started_at=")
         exercised = run(voice, 1304, 4000000, anchor=started)
         self.assertEqual(exercised.returncode, 0, exercised.stdout)
-        self.assertEqual(exercised.stdout.splitlines(), ["voice invoked", "exercised=true"])
+        self.assertEqual(exercised.stdout.splitlines(), [
+            "voice invoked", "-s", "KILL", "450s", "python3", "scripts/staging_voice_synthetic.py",
+            "--evidence", "voice-synthetic-1-1.json", "exercised=true",
+        ])
         self.assertEqual(run(budget, 1300, 1752000, anchor=1000).returncode, 1)
 
         # Actions' default success guard skips checkout and Run on refusal.
