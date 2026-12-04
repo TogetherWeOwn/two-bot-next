@@ -3677,6 +3677,8 @@ jobs:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
       CARGO_TERM_COLOR: always
+      # Use a lighter release optimization level for the build and bounded replays.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
       CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
       CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
       CARGO_PROFILE_DEV_INCREMENTAL: 'false'
@@ -3719,11 +3721,9 @@ jobs:
       # toolchain from the repo-root rust-toolchain.toml (stable 1.100.0) even
       # with working-directory fuzz/, so a bare `cargo fuzz build` runs under
       # stable and fails on `-Zsanitizer`. The `+toolchain` form bypasses it.
-      # Split release code generation so LLVM can compile in parallel. The
-      # bounded seed runs use the same setting to reuse this build.
       - name: Compile-only fuzz build (no execution)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz build --codegen-units 16
+        run: cargo +nightly-2026-10-01 fuzz build
       # Bounded seed replay, eventsub_delivery, helix_token,
       # custom_command_template, fb_page_events, database_url, feeds_http,
       # self_role_custom_id, and helix_subscription_listing: `-runs=0`
@@ -3744,28 +3744,28 @@ jobs:
       # seventeen targets.
       - name: Seed replay for eventsub_delivery (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run eventsub_delivery --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run eventsub_delivery -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for helix_token (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run helix_token --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run helix_token -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for custom_command_template (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run custom_command_template --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run custom_command_template -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for fb_page_events (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run fb_page_events --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run fb_page_events -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for database_url (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run database_url --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run database_url -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for feeds_http (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run feeds_http --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run feeds_http -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for self_role_custom_id (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run self_role_custom_id --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run self_role_custom_id -- -runs=0 -timeout=10 -rss_limit_mb=2048
       - name: Seed replay for helix_subscription_listing (bounded, no campaign)
         working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fuzz run helix_subscription_listing --codegen-units 16 -- -runs=0 -timeout=10 -rss_limit_mb=2048
+        run: cargo +nightly-2026-10-01 fuzz run helix_subscription_listing -- -runs=0 -timeout=10 -rss_limit_mb=2048
 
   worker:
     name: worker check

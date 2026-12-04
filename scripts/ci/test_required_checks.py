@@ -133,6 +133,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
         self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
                    if step.get("name") == "Install pinned cargo-fuzz"]
@@ -145,8 +146,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         build = [step for step in job.get("steps", []) if "fuzz build" in str(step.get("run", ""))]
         self.assertEqual(len(build), 1)
         self.assertEqual(build[0].get("working-directory"), "fuzz")
-        self.assertEqual(build[0].get("run"),
-                         "cargo +nightly-2026-10-01 fuzz build --codegen-units 16")
+        self.assertEqual(build[0].get("run"), "cargo +nightly-2026-10-01 fuzz build")
         targets = ("eventsub_delivery", "helix_token", "custom_command_template", "fb_page_events",
                    "database_url", "feeds_http", "self_role_custom_id", "helix_subscription_listing")
         fuzz_runs = [step for step in job.get("steps", [])
@@ -158,8 +158,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                 self.assertIsNot(replay, build[0])
                 self.assertEqual(
                     replay.get("run"),
-                    f"cargo +nightly-2026-10-01 fuzz run {target} --codegen-units 16 "
-                    "-- -runs=0 -timeout=10 -rss_limit_mb=2048",
+                    f"cargo +nightly-2026-10-01 fuzz run {target} -- -runs=0 -timeout=10 -rss_limit_mb=2048",
                 )
 
                 # Each bounded replay executes its committed target and seeds.
