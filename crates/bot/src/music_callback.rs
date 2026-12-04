@@ -239,6 +239,8 @@ mod tests {
         assert!(reader.authorized(&headers, b"{}", 1_000_000).is_none());
         assert!(reader.authorized(&headers, body, 1_000_000).is_some());
         assert!(reader.authorized(&headers, body, 1_000_001).is_none());
+        let fresh_reader = Readback::new(100, [9; 32], Arc::default());
+        assert!(fresh_reader.authorized(&headers, body, 1_061_000).is_none());
     }
 
     #[tokio::test]
@@ -274,36 +276,63 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let nonce = [3; 16];
-        let signature = Envelope {
-            method: "POST",
-            target: PATH,
-            body: body.as_bytes(),
-            timestamp,
-            nonce,
-        }
-        .sign(&[9; 32], Direction::ToBot);
-        let request = || {
+        let request = |body: &str, nonce| {
+            let signature = Envelope {
+                method: "POST",
+                target: PATH,
+                body: body.as_bytes(),
+                timestamp,
+                nonce,
+            }
+            .sign(&[9; 32], Direction::ToBot);
             axum::http::Request::post(PATH)
                 .header("x-music-timestamp", timestamp)
                 .header("x-music-nonce", hex::encode(nonce))
                 .header("x-music-signature", hex::encode(signature))
-                .body(Body::from(body))
+                .body(Body::from(body.to_owned()))
                 .unwrap()
         };
-        let response = app.clone().oneshot(request()).await.unwrap();
+        let response = app.clone().oneshot(request(body, [3; 16])).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let bytes = to_bytes(response.into_body(), 256).await.unwrap();
         let roster: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(roster, json!({"user_ids": ["321"]}));
         assert_eq!(
-            app.oneshot(request()).await.unwrap().status(),
+            app.clone()
+                .oneshot(request(body, [3; 16]))
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
         );
+        for (nonce, (input, status)) in (4u8..).zip([
+            ("{}", StatusCode::BAD_REQUEST),
+            (
+                r#"{"guild_id":"101","channel_id":"200"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"guild_id":"100","channel_id":"0200"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"guild_id":"100","channel_id":"400"}"#,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (&"x".repeat(257), StatusCode::PAYLOAD_TOO_LARGE),
+        ]) {
+            let response = app
+                .clone()
+                .oneshot(request(input, [nonce; 16]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
         assert_eq!(
             router(None, active)
-                .oneshot(request())
+                .oneshot(request(body, [3; 16]))
                 .await
                 .unwrap()
                 .status(),
