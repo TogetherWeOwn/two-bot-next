@@ -215,7 +215,7 @@ impl GuildPlus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::OriginalUri, routing::get, Json, Router};
+    use axum::{http::Uri, routing::get, Json, Router};
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -309,7 +309,7 @@ mod tests {
         let _ = two_bot_testsupport::rustls_provider().install_default();
         let empty = Arc::new(AtomicBool::new(false));
         let list_empty = empty.clone();
-        let route = get(move |OriginalUri(uri): OriginalUri| async move {
+        let route = get(move |uri: Uri| async move {
             let query = uri.query().unwrap();
             assert!(query.contains("guild_id=30"));
             assert!(query.contains("sku_ids=20"));
