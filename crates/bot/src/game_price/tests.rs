@@ -72,7 +72,8 @@ async fn lookup_errors_and_input_do_not_leak_data() {
         (Ok("invalid JSON".into()), Failure::Unavailable, 2),
     ] {
         let (lookup, calls) = lookup(search);
-        lookup.reply("Portal 2 <@12345678901234567>").await;
+        lookup.reply("Portal 2 <@fixture>").await;
+        lookup.reply(&"0".repeat(17)).await;
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         for _ in 0..2 {
             assert_eq!(lookup.reply("Portal 2").await, error.message());
