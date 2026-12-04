@@ -76,11 +76,21 @@ Rejected: src/example.rs:42 already rejects the empty field before saving it.
 
 ## T3 Code
 
-Continue the thread’s published branch and use the T3 PR watch. Use the project
-model defaults. For Opus, select `claude-opus-5-5` at `medium` effort unless the
+Continue the thread’s published branch and use the T3 PR watch. End the turn
+after pushing and resume on a check or review update. Use the project model
+defaults. For Opus, select `claude-opus-5-5` at `medium` effort unless the
 brief justifies `high` or `xhigh`. Sol defaults to `high`. Never select `max`,
 `ultra` or `ultrathink`, or put model overrides in harness files or hooks.
 For cleanup use `rm -r -- "$dir"` or `rm -- "$file"` without force flags.
+
+## Before pushing Rust changes
+
+Run `python3 scripts/check_affected_rust.py` after committing and before pushing.
+It checks formatting and Clippy for packages affected by the diff from
+`origin/main`. Use `--base REF` for another base, `--plan` to see the packages,
+or `--fmt-only` while editing. Clippy compiles affected test targets on guarded
+Boat compute from committed source. Actions runs tests and full workspace
+checks. When Boat is unavailable, use Actions.
 
 ## Verification
 

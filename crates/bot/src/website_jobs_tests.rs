@@ -19,6 +19,174 @@ use crate::tracing_capture;
 #[path = "website_event_age_acceptance_tests.rs"]
 mod website_event_age_acceptance_tests;
 
+const HOME_RANK_FIXTURE: &str = "prospect=11,member=12,soldier=13,veteran=14,legend=15";
+
+fn renamed_home_rank_roles() -> Value {
+    json!({"id": LIVE_GUILD_ID, "roles": [
+        {"id": "11", "name": "Prospect", "managed": false},
+        {"id": "12", "name": "Member", "managed": false},
+        {"id": "13", "name": "Grunt", "managed": false},
+        {"id": "14", "name": "Senior", "managed": false},
+        {"id": "15", "name": "Champion", "managed": false},
+        {"id": "16", "name": "Legend", "managed": false},
+    ]})
+}
+
+#[test]
+fn home_rank_ids_require_current_unmanaged_roles_without_name_fallback() {
+    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE), true);
+    let roles = renamed_home_rank_roles();
+    let ladder = config.resolve(LIVE_GUILD_ID, &roles).unwrap();
+    assert_eq!(ladder[4].key, RankKey::Legend);
+    assert_eq!(ladder[4].role_id, "15");
+    assert!(!config.may_heal());
+
+    let mut missing = roles.clone();
+    missing["roles"].as_array_mut().unwrap().remove(4);
+    let capture = tracing_capture::Capture::default();
+    tracing::subscriber::with_default(capture.clone(), || {
+        assert_eq!(
+            config.resolve(LIVE_GUILD_ID, &missing),
+            Err(ErrorClass::Configuration)
+        );
+    });
+    let log = capture.text();
+    assert!(log.contains("Legend missing"));
+    assert!(!log.contains("Grunt"));
+    assert!(!log.contains(LIVE_GUILD_ID));
+    let mut duplicate = roles.clone();
+    duplicate["roles"]
+        .as_array_mut()
+        .unwrap()
+        .push(roles["roles"][4].clone());
+    assert_eq!(
+        config.resolve(LIVE_GUILD_ID, &duplicate),
+        Err(ErrorClass::Configuration)
+    );
+    let mut managed = roles.clone();
+    managed["roles"][4]["managed"] = json!(true);
+    assert_eq!(
+        config.resolve(LIVE_GUILD_ID, &managed),
+        Err(ErrorClass::Configuration)
+    );
+    let mut wrong_guild = roles;
+    wrong_guild["id"] = json!("2222");
+    assert_eq!(
+        config.resolve(LIVE_GUILD_ID, &wrong_guild),
+        Err(ErrorClass::Rest)
+    );
+    let outside = RankLadderConfig::for_guild("2222", Some(HOME_RANK_FIXTURE), true);
+    assert!(matches!(
+        outside,
+        RankLadderConfig::ByName { rank_heal: true }
+    ));
+    assert_eq!(
+        outside.resolve("2222", &wrong_guild),
+        Err(ErrorClass::Configuration)
+    );
+}
+
+#[test]
+fn home_rank_config_refuses_invalid_or_incomplete_bindings() {
+    for config in [
+        "".to_owned(),
+        "prospect=11,member=12,soldier=13,veteran=14".to_owned(),
+        HOME_RANK_FIXTURE.replace("legend=15", "legend=14"),
+        HOME_RANK_FIXTURE.replace("legend=15", "legend=015"),
+        HOME_RANK_FIXTURE.replace("legend=15", &format!("legend={}", u128::from(u64::MAX) + 1)),
+        HOME_RANK_FIXTURE.replace("legend=15", &format!("legend={LIVE_GUILD_ID}")),
+        HOME_RANK_FIXTURE.replace("legend=15", "soldier=15"),
+        format!("{HOME_RANK_FIXTURE},"),
+    ] {
+        let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(&config), false);
+        assert_eq!(
+            config.resolve(LIVE_GUILD_ID, &renamed_home_rank_roles()),
+            Err(ErrorClass::Configuration)
+        );
+    }
+}
+
+#[tokio::test]
+async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var("GITHUB_ACTIONS").is_err(),
+            "CI must supply the guarded test database"
+        );
+        return;
+    };
+    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("create migrated agent-testdb fixture");
+    let pool = fixture.pool();
+    apply_web_contract(pool).await.unwrap();
+    for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
+        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
+            .bind(LIVE_GUILD_ID).bind((9100 + index).to_string()).bind(start).execute(pool).await.unwrap();
+    }
+
+    let mock = MockRest::start(
+        vec![
+            ScriptedResponse::json(
+                200,
+                json!([member(1000, false, &["11", "12", "13", "14", "15"])]),
+            ),
+            ScriptedResponse::json(200, renamed_home_rank_roles()),
+            ScriptedResponse::json(200, json!([member(1000, false, &["15"])])),
+            ScriptedResponse::json(200, renamed_home_rank_roles()),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let rest = executor(&mock);
+    let observation = Mutex::new(());
+    let (_shutdown, receiver) = watch::channel(false);
+    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE), true);
+
+    snapshot_once(
+        Kind::Rank,
+        pool,
+        &rest,
+        LIVE_GUILD_ID,
+        &observation,
+        &receiver,
+        config,
+    )
+    .await
+    .unwrap();
+    let read = || {
+        sqlx::query_as::<_, (String, i32, String)>(
+        "SELECT s.rank_key, s.member_count, s.snapshot_at FROM rank_snapshots s JOIN rank_ladder r USING (rank_key) WHERE s.guild_id=$1 AND s.rank_key='legend' AND r.role_id='15'",
+    ).bind(LIVE_GUILD_ID).fetch_one(pool)
+    };
+    let before = read().await.unwrap();
+    assert_eq!((&*before.0, before.1), ("legend", 1));
+
+    assert_eq!(
+        snapshot_once(
+            Kind::Rank,
+            pool,
+            &rest,
+            LIVE_GUILD_ID,
+            &observation,
+            &receiver,
+            config
+        )
+        .await,
+        Err(ErrorClass::Configuration)
+    );
+    assert_eq!(read().await.unwrap(), before);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    mock.shutdown().await;
+    fixture
+        .close()
+        .await
+        .expect("drop disposable test database");
+}
+
 #[test]
 fn raw_event_carries_confirmed_end_null_and_rejects_malformed_types() {
     let event = |end: Option<Value>| {

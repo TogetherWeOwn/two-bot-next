@@ -79,6 +79,17 @@ test("allowlisted names are forwarded verbatim", () => {
   assert.deepEqual(forwardedFlagVars(env), env);
 });
 
+test("game price lookup needs the exact flag and the dedicated key", () => {
+  for (const env of [{}, { TWO_GAME_PRICE: "1" }, { TWO_GAME_PRICE: "0", GAME_DATA_API_KEY: "fixture" }]) {
+    const vars = containerEnv(env);
+    assert.equal(vars.TWO_GAME_PRICE, undefined);
+    assert.equal(vars.GAME_DATA_API_KEY, undefined);
+  }
+  const vars = containerEnv({ TWO_GAME_PRICE: "1", GAME_DATA_API_KEY: "fixture" });
+  assert.equal(vars.TWO_GAME_PRICE, "1");
+  assert.equal(vars.GAME_DATA_API_KEY, "fixture");
+});
+
 test("unlisted names, secrets and non-string values are dropped", () => {
   const env = {
     TWO_BOT: {},

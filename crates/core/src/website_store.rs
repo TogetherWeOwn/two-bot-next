@@ -132,7 +132,7 @@ pub async fn read_raid_windows(
 
 /// Counter tick write (legacy `writeCommunitySnapshot` → `writeCounterTables`):
 /// the same reading lands in `guild_counters` (what `web_v1.live_counts`
-/// serves) and `counter_snapshots` (the audit trail) in one transaction, and
+/// serves) and `counter_snapshots` (the audit trail) in one statement, and
 /// the contract pins to this guild.
 pub async fn write_counter(
     pool: &Pool<Postgres>,
@@ -140,9 +140,32 @@ pub async fn write_counter(
     observed_at: &str,
     human_member_count: i32,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    write_counter_tables(&mut tx, guild_id, observed_at, human_member_count).await?;
-    tx.commit().await
+    // The RETURNING dependencies keep the same write order as the rank transaction.
+    sqlx::query(
+        "WITH snapshot_write AS (
+           INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (guild_id) DO UPDATE SET
+             human_member_count = excluded.human_member_count,
+             human_member_count_at = excluded.human_member_count_at
+           RETURNING 1
+         ), counter_write AS (
+           INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
+           SELECT $1, $2, $3 FROM snapshot_write
+           ON CONFLICT (guild_id) DO UPDATE SET
+             human_member_count = excluded.human_member_count,
+             human_member_count_at = excluded.human_member_count_at
+           RETURNING 1
+         )
+         UPDATE web_contract_meta SET guild_id = $1
+         WHERE singleton = TRUE AND EXISTS (SELECT 1 FROM counter_write)",
+    )
+    .bind(guild_id)
+    .bind(human_member_count)
+    .bind(observed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn write_counter_tables(
@@ -302,8 +325,8 @@ pub async fn write_rank_snapshot(
 /// commit: idempotent writers share a millisecond, and the per-row guards
 /// below still protect newer rows from an equal-stamp replay.
 ///
-/// Delete tombstones (equal-stamp resurrection guard): after the claim, the
-/// swap checks the guild tombstone high-water before touching the mirror. A
+/// Delete tombstones (equal-stamp resurrection guard): the claim also checks
+/// the guild tombstone high-water before the swap touches the mirror. A
 /// tick at or below that water is stale relative to a delete, so it skips its
 /// mirror writes while still purging tombstones older than 24 h, trimming the
 /// guild to its newest 1,000 tombstones, and pinning the contract. Otherwise
@@ -323,48 +346,33 @@ pub async fn replace_events(
 ) -> Result<Option<ScheduledEventsSkip>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     crate::event_instance_store::lock_guild(&mut tx, guild_id).await?;
-    // Equal snapshots keep their mirror compatibility, but cannot establish
-    // lifecycle evidence after a same-time omission, even without a tombstone.
-    let advancing_snapshot: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM scheduled_events_claim WHERE guild_id = $1 AND epoch >= $2)",
-    )
-    .bind(guild_id)
-    .bind(observed_at)
-    .fetch_one(&mut *tx)
-    .await?;
-    // A conflicting row whose stored epoch is newer fails the WHERE, updates
-    // nothing and returns no row: that is the stale case. Genesis (no row)
-    // inserts and returns, as do newer and equal stamps.
-    let claimed = sqlx::query_scalar::<_, String>(
-        "INSERT INTO scheduled_events_claim (guild_id, epoch) VALUES ($1, $2)
-         ON CONFLICT (guild_id) DO UPDATE SET epoch = EXCLUDED.epoch
-         WHERE scheduled_events_claim.epoch <= EXCLUDED.epoch
-         RETURNING epoch",
+    // The SELECT sees the claim table as of the statement snapshot, before the
+    // CTE's upsert. Reading the prior epoch lets equal snapshots update the
+    // mirror without establishing lifecycle evidence after a same-time omission.
+    // FROM claim yields no row when a strictly newer epoch rejects the upsert.
+    let claim: Option<(bool, bool)> = sqlx::query_as(
+        "WITH claim AS (
+           INSERT INTO scheduled_events_claim (guild_id, epoch) VALUES ($1, $2)
+           ON CONFLICT (guild_id) DO UPDATE SET epoch = EXCLUDED.epoch
+           WHERE scheduled_events_claim.epoch <= EXCLUDED.epoch
+           RETURNING 1
+         )
+         SELECT NOT EXISTS (
+                  SELECT 1 FROM scheduled_events_claim WHERE guild_id = $1 AND epoch >= $2
+                ),
+                EXISTS (
+                  SELECT 1 FROM scheduled_events_tombstone WHERE guild_id = $1 AND deleted_at >= $2
+                )
+         FROM claim",
     )
     .bind(guild_id)
     .bind(observed_at)
     .fetch_optional(&mut *tx)
     .await?;
-    if claimed.is_none() {
+    let Some((advancing_snapshot, suppressed)) = claim else {
         tx.rollback().await?;
         return Ok(Some(ScheduledEventsSkip::StaleSnapshot));
-    }
-    // A row removed below leaves `(guild_id, event_id, observed_at)` behind,
-    // so an equal-stamp stale replay still carrying the id cannot resurrect
-    // it. This check runs before any mirror write: a tick at or below the
-    // guild tombstone high-water is stale relative to a delete, so it skips
-    // its mirror writes (DELETE, tombstones and INSERTs alike) while still
-    // running the hygiene and the contract pin below.
-    let suppressed: bool = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (
-           SELECT 1 FROM scheduled_events_tombstone
-            WHERE guild_id = $1 AND deleted_at >= $2
-         )",
-    )
-    .bind(guild_id)
-    .bind(observed_at)
-    .fetch_one(&mut *tx)
-    .await?;
+    };
     if !suppressed {
         // Fence claims/binds against omissions as well as incoming observations.
         // Lock the whole affected set in one order, including legacy adoption.

@@ -42,7 +42,7 @@ pub fn playback() -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
             }
             "/v1/plays/fixture-play/end" => {
                 count.fetch_add(1, Ordering::Relaxed);
-                Response::builder().status(204).body(Vec::new()).unwrap()
+                Response::new(json!({"lease": "released", "lease_epoch": 1}).to_string().into_bytes())
             }
             path if path == format!("/play/{MBID}") => Response::builder().status(206)
                 .header("content-range", format!("bytes 0-{}/{}", FLAC.len() - 1, FLAC.len()))

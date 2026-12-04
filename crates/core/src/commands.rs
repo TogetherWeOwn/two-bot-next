@@ -300,6 +300,24 @@ pub const PERM_MANAGE_EVENTS: u64 = 8589934592;
 
 pub const LOBBY_BEACON_COMMANDS: &[&str] = &["quiet", "lobby-note"];
 
+pub const GAME_PRICE_COMMAND: &str = "game-price";
+pub const GAME_PRICE_TITLE_LIMIT: u32 = 128;
+
+pub fn game_price_command() -> CommandDefinition {
+    CommandDefinition::new(
+        GAME_PRICE_COMMAND,
+        "Look up current US prices and the recorded all-time low",
+    )
+    .options(vec![CommandOption::new(
+        "title",
+        "Full game title",
+        CommandOptionType::String,
+    )
+    .required()
+    .min_length(1)
+    .max_length(GAME_PRICE_TITLE_LIMIT)])
+}
+
 /// Published only while the bot-crate music handler is wired.
 pub const MUSIC_COMMANDS: &[&str] = &["music"];
 /// The music Worker's search refuses longer text (`wrangler/src/music`).
