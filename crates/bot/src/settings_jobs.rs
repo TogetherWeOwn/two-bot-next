@@ -6,9 +6,9 @@
 //! snapshot without waiting for database work or cache construction and never
 //! see a half-rebuilt cache.
 //!
-//! Each tick GETs the /ops record first, then the cheap marks query; only a
-//! moved revision or row count pays for the consistent snapshot load. A
-//! malformed snapshot (empty `guild_id`/`key`, duplicate `(guild_id, key)` —
+//! Each tick GETs the /ops record first, then checks the guild revision. A row
+//! count reconciles startup, revision changes, recovery, and periodic checks.
+//! A malformed snapshot (empty `guild_id`/`key`, duplicate `(guild_id, key)` —
 //! impossible under the table PK but not under a hand-edited or restored row
 //! set) is refused whole: the previous snapshot stays published and the tick
 //! fails as [`ErrorClass::Configuration`].
@@ -21,7 +21,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sqlx::PgPool;
@@ -30,7 +30,7 @@ use two_bot_core::settings::{
     live_channel, IgnoreReason, LiveSettings, LiveSettingsWriter, RefreshReport, SettingsSnapshot,
     POLL_SECONDS,
 };
-use two_bot_cutover::settings::SettingsStore;
+use two_bot_cutover::settings::{SettingsRevision, SettingsStore};
 
 use crate::jobs::{self, ErrorClass, Job};
 
@@ -91,9 +91,15 @@ struct Poll {
     /// Lazily connected on the first tick so a parked/misconfigured process
     /// never opens a pool.
     pool: OnceCell<PgPool>,
-    /// Serialize publish with the writer's mutable refresh state; ticks are
-    /// already single-lane via the supervisor, the mutex only orders them.
-    writer: Mutex<LiveSettingsWriter>,
+    guild: Mutex<GuildPoll>,
+}
+
+/// Bound detection of count drift even if the revision row survives unchanged.
+const COUNT_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+struct GuildPoll {
+    writer: LiveSettingsWriter,
+    last_count: Option<(SettingsRevision, Instant)>,
 }
 
 impl Poll {
@@ -103,7 +109,10 @@ impl Poll {
         Self {
             url: url.to_owned(),
             pool: OnceCell::new(),
-            writer: Mutex::new(writer),
+            guild: Mutex::new(GuildPoll {
+                writer,
+                last_count: None,
+            }),
         }
     }
 
@@ -116,7 +125,10 @@ impl Poll {
             Self {
                 url: String::new(),
                 pool: cell,
-                writer: Mutex::new(writer),
+                guild: Mutex::new(GuildPoll {
+                    writer,
+                    last_count: None,
+                }),
             },
             reader,
         )
@@ -125,13 +137,12 @@ impl Poll {
     async fn tick(&self) -> Result<(), ErrorClass> {
         // The /ops override layer polls first and always, independent of
         // pool init: the incident lever must land during a Postgres outage
-        // too (the tick still fails as Database below), and a guild
-        // early-return must never skip the ops read. Fully-qualified core
-        // items keep this file's header line numbers (cited by the
-        // configuration reference) unshifted.
+        // too (the tick still fails as Database below).
         if let Some(fetched) = poll_ops_record().await {
-            let mut writer = self.writer.lock().await;
-            let outcome = writer.apply_ops(fetched.as_ref().ok(), std::time::Instant::now());
+            let mut guild = self.guild.lock().await;
+            let outcome = guild
+                .writer
+                .apply_ops(fetched.as_ref().ok(), Instant::now());
             log_ops(&outcome, fetched.as_ref().err());
         }
         let pool = self
@@ -145,32 +156,58 @@ impl Poll {
                 Ok::<_, ErrorClass>(db.pool().clone())
             })
             .await?;
-        poll_once(pool, &self.writer).await
+        self.guild
+            .lock()
+            .await
+            .tick(&SettingsStore::new(pool), Instant::now())
+            .await
     }
 }
 
-async fn poll_once(pool: &PgPool, writer: &Mutex<LiveSettingsWriter>) -> Result<(), ErrorClass> {
-    let store = SettingsStore::new(pool);
-    let (revision, rows) = store.poll_marks().await.map_err(|_| ErrorClass::Database)?;
-    {
-        let writer = writer.lock().await;
-        if !writer.needs_refresh(revision, rows) {
-            return Ok(());
+impl GuildPoll {
+    async fn tick(&mut self, store: &SettingsStore<'_>, now: Instant) -> Result<(), ErrorClass> {
+        // Take the mark before awaiting SQL so a failure or cancellation
+        // forces reconciliation on the next tick.
+        if let Some((checked, at)) = self
+            .last_count
+            .take()
+            .filter(|(_, at)| now.duration_since(*at) < COUNT_INTERVAL)
+        {
+            let current = store
+                .poll_revision()
+                .await
+                .map_err(|_| ErrorClass::Database)?;
+            if current == checked {
+                self.last_count = Some((checked, at));
+                return Ok(());
+            }
         }
+        tracing::info!("settings_count_poll");
+        let (checked, rows) = store
+            .poll_counted_revision()
+            .await
+            .map_err(|_| ErrorClass::Database)?;
+        if self.writer.needs_refresh(checked.revision, rows) {
+            let snapshot = store
+                .load_snapshot()
+                .await
+                .map_err(|_| ErrorClass::Database)?;
+            if let Err(reason) = validate_snapshot(&snapshot) {
+                // Refuse the whole snapshot: a partial apply could pair a new
+                // value with a stale neighbouring row.
+                tracing::error!(reason, "settings_snapshot_rejected");
+                return Err(ErrorClass::Configuration);
+            }
+            log_applied(&self.writer.publish(&snapshot));
+            // A concurrent commit can move the snapshot beyond the count.
+            // Reconcile again before trusting the fast path for that revision.
+            if snapshot.revision != checked.revision {
+                return Ok(());
+            }
+        }
+        self.last_count = Some((checked, now));
+        Ok(())
     }
-    let snapshot = store
-        .load_snapshot()
-        .await
-        .map_err(|_| ErrorClass::Database)?;
-    if let Err(reason) = validate_snapshot(&snapshot) {
-        // Refuse the whole snapshot: a partial apply could pair a new value
-        // with a stale neighbouring row.
-        tracing::error!(reason, "settings_snapshot_rejected");
-        return Err(ErrorClass::Configuration);
-    }
-    let report = writer.lock().await.publish(&snapshot);
-    log_applied(&report);
-    Ok(())
 }
 
 /// Fetch one /ops record, or `None` when the layer is disabled (no URL).

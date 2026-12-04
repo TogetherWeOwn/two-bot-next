@@ -3,11 +3,21 @@ name: pipeline benchmark
 # Evidence job, deliberately not a required PR check. Reused by nightly.
 on:
   workflow_dispatch:
+    inputs:
+      blacksmith_probe:
+        description: Collect pilot measurements without comparing the GitHub-hosted baseline
+        type: boolean
+        default: false
   workflow_call:
   pull_request:
     paths:
       - 'Cargo.lock'
       - '.github/workflows/pipeline-benchmark.yml'
+      - 'crates/bot/src/gateway.rs'
+      - 'crates/bot/src/gateway_tests.rs'
+      - 'crates/bot/src/gateway_tests/checkpoint_touch.rs'
+      - 'crates/core/src/gateway_session.rs'
+      - 'crates/cutover/src/gateway_session.rs'
       - 'crates/discord/examples/pipeline_bench.rs'
       - 'crates/testsupport/src/pipeline_integrity.rs'
       - 'crates/testsupport/tests/pipeline_integrity.rs'
@@ -27,7 +37,14 @@ jobs:
     permissions:
       contents: read
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && github.event_name == 'workflow_dispatch'
+      && github.ref == 'refs/heads/main'
+      && inputs.blacksmith_probe
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 20
     # Service DNS and loopback stay job-private; no shared host port is published.
     container:
@@ -97,8 +114,19 @@ jobs:
         run: python3 scripts/pipeline_bench_profile.py pipeline-benchmark.json pipeline-benchmark.json
       - name: Compare committed baseline
         # The first evidence run bootstraps the measured baseline; no invented numbers.
-        if: hashFiles('docs/pipeline-benchmark-baseline.json') != ''
+        if: >-
+          !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.blacksmith_probe)
+          && hashFiles('docs/pipeline-benchmark-baseline.json') != ''
         run: python3 scripts/compare_pipeline_bench.py pipeline-benchmark.json
+      - name: Measure gateway heartbeat replay
+        if: github.event_name != 'schedule'
+        run: |
+          export TWO_GATEWAY_HEARTBEAT_REPORT="$GITHUB_WORKSPACE/gateway-heartbeat-replay.json"
+          python3 scripts/generate_command_reference.py
+          cargo test --locked -p two-bot --bin two-bot \
+            gateway_tests::checkpoint_touch::a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates \
+            -- --ignored --exact --test-threads=1
+          python3 -m json.tool "$TWO_GATEWAY_HEARTBEAT_REPORT"
       - name: Record actual source and separate PR head
         if: always()
         env:
@@ -112,4 +140,5 @@ jobs:
             pipeline-benchmark.json
             pipeline-benchmark-revision.txt
             pipeline-benchmark-pr-head.txt
+            gateway-heartbeat-replay.json
           retention-days: 14

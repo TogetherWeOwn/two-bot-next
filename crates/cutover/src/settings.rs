@@ -8,8 +8,8 @@
 //! database. This module is the thin sqlx seam: run the queries, hand rows to
 //! the core cache, execute validated writes transactionally.
 //!
-//! Poll loop: read the transactional revision + `count(*)` every
-//! [`two_bot_core::settings::POLL_SECONDS`]; on move, refetch the whole small
+//! Poll loop: read the transactional revision, with a row count for
+//! reconciliation. When the marks move, refetch the whole small
 //! table and let [`two_bot_core::settings::SettingsCache`] partition the change
 //! into hot (apply live, one `setting_changed` log line each), cold (stored,
 //! restart to apply), and ignored env-only/unknown rows (one log line each,
@@ -24,6 +24,13 @@ use two_bot_core::settings::{
 /// Live poll view over the settings tables.
 pub struct SettingsStore<'a> {
     pool: &'a Pool<Postgres>,
+}
+
+/// Committed revision and identity of the singleton row that carries it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SettingsRevision {
+    pub revision: i64,
+    transaction_id: i64,
 }
 
 impl<'a> SettingsStore<'a> {
@@ -103,16 +110,46 @@ impl<'a> SettingsStore<'a> {
         })
     }
 
-    /// The cheap poll: commit-safe revision and row count in one snapshot.
+    /// Read the revision without scanning settings rows. A restore may replay
+    /// the same revision with a new transaction ID. Resolve and check access
+    /// to the settings table even on this path so schema failures surface.
+    pub async fn poll_revision(&self) -> Result<SettingsRevision, sqlx::Error> {
+        let (revision, transaction_id) = sqlx::query_as(
+            "SELECT revision, xmin::text::bigint
+             FROM guild_settings_revision WHERE singleton = TRUE
+             AND NOT EXISTS (SELECT 1 FROM guild_settings WHERE FALSE)",
+        )
+        .fetch_one(self.pool)
+        .await?;
+        Ok(SettingsRevision {
+            revision,
+            transaction_id,
+        })
+    }
+
+    /// Read the commit-safe revision and row count in one snapshot.
     /// The revision also sees deletes, rollbacks do not advance it, and a
     /// late commit with a lower row version cannot hide behind a sequence max.
     pub async fn poll_marks(&self) -> Result<(i64, i64), sqlx::Error> {
-        sqlx::query_as(
-            "SELECT revision, (SELECT count(*) FROM guild_settings)
+        let (revision, rows) = self.poll_counted_revision().await?;
+        Ok((revision.revision, rows))
+    }
+
+    /// Read the revision identity and count together for poll reconciliation.
+    pub async fn poll_counted_revision(&self) -> Result<(SettingsRevision, i64), sqlx::Error> {
+        let (revision, transaction_id, rows) = sqlx::query_as(
+            "SELECT revision, xmin::text::bigint, (SELECT count(*) FROM guild_settings)
              FROM guild_settings_revision WHERE singleton = TRUE",
         )
         .fetch_one(self.pool)
-        .await
+        .await?;
+        Ok((
+            SettingsRevision {
+                revision,
+                transaction_id,
+            },
+            rows,
+        ))
     }
 
     /// Poll marks for a scoped cache; the count must cover the same guild as
