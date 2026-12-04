@@ -52,7 +52,9 @@ ENV AWS_LC_SYS_USE_SYSTEM=0
 ARG BOT_BUILD_REVISION=unknown
 ARG BOT_BUILD_ID=unknown
 ARG BOT_DEPLOY_ID=unknown
-RUN cargo build --release --locked
+# Pack relative ELF relocations in the shipped executable. Both stages use
+# Trixie glibc, whose dynamic loader supports DT_RELR.
+RUN cargo rustc --release --locked --package two-bot --bin two-bot -- -C link-arg=-Wl,-z,pack-relative-relocs
 
 # Compose only the GCC runtime needed by the binary, from the immutable
 # official Trixie builder. Keep native package/source/version metadata for
