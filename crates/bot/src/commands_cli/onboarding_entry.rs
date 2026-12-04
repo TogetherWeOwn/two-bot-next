@@ -8,8 +8,6 @@ use two_bot_discord::onboarding_messages::{
 
 use super::{executor, guard_guild, snowflake, HashMap, USAGE};
 
-const NONCE: &str = "two-onboarding-start-v1";
-
 pub(super) async fn dispatch(
     args: &[String],
     vars: &HashMap<String, String>,
@@ -93,7 +91,9 @@ pub(super) async fn dispatch(
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "Could not build the onboarding button.")?;
-        exec.post_message_with_components(&channel, START_ENTRY_CONTENT, &components, NONCE)
+        // Discord uses this request key to deduplicate concurrent posts to the same channel.
+        let nonce = format!("onb:{channel}");
+        exec.post_message_with_components(&channel, START_ENTRY_CONTENT, &components, &nonce)
             .await
             .map_err(|_| "Could not confirm the post. Inspect #start-here before retrying.")?
     };
@@ -169,6 +169,7 @@ mod tests {
                         START_BUTTON_ID
                     );
                     assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+                    assert_eq!(body["nonce"], "onb:12");
                     assert_eq!(body["enforce_nonce"], true);
                     ScriptedResponse::json(201, json!({"id":"98"}))
                 }
