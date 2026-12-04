@@ -5388,7 +5388,7 @@ mod tests {
     async fn strict_transport_preserves_pre_wire_refusals() {
         use crate::strict_transport_fixture::{loopback, Admission};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-strict-refusal";
         let (listener, origin) = loopback().await;
         let transport = HyperTransport::with_admission(
@@ -5539,7 +5539,7 @@ mod tests {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-callback-late-admission";
         let (listener, origin) = loopback().await;
         let request = RequestBuilder::raw(Method::Post, "interactions/1/t/callback".to_owned())
@@ -5677,7 +5677,7 @@ mod tests {
         use crate::strict_transport_fixture::{loopback, Admission};
         use std::sync::atomic::Ordering;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-strict-deadline";
         let (listener, origin) = loopback().await;
         let gate = Arc::new(Admission::new(token, None, None));
@@ -5710,7 +5710,7 @@ mod tests {
         use crate::strict_transport_fixture::{loopback, read_request};
         use tokio::io::AsyncWriteExt;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let (listener, origin) = loopback().await;
         let transport = HyperTransport::with_admission(token.to_owned(), Some(origin), gate)
             .unwrap()
@@ -5932,7 +5932,7 @@ mod tests {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let entered = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
@@ -6000,7 +6000,7 @@ mod tests {
     const READ_TOKEN: &str = "fixture-preflight-read";
 
     fn read_transport(origin: &str, lane: Arc<dyn SendAdmission>) -> HyperTransport {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         HyperTransport::with_admission(READ_TOKEN.to_owned(), Some(origin.to_owned()), lane)
             .unwrap()
             .with_test_guard()
@@ -6140,7 +6140,7 @@ mod tests {
     }
 
     fn boot_executor() -> ActionExecutor {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-boot-wait-token";
         ActionExecutor::with_admission(token.to_owned(), None, never_send_admission(token)).unwrap()
     }
@@ -6151,7 +6151,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn callback_retries_only_in_the_time_left_after_rendering() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-receipt-budget";
         let (_listener, origin) = crate::strict_transport_fixture::loopback().await;
         let transport = HyperTransport::with_admission(
@@ -6324,7 +6324,7 @@ mod tests {
 
     #[tokio::test]
     async fn debug_redacts_transport_and_nested_executor_token() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let marker = "fixture-rest-executor-bot-token";
         let admission = never_send_admission(marker);
         let transport =
@@ -6373,7 +6373,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_proxy_is_redacted_in_transport_and_twilight_factory_debug() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let proxy = "https://fixture-proxy-origin.invalid";
         let admission = never_send_admission("fixture-token");
         let transport = HyperTransport::with_admission(

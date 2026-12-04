@@ -25,7 +25,7 @@ fn event(id: usize, status: u8, title: &str) -> Value {
 
 fn request_id() -> String {
     let mut bytes = [0; 16];
-    let rng = rustls::crypto::ring::default_provider().secure_random;
+    let rng = two_bot_testsupport::rustls_provider().secure_random;
     rng.fill(&mut bytes).expect("random ID");
     hex::encode(bytes)
 }

@@ -105,7 +105,7 @@ async fn exercise(boundary: Boundary, inject: bool) {
     let rest = std::net::TcpListener::bind("127.0.0.1:0").expect("hold REST tripwire");
     rest.set_nonblocking(true)
         .expect("nonblocking REST observation");
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let executor = two_bot_discord::ActionExecutor::with_proxy(
         "mock-only-token".into(),
         Some(format!(

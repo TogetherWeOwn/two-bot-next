@@ -860,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_intent_grant_probe_requires_opt_in_identity_and_admission() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let pool = sqlx::PgPool::connect_lazy("postgres://fixture@127.0.0.1:1/fixture").unwrap();
         pool.close().await;
         let token = "fixture-token";
@@ -882,7 +882,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let flags =
@@ -1150,7 +1150,7 @@ mod tests {
             id: String,
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         for (case, status, body, expected) in [
             (0, 200, r#"{"id":"42"}"#, None),
             (1, 200, r#"{"id":42}"#, Some("invalid Discord response")),
@@ -1236,7 +1236,7 @@ mod tests {
     async fn stalled_preflight_read_times_out_at_deadline() {
         use twilight_http::{request::Request, routing::Route};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = two_bot_testsupport::rustls_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stall");

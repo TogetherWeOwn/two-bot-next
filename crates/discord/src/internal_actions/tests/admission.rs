@@ -20,7 +20,7 @@ fn token() -> String {
 }
 
 fn announcement_executor(mock: &MockDiscord, gate: Arc<dyn SendAdmission>) -> AnnouncementExecutor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = two_bot_testsupport::rustls_provider().install_default();
     let client = Arc::new(TwilightClient::builder().token(token()).build());
     let mut executor =
         AnnouncementExecutor::with_admission(client, keys(), CooldownGovernor::new(), gate)
