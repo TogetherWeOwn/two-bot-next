@@ -15,7 +15,6 @@ pub enum LiveCapability {
     Automations,
     Automod,
     Moderation,
-    /// Private current-channel permission read. Does not grant moderation actions.
     ModPreflight,
     /// Added with the tickets lifecycle slice; live denial is the default
     /// until the cleared allowlist below is reviewed and widened.

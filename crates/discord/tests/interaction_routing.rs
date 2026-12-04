@@ -21,7 +21,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{MockDiscord, APP_ID, GUILD_ID};
+use common::{MockDiscord, APP_ID};
 use twilight_model::{
     application::{
         command::CommandType,
@@ -52,6 +52,9 @@ use two_bot_discord::{
     command_to_twilight, publish_commands, refusal_response, response_for_slash, route_interaction,
     RoutedInteraction,
 };
+
+const GUILD_ID: u64 = 1545644954272137297;
+const PREFLIGHT_APP_ID: u64 = 1469137636663758888;
 
 fn all_on() -> RouterGates {
     RouterGates {
@@ -272,17 +275,8 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     use two_bot_core::command_permissions::{CommandSurface, COMMAND_PERMISSIONS};
 
     let _permission_audit_guard = PERMISSION_AUDIT_LOCK.lock().unwrap();
-    const STAGING: u64 = 1545644954272137297;
-    let mut router = InteractionRouter::new(RouterGates {
-        configured_guild: Some(STAGING),
-        ..all_on()
-    });
-    router.enable_mod_preflight(1469137636663758888);
-    let invoke = |name, permissions| {
-        let mut interaction = slash(name, permissions);
-        interaction.guild_id = Some(Id::new(STAGING));
-        interaction
-    };
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(PREFLIGHT_APP_ID);
     let audit = PermissionAudit::default();
     let restricted: Vec<_> = COMMAND_PERMISSIONS
         .iter()
@@ -311,7 +305,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
             for permissions in [None, Some(0), Some(missing_bits)] {
                 // Discord delivered a real ApplicationCommand despite the picker
                 // defaults; bot permissions must not authorize the invoker.
-                let mut interaction = invoke(row.command, permissions);
+                let mut interaction = slash(row.command, permissions);
                 interaction.app_permissions = Some(Permissions::all());
                 let RoutedInteraction::Slash { outcome, .. } =
                     route_interaction(&router, &interaction, Some(true))
@@ -329,7 +323,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
                 assert_eq!(data.flags, Some(MessageFlags::EPHEMERAL));
                 assert_eq!(data.content, Some(refusal.message()));
             }
-            let allowed = invoke(row.command, Some(row.required_permissions));
+            let allowed = slash(row.command, Some(row.required_permissions));
             assert!(matches!(
                 route_interaction(&router, &allowed, None),
                 RoutedInteraction::Slash {
@@ -351,7 +345,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
                 row.required_permissions.to_string()
             );
             // IDs are decimal strings, never debug Some(..) (docs/logging.md).
-            assert_eq!(event["guild_id"], STAGING.to_string());
+            assert_eq!(event["guild_id"], GUILD_ID.to_string());
             // Exact metadata allowlist excludes tokens, options and user text.
             // A missing permission set leaves no key at all.
             let mut expected = vec![
@@ -394,11 +388,8 @@ fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
     assert_eq!(COMMAND_PERMISSIONS.len(), 53);
-    let mut router = InteractionRouter::new(RouterGates {
-        configured_guild: Some(1545644954272137297),
-        ..all_on()
-    });
-    router.enable_mod_preflight(1469137636663758888);
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(PREFLIGHT_APP_ID);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
     assert_eq!(commands.len(), 48);
