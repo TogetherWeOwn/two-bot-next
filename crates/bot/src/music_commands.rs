@@ -15,7 +15,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use music_core::card::Accent;
+use music_core::card::{format_duration, Accent};
 use music_core::control::{Direction, Envelope};
 use music_core::queue::LoopMode;
 use rand::{rngs::SysRng, TryRng};
@@ -74,6 +74,7 @@ pub enum Control {
     PlayNext(String),
     Queue(u32),
     NowPlaying,
+    Timestamp,
     Pause,
     Resume,
     Skip,
@@ -88,11 +89,19 @@ pub enum Control {
 pub enum Reply {
     Done,
     NowPlaying(Option<Song>),
+    Timestamp(Option<PlaybackTime>),
     Queue {
         page: u32,
         pages: u32,
         songs: Vec<Song>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackTime {
+    position_ms: u64,
+    duration_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +282,7 @@ impl<'de> serde::Deserialize<'de> for Row {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SessionReadback {
     NowPlaying { song: Option<Row> },
+    Timestamp { time: Option<PlaybackTime> },
     Queue { page: u32, pages: u32, songs: Rows },
 }
 
@@ -388,6 +398,7 @@ impl MusicControl for SignedMusic {
                     body["page"] = (*page).into();
                 }
                 Control::NowPlaying => body["action"] = "np".into(),
+                Control::Timestamp => body["action"] = "timestamp".into(),
                 Control::Pause => body["action"] = "pause".into(),
                 Control::Resume => body["action"] = "resume".into(),
                 Control::Skip => body["action"] = "skip".into(),
@@ -409,7 +420,10 @@ impl MusicControl for SignedMusic {
             }
             let body = serde_json::to_vec(&body).map_err(|_| ControlError::Unavailable)?;
             tokio::time::timeout(budget + TIMEOUT, async {
-                if matches!(control, Control::NowPlaying | Control::Queue(_)) {
+                if matches!(
+                    control,
+                    Control::NowPlaying | Control::Queue(_) | Control::Timestamp
+                ) {
                     let body = self
                         .post(path, body)
                         .await
@@ -419,6 +433,14 @@ impl MusicControl for SignedMusic {
                     return match (control, reply) {
                         (Control::NowPlaying, SessionReadback::NowPlaying { song }) => {
                             Ok(Reply::NowPlaying(song.map(|Row(song)| song)))
+                        }
+                        (Control::Timestamp, SessionReadback::Timestamp { time })
+                            if time.is_none_or(|t| {
+                                (1..=1_200_000).contains(&t.duration_ms)
+                                    && t.position_ms <= t.duration_ms
+                            }) =>
+                        {
+                            Ok(Reply::Timestamp(time))
                         }
                         (
                             Control::Queue(requested),
@@ -621,6 +643,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             (_, Some(_), _) | (_, _, Some(_)) => return None,
             ("queue", ..) => Control::Queue(1),
             ("np", ..) => Control::NowPlaying,
+            ("timestamp", ..) => Control::Timestamp,
             ("pause", ..) => Control::Pause,
             ("resume", ..) => Control::Resume,
             ("skip", ..) => Control::Skip,
@@ -807,7 +830,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         Control::Move { .. } => "Moved in the queue.",
         Control::Shuffle => "Shuffled the queue.",
         Control::Loop(_) => "Repeat mode updated.",
-        Control::Queue(_) | Control::NowPlaying => "",
+        Control::Queue(_) | Control::NowPlaying | Control::Timestamp => "",
     };
     let failure = match control {
         Control::Skip => "Couldn't confirm the skip. Check what's playing before trying again.",
@@ -818,7 +841,21 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
-        Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
+        Ok(Reply::NowPlaying(None) | Reply::Timestamp(None)) => "Nothing is playing.".to_owned(),
+        Ok(Reply::Timestamp(Some(time))) => {
+            const CELLS: usize = 10;
+            let position = time.position_ms.min(time.duration_ms);
+            let filled = (position as u128 * CELLS as u128)
+                .checked_div(time.duration_ms.into())
+                .unwrap_or_default() as usize;
+            let elapsed = format_duration(Duration::from_millis(position));
+            let total = format_duration(Duration::from_millis(time.duration_ms));
+            format!(
+                "{elapsed} {}{} {total}",
+                "=".repeat(filled),
+                "-".repeat(CELLS - filled)
+            )
+        }
         Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
         Ok(Reply::Queue { page, pages, songs }) => {

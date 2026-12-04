@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use axum::http::{HeaderValue, StatusCode};
@@ -102,17 +102,13 @@ fn payload(
             Some(Some(name)) => Source::NamedFavorites(name),
         },
     });
-    let ends_at = view.track.as_ref().and_then(|track| {
-        let now = UNIX_EPOCH.elapsed().ok()?;
-        Some(now.as_secs() + track.duration.saturating_sub(view.position).as_secs())
-    });
     let card = Card {
         marker: &config.marker,
         revision: rev,
         status: view.status,
         accent,
         track,
-        ends_at,
+        position: view.position,
         up_next: &[],
         shuffle: false,
         loop_mode: LoopMode::Off,
@@ -275,7 +271,7 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
                 favorites: None,
                 status,
                 terminal,
-                position: Duration::ZERO,
+                position: Duration::from_secs(34),
                 play: 1,
                 track: (!terminal).then(|| Queued {
                     recording_mbid: MBID.into(),
@@ -297,6 +293,12 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
         let card = &update["body"]["components"][0];
         let content = card["components"][0]["content"].as_str().unwrap();
         assert!(content.starts_with(indicator));
+        let time = match status {
+            Status::Playing => " Playing\n-# 1:00",
+            Status::Paused => " Paused\n-# 0:34 / 1:00",
+            Status::Stopped => " Stopped",
+        };
+        assert_eq!(content, format!("{indicator}{time}"));
         assert!(card.to_string().contains(&format!(r#""label":"{label}""#)));
         assert!(!update["fallback"].to_string().contains("nt_playing"));
         let expected = if status == Status::Stopped {

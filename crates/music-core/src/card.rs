@@ -81,8 +81,7 @@ pub struct Card<'a> {
     pub status: Status,
     pub accent: Accent,
     pub track: Option<Track<'a>>,
-    /// Unix seconds; shown only while playing.
-    pub ends_at: Option<u64>,
+    pub position: Duration,
     pub up_next: &'a [&'a str],
     pub shuffle: bool,
     pub loop_mode: LoopMode,
@@ -206,21 +205,32 @@ fn status_line(card: &Card) -> String {
         Some(Emoji { id, .. }) => format!("<:{asset}:{id}> {label}"),
         None => label.to_owned(),
     };
-    if let (Status::Playing, Some(at)) = (card.status, card.ends_at) {
-        line += &format!(" · ends <t:{at}:R>");
+    if let Some(track) = &card.track {
+        let total = format_duration(track.duration);
+        match card.status {
+            Status::Playing => line += &format!("\n-# {total}"),
+            Status::Paused => {
+                let elapsed = format_duration(card.position.min(track.duration));
+                line += &format!("\n-# {elapsed} / {total}");
+            }
+            Status::Stopped => {}
+        }
     }
     line
+}
+
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match secs / 3600 {
+        0 => format!("{}:{:02}", secs / 60, secs % 60),
+        hours => format!("{hours}:{:02}:{:02}", secs / 60 % 60, secs % 60),
+    }
 }
 
 fn details(track: &Track, quality: &str) -> Vec<Value> {
     let mut facts: Vec<String> = track.album.map(clean).into_iter().collect();
     facts.extend(track.year.map(|year| year.to_string()));
     facts.extend(track.number.map(|(n, of)| format!("Track {n}/{of}")));
-    let secs = track.duration.as_secs();
-    facts.push(match secs / 3600 {
-        0 => format!("{}:{:02}", secs / 60, secs % 60),
-        hours => format!("{hours}:{:02}:{:02}", secs / 60 % 60, secs % 60),
-    });
     let mut last = clean(quality);
     match track.source {
         Source::Queue => {}

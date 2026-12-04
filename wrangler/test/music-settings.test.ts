@@ -166,6 +166,30 @@ test("signed playback controls stay on one existing channel and return only boun
     .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
 });
 
+test("timestamp reads the live position without issuing a player edit or allocating a lease", async (t) => {
+  const channel_id = "200000000000000001", member_id = "300000000000000001";
+  const current = "10000000-0000-4000-8000-000000000001";
+  const commands: unknown[] = [];
+  let position_ms: unknown = 354_000;
+  const music = setup(t, {
+    MUSIC_POOL_SIZE: "1",
+    MUSIC_BOT: { getByName: () => ({ command: (_room: unknown, _member: string, command: unknown) => {
+      commands.push(command);
+      return Response.json({ current, upcoming: [], position_ms, duration_ms: 429_000 });
+    } }) } as never,
+  });
+  const request = () => signed(JSON.stringify({ guild_id: GUILD, channel_id, member_id, action: "timestamp",
+    expires_at_ms: NOW * 1000 + 8_000 }), { target: SESSION_ROUTE });
+  assert.deepEqual(await (await music.fetch(request())).json(), { kind: "timestamp", time: null });
+  assert.deepEqual(commands, []);
+  await music.lease(GUILD, channel_id);
+  assert.deepEqual(await (await music.fetch(request())).json(),
+    { kind: "timestamp", time: { position_ms: 354_000, duration_ms: 429_000 } });
+  position_ms = "354000";
+  assert.equal((await music.fetch(request())).status, 503);
+  assert.deepEqual(commands, [{ action: "status" }, { action: "status" }]);
+});
+
 test("the control entrypoint routes settings to the deployment guild's object only", async () => {
   const seen: string[] = [];
   const object = (name: string) => ({ fetch: async () => (seen.push(name), new Response("ok")) });

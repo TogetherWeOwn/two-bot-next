@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "Paused"
+          "content": "Paused\n-# 2:34 / 4:05"
         },
         {
           "type": 9,
@@ -21,7 +21,7 @@
             },
             {
               "type": 10,
-              "content": "Long Roads · 2024 · Track 3/11 · 4:05"
+              "content": "Long Roads · 2024 · Track 3/11"
             },
             {
               "type": 10,

@@ -129,7 +129,10 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
     assert_eq!(status(&playing), PLAYING_STATUS);
-    assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
+    assert_eq!(
+        status(&paused),
+        "<:nt_playing_still:9002> Paused\n-# 2:34 / 4:05"
+    );
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));

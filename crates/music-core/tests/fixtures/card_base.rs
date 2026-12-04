@@ -1,5 +1,5 @@
 //! The shared card builder for the renderer and card message tests.
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use music_core::card::*;
 use music_core::queue::LoopMode;
@@ -40,7 +40,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         status,
         accent: Accent::default(),
         track,
-        ends_at: Some(1_800_000_245),
+        position: Duration::from_secs(154),
         up_next: &UP_NEXT,
         shuffle: false,
         loop_mode: LoopMode::Off,
