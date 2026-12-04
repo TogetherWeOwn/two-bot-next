@@ -848,6 +848,7 @@ struct ReceivedDispatch {
     observed_at: String,
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
+    voice_snapshot_generation: Option<u64>,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     lifecycle_guild: Option<Id<GuildMarker>>,
 }
@@ -859,6 +860,7 @@ impl ReceivedDispatch {
             observed_at: two_bot_core::now_iso(),
             received: tokio::time::Instant::now(),
             completion: None,
+            voice_snapshot_generation: None,
             capture_guild: None,
             lifecycle_guild: None,
         }
@@ -1520,6 +1522,14 @@ fn apply_dispatch<I: InviteSource>(
             },
             &mut dispatch_error,
         );
+        if let Some((generation, guild)) = dispatch
+            .voice_snapshot_generation
+            .zip(dispatch.event.guild_id())
+        {
+            pipeline
+                .shared_cache()
+                .confirm_voice_snapshot(guild.get(), generation);
+        }
         // Voice after the cache update, so snapshots are complete.
         // Handling never blocks (actor inbox). A transport loss seen
         // at reception after this dispatch must still win over any
@@ -2304,6 +2314,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             sequence,
                         );
                         if missed > 0 {
+                            pipeline.shared_cache().break_voice_continuity();
                             liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
                         }
@@ -2384,7 +2395,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(|parsed| Box::new(ReceivedDispatch { event: Event::from(parsed), observed_at, received: received_at, completion: None, capture_guild, lifecycle_guild }));
+                        let mut dispatch = parsed.map(|parsed| {
+                            let event = Event::from(parsed);
+                            let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
+                                .then(|| pipeline.shared_cache().voice_generation());
+                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                        });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
                         }

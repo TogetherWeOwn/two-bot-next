@@ -437,8 +437,10 @@ async fn cold_voice_gateway(release_ready: Arc<Notify>, rooms_enabled: bool) -> 
                             guild["channels"].as_array_mut().unwrap().push(json!({
                                 "id":"700","guild_id":VOICE_GUILD,"type":2,"name":"tracked room","parent_id":"400","permission_overwrites":[]
                             }));
+                            // A complete snapshot can repair a gap, even if its own
+                            // packet is the one that revealed the break.
                             ws.send(Message::text(
-                                json!({"op":0,"s":2,"t":"GUILD_CREATE","d":guild}).to_string(),
+                                json!({"op":0,"s":3,"t":"GUILD_CREATE","d":guild}).to_string(),
                             ))
                             .await
                             .unwrap();
@@ -595,12 +597,17 @@ async fn cold_voice_resume(rooms_enabled: bool) {
             .tracked_rooms,
         0
     );
-    wait_sequence(&db.store, 2).await;
+    wait_sequence(&db.store, 3).await;
     assert_eq!(
         db.store.load().await.unwrap().unwrap().session_id,
         "voice-session"
     );
     wait_connected(&state).await;
+    assert_eq!(cache.voice_generation(), 1);
+    assert_eq!(
+        cache.with_continuous_voice_snapshot(VOICE_GUILD_ID, |_| ()),
+        Some(())
+    );
     let disconnects = voice.disconnects.load(Ordering::Relaxed);
     runner.abort();
     let _ = runner.await;

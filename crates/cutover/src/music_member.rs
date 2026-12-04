@@ -19,6 +19,8 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 pub enum MusicWrite<'a> {
     /// Save a favorite by MusicBrainz recording ID.
     Favorite(&'a str),
+    /// Delete one favorite by MusicBrainz recording ID.
+    RemoveFavorite(&'a str),
     /// Whether to show the member's name when their favorite is picked.
     ShowName(bool),
 }
@@ -341,6 +343,10 @@ pub async fn write(
             "INSERT INTO public.music_favorites (guild_id, member_user_id, recording_mbid)
              VALUES ($1, $2, $3::uuid) ON CONFLICT DO NOTHING"
         }
+        MusicWrite::RemoveFavorite(_) => {
+            "DELETE FROM public.music_favorites
+             WHERE guild_id = $1 AND member_user_id = $2 AND recording_mbid = $3::uuid"
+        }
         MusicWrite::ShowName(_) => {
             "INSERT INTO public.music_member_settings (guild_id, member_user_id, show_name)
              VALUES ($1, $2, $3) ON CONFLICT (guild_id, member_user_id)
@@ -350,7 +356,7 @@ pub async fn write(
     .bind(guild)
     .bind(member);
     let query = match change {
-        MusicWrite::Favorite(mbid) => query.bind(mbid),
+        MusicWrite::Favorite(mbid) | MusicWrite::RemoveFavorite(mbid) => query.bind(mbid),
         MusicWrite::ShowName(show) => query.bind(show),
     };
     query.execute(&mut *tx).await?;

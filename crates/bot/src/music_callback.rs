@@ -14,7 +14,10 @@ use axum::{
     Json, Router,
 };
 use hmac::{Hmac, KeyInit, Mac};
-use music_core::control::{Direction, Envelope};
+use music_core::{
+    control::{Direction, Envelope},
+    occupancy::Presence,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
@@ -26,13 +29,15 @@ use twilight_model::{
 };
 use two_bot::music_commands::SignedMusic;
 use two_bot_core::{internal_actions::NonceCache, ClockGuard, Secret};
-use two_bot_cutover::music_member::{self, Candidate};
+use two_bot_cutover::music_member::{self, Candidate, MusicWrite};
 use two_bot_discord::SharedCache;
 
 use crate::gateway::GatewayState;
 
 const PATH: &str = "/internal/music/channel-members";
+const HUMANS: &str = "/internal/music/humans-present";
 const FAVORITES: &str = "/internal/music/favorites-for";
+const FAVORITE: &str = "/internal/music/favorite";
 const CONFIRM: &str = "/internal/music/confirm";
 const MAX_NONCES: usize = 1024;
 const MAX_MEMBERS: usize = 1024;
@@ -72,6 +77,23 @@ struct Roster {
 struct Favorites {
     guild_id: String,
     user_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FavoriteAction {
+    Add,
+    Remove,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Favorite {
+    guild_id: String,
+    user_id: String,
+    recording_mbid: String,
+    interaction_id: String,
+    action: FavoriteAction,
 }
 
 #[derive(Deserialize)]
@@ -148,27 +170,29 @@ impl Readback {
             return None;
         }
         let guild = Id::new(self.guild);
-        self.cache.with_guild_snapshot(self.guild, |cache| {
-            (cache.guild(guild)?.unavailable() != Some(true)).then_some(())?;
-            let room = cache.channel(channel)?;
-            (room.guild_id == Some(guild) && room.kind == ChannelType::GuildVoice).then_some(())?;
-            let roster = cache.guild_voice_states(guild);
-            let mut ids = Vec::new();
-            for user in roster.as_deref().into_iter().flatten() {
-                if cache.voice_state(*user, guild)?.channel_id() == channel
-                    && !cache.user(*user)?.bot
-                {
-                    if ids.len() == MAX_MEMBERS {
-                        return None;
+        self.cache
+            .with_continuous_voice_snapshot(self.guild, |cache| {
+                (cache.guild(guild)?.unavailable() != Some(true)).then_some(())?;
+                let room = cache.channel(channel)?;
+                (room.guild_id == Some(guild) && room.kind == ChannelType::GuildVoice)
+                    .then_some(())?;
+                let roster = cache.guild_voice_states(guild);
+                let mut ids = Vec::new();
+                for user in roster.as_deref().into_iter().flatten() {
+                    if cache.voice_state(*user, guild)?.channel_id() == channel
+                        && !cache.user(*user)?.bot
+                    {
+                        if ids.len() == MAX_MEMBERS {
+                            return None;
+                        }
+                        ids.push(user.get());
                     }
-                    ids.push(user.get());
                 }
-            }
-            ids.sort_unstable();
-            Some(Roster {
-                user_ids: ids.into_iter().map(|id| id.to_string()).collect(),
-            })
-        })?
+                ids.sort_unstable();
+                Some(Roster {
+                    user_ids: ids.into_iter().map(|id| id.to_string()).collect(),
+                })
+            })?
     }
 }
 
@@ -190,6 +214,14 @@ fn snowflake(value: &str) -> Option<u64> {
     (id != 0 && id.to_string() == value).then_some(id)
 }
 
+fn recording_mbid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 pub(crate) fn router(
     readback: Option<Arc<Readback>>,
     gateway: Arc<RwLock<GatewayState>>,
@@ -200,7 +232,9 @@ pub(crate) fn router(
     };
     Router::new()
         .route(PATH, post(handle))
+        .route(HUMANS, post(handle))
         .route(FAVORITES, post(handle))
+        .route(FAVORITE, post(handle))
         .route(CONFIRM, post(handle))
         .with_state((readback, gateway, pool))
 }
@@ -251,7 +285,7 @@ async fn serve(
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Code::BAD_REQUEST);
     }
-    if path != PATH {
+    if path != PATH && path != HUMANS {
         return tokio::time::timeout(
             DB_BUDGET,
             member_data(readback, pool, path, &bytes, &parts.headers),
@@ -264,8 +298,16 @@ async fn serve(
         return Err(Code::BAD_REQUEST);
     }
     let channel = snowflake(&target.channel_id).ok_or(Code::BAD_REQUEST)?;
-    readback
-        .read(Id::new(channel), gateway)
+    let roster = readback.read(Id::new(channel), gateway);
+    if path == HUMANS {
+        let presence = match roster {
+            Some(roster) if roster.user_ids.is_empty() => Presence::Empty,
+            Some(_) => Presence::Occupied,
+            None => Presence::Unverifiable,
+        };
+        return Ok(Json(json!({"presence": presence})).into_response());
+    }
+    roster
         .map(|roster| Json(roster).into_response())
         .ok_or(Code::SERVICE_UNAVAILABLE)
 }
@@ -278,6 +320,31 @@ async fn member_data(
     headers: &HeaderMap,
 ) -> Result<Response, StatusCode> {
     use StatusCode as Code;
+    if path == FAVORITE {
+        let input: Favorite = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
+        let interaction = snowflake(&input.interaction_id).ok_or(Code::BAD_REQUEST)?;
+        if snowflake(&input.guild_id) != Some(readback.guild)
+            || snowflake(&input.user_id).is_none()
+            || !recording_mbid(&input.recording_mbid)
+        {
+            return Err(Code::BAD_REQUEST);
+        }
+        let change = match input.action {
+            FavoriteAction::Add => MusicWrite::Favorite(&input.recording_mbid),
+            FavoriteAction::Remove => MusicWrite::RemoveFavorite(&input.recording_mbid),
+        };
+        music_member::write(
+            pool.ok_or(Code::SERVICE_UNAVAILABLE)?,
+            &input.guild_id,
+            &input.user_id,
+            interaction,
+            change,
+        )
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+        .map_err(|_| Code::CONFLICT)?;
+        return Ok(Code::NO_CONTENT.into_response());
+    }
     if path == FAVORITES {
         let input: Favorites = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
         if snowflake(&input.guild_id) != Some(readback.guild)
@@ -313,15 +380,7 @@ async fn member_data(
             .get("x-music-nonce")
             .and_then(|value| value.to_str().ok())
             != Some(&input.attempt_id)
-        || input.recording_mbid.len() != 36
-        || !input
-            .recording_mbid
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-            })
+        || !recording_mbid(&input.recording_mbid)
     {
         return Err(Code::BAD_REQUEST);
     }
@@ -460,6 +519,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_favorite_actions_preserve_scope_and_erasure_ordering() {
+        let Some(db) = fixture::database().await else {
+            return;
+        };
+        let pool = db.pool();
+        fixture::save(pool).await;
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ('100', '200', now() - interval '1 day')")
+            .execute(pool).await.unwrap();
+        let key = rand::random();
+        let app = router(
+            Some(Arc::new(Readback::new(100, key, Arc::default()))),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        );
+        let post = |body: serde_json::Value, nonce| {
+            app.clone()
+                .oneshot(fixture::signed(FAVORITE, body.to_string(), &key, nonce))
+        };
+        let interaction = |offset| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            ((now + offset - 1_420_070_400_000) << 22).to_string()
+        };
+        let early = interaction(0);
+        let action = |op, interaction_id: &str| {
+            json!({
+                "guild_id":"100", "user_id":"200", "recording_mbid":fixture::SONG,
+                "interaction_id":interaction_id, "action":op
+            })
+        };
+        let owners = || {
+            sqlx::query_scalar::<_, String>(
+            "SELECT guild_id || ':' || member_user_id FROM music_favorites ORDER BY guild_id, member_user_id",
+        ).fetch_all(pool)
+        };
+
+        let nonce = rand::random();
+        let remove = action("remove", &early);
+        let response = post(remove.clone(), nonce).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(owners().await.unwrap(), ["100:201", "101:200"]);
+        assert_eq!(
+            post(remove, nonce).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(action("remove", &early), rand::random())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post(action("add", &early), rand::random())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        music_member::erase_departed_member(pool, "100", "200")
+            .await
+            .unwrap();
+        assert_eq!(owners().await.unwrap(), ["100:201", "101:200"]);
+        assert_eq!(
+            post(action("add", &interaction(2000)), rand::random())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        sqlx::query("UPDATE members SET joined_at = now(), left_at = NULL WHERE guild_id = '100' AND member_id = '200'")
+            .execute(pool).await.unwrap();
+        assert_eq!(
+            post(action("add", &interaction(2000)), rand::random())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        for op in ["add", "remove"] {
+            assert_eq!(
+                post(action(op, &early), rand::random())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        for (field, invalid) in [
+            ("guild_id", "101"),
+            ("user_id", "0200"),
+            ("interaction_id", "0"),
+            ("action", "clear"),
+            ("recording_mbid", "invalid"),
+        ] {
+            let mut input = action("add", &early);
+            input[field] = json!(invalid);
+            assert_eq!(
+                post(input, rand::random()).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(owners().await.unwrap(), ["100:200", "100:201", "101:200"]);
+        db.close().await.unwrap();
+    }
+
+    fn voice(user: &str, channel: Option<&str>) -> Event {
+        Event::VoiceStateUpdate(Box::new(serde_json::from_value(json!({
+            "guild_id": "100", "user_id": user, "channel_id": channel, "session_id": "fixture",
+            "deaf": false, "mute": true, "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false
+        })).unwrap()))
+    }
+
+    fn guild_snapshot() -> Event {
+        let mut guild: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
+        guild["members"].as_array_mut().unwrap().push(json!({
+            "user": {"id":"321","username":"fixture-member","discriminator":"0","bot":false},
+            "roles": [], "deaf":false, "mute":true, "joined_at":"2026-09-30T00:00:00.000000+00:00", "flags":0
+        }));
+        Event::GuildCreate(Box::new(GuildCreate::Available(
+            serde_json::from_value(guild).unwrap(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn occupancy_requires_a_continuous_snapshot_and_returns_no_roster() {
+        let cache = Arc::new(SharedCache::default());
+        let key = rand::random();
+        let gateway = Arc::new(RwLock::new(GatewayState::Connected));
+        let reader = Arc::new(Readback::new(100, key, Arc::clone(&cache)));
+        let app = router(Some(Arc::clone(&reader)), Arc::clone(&gateway), None);
+        let presence = || async {
+            let response = app
+                .clone()
+                .oneshot(fixture::signed(
+                    HUMANS,
+                    json!({"guild_id":"100","channel_id":"200"}).to_string(),
+                    &key,
+                    rand::random(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            fixture::json_response(response).await
+        };
+        let unknown = json!({"presence":"unverifiable"});
+        assert_eq!(presence().await, unknown);
+        let snapshot = guild_snapshot();
+        let old_generation = cache.voice_generation();
+        cache.update(&snapshot);
+        cache.update(&voice("999", Some("200")));
+        assert_eq!(presence().await, json!({"presence":"empty"}));
+        cache.update(&voice("321", Some("200")));
+        assert_eq!(presence().await, json!({"presence":"occupied"}));
+
+        *gateway.write().await = GatewayState::Armed;
+        assert_eq!(presence().await, unknown);
+        cache.update(&voice("321", None));
+        cache.update(&Event::Resumed);
+        *gateway.write().await = GatewayState::Connected;
+        assert_eq!(presence().await, json!({"presence":"empty"}));
+
+        cache.break_voice_continuity();
+        cache.update(&snapshot);
+        cache.confirm_voice_snapshot(100, old_generation);
+        cache.update(&Event::Resumed);
+        assert_eq!(presence().await, unknown);
+        assert!(reader.read(Id::new(200), &gateway).is_none());
+
+        let current_generation = cache.voice_generation();
+        cache.update(&snapshot);
+        cache.confirm_voice_snapshot(100, current_generation);
+        cache.update(&voice("999", Some("200")));
+        assert_eq!(presence().await, json!({"presence":"empty"}));
+        cache.update(&voice("321", Some("200")));
+        assert_eq!(presence().await, json!({"presence":"occupied"}));
+        cache.update(&voice("777", Some("200")));
+        assert_eq!(presence().await, unknown);
+        cache.update(&Event::UnavailableGuild(
+            twilight_model::guild::UnavailableGuild {
+                id: Id::new(100),
+                unavailable: true,
+            },
+        ));
+        assert!(cache.with_continuous_voice_snapshot(100, |_| ()).is_none());
+    }
+
+    #[tokio::test]
     async fn roster_requires_live_complete_cache_and_excludes_bots() {
         let cache = Arc::new(SharedCache::default());
         let key = rand::random();
@@ -467,20 +719,9 @@ mod tests {
         let active = Arc::new(RwLock::new(GatewayState::Connected));
         assert!(reader.read(Id::new(200), &active).is_none());
 
-        let mut guild: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
-        guild["members"].as_array_mut().unwrap().push(json!({
-            "user": {"id":"321","username":"fixture-member","discriminator":"0","bot":false},
-            "roles": [], "deaf":false, "mute":true, "joined_at":"2026-09-30T00:00:00.000000+00:00", "flags":0
-        }));
-        cache.update(&Event::GuildCreate(Box::new(GuildCreate::Available(
-            serde_json::from_value(guild).unwrap(),
-        ))));
+        cache.update(&guild_snapshot());
         for id in ["321", "999"] {
-            cache.update(&Event::VoiceStateUpdate(Box::new(serde_json::from_value(json!({
-                "guild_id": "100", "user_id": id, "channel_id": "200", "session_id": "fixture",
-                "deaf": false, "mute": true, "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false
-            })).unwrap())));
+            cache.update(&voice(id, Some("200")));
         }
         assert!(reader.read(Id::new(400), &active).is_none());
         assert!(reader
