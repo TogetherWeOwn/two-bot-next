@@ -42,29 +42,31 @@ fn deploy_stamp() -> (&'static str, &'static str) {
     // source revision compiled into the binary and ignore process env overrides.
     static STAMP: OnceLock<Option<DeployStamp>> = OnceLock::new();
     let stamp = STAMP.get_or_init(|| {
-        let mut bytes = Vec::new();
-        std::fs::File::open("/etc/two-bot-build-identity.json")
-            .ok()?
-            .take(257)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > 256 {
-            return None;
-        }
-        let stamp: DeployStamp = serde_json::from_slice(&bytes).ok()?;
-        let (run, attempt) = stamp.build_id.split_once('-')?;
-        let (_, sha7) = stamp.deploy_id.rsplit_once('+')?;
-        ([run, attempt].into_iter().all(|id| {
-            !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
-        }) && Some(sha7) == BUILD_REVISION.get(..7)
-            && stamp.deploy_id.len() <= 32)
-            .then_some(stamp)
+        let file = std::fs::File::open("/etc/two-bot-build-identity.json").ok()?;
+        read_deploy_stamp(file, BUILD_REVISION)
     });
     stamp
         .as_ref()
         .map_or((compiled_build, compiled_deploy), |stamp| {
             (stamp.build_id.as_str(), stamp.deploy_id.as_str())
         })
+}
+
+fn read_deploy_stamp(reader: impl Read, revision: &str) -> Option<DeployStamp> {
+    let mut bytes = Vec::new();
+    reader.take(257).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 {
+        return None;
+    }
+    let stamp: DeployStamp = serde_json::from_slice(&bytes).ok()?;
+    let (run, attempt) = stamp.build_id.split_once('-')?;
+    let (_, sha7) = stamp.deploy_id.rsplit_once('+')?;
+    ([run, attempt]
+        .into_iter()
+        .all(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit()))
+        && Some(sha7) == revision.get(..7)
+        && stamp.deploy_id.len() <= 32)
+        .then_some(stamp)
 }
 
 /// Staging rollback-drill injection (docs/staging-rollout-gate.md): when
@@ -554,6 +556,24 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt as _;
+
+    #[test]
+    fn deploy_stamp_reports_only_bounded_identity_for_the_compiled_revision() {
+        let revision = "abcdef0123456789abcdef0123456789abcdef01";
+        let valid = br#"{"build_id":"700-1","deploy_id":"2026.12.04.1+abcdef0"}"#;
+        let stamp = read_deploy_stamp(valid.as_slice(), revision).unwrap();
+        assert_eq!(stamp.build_id, "700-1");
+        assert_eq!(stamp.deploy_id, "2026.12.04.1+abcdef0");
+
+        assert!(read_deploy_stamp(valid.as_slice(), "7654321").is_none());
+        let mut padded = valid.to_vec();
+        padded.resize(256, b' ');
+        assert!(read_deploy_stamp(padded.as_slice(), revision).is_some());
+        padded.push(b' ');
+        assert!(read_deploy_stamp(padded.as_slice(), revision).is_none());
+        let invalid = br#"{"build_id":"700-x","deploy_id":"2026.12.04.1+abcdef0"}"#;
+        assert!(read_deploy_stamp(invalid.as_slice(), revision).is_none());
+    }
 
     fn state(s: GatewayState) -> SharedState {
         SharedState::new(Arc::new(RwLock::new(s)), None)
