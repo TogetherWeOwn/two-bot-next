@@ -538,6 +538,7 @@ async fn myroom_gateway_uses_out_of_voice_member_and_observes_departure_before_d
     });
     cache.update(&event);
     responder.handle(&event, &cache);
+    assert!(rx.try_recv().is_err(), "departure queues no reconciliation");
     backpressure.release_for(&command);
     apply_command(&mut worker, command, 0, &backpressure);
     wait_trace(&replies.trace, "complete").await;

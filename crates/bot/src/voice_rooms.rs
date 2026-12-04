@@ -9853,9 +9853,9 @@ where
                 }
             }
             Event::MemberRemove(removed) => {
-                self.update_live(removed.guild_id.get(), |live| {
-                    live.set_member_roles(removed.user.id.get(), None);
-                });
+                if let Some(actor) = self.live_actor(removed.guild_id.get()) {
+                    actor.live.set_member_roles(removed.user.id.get(), None);
+                }
             }
             // A warm RESUME replays missed dispatches before RESUMED; only then
             // may cached occupancy become authoritative again. READY alone is
@@ -16436,24 +16436,18 @@ where
                 // A member outside voice may be absent from the last voice
                 // snapshot. Record this Discord member before handing off to
                 // the responder, so later member updates can supersede it.
-                if let (Some(guild), Some(member)) =
-                    (interaction_guild(&interaction), interaction.member.as_ref())
-                {
+                let actor = interaction_guild(&interaction)
+                    .and_then(|guild| self.runtime.live_actor(guild));
+                if let (Some(actor), Some(member)) = (actor, interaction.member.as_ref()) {
                     if let Some(user) = &member.user {
-                        let pending = cache
-                            .member(Id::new(guild), user.id)
-                            .is_none_or(|cached| cached.pending());
-                        self.runtime.update_live(guild, |live| {
-                            live.set_lobby_member_access(
-                                user.id.get(),
-                                LobbyMemberAccess {
-                                    roles: member.roles.clone(),
-                                    pending,
-                                    timeout_until: member.communication_disabled_until,
-                                    from_member_update: false,
-                                },
-                            );
-                        });
+                        actor.live.set_lobby_member_access(
+                            user.id.get(),
+                            LobbyMemberAccess {
+                                roles: member.roles.clone(),
+                                timeout_until: member.communication_disabled_until,
+                                ..Default::default()
+                            },
+                        );
                     }
                 }
             }
