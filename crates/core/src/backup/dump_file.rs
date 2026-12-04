@@ -365,6 +365,8 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     // historic archive. Only the replay cutoff is recoverable.
     "music_favorites",
     "music_member_settings",
+    // Member-linked playback is disposable and never replayed on restore.
+    "music_play_history",
     "steam_member_games",
     "steam_member_links",
     // INSERT is rewritten to a settled-reservation DELETE. No rows are stored.

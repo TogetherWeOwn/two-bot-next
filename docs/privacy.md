@@ -21,6 +21,13 @@ are outside this implementation's scope.
   cutoff, and no deletion request. Privacy-suppressed members can also remove
   favorites saved before they opted out. `/music remove-favorite` and
   `/music clear-favorites` work outside voice and acknowledge privately.
+- Server play history (`music_play_history`) keeps the newest 200 playback
+  starts per guild in two-bot Postgres. Rows hold the guild ID, MusicBrainz
+  recording ID, start time, playback source (queue, similar or radio), an
+  internal play ID and, when permitted, the queue requester's Discord ID.
+  `/privacy delete`, operator erasure and leaving the server remove the
+  member's requested plays. Clear history or guild purge removes the guild's
+  entries. The live queue stays in memory. Production use requires privacy v15.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -398,8 +405,8 @@ member to status rather than claiming a new pending queue. Requests persist to
 the same deletion-request ledger the scheduler drains — never the narrower opt-out
 purge. Status and completion-receipt reads use the same authenticated pair plus
 the request id, without the interaction token. Receipts name the erasable rows
-in the member erasure plan, including any saved music favorites and naming
-preference. They disclose the retained `retention_deletion_requests`
+in the member erasure plan, including saved music favorites, naming preferences
+and requested plays. They disclose the retained `retention_deletion_requests`
 request/receipt ledger, `privacy_opt_out_audit (member_id, actor)`, and any
 guild-scoped music digest and cutoff separately. The guild-purge queue has its
 own lifecycle. When the database is behind the binary (an unapplied migration or grant),
@@ -552,7 +559,7 @@ restored data to users. The erasure receipt deliberately does not retain a subje
 list. Backup destruction/rotation or a new retention policy is not authorized by
 this CLI.
 
-Logical bot archives exclude favorites and naming preferences. A logical
+Logical bot archives exclude favorites, naming preferences and play history. A logical
 restore clears those tables and merges the music fences, keeping the latest
 cutoff for each guild/member digest. Before reopening a restored database to
 music, verify its cutoffs include erasures after the recovery point and retire

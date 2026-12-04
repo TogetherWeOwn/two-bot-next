@@ -632,6 +632,10 @@
     "crates/cutover/migrations/0475_attendance_recovery_boundary.sql": {
       "sha256": "c67287ffe1412d04dd4191fe1b3ad5c4f4b5e3ae69f203c98c361f10876838bc",
       "justification": "Retain the first accepted recovery after omission as a historical attendance credit fence independent of positive refresh stamps; additive nullable timestamp, with a migration/old-archive restore boundary for evidence lacking recovery history, and no attendance backfill."
+    },
+    "crates/cutover/migrations/0506_music_play_history.sql": {
+      "sha256": "b6a10db1e2b99355ff280add9379c21037883af405e005f86da77de84991c889",
+      "justification": "Add bounded per-guild music playback history with member erasure coverage."
     }
   }
 }

@@ -8,6 +8,7 @@ use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{GatewaySessionStore, MusicDeparture};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::music_history::{self, HistoryEntry};
 use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
 use two_bot_cutover::retention::{
     fulfill_user_deletion, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
@@ -19,6 +20,74 @@ const OTHER_GUILD: &str = "1545644954272137298";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
+const PLAY: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7db";
+
+fn millis(interaction: u64) -> i64 {
+    i64::try_from((interaction >> 22) + 1_420_070_400_000).unwrap()
+}
+
+async fn play(pool: &PgPool, member: &str, requested: u64, played: u64) -> bool {
+    music_history::record(
+        pool,
+        GUILD,
+        PLAY,
+        &HistoryEntry {
+            recording_mbid: SONG.into(),
+            requester_user_id: Some(member.into()),
+            played_at_ms: millis(played),
+            source: "queue".into(),
+        },
+        Some(millis(requested)),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO music_play_history (guild_id, recording_mbid, played_at, source, play_id)
+         SELECT $1, $3::uuid, now() - n * interval '1 second', 'similar', gen_random_uuid()
+         FROM generate_series(1, 199) n
+         UNION ALL SELECT $2, $3::uuid, now(), 'radio', gen_random_uuid()",
+    )
+    .bind(GUILD)
+    .bind(OTHER_GUILD)
+    .bind(SONG)
+    .execute(pool)
+    .await
+    .unwrap();
+    join(pool, A).await;
+    join(pool, B).await;
+    let at = interaction(pool).await;
+    let (a, b) = tokio::join!(play(pool, A, at, at), play(pool, B, at, at + (1 << 22)));
+    assert!(a && b);
+    assert!(!play(pool, A, at, at).await);
+    let rows = music_history::recent(pool, GUILD).await.unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows[0].requester_user_id.as_deref(), Some(B));
+    assert_eq!(rows[1].requester_user_id.as_deref(), Some(A));
+    assert_eq!(rows[2].source, "similar");
+    assert!(rows
+        .windows(2)
+        .all(|pair| pair[0].played_at_ms > pair[1].played_at_ms));
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM music_play_history WHERE guild_id = $1")
+            .bind(GUILD)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 200);
+    music_history::clear(pool, GUILD).await.unwrap();
+    assert!(music_history::recent(pool, GUILD).await.unwrap().is_empty());
+    assert_eq!(
+        music_history::recent(pool, OTHER_GUILD).await.unwrap()[0].source,
+        "radio"
+    );
+    db.close().await.unwrap();
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Removal {
@@ -171,12 +240,14 @@ async fn prove(removal: Removal) {
     let early = interaction(pool).await;
     write_both(pool, A, early).await.unwrap();
     write_both(pool, B, early).await.unwrap();
+    assert!(play(pool, A, early, early).await);
     let b_before = state(pool, B).await;
     assert_eq!((b_before.0.len(), b_before.1), (2, false));
 
     // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
     remove(pool, removal, A).await;
+    assert!(music_history::recent(pool, GUILD).await.unwrap().is_empty());
     assert_eq!(state(pool, A).await, (vec![], true), "{removal:?}");
     assert_eq!(state(pool, B).await, b_before, "{removal:?} touched B");
 
@@ -191,6 +262,7 @@ async fn prove(removal: Removal) {
     assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
     join(pool, A).await;
     assert_eq!(write_both(pool, A, before_rejoin).await, not_member);
+    assert!(!play(pool, A, early, interaction(pool).await).await);
     assert!(state(pool, A).await.0.is_empty());
 
     // Leave → rejoin → new interaction writes again.
@@ -394,6 +466,8 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
     let at = interaction(pool).await;
     write_both(pool, A, at).await.unwrap();
     write_both(pool, B, at).await.unwrap();
+    assert!(play(pool, A, at, at).await);
+    assert!(play(pool, B, at, at + (1 << 22)).await);
     let saved_a = state(pool, A).await;
     let saved_b = state(pool, B).await;
     assert_eq!((saved_a.0.len(), saved_b.0.len()), (2, 2));
@@ -414,6 +488,7 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
             Some("fixture_hold_checkpoint")
         );
         assert_eq!(&state(pool, member).await, saved);
+        assert_eq!(music_history::recent(pool, GUILD).await.unwrap().len(), 2);
         assert!(!departed(pool, member).await);
         assert!(store.load().await.unwrap().is_none());
     }
@@ -427,6 +502,12 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
         DispatchAction::Apply
     );
     assert_eq!(state(pool, A).await, (vec![], false));
+    assert_eq!(
+        music_history::recent(pool, GUILD).await.unwrap()[0]
+            .requester_user_id
+            .as_deref(),
+        Some(B)
+    );
     assert!(departed(pool, A).await);
     assert_eq!(state(pool, B).await, saved_b);
     assert_eq!(store.load().await.unwrap().unwrap().sequence, 1);
@@ -435,6 +516,7 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
         DispatchAction::Apply
     );
     assert_eq!(state(pool, B).await, (vec![], true));
+    assert!(music_history::recent(pool, GUILD).await.unwrap().is_empty());
     assert!(departed(pool, B).await);
     assert_eq!(store.load().await.unwrap().unwrap().sequence, 2);
 }

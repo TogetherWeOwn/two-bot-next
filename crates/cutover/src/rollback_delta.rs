@@ -282,6 +282,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "music_favorites", measure: TableMeasure::Unmeasurable("member favorites have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_member_settings", measure: TableMeasure::Unmeasurable("naming preferences have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_member_erasure_fences", measure: TableMeasure::Columns(&["fenced_at"]) },
+    TableSpec { table: "music_play_history", measure: TableMeasure::Unmeasurable("excluded from logical archives to preserve erasures and DJ clears", DISPOSITION_ACCEPT_WITH_REASON) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     // Claim/start/stamp/takeover transitions rewrite claimed_at,
     // send_started_at and delivered_at without touching the others, so the
