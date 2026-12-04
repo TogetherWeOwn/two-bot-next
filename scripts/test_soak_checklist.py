@@ -214,17 +214,24 @@ class SoakChecklistTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TOG-10119"):
             validate(self.parity, data)
 
-    def test_rest_verification_propagates_either_failure(self):
+    def test_rest_verification_propagates_each_failure(self):
         entry = next(e for e in self.checklist["entries"] if e["id"] == "s6-01")
-        prefix = "python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test "
-        for first, second in ((0, 0), (17, 0), (0, 23)):
-            with self.subTest(first=first, second=second):
-                command = entry["verification"].replace(prefix + "executor_acceptance", f"(exit {first})")
-                command = command.replace(prefix + "executor_regressions", f"(exit {second})")
+        prefix = "python3 scripts/cargo_cache.py run -- test -p two-bot-discord "
+        targets = (
+            "--lib executor::tests::paced_gets_hold_110ms_floor -- --exact",
+            "--test executor_acceptance",
+            "--test executor_regressions",
+        )
+        for statuses in ((0, 0, 0), (13, 0, 0), (0, 17, 0), (0, 0, 23)):
+            with self.subTest(statuses=statuses):
+                command = entry["verification"]
+                for target, status in zip(targets, statuses, strict=True):
+                    self.assertIn(prefix + target, command)
+                    command = command.replace(prefix + target, f"(exit {status})")
                 self.assertNotIn("python3", command)
                 # Only exit-status doubles execute: no Cargo, DB or network.
                 result = subprocess.run(["sh", "-c", command], check=False)
-                self.assertEqual(result.returncode, first or second)
+                self.assertEqual(result.returncode, next((status for status in statuses if status), 0))
 
     def test_config_prose_is_covered(self):
         data = copy.deepcopy(self.checklist)
