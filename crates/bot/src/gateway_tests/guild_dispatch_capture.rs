@@ -45,6 +45,25 @@ async fn stored(db: &TestDb) -> Vec<String> {
         .unwrap()
 }
 
+/// Waits for the saved cursor to reach `sequence`, naming the cursor and the
+/// runner outcome when it does not.
+async fn reaches(db: &TestDb, runner: &mut JoinHandle<Result<(), sqlx::Error>>, sequence: u64) {
+    let saved = || async { db.store.load().await.unwrap().map(|saved| saved.sequence) };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while saved().await != Some(sequence) {
+        if runner.is_finished() {
+            let result = runner.await;
+            panic!("runner stopped at {:?}: {result:?}", saved().await);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cursor stuck at {:?}",
+            saved().await
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
@@ -68,9 +87,9 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
         ],
     )
     .await;
-    let runner = spawn_capturing(&db, &mock.url).await;
+    let mut runner = spawn_capturing(&db, &mock.url).await;
     assert_eq!(mock.authentication().await["op"], 2);
-    wait_sequence(&db.store, 8).await;
+    reaches(&db, &mut runner, 8).await;
     assert!(
         !runner.is_finished(),
         "a dropped frame never stops the runner"
@@ -108,7 +127,13 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
         .expect("a parse failure stops the runner")
         .unwrap()
         .unwrap_err();
-    assert!(error.to_string().contains("gateway dispatch parse failed"));
+    // The worker records the parse failure; the supervisor may report it as a
+    // stopped worker. Either way the cursor below proves where it stopped.
+    let error = error.to_string();
+    assert!(
+        error.contains("gateway dispatch parse failed") || error.contains("dispatch worker failed"),
+        "{error}"
+    );
     assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 3);
     assert_eq!(stored(&db).await, ["VOICE_CHANNEL_EFFECT_SEND"]);
     mock.task.abort();

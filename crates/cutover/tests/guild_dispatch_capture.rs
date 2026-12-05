@@ -235,7 +235,6 @@ async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() 
         let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
         let frames = frames();
         let mut cursor = session("sentinel-switch", 0, now_ms());
-        // Presence stays on: no raw guild dispatch belongs to that family.
         for (activity, voice) in [(false, true), (true, false), (false, false), (true, true)] {
             set_analytics_settings(&db, GUILD, true, activity, voice)
                 .await
@@ -257,11 +256,12 @@ async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() 
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             expected.sort();
-            let stored: Vec<String> =
-                sqlx::query_scalar("SELECT event_type FROM event_store ORDER BY event_type")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
+            // Sort in Rust: the database collation orders `_` differently.
+            let mut stored: Vec<String> = sqlx::query_scalar("SELECT event_type FROM event_store")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            stored.sort();
             assert_eq!(stored, expected, "activity={activity} voice={voice}");
             let leaked: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM event_store e WHERE to_jsonb(e)::text LIKE '%sentinel-%'",

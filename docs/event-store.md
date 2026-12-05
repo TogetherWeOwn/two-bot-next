@@ -117,16 +117,11 @@ with no member identity are still stored.
 | --- | --- |
 | Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI`, `TYPING_START_ROLLUP` |
 | Voice (`voice_enabled`) | `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE` |
-| Presence (`presence_enabled`) | None of these families |
 
 `MESSAGE_POLL_CREATE` is the stored name for a `MESSAGE_CREATE` that carries a
 poll, and `TYPING_START_ROLLUP` the name for `TYPING_START`. The lifecycle and
 channel-activity captures use the activity switch too. The cached audit-log
-capture is a separate path and ignores it.
-
-The [capture fixture](../crates/cutover/tests/guild_dispatch_capture.rs)
-turns each switch off against a disposable PostgreSQL database and checks the
-stored families and the cursor.
+capture ignores it, and no family here uses the presence switch.
 
 ### Reading `action_type`
 
@@ -157,17 +152,14 @@ cursor after the restart.
 | Frame | Effect |
 | --- | --- |
 | Gateway header that is not JSON or lacks a valid `op`, a HELLO with a zero heartbeat, or an op-9 packet with a bad flag | Stops the runner. The cursor holds at the last committed dispatch. |
-| Dispatch Twilight types (`GUILD_BAN_*`, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_*`, `AUTO_MODERATION_RULE_*`, `CHANNEL_PINS_UPDATE`, `WEBHOOKS_UPDATE`, `MESSAGE_CREATE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_*`) whose payload Twilight cannot parse | Stops the runner with `gateway dispatch parse failed` and holds the cursor. A frame that the automod, lifecycle or channel-activity capture already claimed is the one exception. |
+| Dispatch Twilight types (`GUILD_BAN_*`, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_*`, `AUTO_MODERATION_RULE_*`, `CHANNEL_PINS_UPDATE`, `WEBHOOKS_UPDATE`, `MESSAGE_CREATE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_*`) whose payload Twilight cannot parse | Stops the runner (the dispatch worker records `gateway dispatch parse failed`) and holds the cursor. A frame that the automod, lifecycle or channel-activity capture already claimed is the one exception. |
 | Dispatch only the collector reads (`GUILD_SOUNDBOARD_*`, `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE`, `AUTO_MODERATION_ACTION_EXECUTION`) with a payload the projection refuses | Stores nothing. The frame is not parsed as an event, so the cursor advances with the next commit. |
 | Typed dispatch Twilight accepts that the projection refuses (a missing field, another guild, more than 256 KiB) | Stores nothing and the cursor advances. |
 | `TYPING_START` or poll vote that fails projection | Stores nothing. These never reach the typed parser, so they cannot stop the runner. |
 
-The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) feeds
-every supported dispatch a truncated frame, a missing or mistyped `d`, a wrong
-or mistyped guild and an oversize frame and expects no row. The
+The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) and
 [gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)
-runs real websocket frames through the runner and checks which ones advance or
-hold the stored cursor.
+pin these rows and the cursor effects.
 
 ## Retention and erasure wiring
 
