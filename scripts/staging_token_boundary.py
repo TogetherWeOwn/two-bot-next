@@ -3,7 +3,7 @@
 
 The `staging` environment's token is scoped to the staging Worker scripts, so
 Cloudflare must answer 403 for every production script, for a read and for a
-write. The write probe sends an upload that can never succeed (no metadata), so
+write. The write probe sends an empty multipart body (no metadata and no module), so
 an unexpectedly authorized token gets a 400 validation error and changes
 nothing. Any answer other than 403 on a production script fails the check, as
 does a staging script the token cannot reach (a revoked token would otherwise
@@ -22,31 +22,25 @@ import sys
 import urllib.error
 import urllib.request
 
+import script_intake
+
 API = "https://api.cloudflare.com/client/v4"
 STAGING_WORKERS = ("two-bot-next-staging", "two-music-staging", "two-music-followups-staging")
 PRODUCTION_WORKERS = (
     "two-bot-next-production", "two-music-production", "two-music-followups-production",
     "two-web-next-production", "two-go-links",
 )
-# An upload without the required metadata part: authorization is checked first,
-# so only an unauthorized caller sees 403, and an authorized one cannot deploy.
-NEVER_VALID_UPLOAD = (
-    b'--b\r\nContent-Disposition: form-data; name="metadata"; filename="m.json"\r\n'
-    b"Content-Type: application/json\r\n\r\n{}\r\n--b--\r\n"
-)
+# An empty multipart body: no metadata part and no module, so there is nothing to
+# deploy. Authorization is checked first, so only an unauthorized caller sees 403.
+NEVER_VALID_UPLOAD = b"--b--\r\n"
 
 
 class Refused(Exception):
     pass
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _status(request: urllib.request.Request) -> int:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    opener = script_intake.no_redirect_opener(use_proxy=False)
     try:
         with opener.open(request, timeout=30) as response:
             return response.status

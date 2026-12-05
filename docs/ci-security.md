@@ -366,7 +366,8 @@ environment-scoped with no repository-level fallback:
   Staging jobs read `STAGING_CLOUDFLARE_API_TOKEN`, an account API token whose
   Worker permission is scoped per script (Individual Workers Editor) to
   `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
-  plus account-level Containers and Cloudchamber access for the staging rollout.
+  plus account-level Account Settings Read and Containers and Cloudchamber
+  access for the staging rollout.
   Cloudflare answers 403 for any production Worker script, read or write.
   Residual risk: Containers and Cloudchamber permissions are account-wide, so
   this token can still list (and, by the same grant, change) the production
@@ -378,8 +379,10 @@ environment-scoped with no repository-level fallback:
   Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
   is the live negative test (production Workers must answer 403, staging 200;
   it also reports the container read status as the residual); run it
-  with the staging token after any re-scope. A new staging Worker script is
-  not covered until the token's policy lists it. The offline regression
+  with the staging token after any re-scope. A new staging Worker script, including
+  `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
+  the token's policy lists it, and a Worker's first workers.dev deploy needs the
+  account subdomain read the token lacks. The offline regression
   rejects a staging job that reads `CLOUDFLARE_API_TOKEN` and any other job
   that reads either staging-only secret.
 - As an in-file backstop behind the Environment branch policy, each
