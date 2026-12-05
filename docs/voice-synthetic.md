@@ -131,7 +131,8 @@ the original grant. When voice is required, the first step checks that the
 grant has time for the entire attempt before checkout. The workflow checks both
 deadlines before every attempt and retry pause. The 480-second work cutoff
 covers the rename cooldown and room deletion wait. The separately bounded
-restoration reserve is 150 seconds.
+restoration reserve is 150 seconds. With naming enabled, the configured empty
+grace and delete slack must sum to less than 175 seconds.
 Evidence JSON is uploaded as the `voice-synthetic-<run id>` artifact for 14 days. A reusable
 workflow caller can provide the optional `artifact_invocation` label to append
 `-<label>` to that artifact and the `staging-use-voice-start-<run id>-<attempt>`

@@ -1325,7 +1325,8 @@ class OwnedRoomRegressionTest(unittest.TestCase):
 class RoomNamingTest(unittest.TestCase):
     def run_scenario(self, *, return_after=305, update_guild=owned.GUILD,
                      update_room=owned.OWN, empty_echo=True, empty_name=synth.EMPTY_NAME,
-                     extra_occupant=False, empty_read_error=False):
+                     extra_occupant=False, empty_read_error=None,
+                     between_names_occupant=False, late_occupant=False, gateway_closed=False):
         names = (synth.OCCUPIED_NAME, synth.EMPTY_NAME)
 
         def update(name, room=owned.OWN, guild=owned.GUILD):
@@ -1344,9 +1345,13 @@ class RoomNamingTest(unittest.TestCase):
              *([owned.voice_update(None)] if empty_echo else []), update(names[1])],
         ]
         if not empty_read_error:
-            batches.append([owned.voice_update(owned.OWN), update(names[0], update_room, update_guild)])
+            batches.append([
+                *([owned.voice_update(owned.OWN, user_id="901")] if between_names_occupant else []),
+                owned.voice_update(owned.OWN), update(names[0], update_room, update_guild),
+            ])
         batches.extend([
-            [owned.channel_create(owned.REJOIN), owned.voice_update(owned.REJOIN)],
+            [*([owned.voice_update(owned.OWN, user_id="901")] if late_occupant else []),
+             owned.channel_create(owned.REJOIN), owned.voice_update(owned.REJOIN)],
             [owned.channel_delete(owned.OWN), owned.channel_delete(owned.REJOIN)],
         ])
         session = owned.FakeSession(batches)
@@ -1358,10 +1363,12 @@ class RoomNamingTest(unittest.TestCase):
                 nonlocal now
                 if event["t"] == "CHANNEL_UPDATE":
                     empty = event["d"]["name"] == names[1]
+                    if gateway_closed and not empty:
+                        raise ConnectionError("gateway closed the session")
                     now = 100 + (0.5 if empty else return_after)
                     fake.rooms[owned.OWN]["name"] = empty_name if empty else names[0]
                     if empty and empty_read_error:
-                        fake.get_plan[f"/channels/{owned.OWN}"] = [("raise", TimeoutError())]
+                        fake.get_plan[f"/channels/{owned.OWN}"] = [("raise", empty_read_error)]
                 return until(event)
             return pump(receive, deadline)
 
@@ -1387,14 +1394,26 @@ class RoomNamingTest(unittest.TestCase):
         self.assertEqual([channel for _, channel in voices],
                          [owned.CREATOR, None, owned.OWN, owned.CREATOR, None])
 
-    def test_empty_name_read_timeout_preserves_other_checks(self):
-        code, evidence, _ = self.run_scenario(empty_read_error=True)
-        verdicts = owned.verdicts(evidence)
-        self.assertEqual(code, 1)
-        self.assertEqual(verdicts["empty-room-rename"], "FAIL")
-        self.assertIn("TimeoutError reading room name", owned.detail(evidence, "empty-room-rename"))
-        self.assertEqual(verdicts["rejoin"], "PASS")
-        self.assertEqual(verdicts["delete"], "PASS")
+    def test_empty_name_read_error_preserves_other_checks(self):
+        for error in (TimeoutError(), ValueError()):
+            with self.subTest(error=type(error)):
+                code, evidence, _ = self.run_scenario(empty_read_error=error)
+                verdicts = owned.verdicts(evidence)
+                self.assertEqual(code, 1)
+                self.assertEqual(verdicts["empty-room-rename"], "FAIL")
+                self.assertIn(f"{type(error).__name__} reading room name",
+                              owned.detail(evidence, "empty-room-rename"))
+                self.assertEqual(verdicts["rejoin"], "PASS")
+                self.assertEqual(verdicts["delete"], "PASS")
+
+    def test_unconfirmed_return_preserves_prior_readbacks(self):
+        for overrides in ({"late_occupant": True}, {"gateway_closed": True}):
+            with self.subTest(**overrides):
+                code, evidence, _ = self.run_scenario(**overrides)
+                self.assertEqual(code, 1)
+                self.assertEqual(owned.verdicts(evidence)["empty-room-rename"], "PASS")
+                self.assertEqual(owned.verdicts(evidence)["occupied-room-return"], "FAIL")
+                self.assertIsNone(evidence["room_naming"]["readbacks"][2])
 
     def test_invalid_transitions_fail(self):
         for overrides, failing_check in (
@@ -1405,6 +1424,7 @@ class RoomNamingTest(unittest.TestCase):
             ({"empty_echo": False}, "empty-room-rename"),
             ({"empty_name": "Wrong empty name"}, "empty-room-rename"),
             ({"extra_occupant": True}, "empty-room-rename"),
+            ({"between_names_occupant": True}, "empty-room-rename"),
         ):
             with self.subTest(**overrides):
                 code, evidence, _ = self.run_scenario(**overrides)

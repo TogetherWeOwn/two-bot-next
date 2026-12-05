@@ -938,6 +938,14 @@ def run_live(args, token):
         signal.signal(signal.SIGALRM, previous)
 
 
+def naming_interrupted(event, guild, room_id, bot_id):
+    data = event["d"]
+    return data.get("guild_id") == guild and (
+        (event["t"] == "CHANNEL_DELETE" and data.get("id") == room_id)
+        or (event["t"] == "VOICE_STATE_UPDATE" and data.get("channel_id") == room_id
+            and data.get("user_id") != bot_id))
+
+
 def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room):
     """Confirm names with a voice echo, a scoped channel update and a REST read."""
     readbacks = obs["room_naming"]["readbacks"]
@@ -949,20 +957,17 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
         data = event["d"]
         if data.get("guild_id") != guild:
             return
-        if event["t"] == "CHANNEL_DELETE" and data.get("id") == room_id:
-            interrupted = True
-        if event["t"] == "VOICE_STATE_UPDATE" and "channel_id" in data:
-            member = data.get("user_id")
-            if member == session.me:
-                occupied = data["channel_id"] == room_id
-            elif data["channel_id"] == room_id:
-                # Another occupant or an unattributed arrival invalidates the probe.
-                interrupted = True
+        interrupted |= naming_interrupted(event, guild, room_id, session.me)
+        if (event["t"] == "VOICE_STATE_UPDATE" and data.get("user_id") == session.me
+                and "channel_id" in data):
+            occupied = data["channel_id"] == room_id
 
     def readback(index):
         try:
             room = read_room()
-        except OSError as error:
+            if not isinstance(room, dict):
+                raise ValueError("room name readback was not an object")
+        except (OSError, http.client.HTTPException, ValueError) as error:
             obs["room_naming_note"] = f"{type(error).__name__} reading room name"
             return None
         observed = time.monotonic()
@@ -1020,6 +1025,9 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
     left = transition(1, None, EMPTY_NAME, 0)
     if left is not None and readbacks[1] and readbacks[1]["name"] == EMPTY_NAME:
         transition(2, room_id, OCCUPIED_NAME, left + RENAME_COOLDOWN_SECONDS)
+        if interrupted:
+            readbacks[1] = None
+            obs["rename_latency_ms"][0] = None
 
 
 def _exercise(args, token, restore_read):
@@ -1066,6 +1074,7 @@ def _exercise(args, token, restore_read):
     before, (received_before, refused_before) = sample_metrics()
     s = work(Session, token)
     joined = False
+    naming_active = False
     try:
         if not pump(lambda e: e["t"] == "GUILD_CREATE" and e["d"]["id"] == args.guild, time.monotonic() + 30):
             raise RuntimeError("the test bot is not in the staging guild (no GUILD_CREATE)")
@@ -1277,6 +1286,7 @@ def _exercise(args, token, restore_read):
             except Exception as exc:
                 obs["panel_note"] = f"{type(exc).__name__} reading the room name for the panel"
             if args.room_naming:
+                naming_active = True
                 observe_room_names(obs, s, args.guild, room_id, mark,
                                    lambda channel: work(s.voice, args.guild, channel), pump,
                                    lambda: rest(token, f"/channels/{room_id}"))
@@ -1290,6 +1300,16 @@ def _exercise(args, token, restore_read):
             rejoin_mark = len(s.events)
             work(s.voice, args.guild, args.creator)
             again = pump(landed((room_id,)), time.monotonic() + args.create_within)
+            if naming_active and obs["room_naming"]["readbacks"][2] and (
+                not again or any(naming_interrupted(e, args.guild, room_id, s.me)
+                                 for e in s.events[rejoin_mark:])
+            ):
+                # Check dispatches buffered during the final REST read before
+                # accepting its occupancy witness. The rejoin echo bounds them.
+                obs["room_naming"]["readbacks"][2] = None
+                obs["rename_latency_ms"][1] = None
+                obs["room_naming_note"] = "gateway could not confirm final room occupancy"
+            naming_active = False
             rejoin_to = again["d"]["channel_id"] if again else None
             if (rejoin_to is None or rejoin_to == args.creator
                     or rejoin_to == room_id or rejoin_to in pre_existing_ids):
@@ -1313,6 +1333,13 @@ def _exercise(args, token, restore_read):
         if room_id and obs.get("rejoin_room_id") and rejoin_mark is not None:
             if created_room(rejoin_mark, obs["rejoin_room_id"]) is None:
                 obs["rejoin_room_id"] = None
+    except (OSError, http.client.HTTPException, ValueError, DeadlineExceeded) as error:
+        if not naming_active:
+            raise
+        obs["room_naming_note"] = f"{type(error).__name__} during room naming or rejoin"
+        obs["room_naming"]["readbacks"][2] = None
+        obs["rename_latency_ms"][1] = None
+        return obs
     finally:
         if joined:
             try:
