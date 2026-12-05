@@ -37,7 +37,18 @@ jobs:
     # publication must be dispatched from main.
     if: ${{ !cancelled() && (inputs.dry_run == true || (inputs.release_tag != '' && github.ref == 'refs/heads/main')) }}
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]'
+      || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]'
+      || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -75,7 +86,18 @@ jobs:
     needs: [sbom-target, release-sbom]
     if: ${{ !cancelled() && needs.release-sbom.result == 'success' && needs.sbom-target.outputs.tag != '' }}
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]'
+      || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]'
+      || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -153,7 +175,18 @@ jobs:
     # A skipped or failed dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]'
+      || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]'
+      || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read

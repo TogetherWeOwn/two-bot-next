@@ -11,7 +11,7 @@ import unittest
 
 from ci.runner_policy import (
     IGNORED_DB_RUNTIME_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT,
-    PUBLIC_RUNNER, expected_runner,
+    PUBLIC_RUNNER, expected_runner, with_boat_main,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,7 +106,7 @@ class RepositoryWorkflowTests(unittest.TestCase):
 
 class CheckerMutationTests(unittest.TestCase):
     def test_blacksmith_route_is_exact_and_scoped_to_ignored_db_runtime(self):
-        canonical = workflow("ignored-db-runtime", IGNORED_DB_RUNTIME_RUNNER)
+        canonical = workflow("ignored-db-runtime", with_boat_main(IGNORED_DB_RUNTIME_RUNNER))
         self.assertEqual(violations(canonical, "check.yml"), [])
         self.assertTrue(violations(canonical, "nightly.yml"))
         self.assertTrue(violations(workflow("coverage-shard", IGNORED_DB_RUNTIME_RUNNER), "check.yml"))
@@ -121,7 +121,7 @@ class CheckerMutationTests(unittest.TestCase):
                 self.assertTrue(violations(mutated, "check.yml"))
 
     def test_pr_gate_blacksmith_route_rejects_unapproved_jobs_and_missing_guards(self):
-        self.assertEqual(violations(workflow("ci-ok", PR_GATE_RUNNER), "check.yml"), [])
+        self.assertEqual(violations(workflow("ci-ok", with_boat_main(PR_GATE_RUNNER)), "check.yml"), [])
         self.assertTrue(violations(workflow("ci-ok", PUBLIC_RUNNER), "check.yml"))
         self.assertTrue(violations(workflow("container", PR_GATE_RUNNER), "check.yml"))
         self.assertTrue(violations(workflow("gitleaks", PR_GATE_RUNNER), "nightly.yml"))
