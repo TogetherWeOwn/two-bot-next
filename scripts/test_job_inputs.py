@@ -1095,7 +1095,10 @@ class WorkflowSurfaceTests(unittest.TestCase):
         # level (a `paths:` filter or job-level selector `if:` would strand
         # the gate). Fast-pass is per-step so the check always reports.
         head = self.text.split("\n  worker:")[1].split("steps:", 1)[0]
-        self.assertIn("always()", head)
+        # `!cancelled()` (cheap-gates-first, #3210) keeps the job running
+        # after failed or skipped needs, exactly as `always()` did, while
+        # letting a superseded run stop.
+        self.assertTrue("always()" in head or "!cancelled()" in head, head)
         self.assertNotIn("outputs.worker != 'false'", head,
                          "worker must not skip at the job level")
 
