@@ -173,6 +173,10 @@ impl Queue {
         self.bump();
     }
 
+    pub fn loop_mode(&self) -> LoopMode {
+        self.loop_mode
+    }
+
     pub fn seek(&mut self, position: Duration) -> bool {
         if self.current().is_none_or(|track| position > track.duration) {
             return false;

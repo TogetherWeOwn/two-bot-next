@@ -671,7 +671,7 @@ impl OnboardingRuntime {
         now_secs: i64,
         at: &str,
     ) -> Result<(), RuntimeError> {
-        if config.gates.dry_run && config.gates.mode != OnboardingMode::Session {
+        if welcome_delivery_disabled(config) {
             return Ok(());
         }
         let guild = config.guild_id.to_string();
@@ -682,12 +682,10 @@ impl OnboardingRuntime {
         {
             return Ok(());
         }
-        let channels = if config.gates.mode == OnboardingMode::Anchor {
-            config.anchor_channel_id.into_iter().collect::<Vec<_>>()
-        } else {
-            config.landing_channel_ids.clone()
-        };
-        let Some(channel) = self.first_postable(config, &channels).await? else {
+        let Some(channel) = self
+            .first_postable(config, welcome_channels(config))
+            .await?
+        else {
             return Ok(());
         };
         // Fresh membership before the prompt lock. Proven absence, a pending
@@ -1405,6 +1403,18 @@ fn reopen_kind(interaction: &Interaction) -> Option<PickerKind> {
         CommandOptionValue::String(kind) if kind == "games" => Some(PickerKind::Games),
         CommandOptionValue::String(kind) if kind == "session" => Some(PickerKind::Session),
         _ => None,
+    }
+}
+
+fn welcome_delivery_disabled(config: &OnboardingConfig) -> bool {
+    config.gates.dry_run && config.gates.mode != OnboardingMode::Session
+}
+
+fn welcome_channels(config: &OnboardingConfig) -> &[u64] {
+    if config.gates.mode == OnboardingMode::Anchor {
+        config.anchor_channel_id.as_slice()
+    } else {
+        &config.landing_channel_ids
     }
 }
 

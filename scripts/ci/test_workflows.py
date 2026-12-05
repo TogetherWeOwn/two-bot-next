@@ -120,6 +120,7 @@ JOB_INVENTORY = {
     PRE_REAPER: {"sweep"},
     # Manual read-only staging ownership status read; pinned shape below.
     "staging-ownership-status.yml": {"status", "inventory"},
+    "staging-ownership-reconcile.yml": {"reconcile"},
     "production-ownership-status.yml": {"guard", "status"},
     # Manual gradual-promote proof caller (passive until the synthetic
     # fixture lands); pinned shape below.
@@ -5394,6 +5395,11 @@ def workflow_policy_errors(workflows):
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
             if workflow != json.loads(contract.read_text()):
                 errors.append(f"{name}: expected the reviewed protected GET-only job graph")
+            continue
+        if name == "staging-ownership-reconcile.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "2e90e9e11533c985b239820e91ffb2cfab50f6ec5b4dd1bce0e45835575877f8":
+                errors.append(f"{name}: protected staging handoff graph changed")
             continue
         for job_id, job in jobs.items():
             if name == "deploy-staging.yml" and job_id == "schema-gate":
@@ -13314,8 +13320,9 @@ for (const optIn of ["false", "true"]) {
                     elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
                         # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}
-                    elif name == "production-ownership-status.yml" or (name, job_id) == (
-                        "staging-ownership-status.yml", "inventory"
+                    elif name == "production-ownership-status.yml" or (name, job_id) in (
+                        ("staging-ownership-status.yml", "inventory"),
+                        ("staging-ownership-reconcile.yml", "reconcile"),
                     ):
                         expected["actions"] = "read"
                     elif (name, job_id) == ("deploy-production.yml", "recheck"):
