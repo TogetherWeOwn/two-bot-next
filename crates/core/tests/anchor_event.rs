@@ -255,5 +255,3 @@ fn module_reads_no_clock_env_or_network() {
         assert!(!source.contains(banned), "anchor_event.rs uses {banned}");
     }
 }
-
-// Hosted CI selector proof marker.
