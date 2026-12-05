@@ -636,6 +636,10 @@ pub fn core_commands() -> Vec<CommandDefinition> {
 
 /// Staff overview, published only when the home guild's capture is active.
 pub(crate) fn home_stats_command() -> CommandDefinition {
+    let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
+        name: name.to_owned(),
+        value: name.to_ascii_lowercase(),
+    });
     CommandDefinition::new("stats", "Show this server's recent activity privately.")
         .permissions(PERM_MANAGE_GUILD)
         .options(vec![CommandOption::new(
@@ -643,15 +647,7 @@ pub(crate) fn home_stats_command() -> CommandDefinition {
             "Activity window (default: week).",
             CommandOptionType::String,
         )
-        .choices(
-            [("Day", "day"), ("Week", "week"), ("Month", "month")]
-                .into_iter()
-                .map(|(name, value)| CommandChoice {
-                    name: name.to_owned(),
-                    value: value.to_owned(),
-                })
-                .collect(),
-        )])
+        .choices(choices.into())])
 }
 
 /// Discovery reply entry point, shared by the registry golden fixture.

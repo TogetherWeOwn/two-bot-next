@@ -133,7 +133,8 @@ The reader has a two-second deadline and does not run as a background job.
 In the home guild, `/stats` replies privately to staff with Manage Server
 or Administrator and defaults to Week. It appears when message, membership
 and voice capture are on and retention is executing. The built-in takes
-precedence over a saved custom command named `stats`.
+precedence over a saved custom `stats`. The gateway owns publication for the
+complete registry. Early boot sync yields to it while capture is active in TWO.
 
 The overview reads captured activity for the past 24 hours, 7 days or 30
 days. It counts distinct message IDs, membership joins and leaves, and

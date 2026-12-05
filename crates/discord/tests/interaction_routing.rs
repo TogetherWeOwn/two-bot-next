@@ -390,9 +390,10 @@ fn twilight_publication_permissions_equal_the_runtime_matrix() {
     assert_eq!(COMMAND_PERMISSIONS.len(), 54);
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(PREFLIGHT_APP_ID);
+    router.enable_home_stats(PREFLIGHT_APP_ID);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 48);
+    assert_eq!(commands.len(), 49);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(

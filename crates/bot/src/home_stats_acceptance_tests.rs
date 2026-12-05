@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 use super::*;
 use crate::home_stats_command;
 use serde_json::{json, Value};
@@ -60,6 +58,7 @@ fn publication_requires_capture_and_the_home_guild_identity() {
 async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
         assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        eprintln!("SKIP: /stats integration requires disposable TWO_TEST_DATABASE_URL");
         return;
     };
     let fixture =

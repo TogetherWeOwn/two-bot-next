@@ -18,16 +18,16 @@ pub(crate) fn enable(
     application_id: Option<u64>,
     setting: impl Fn(&str) -> Option<String>,
 ) {
-    let Some(application_id) = application_id else {
-        return;
-    };
-    let retention = setting(crate::retention_jobs::MODE_SETTING);
-    if CAPTURE_SETTINGS
-        .iter()
-        .all(|name| two_bot::event_capture::enabled(setting(name).as_deref(), retention.as_deref()))
-    {
+    if let Some(application_id) = application_id.filter(|_| capture_enabled(setting)) {
         router.enable_home_stats(application_id);
     }
+}
+
+pub(crate) fn capture_enabled(setting: impl Fn(&str) -> Option<String>) -> bool {
+    let retention = setting(crate::retention_jobs::MODE_SETTING);
+    CAPTURE_SETTINGS
+        .iter()
+        .all(|name| two_bot::event_capture::enabled(setting(name).as_deref(), retention.as_deref()))
 }
 
 fn range(interaction: &Interaction) -> Option<Range> {

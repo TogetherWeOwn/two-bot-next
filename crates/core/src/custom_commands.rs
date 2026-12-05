@@ -1858,7 +1858,7 @@ mod tests {
         let published: HashSet<_> = definitions.iter().map(|def| def.name.clone()).collect();
         // `templateassistant`, `lockdown-preview`, and `automod-preview` are
         // unpublished until their slices land, but the names stay squatted:
-        // reservations cover the publish set, the held names and
+        // reservations cover the publish set plus those held names and
         // `music` and `stats`. Capacity math counts only the publishable set, so unused
         // slots keep accepting custom commands; the held names rejoin the
         // budget when published.

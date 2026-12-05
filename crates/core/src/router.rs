@@ -579,6 +579,11 @@ impl InteractionRouter {
     }
 
     #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
+    }
+
+    #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
         let taken = self.music_taken.load(Acquire);
         self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
@@ -1000,7 +1005,7 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
-            "stats" if self.home_stats.get().is_some() => Row {
+            "stats" if self.home_stats_enabled() => Row {
                 handler: HandlerId::HomeStats,
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
@@ -1233,7 +1238,7 @@ impl InteractionRouter {
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
         }
-        if self.home_stats.get().is_some() {
+        if self.home_stats_enabled() {
             reserved.insert("stats".to_owned());
         }
         if self.lobby_beacon.get().is_some() {
@@ -1438,7 +1443,7 @@ impl InteractionRouter {
                 .permissions(PERM_MODERATE_MEMBERS),
             );
         }
-        if self.home_stats.get().is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
             merged.commands.push(crate::commands::home_stats_command());
         }
         Ok(merged)
@@ -2159,7 +2164,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,
