@@ -3,7 +3,8 @@
 
 Generalizes the merged TOG-12056 container-inputs pattern to the whole
 matrix: PRs that touch only worker UI or unrelated docs skip the ~30-minute
-Rust jobs, and Rust-only PRs skip the worker job. Fail-closed end to end:
+Rust jobs, and PRs limited to Rust source changes can use a focused Worker
+drift test. Fail-closed end to end:
 any unrecognized path selects every job, so release-candidate and staging
 validation (push to main always selects everything) never lose coverage.
 
@@ -12,6 +13,8 @@ Job map (each a pure function of the changed paths):
   ``community-db`` and ``feeds-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
+- ``worker-drift-only``: run the standalone environment drift test in
+  place of the npm steps. Other Worker checks still follow ``worker``.
 - ``parity``: the ``parity-docs`` job (baseline ancestry + link guard).
 - ``supply``: the ``supply-chain`` SBOM/vulnerability scan. Runs when Rust
   code, dependency manifests, the runtime image inputs, ``.github/**`` or
@@ -48,8 +51,9 @@ Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
   ANY docs/ change still selects ``worker`` because
   wrangler/test/runbook.test.ts asserts on the docs/ directory listing
   itself.
-- The worker drift test (wrangler/test/container-env.test.ts) reads every
-  ``TWO_*`` name in crates/ and src/, so Rust changes select ``worker``.
+- The Worker drift test (wrangler/test/container-env-drift.test.ts) reads
+  every ``TWO_*`` name in crates/ and src/, so changes there select ``worker``.
+  Rust sources read by other Worker tests also need the full npm suite.
 - The corpus test (crates/core/tests/voice_template_corpus.rs) includes
   tests/voice_templates/corpus.json, and validate.py pins docs/voice-rooms.md:
   both select ``rust``. Coverage and validator assets under
@@ -94,8 +98,9 @@ MIGRATIONS = "migrations"
 WORKFLOW_FIXTURES = "workflow-fixtures"
 NEXTEST = "nextest"
 FUZZ = "fuzz"
+WORKER_DRIFT_ONLY = "worker-drift-only"
 OUTPUTS = (RUST, WORKER, PARITY, SUPPLY, DOCS, VOICE, DB_COMPAT, MIGRATIONS, WORKFLOW_FIXTURES,
-           NEXTEST, FUZZ)
+           NEXTEST, WORKER_DRIFT_ONLY, FUZZ)
 ALL_JOBS = frozenset({RUST, WORKER, PARITY, SUPPLY})
 NO_JOBS = frozenset()
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -127,7 +132,7 @@ SELECTOR_EXACT = frozenset({
 })
 
 # Rust sources and their fixtures: the worker drift test
-# (wrangler/test/container-env.test.ts) reads every TWO_* name in crates/
+# (wrangler/test/container-env-drift.test.ts) reads every TWO_* name in crates/
 # AND src/, so Rust changes select the worker job too. The legacy-registry
 # fixture is read by the parity job as well.
 RUST_PREFIXES = (
@@ -137,6 +142,31 @@ RUST_WORKER_PREFIXES = (
     "crates/",
     "src/",
 )
+# Other Worker assertions read these Rust files directly. The alert job
+# catalog also reads constants from every immediate child of crates/core/src.
+WORKER_RUST_INPUTS = frozenset({
+    "crates/bot/src/automod_gateway.rs",
+    "crates/bot/src/backup_cli.rs",
+    "crates/bot/src/command_runtime.rs",
+    "crates/bot/src/community_jobs.rs",
+    "crates/bot/src/community_scorecard_retry.rs",
+    "crates/bot/src/feed_jobs.rs",
+    "crates/bot/src/gateway.rs",
+    "crates/bot/src/gateway_failure.rs",
+    "crates/bot/src/jobs.rs",
+    "crates/bot/src/lfg_jobs.rs",
+    "crates/bot/src/main.rs",
+    "crates/bot/src/member_runtime.rs",
+    "crates/bot/src/restore_drill.rs",
+    "crates/bot/src/self_role_handlers.rs",
+    "crates/bot/src/server.rs",
+    "crates/bot/src/shutdown.rs",
+    "crates/bot/src/voice_snapshot.rs",
+    "crates/bot/src/website_jobs.rs",
+    "crates/core/src/backup/dump_file.rs",
+    "crates/core/src/send_admission/postgres.rs",
+    "crates/discord/src/ratelimit_guard.rs",
+})
 TESTS_PREFIX = "tests/"
 
 # Voice-template fixtures: only the corpus is compiled into Rust tests via
@@ -594,9 +624,14 @@ def workflow_selection(changed, uncertain):
     full = (bool(uncertain) or not changed
             or any(classify(path) == ALL_JOBS for path in changed))
     if full:
-        return ({job: job != DOCS or jobs[DOCS] for job in OUTPUTS}
-                | {NEXTEST: nextest, FUZZ: fuzz})
+        return dict.fromkeys(OUTPUTS, True) | {
+            DOCS: jobs[DOCS], NEXTEST: nextest, WORKER_DRIFT_ONLY: False, FUZZ: fuzz,
+        }
 
+    jobs[WORKER_DRIFT_ONLY] = all(
+        path.startswith(RUST_WORKER_PREFIXES) and path.endswith(".rs")
+        and path not in WORKER_RUST_INPUTS and Path(path).parent != Path("crates/core/src")
+        for path in changed)
     jobs[VOICE] = voice_selected(changed)
     jobs[DB_COMPAT] = jobs[MIGRATIONS] = db_compat_selected(changed)
     # test_workflows.py reads this guide. Keep its suite on every code change

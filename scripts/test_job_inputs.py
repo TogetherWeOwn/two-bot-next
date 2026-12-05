@@ -31,6 +31,8 @@ CHECK_YML = ROOT / ".github/workflows/check.yml"
 DOCS_PREFIX = inputs.DOCS_PREFIX
 RUST, WORKER, PARITY = inputs.RUST, inputs.WORKER, inputs.PARITY
 SUPPLY, DOCS = inputs.SUPPLY, inputs.DOCS
+WORKER_DRIFT_ONLY = inputs.WORKER_DRIFT_ONLY
+FULL_PLAN_EXCEPTIONS = {inputs.NEXTEST, WORKER_DRIFT_ONLY}
 
 
 def jobs(paths):
@@ -362,6 +364,7 @@ class SelectionTests(unittest.TestCase):
                 printed.assert_any_call("db-compat=false")
                 printed.assert_any_call("migrations=false")
                 printed.assert_any_call("workflow-fixtures=true")
+                printed.assert_any_call("worker-drift-only=false")
 
     def test_cli_job_flag_prints_single_value(self):
         with patch.object(inputs, "git_changes", return_value=(["docs/gateway-recovery.md"], [])):
@@ -380,7 +383,7 @@ class SelectionTests(unittest.TestCase):
             with patch("builtins.print") as printed:
                 self.assertEqual(inputs.main(["--base-ref", "a", "--head-ref", "b"]), 0)
                 for job in inputs.OUTPUTS:
-                    printed.assert_any_call(f"{job}={'false' if job == inputs.NEXTEST else 'true'}")
+                    printed.assert_any_call(f"{job}={'false' if job in FULL_PLAN_EXCEPTIONS else 'true'}")
 
     def test_cli_fails_closed_when_diff_is_undecidable(self):
         with patch.object(inputs, "git_changes",
@@ -398,7 +401,24 @@ class SelectionTests(unittest.TestCase):
                 selection = inputs.workflow_selection(paths, [])
                 self.assertEqual({job for job, selected in selection.items() if selected}
                                  - {DOCS, inputs.FUZZ},
-                                 set(inputs.OUTPUTS) - {DOCS, inputs.NEXTEST, inputs.FUZZ})
+                                 set(inputs.OUTPUTS) - {DOCS, inputs.FUZZ} - FULL_PLAN_EXCEPTIONS)
+
+    def test_only_plain_rust_source_diffs_select_worker_drift_only(self):
+        rust = "crates/store/src/web.rs"
+        for paths, uncertain, want_worker, want_drift in (
+            ([rust, "src/lib.rs"], [], True, True),
+            ([rust, "wrangler/src/index.ts"], [], True, False),
+            (["wrangler/src/index.ts"], [], True, False),
+            ([rust, "docs/runbook.md"], [], True, False),
+            ([rust, "crates/bot/src/main.rs"], [], True, False),
+            ([rust, "crates/core/src/new_cadence.rs"], [], True, False),
+            ([rust, "crates/core/Cargo.toml"], [], True, False),
+            ([rust], ["crates/store/src/old.rs"], True, False),
+            (["Dockerfile"], [], False, False),
+        ):
+            with self.subTest(paths=paths, uncertain=uncertain):
+                plan = inputs.workflow_selection(paths, uncertain)
+                self.assertEqual((plan[WORKER], plan[WORKER_DRIFT_ONLY]), (want_worker, want_drift))
 
     def test_nextest_follows_only_its_own_inputs(self):
         # The full plan never drags in the 13-minute nextest lane; a change,
@@ -560,7 +580,8 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.assertCountEqual(changed, ["other.md", "renamed.md"])
         self.assertCountEqual(uncertain, ["guide.md", "alias.md"])
         plan = inputs.workflow_selection(changed, uncertain)
-        self.assertFalse(plan.pop(inputs.NEXTEST))
+        for key in FULL_PLAN_EXCEPTIONS:
+            self.assertFalse(plan.pop(key))
         self.assertTrue(all(plan.values()))
 
     def test_supply_deferral_is_draft_only_and_bound_to_both_trees(self):
@@ -712,7 +733,7 @@ class GitCandidateSelectionTests(unittest.TestCase):
                 self.assertEqual(inputs.draft_can_defer_sbom(
                     self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
 
-    def test_ready_markdown_pr_uses_the_event_base_selector(self):
+    def test_ready_pr_uses_the_event_base_selector_for_narrow_plans(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
         path.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
@@ -726,18 +747,28 @@ class GitCandidateSelectionTests(unittest.TestCase):
         worker.parent.mkdir(parents=True)
         worker.write_text("export const active = true;\n")
         mixed_head = self.commit("worker change")
+        self.git("switch", "-qc", "rust", base)
+        rust = self.root / "crates/store/src/fixture.rs"
+        rust.parent.mkdir(parents=True)
+        rust.write_text("pub const ACTIVE: bool = true;\n")
+        rust_head = self.commit("rust source change")
         self.git("switch", "-q", "main")
         self.git("merge", "-q", "--no-ff", head, "-m", "docs candidate")
         merge = self.git("rev-parse", "HEAD")
         self.git("switch", "-q", "--detach", base)
         self.git("merge", "-q", "--no-ff", mixed_head, "-m", "mixed candidate")
         mixed_merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", rust_head, "-m", "rust candidate")
+        rust_merge = self.git("rev-parse", "HEAD")
 
         # A checkout-local copy cannot decide which suites run.
-        for checkout, candidate, candidate_head, expected in (
-            (merge, merge, head, "false"),
-            (merge, head, head, "true"),
-            (mixed_merge, mixed_merge, mixed_head, "true"),
+        for checkout, candidate, candidate_head, expected, drift in (
+            (merge, merge, head, "false", "false"),
+            (merge, head, head, "true", "false"),
+            (mixed_merge, mixed_merge, mixed_head, "true", "false"),
+            (rust_merge, rust_merge, rust_head, "true", "true"),
+            (rust_merge, rust_head, rust_head, "true", "false"),
         ):
             with self.subTest(candidate=candidate, head=candidate_head):
                 self.git("switch", "-q", "--detach", checkout)
@@ -746,6 +777,7 @@ class GitCandidateSelectionTests(unittest.TestCase):
                 self.assertEqual(plan.pop("full-suite"), expected)
                 self.assertEqual(tuple(plan), inputs.OUTPUTS)
                 self.assertEqual(plan[inputs.FUZZ], "true")
+                self.assertEqual(plan[WORKER_DRIFT_ONLY], drift, plan)
                 for lane in (RUST, WORKER, SUPPLY, inputs.MIGRATIONS, inputs.DB_COMPAT,
                              inputs.WORKFLOW_FIXTURES):
                     self.assertEqual(plan[lane], expected, lane)
@@ -973,6 +1005,20 @@ class ReaderCoverageTests(unittest.TestCase):
             with self.subTest(doc=literal):
                 self.assertEqual(inputs.classify(literal), {WORKER}, literal)
 
+    def test_wrangler_rust_reads_keep_the_npm_suite(self):
+        readers = set()
+        for test_path in (ROOT / "wrangler/test").rglob("*.ts"):
+            for line in test_path.read_text().splitlines():
+                if not line.lstrip().startswith(("//", "*")):
+                    readers.update(re.findall(
+                        r"""["'`](?:\.\./)*((?:crates|src)/[\w./-]+\.rs)["'`]""", line))
+        self.assertIn("crates/bot/src/server.rs", readers)
+        for path in sorted(readers):
+            with self.subTest(path=path):
+                plan = inputs.workflow_selection([path], [])
+                self.assertTrue(plan[WORKER])
+                self.assertFalse(plan[WORKER_DRIFT_ONLY])
+
     def test_soak_docs_reach_rust(self):
         for literal in ("docs/soak-checklist.json", "docs/soak-checklist.md",
                         "docs/parity.md"):
@@ -1100,19 +1146,19 @@ class WorkflowSurfaceTests(unittest.TestCase):
                          "worker must not skip at the job level")
 
     def test_worker_fast_pass_and_selector_guard(self):
-        body = self.text.split("\n  worker:")[1]
+        body = self.job_text(self.text, "worker")
         self.assertIn("Docs/asset-only fast pass", body)
         self.assertIn("needs.job-inputs.outputs.worker == 'false'", body)
         self.assertIn("require job inputs selection to pass", body)
-        self.assertIn("needs.job-inputs.result != 'success'", body)
+        self.assertIn("${{ needs.job-inputs.result }}", body)
 
     def test_worker_heavy_steps_are_gated(self):
-        body = self.text.split("\n  worker:")[1]
-        # setup-node, npm ci/typecheck/test, env bindings, verifications.
+        body = self.job_text(self.text, "worker")
+        # Env bindings and offline verifications keep their Worker-only guard.
         gated = [line for line in body.splitlines()
                  if "needs.job-inputs.outputs.worker != 'false'" in line]
-        self.assertGreaterEqual(len(gated), 10,
-                                "every heavy worker step needs the selector guard")
+        self.assertGreaterEqual(len(gated), 9,
+                                "the offline verifications keep their selector guard")
 
     def test_staging_rollout_suite_stays_unconditional(self):
         # The offline suite pins its worker step with no `if:`

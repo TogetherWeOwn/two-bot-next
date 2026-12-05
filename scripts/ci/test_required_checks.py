@@ -34,7 +34,7 @@ WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workf
 NEXTEST_IF = ("needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' "
               "|| github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')")
 # job-inputs mode outputs: the harness sets these explicitly, never to `selected`.
-MODE_DEFAULTS = {"REUSE": "false", "FULL_SUITE": "false"}
+MODE_DEFAULTS = {"REUSE": "false", "FULL_SUITE": "false", "WORKER_DRIFT_ONLY": "false"}
 TREE_A = "a" * 40
 RECORD = {"reuse": "true", "reason": "fixture", "source-sha": "b" * 40, "source-pr": "12",
           "source-run-id": "345", "source-run-attempt": "1", "main-tree": TREE_A, "source-tree": TREE_A}
@@ -480,6 +480,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual((code, outputs.get("full-attest")), (0, "true"))
         for label, mode, results, selected in (
             ("draft head", {**ready, "FULL_SUITE": "false"}, plain, "true"),
+            ("Worker drift only", {**ready, "WORKER_DRIFT_ONLY": "true"}, plain, "true"),
             ("affected coverage", {**ready, "COVERAGE_WIDENED": "false"}, plain, "true"),
             ("main push", {**ready, "EVENT_NAME": "push"}, plain, "true"),
             ("deselected lane", ready, {**plain, "fuzz-compile": "skipped"}, "false"),

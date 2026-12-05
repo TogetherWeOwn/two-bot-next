@@ -742,9 +742,12 @@ explicit opt-ins until migrated separately.
 The `wrangler/` Worker/DO wrapper has its own `npm ci`, `npm run typecheck`
 and `npm test`. The `worker check` lane in `.github/workflows/check.yml` also
 runs `npm audit --audit-level=high --include=dev --json` from `wrangler/` before
-installation whenever worker inputs are selected (including full main and
-scheduled runs). It audits the committed lockfile, including dev tooling, and
-prints npm's machine-readable JSON report directly in the CI step log. High or
+installation on full Worker runs, including full main and scheduled runs.
+A verified PR limited to regular Rust source additions or edits uses the
+standalone environment allowlist test when those files have no other Worker
+test readers. It skips the npm steps and cannot supply full-suite evidence
+for main's tree-reuse gate. The audit checks the committed lockfile, including
+dev tooling, and prints npm's machine-readable JSON report in the CI step log. High or
 critical advisories and registry errors fail the lane and therefore `ci-ok`;
 low/moderate advisories remain visible but do not fail it. There are no audit
 suppressions. Fix new high/critical findings before merging; any proposed
