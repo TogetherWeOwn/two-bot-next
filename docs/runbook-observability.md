@@ -98,8 +98,8 @@ serving version and Cloudflare's settings. The **Verify the served version**
 step emits `production serves <version> tagged <sha>` after checking the
 public Worker's single serving version. The receipt requires both lines
 with the same source SHA and distinct version IDs. The relay line records
-the deploy verifier's affirmative telemetry-off readback. The job summary
-alone carries the source SHA and leaves out both version IDs.
+the deploy verifier's affirmative telemetry-off readback at deploy time.
+The job summary alone carries the source SHA and leaves out both version IDs.
 
 ### Capture the public settings
 
@@ -135,9 +135,15 @@ gh run view "$run_id" -R TogetherWeOwn/two-bot-next --job "$job_id" --attempt 1 
     --public-settings public-settings.json > music-launch-receipt.json
 ```
 
-Keep the generated JSON and UTC capture time. The receipt command reads local
-input and emits only the version IDs, source SHA, job link, settings and
-correlation fields.
+If `gh run view --log` labels either step `UNKNOWN STEP`, retry with a current
+GitHub CLI. If the labels are still missing, copy the two proof lines from
+their named steps in the job page into the tab-separated format shown in the
+[deploy fixture](../scripts/fixtures/music-launch/deploy.txt) and feed that file
+to the receipt command.
+
+Keep the generated JSON and UTC public settings capture time. The receipt
+command reads local input and emits only the version IDs, source SHA, job link,
+settings and correlation fields.
 
 ### Join an expired playback card to Logs and Traces
 
@@ -149,7 +155,7 @@ reference. Record the actual matches from the live watch alongside the receipt.
 | Evidence | Field to record |
 | --- | --- |
 | Discord refusal | The 26-character value after `Ref:` |
-| Worker response, where available | The matching `x-request-id` |
+| Worker response captured by the signed fixture | The matching `x-request-id` |
 | Public Worker Logs | `event = music_interaction_refused` and `request_id = <Ref>` |
 | Public Worker Traces | Ray ID and sampled trace ID from the matching invocation |
 | Public Worker Logs on relay failure | `event = music_followup_failed` and the same `request_id`, when emitted |
