@@ -44,7 +44,7 @@ function route({ url, method }: Request) {
 export default {
   fetch: (request: Request, env: SmokeEnv & InteractionEnv, ctx: ExecutionContext) =>
     withRequestId(request, (incoming, requestId) => isSmoke(incoming)
-      ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId)),
+      ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId), ctx),
 } satisfies ExportedHandler<SmokeEnv & InteractionEnv>;
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */

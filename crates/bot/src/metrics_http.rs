@@ -9,6 +9,12 @@ use axum::{http::header, routing::get, Router};
 use sqlx::PgPool;
 use two_bot_core::metrics;
 
+// Match the Worker's metrics proxy cap. Allowlisted command outcomes can
+// push a populated scrape past 64 KiB. The cardinality and populated-byte
+// budget tests independently guard exposition growth.
+#[cfg(test)]
+pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 96 * 1024;
+
 fn pool_slot() -> &'static RwLock<Option<PgPool>> {
     static POOL: OnceLock<RwLock<Option<PgPool>>> = OnceLock::new();
     POOL.get_or_init(|| RwLock::new(None))
@@ -153,7 +159,7 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         String::from_utf8(
-            to_bytes(response.into_body(), 65_536)
+            to_bytes(response.into_body(), MAX_TEST_SCRAPE_BYTES)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -282,7 +288,7 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let text = String::from_utf8(
-            to_bytes(response.into_body(), 65_536)
+            to_bytes(response.into_body(), MAX_TEST_SCRAPE_BYTES)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -336,7 +342,7 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let text = String::from_utf8(
-            to_bytes(response.into_body(), 65_536)
+            to_bytes(response.into_body(), MAX_TEST_SCRAPE_BYTES)
                 .await
                 .unwrap()
                 .to_vec(),

@@ -240,10 +240,7 @@ fn main_releases_the_activity_flush_after_the_gateway_joins_and_joins_it() {
     // pass. Dropping the flush join detaches the pass from the process exit.
     let main = code_only(MAIN_SOURCE);
     assert_eq!(
-        occurrences(
-            &main,
-            "build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain)"
-        ),
+        occurrences(&main, "build_voice_runtime(voice_boot, activity_drain)"),
         1,
         "the flush loop must take its own drain latch, not the service watch"
     );

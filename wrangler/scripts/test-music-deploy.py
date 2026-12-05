@@ -260,18 +260,17 @@ class MusicDeployTest(unittest.TestCase):
             live = ["live", "--sha", SHA, "--run", "music production run 7"]
             self.assertEqual(music.main(live + ["--pool", "3"]), 0)
             self.assertEqual(music.main(live[:3] + ["--run", "music production run 6"]), 1)
-            self.assertEqual(music.main(live + ["--pool", "committed"]), 1)  # production commits 0
+            self.assertEqual(music.main(live + ["--pool", "committed"]), 1)  # production commits 1
         finally:
             music.served = served
 
     def test_qualify_arms_staging_only_while_production_was_never_uploaded(self):
-        absent = music.production_absent
-        try:
-            for missing, code in [(True, 0), (False, 1)]:
-                music.production_absent = lambda missing=missing: missing
+        for committed, absent, code in [(0, True, 0), (0, False, 1), (1, True, 1)]:
+            with self.subTest(committed=committed, absent=absent), \
+                    mock.patch.object(music, "committed_pool", return_value=committed), \
+                    mock.patch.object(music, "production_absent", return_value=absent) as read_production:
                 self.assertEqual(music.main(["qualify"]), code)
-        finally:
-            music.production_absent = absent
+                self.assertEqual(read_production.call_count, int(committed == 0))
 
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):
@@ -310,35 +309,52 @@ class MusicDeployTest(unittest.TestCase):
         self.assertIsNone(music._NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere.invalid/"))
 
     def test_followups_requires_served_sha_and_disabled_telemetry(self):
-        safe = {"observability": {"enabled": False, "logs": {"enabled": False, "invocation_logs": False},
-                                  "traces": {"enabled": False}}}
+        general = {"logpush": False, "tail_consumers": []}
+        disabled = {"enabled": False, "logs": {"enabled": False, "invocation_logs": False},
+                    "traces": {"enabled": False}}
+        explicit_null = {"observability": None, "logpush": False, "tail_consumers": None}
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
 
-        def settings(result):
+        def settings(script, worker=general):
             def open_settings(request):
-                self.assertTrue(request.full_url.endswith("/workers/scripts/two-music-followups-staging/settings"))
-                return io.BytesIO(json.dumps({"success": True, "result": result}).encode())
+                path = "/workers/scripts/two-music-followups-staging/"
+                results = {path + "script-settings": script, path + "settings": worker}
+                suffix = request.full_url.split("/accounts/" + "a" * 32, 1)[-1]
+                return io.BytesIO(json.dumps({"success": True, "result": results[suffix]}).encode())
             return open_settings
 
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "served", return_value=version()) as served:
-            with mock.patch.object(music, "_open", settings(safe)):
+            with mock.patch.object(music, "_open", settings(explicit_null)):
                 music.verify_followups("staging", SHA, "music staging run 42")
                 served.assert_called_once_with("staging", music.FOLLOWUPS_CONFIG)
                 with self.assertRaises(music.Refused):
                     music.verify_followups("staging", "b" * 40, "music staging run 42")
-            for unsafe in ({}, {"observability": {"enabled": True}},
-                           {"observability": {"enabled": False, "logs": {"enabled": True}}},
-                           {"observability": {"enabled": False, "traces": {"enabled": True}}},
-                           safe | {"logpush": True}, safe | {"tail_consumers": [{"service": "tail"}]}):
+            with mock.patch.object(music, "_open", settings(explicit_null | {"observability": disabled})):
+                music.verify_followups("staging", SHA, "music staging run 42")
+            for unsafe in (
+                None, general, explicit_null | {"observability": False},
+                explicit_null | {"observability": {"enabled": True}},
+                explicit_null | {"observability": {"enabled": False, "logs": {"enabled": True}}},
+                explicit_null | {"observability": {"enabled": False, "traces": {"enabled": True}}},
+                explicit_null | {"observability": {"enabled": False, "logs": {"enabled": False, "destinations": ["export"]}}},
+                explicit_null | {"logpush": True}, explicit_null | {"tail_consumers": [{"service": "tail"}]},
+            ):
                 with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(unsafe)), self.assertRaises(music.Refused):
                     music.verify_followups("staging", SHA, "music staging run 42")
+            for unsafe in (
+                None, {}, general | {"logpush": True}, general | {"tail_consumers": [{"service": "tail"}]},
+                general | {"streaming_tail_consumers": [{"service": "tail"}]},
+                general | {"observability": {"enabled": True}},
+            ):
+                with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(explicit_null, unsafe)), self.assertRaises(music.Refused):
+                    music.verify_followups("staging", SHA, "music staging run 42")
 
-    def test_production_config_ships_dormant_against_production_two_bot(self):
+    def test_production_config_limits_playback_to_one_player(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
         production, staging = config["env"]["production"], config["env"]["staging"]
         self.assertEqual(production["name"], "two-music-production")
-        self.assertEqual(music.committed_pool(config, "production"), 0)
-        self.assertEqual(production["vars"], {"MUSIC_POOL_SIZE": "0"})
+        self.assertEqual(music.committed_pool(config, "production"), 1)
+        self.assertEqual(production["containers"], [staging["containers"][0] | {"max_instances": 1}])
         self.assertEqual(production["services"], [
             {"binding": "TWO_BOT", "service": "two-bot-next-production", "entrypoint": "MusicCallback"},
             {"binding": "DISCORD_FOLLOWUPS", "service": "two-music-followups-production", "entrypoint": "DiscordFollowups"}])

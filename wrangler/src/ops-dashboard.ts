@@ -187,10 +187,14 @@ async function poll() {
     return attempt.retired || gen !== connectGen || seq <= lastAppliedSeq;
   }
   const status = document.getElementById("status");
+  let requestId = "";
+  function showFailure(message) {
+    status.textContent = message + (requestId ? " · Ref: " + requestId : "");
+  }
   const deadline = setTimeout(() => {
     if (!obsolete()) {
       lastAppliedSeq = seq;
-      status.textContent = "summary timed out";
+      showFailure("summary timed out");
       unavailable("Summary unavailable: request timed out. Wait for automatic retry or reconnect.");
     }
     attempt.cancel();
@@ -211,6 +215,7 @@ async function poll() {
       return { failure: "fetch failed", message: "summary unavailable: fetch failed" };
     }
     if (obsolete()) return null;
+    requestId = res.headers.get("x-request-id") || "";
     const contentType = res.headers.get("content-type") || "";
     const isReadinessJson = contentType.indexOf("application/json") !== -1
       && (res.status === 200 || res.status === 503);
@@ -228,7 +233,7 @@ async function poll() {
     if (!result || obsolete()) return;
     if (result.failure) {
       lastAppliedSeq = seq;
-      status.textContent = result.failure;
+      showFailure(result.failure);
       unavailable(result.message + ". Wait for automatic retry or check access credentials and reconnect.");
       return;
     }
@@ -237,13 +242,14 @@ async function poll() {
       html = render(result.data, result.status);
     } catch (e) {
       lastAppliedSeq = seq;
-      status.textContent = "summary " + result.status;
+      showFailure("summary " + result.status);
       unavailable("summary report invalid: " + result.status + ". Wait for retry or check the bot report.");
       return;
     }
     lastAppliedSeq = seq;
     lastObserved = new Date().toISOString();
-    status.textContent = "updated " + lastObserved;
+    if (result.status === 503) showFailure("updated " + lastObserved);
+    else status.textContent = "updated " + lastObserved;
     document.getElementById("summary").innerHTML = html;
     clearFreshness();
     freshnessTimer = setTimeout(() => {
@@ -353,7 +359,7 @@ const DASHBOARD_CSP = (rum: boolean) => [
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
-  `script-src 'sha256-D3Mj7MW5UP9M3/Y0JBDkauGJcAjNdmVv3UbplE0tXLY='${rum ? ` '${RUM_INTEGRITY}'` : ""}`,
+  `script-src 'sha256-uV4ERTiAdbwa6P2ArsdRReIeQJqRV2P/T/cpqb9wYRY='${rum ? ` '${RUM_INTEGRITY}'` : ""}`,
   "style-src 'sha256-XfBF+coe4Stt3RC6YIku87CPj/YAhk41yequAyR3nkA='",
 ].join("; ");
 

@@ -1,11 +1,12 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
+import type { QueueComponents } from "./history.ts";
 
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 
 /** The only outbound URL containing an interaction token is in the private, untraced Worker. */
 export async function deliverFollowup(
-  application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS, edit = false,
+  application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS, edit = false, components?: QueueComponents,
 ): Promise<boolean> {
   if (typeof application !== "string" || !SNOWFLAKE.test(application) || !validInteractionToken(token)
     || typeof content !== "string" || content.length === 0 || content.length > 2_000) return false;
@@ -17,7 +18,7 @@ export async function deliverFollowup(
       const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}${path}`, {
         method: edit ? "PATCH" : "POST", redirect: "manual", signal: AbortSignal.timeout(edit ? 3_000 : 10_000),
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...data, allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({ ...data, components, allowed_mentions: { parse: [] } }),
       });
       await response.body?.cancel();
       // Discord can briefly return 404 before it receives the interaction ACK.
@@ -29,8 +30,8 @@ export async function deliverFollowup(
 
 /** Reachable only through the named service binding. */
 export class DiscordFollowups extends WorkerEntrypoint {
-  deliver(application: string, token: string, content: string): Promise<boolean> {
-    return deliverFollowup(application, token, content);
+  deliver(application: string, token: string, content: string, components?: QueueComponents): Promise<boolean> {
+    return deliverFollowup(application, token, content, undefined, false, components);
   }
 
   editLyrics(application: string, token: string, description: string, initial: boolean): Promise<boolean> {
