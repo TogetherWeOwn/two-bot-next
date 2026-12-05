@@ -101,10 +101,10 @@ export class MusicBot extends Container<MusicEnv> {
   static async #launch(bot: MusicBot, session: Session): Promise<void> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
-    const accent = !session.qualification && bot.env.MUSIC_PLACEHOLDER_IMAGE_URL
+    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
+    const accent = card
       ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
       : "state";
-    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity, accent);
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -130,7 +130,7 @@ export class MusicBot extends Container<MusicEnv> {
         abort: AbortSignal.timeout(QUALIFICATION_START_MS),
       } } : {}),
       startOptions: { envVars: {
-        ...card,
+        ...(card ? { ...card, MUSIC_CARD_ACCENT: accent } : {}),
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
