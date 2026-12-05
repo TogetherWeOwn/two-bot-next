@@ -437,7 +437,8 @@ impl CommandRuntime {
     }
 
     pub(crate) fn enable_music(&self) {
-        self.interactions.router.enable_music();
+        let lyrics = std::env::var("TWO_MUSIC_LYRICS_ENABLED").as_deref() == Ok("1");
+        self.interactions.router.enable_music(lyrics);
     }
 
     pub(crate) fn enable_game_price(&self, lookup: two_bot::game_price::PriceLookup) {

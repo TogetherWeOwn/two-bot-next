@@ -80,14 +80,17 @@ jobs:
     if: needs.job-inputs.outputs.reuse != 'true'
     permissions:
       contents: read
-    runs-on: >-
+    runs-on: &boat-main-or-heavy-pr >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
       && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
       && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,21 +140,10 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true'
       && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
-    # First attempts on protected main can use Boat during hosted congestion.
-    # PR gates keep their existing routes. A merge group cannot prove that
+    # First attempts on protected main and heavy same-repository PR jobs can
+    # use Boat when both actors are trusted. A merge group cannot prove that
     # all of its PRs come from this repository, so it has no Boat route.
-    runs-on: &boat-main-or-pr-gate >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
-      && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main' && github.ref_protected
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
-      || github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -683,18 +675,7 @@ jobs:
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     # Boat supports the Actions cache and the existing job/service images.
     # Keep cache scope tied to the ref and preserve both actor checks.
-    runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
-      && toJSON(github.event.repository.private) == 'false'
-      && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main' && github.ref_protected
-      || github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.event.pull_request.base.ref == 'main')
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     # Suite-only since the HARD patch-coverage measurement split out of this
     # lane: the combined job outgrew 60 minutes (59m54s on main, one 60m07s
     # mid-measurement kill), while the replay alone measured ~30 min of a
@@ -1143,7 +1124,18 @@ jobs:
     # `ci-ok` only accepts the skip when the selector deselected the job.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on `check`.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: &boat-main-or-pr-gate >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -1278,7 +1270,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix || needs.coverage-plan.outputs.local-matrix) }}
     # Runner routing: see the note on `check`.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     # One shard's legs plus the instrumented build stay far below the 60-minute
     # ceiling the old single job needed (its llvm-cov replay alone measured
     # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
@@ -2088,7 +2080,7 @@ jobs:
     permissions: {contents: read}
     needs: [job-inputs]
     if: needs.job-inputs.outputs.rust == 'true' && github.event_name != 'pull_request' && !inputs.coverage_archive_baseline
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 55
     container: *coverage_container
     env: *coverage_environment
@@ -2132,7 +2124,7 @@ jobs:
     needs: [job-inputs, coverage-plan, coverage-build]
     if: needs.coverage-build.outputs.archive-name != '' && needs.coverage-build.outputs.archive-sha256 != ''
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 55
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -2152,7 +2144,7 @@ jobs:
     # independently fails on any failed, cancelled or unexpectedly skipped shard.
     if: ${{ always() && !cancelled() && needs.job-inputs.outputs.rust != 'false' && needs.coverage-plan.result == 'success' }}
     # Runner routing: see the note on `check`.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     # Download, union and gate only: no toolchain, container or database.
     timeout-minutes: 15
     steps:
@@ -2238,7 +2230,7 @@ jobs:
     # `ci-ok` only accepts the skip when the selector deselected the job.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on `check`.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: ${{ github.event_name == 'push' && 60 || 30 }}
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -2720,13 +2712,16 @@ jobs:
       && github.run_attempt == '1'
       && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
       && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
-      || (github.event_name != 'pull_request'
-      || github.event.pull_request.head.repo.full_name == github.repository)
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat'
+      || (github.event_name == 'merge_group' || github.event_name == 'push'
+      || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest') || 'ubuntu-latest' }}
     # Binary-harness acceptance and the lifecycle run retain a hard cap.
     timeout-minutes: 30
     # Keep database isolation inside the job container network namespace:
@@ -3037,7 +3032,7 @@ jobs:
     # ci-ok requires the audit-suppression test and DB-feature Clippy on Rust runs.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 15
     # Each job container has a private service network; never publish a fixed
     # host port outside that isolated service network.
@@ -3434,7 +3429,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.job-inputs.outputs.db-compat != 'false'
     permissions:
       contents: read
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 45
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -3545,15 +3540,16 @@ jobs:
     permissions:
       contents: read
     needs: container-inputs
-    # Main builds may produce deploy artifacts and stay on GitHub runners.
+    # PR image smoke is eligible. Main builds publish a deploy artifact on GitHub runners.
     runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
-      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
       && github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && github.base_ref == 'main'
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+      && github.event.pull_request.base.ref == 'main'
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3710,7 +3706,7 @@ jobs:
     # Skip when the selector sees no Rust inputs (not a required check).
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 15
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -3794,18 +3790,20 @@ jobs:
       && github.run_attempt == '1'
       && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
       && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
-      || github.repository == 'TogetherWeOwn/two-bot-next'
-      && vars.CI_BLACKSMITH_HEAVY == 'true'
-      && (github.event_name == 'pull_request'
+      || github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && github.base_ref == 'main'
-      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat'
+      || (github.event_name == 'merge_group' || github.event_name == 'push'
+      || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && (github.repository == 'TogetherWeOwn/two-bot-next' && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' || (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main')
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest') || 'ubuntu-latest' }}
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -3973,7 +3971,7 @@ jobs:
       ${{ !cancelled()
       && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
     # Runner routing: see the note on the first job above.
-    runs-on: *boat-main-or-pr-gate
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 10
     defaults:
       run:

@@ -114,6 +114,16 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
                     "cutover_ledger": [{"version": version}],
                 }), covered)
 
+    def test_music_history_is_required_after_0507(self):
+        table = "public.music_play_history"
+        for version, covered in ((506, True), (507, False)):
+            with self.subTest(version=version):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": [table],
+                    "absent_expected": [table],
+                    "cutover_ledger": [{"version": version}],
+                }), covered)
+
     def test_pinned_recipient_capture_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "key.pem"

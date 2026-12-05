@@ -197,6 +197,33 @@ class FixtureTests(unittest.TestCase):
                 finally:
                     tmp.cleanup()
 
+    def test_consolidated_inventory_allows_a_local_common_fixture(self):
+        files = base_files()
+        tests = "crates/my-crate/tests/"
+        files["crates/my-crate/Cargo.toml"] += (
+            'autotests = false\n'
+            '[[test]]\nname = "it"\npath = "tests/it/main.rs"\n'
+            '[[test]]\nname = "db_store"\npath = "tests/db_store.rs"\n'
+        )
+        files[tests + "it/main.rs"] = (
+            '#[cfg(feature = "db")]\n#[path = "../common/mod.rs"]\npub mod common;\n\n'
+            '#[path = "../integration_tests.rs"]\nmod suites;\n'
+        )
+        files[tests + "integration_tests.rs"] = "mod plain;\n"
+        for with_fixture in (False, True):
+            with self.subTest(with_fixture=with_fixture):
+                if with_fixture:
+                    files[tests + "common/mod.rs"] = ""
+                tmp, root = make_root(files)
+                try:
+                    errors = gate.check(root)
+                    if with_fixture:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertTrue(any("must load the suite registry" in error for error in errors))
+                finally:
+                    tmp.cleanup()
+
     def test_missing_fuzz_source_is_an_orphan(self):
         files = base_files()
         del files["fuzz/fuzz_targets/wiggle.rs"]

@@ -473,7 +473,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         return run.returncode, outputs, run.stdout
 
     REUSE_SKIPPED = {job: "skipped" for job in (
-        "rust-tests", "coverage-plan", "coverage-build", "coverage-shard", "coverage-archive-shard", "patch-coverage", "ignored-db-stores",
+        "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
+        "coverage-build", "coverage-archive-shard",
         "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
         "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
@@ -690,7 +691,8 @@ class RequiredChecksReportTests(unittest.TestCase):
     def test_aggregators_accept_a_skip_only_when_the_selector_deselected_the_job(self):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and
         # lint still pass. Docs changes continue to select the worker lane.
-        gated = {"rust-tests", "coverage-plan", "coverage-build", "coverage-shard", "coverage-archive-shard", "patch-coverage",
+        gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
+                 "coverage-build", "coverage-archive-shard",
                  "ignored-db-stores", "ignored-db-runtime",
                  "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
