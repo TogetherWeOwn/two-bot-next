@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# The installed dispatcher is shared by linked worktrees. Older branches still
+# get their original hook until they incorporate the tracked gate.
+updates=$(mktemp)
+trap 'rm -- "$updates"' 0
+cat > "$updates"
+if git cat-file -e HEAD:.githooks/pre-push 2>/dev/null ||
+   git cat-file -e "$(git merge-base HEAD origin/main 2>/dev/null):.githooks/pre-push" 2>/dev/null; then
+  scripts/prepush --push < "$updates"
+fi
+if [ -x "$0.previous" ]; then
+  "$0.previous" "$@" < "$updates"
+fi

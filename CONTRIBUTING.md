@@ -586,6 +586,20 @@ workflow's steps and logs rather than mirroring those lanes locally.
 
 ### Pre-push checklist
 
+Run `npm ci --prefix wrangler --include=dev` to install the tracked pre-push
+hook as part of Worker setup. T3 runs that setup when creating worktrees.
+The installed dispatcher is shared by linked worktrees and preserves existing
+Git hooks. Worktrees on commits that predate the gate pick it up when they
+incorporate it.
+
+Push normally, without `--no-verify`. Run `scripts/prepush` to check a clean,
+committed branch before pushing. The gate uses the merge base with locally
+fetched `origin/main`, scans new commits with the base branch's Gitleaks
+policy, and applies the shared PR-size budget. A GitHub size exception requires
+approval on an already published head. Rust checks compile directly changed
+crates on Boat. Worker checks validate formatting, bindings, types, unit tests,
+and staging dry-run bundles.
+
 Inspect the diff and run focused checks appropriate to the changed files.
 For documentation changes, use:
 
