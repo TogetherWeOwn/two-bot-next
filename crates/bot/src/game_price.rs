@@ -4,7 +4,11 @@ use std::{collections::HashMap, time::Duration};
 
 use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{body::Bytes, header::HeaderValue, Request, StatusCode};
+use hyper::{
+    body::Bytes,
+    header::{HeaderMap, HeaderValue, RETRY_AFTER},
+    Request, StatusCode,
+};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
@@ -53,8 +57,45 @@ impl Failure {
 type Answer = Result<String, Failure>;
 type Http = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
+struct UpstreamError {
+    failure: Failure,
+    retry_at: Option<Instant>,
+}
+
+impl From<Failure> for UpstreamError {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            retry_at: None,
+        }
+    }
+}
+
+impl UpstreamError {
+    fn from_response(status: StatusCode, headers: &HeaderMap, received_at: Instant) -> Self {
+        let failure = if status == StatusCode::TOO_MANY_REQUESTS {
+            Failure::Limited
+        } else {
+            // Search returns a successful empty list for an unmatched title.
+            Failure::Unavailable
+        };
+        let retry_at = match status {
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.trim_matches([' ', '\t']))
+                // The Game Data API documents Retry-After in integer seconds.
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|value| value.parse::<u64>().ok())
+                .and_then(|seconds| received_at.checked_add(Duration::from_secs(seconds))),
+            _ => None,
+        };
+        Self { failure, retry_at }
+    }
+}
+
 trait Gda: std::fmt::Debug + Send + Sync {
-    fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, Failure>>;
+    fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, UpstreamError>>;
 }
 
 #[derive(Debug)]
@@ -64,7 +105,7 @@ struct LiveGda {
 }
 
 impl Gda for LiveGda {
-    fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, Failure>> {
+    fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, UpstreamError>> {
         Box::pin(async move {
             let request = Request::get(uri)
                 .header("authorization", self.bearer.expose().clone())
@@ -77,10 +118,12 @@ impl Gda for LiveGda {
                     .collect()
                     .await
                     .map(|body| body.to_bytes())
-                    .map_err(|_| Failure::Unavailable),
-                StatusCode::TOO_MANY_REQUESTS => Err(Failure::Limited),
-                // Search returns a successful empty list for an unmatched title.
-                _ => Err(Failure::Unavailable),
+                    .map_err(|_| Failure::Unavailable.into()),
+                status => Err(UpstreamError::from_response(
+                    status,
+                    response.headers(),
+                    Instant::now(),
+                )),
             }
         })
     }
@@ -174,7 +217,18 @@ impl PriceLookup {
         drop(cache);
         let result = timeout(TIMEOUT, self.fetch(title, normalized_title))
             .await
-            .unwrap_or(Err(Failure::Timeout));
+            .unwrap_or(Err(Failure::Timeout.into()));
+        let result = match result {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                if let Some(retry_at) = error.retry_at {
+                    // Still holding the in-flight lock, so the next miss sees the extended deadline.
+                    let mut cache = self.cache.lock().await;
+                    cache.next_miss = cache.next_miss.max(Some(retry_at));
+                }
+                Err(error.failure)
+            }
+        };
         if let Err(failure @ (Failure::Unavailable | Failure::Timeout | Failure::Limited)) = &result
         {
             tracing::warn!(?failure, "Game Data API lookup failed");
@@ -198,7 +252,7 @@ impl PriceLookup {
         (result, false)
     }
 
-    async fn fetch(&self, title: &str, key: &str) -> Answer {
+    async fn fetch(&self, title: &str, key: &str) -> Result<String, UpstreamError> {
         let query: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
         let search = format!("{ORIGIN}/v1/games?q={query}&limit=8");
         let matches: Data<Vec<Game>> = serde_json::from_slice(&self.gda.get(search).await?)
@@ -213,15 +267,15 @@ impl PriceLookup {
         let mut exact = matches.data.into_iter().filter(matches_title);
         let game = exact.next().ok_or(Failure::NotFound)?;
         if exact.next().is_some() {
-            return Err(Failure::NotFound);
+            return Err(Failure::NotFound.into());
         }
         if game.id.len() != 36 || !game.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-            return Err(Failure::Unavailable);
+            return Err(Failure::Unavailable.into());
         }
         let prices = format!("{ORIGIN}/v1/games/{}/prices?region=us", game.id);
         let prices: Data<Prices> = serde_json::from_slice(&self.gda.get(prices).await?)
             .map_err(|_| Failure::Unavailable)?;
-        prices.data.render()
+        prices.data.render().map_err(Into::into)
     }
 }
 
