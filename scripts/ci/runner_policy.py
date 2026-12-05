@@ -87,13 +87,13 @@ BENCHMARK_RUNNER = (
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
-    "container-inputs", "community-db",
+    "container-inputs",
     "worker", "ci-ok",
 }
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
 CHECK_HEAVY_PR_JOBS = {
     "audio-receive", "check", "coverage-shard", "patch-coverage", "ignored-db-stores",
-    "moderation-db", "db-compatibility", "community-db", "worker",
+    "moderation-db", "db-compatibility", "worker",
 }
 CHECK_RUNNERS = {
     **dict.fromkeys(CHECK_PR_GATES, with_boat_main(PR_GATE_RUNNER)),

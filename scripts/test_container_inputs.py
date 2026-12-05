@@ -360,7 +360,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
         cls.text = CHECK_YML.read_text()
         cls.on_block = cls.text.split("\njobs:")[0]
         cls.selector = cls.text.split("  container-inputs:")[1].split("\n  container:")[0]
-        cls.container = cls.text.split("\n  container:")[1].split("\n  community-db:")[0]
+        cls.container = cls.text.split("\n  container:")[1].split("\n  fuzz-compile:")[0]
 
     def test_no_workflow_level_paths_filter(self):
         # A `paths:` filter under `on.pull_request` would skip the whole
