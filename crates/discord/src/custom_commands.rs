@@ -252,7 +252,7 @@ impl CustomCommandRuntime {
             .await
             .map_err(|_| CustomCommandError::Publication)?;
         self.router.confirm_music_publication(&defs);
-        self.router.confirm_game_price_publication(&defs);
+        self.router.confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -301,6 +301,7 @@ impl CustomCommandRuntime {
         if data.name == "automod-preview"
             || (data.name == "stats" && self.router.home_stats_enabled())
             || self.router.game_price_owns_command(&data.name)
+            || self.router.event_tools_owns_command(&data.name)
             || (builtin && !management)
         {
             return Ok(false);

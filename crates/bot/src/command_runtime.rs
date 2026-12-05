@@ -1637,7 +1637,7 @@ impl CommandRuntime {
         self.interactions.router.confirm_music_publication(&defs);
         self.interactions
             .router
-            .confirm_game_price_publication(&defs);
+            .confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -1968,6 +1968,13 @@ impl CommandRuntime {
             return;
         }
         match name.as_str() {
+            two_bot_core::guild_event_tools::COMMAND => {
+                let reply =
+                    crate::guild_event_tools::execute(self.guild_id, &self.pool, interaction)
+                        .await
+                        .unwrap_or_else(str::to_owned);
+                self.finish(interaction, reply).await;
+            }
             "next-event" => {
                 let reply =
                     crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
@@ -2144,6 +2151,7 @@ impl CommandRuntime {
     /// same map to give their busy replies the original receipt budget.
     fn shared_defer_handler(&self, name: &str, application_id: u64) -> Option<HandlerId> {
         match name {
+            two_bot_core::guild_event_tools::COMMAND => Some(HandlerId::EventTools),
             "privacy" => Some(HandlerId::Privacy),
             "next-event" => Some(HandlerId::NextEvent),
             "game-mix" => Some(HandlerId::GameMix),
@@ -3792,6 +3800,11 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
     router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
     router
+}
+
+#[cfg(test)]
+pub(crate) fn register_event_tools_for_test(router: &mut InteractionRouter) {
+    router.register(Box::new(SliceHandler(HandlerId::EventTools)));
 }
 
 struct CommandReceipt {
