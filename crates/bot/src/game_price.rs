@@ -16,11 +16,16 @@ use tokio::{
     time::{timeout, Instant},
 };
 use two_bot_core::{
-    commands::GAME_PRICE_TITLE_LIMIT, voice_alias_core::normalize_game_name, Secret,
+    commands::GAME_PRICE_TITLE_LIMIT, metrics::Metrics, voice_alias_core::normalize_game_name,
+    Secret,
 };
 use url::Url;
 
 const ORIGIN: &str = "https://game-data-api-production.5150.workers.dev";
+const QUICKSTART_LINK: &str = concat!(
+    "\n[Together We Own Game Data API quickstart](https://game-data-api-production.5150.workers.dev",
+    "/docs?utm_campaign=discord_game_price#quick-start)"
+);
 const TIMEOUT: Duration = Duration::from_secs(3);
 const TTL: Duration = Duration::from_secs(60);
 const MISS_INTERVAL: Duration = Duration::from_secs(3);
@@ -124,7 +129,7 @@ impl PriceLookup {
     }
 
     /// Answer a title lookup with currency and store attribution. Only title text crosses this boundary.
-    pub async fn reply(&self, title: &str) -> String {
+    pub async fn reply(&self, title: &str, metrics: &Metrics) -> String {
         const CORRECTION: &str = "Enter a game title, without Discord mentions or IDs.";
         let title = title.trim();
         if title.is_empty() || title.encode_utf16().count() > GAME_PRICE_TITLE_LIMIT as usize {
@@ -142,21 +147,28 @@ impl PriceLookup {
         {
             return CORRECTION.into();
         }
-        let reply = self.cached(title, &key).await;
+        let (reply, cache_hit) = self.cached(title, &key).await;
+        let reply = reply.map(|mut reply| {
+            reply.push_str(QUICKSTART_LINK);
+            reply
+        });
+        metrics.record_game_price_lookup(cache_hit, reply.is_ok());
         reply.unwrap_or_else(|error| error.message().into())
     }
 
-    async fn cached(&self, title: &str, normalized_title: &str) -> Answer {
+    async fn cached(&self, title: &str, normalized_title: &str) -> (Answer, bool) {
         let mut cache = self.cache.lock().await;
         cache.replies.retain(|_, (at, _)| at.elapsed() < TTL);
         if let Some((_, reply)) = cache.replies.get(title) {
-            return reply.clone();
+            return (reply.clone(), true);
         }
         let now = Instant::now();
         if cache.next_miss.is_some_and(|next| next > now) {
-            return Err(Failure::Limited);
+            return (Err(Failure::Limited), false);
         }
-        let _lookup = self.in_flight.try_lock().map_err(|_| Failure::Limited)?;
+        let Ok(_lookup) = self.in_flight.try_lock() else {
+            return (Err(Failure::Limited), false);
+        };
         cache.next_miss = Some(now + MISS_INTERVAL);
         drop(cache);
         let result = timeout(TIMEOUT, self.fetch(title, normalized_title))
@@ -174,7 +186,7 @@ impl PriceLookup {
                     .insert(title.to_owned(), (Instant::now(), result.clone()));
             }
         }
-        result
+        (result, false)
     }
 
     async fn fetch(&self, title: &str, key: &str) -> Answer {
@@ -321,10 +333,6 @@ impl Prices {
         }) {
             reply.push_str(&format!("\n[View on IGDB.com]({url})"));
         }
-        reply.push_str(concat!(
-            "\n[Game data: Together We Own](https://game-data-api-production.5150.workers.dev",
-            "/docs?utm_source=discord&utm_campaign=game_price#quick-start)"
-        ));
         Ok(reply)
     }
 }
