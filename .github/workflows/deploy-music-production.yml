@@ -200,6 +200,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
@@ -225,6 +226,7 @@ jobs:
           fi
           npx --no-install wrangler deploy --config "$config" --env staging --keep-vars \
             --var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0 \
+            --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
         env:
@@ -299,6 +301,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
@@ -308,6 +311,7 @@ jobs:
             python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID"
           fi
           npx --no-install wrangler deploy --config music.wrangler.toml --env production \
+            --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
       - name: Verify the served version
         env:

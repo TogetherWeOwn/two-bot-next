@@ -12,8 +12,14 @@
 fuzz/fuzz_targets
 fuzz/corpus
 
-# Offline soak-report inputs. Keep these final exclusions in sync with the
-# draft SBOM allowlist in scripts/job-inputs.py for both image build contexts.
+# Keep these final exclusions in sync with the draft SBOM allowlists in
+# scripts/job-inputs.py for both image build contexts. The Rust rules retain
+# nested helpers, fixtures, and the command reference generator input.
+crates/bot/tests/*.rs
+crates/core/tests/*.rs
+crates/discord/tests/*.rs
+crates/store/tests/*.rs
+!crates/core/tests/reference_docs.rs
 scripts/soak_evidence.py
 scripts/test_soak_evidence.py
 scripts/test_soak_evidence_fields_acceptance.py

@@ -216,7 +216,8 @@ class SelectionTests(unittest.TestCase):
         root_ignore = ROOT / ".dockerignore"
         _, rules, following = root_ignore.read_bytes().rpartition(b"\nfuzz/fuzz_targets\nfuzz/corpus\n")
         self.assertTrue(rules)
-        self.assertFalse(any(line.strip().startswith(b"!") for line in following.splitlines()))
+        self.assertEqual([line for line in following.splitlines() if line.strip().startswith(b"!")],
+                         [b"!crates/core/tests/reference_docs.rs"])
         self.assertFalse((ROOT / "Dockerfile.dockerignore").exists())
         self.assertFalse((ROOT / "Dockerfile.dockerignore").is_symlink())
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
@@ -416,10 +417,12 @@ class ChangedFilesTests(unittest.TestCase):
         self.set_up_fuzz_comparison()
         self.commit_files({FUZZ_TARGET: "// revise the target\n"})
         ignore = self.root / ".dockerignore"
-        with ignore.open("a") as rules:
-            rules.write(f"!{FUZZ_TARGET}\n")
-        self.assertEqual(self.select_build(), "true")
-        self.git(self.root, "restore", "--", ".dockerignore")
+        for negation in (f"!{FUZZ_TARGET}", "!**/*.rs"):
+            with self.subTest(negation=negation):
+                with ignore.open("a") as rules:
+                    rules.write(f"{negation}\n")
+                self.assertEqual(self.select_build(), "true")
+                self.git(self.root, "restore", "--", ".dockerignore")
         (self.root / "Dockerfile.dockerignore").write_text(".git\n")
         self.assertEqual(self.select_build(), "true")
         ignore.unlink()

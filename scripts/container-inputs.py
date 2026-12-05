@@ -201,10 +201,11 @@ def can_skip_fuzz_image_build(base_ref, changed, root=ROOT):
     if (override.exists() or override.is_symlink() or ignore.is_symlink()
             or not ignore.is_file()):
         return False
-    # The SBOM guard owns the final exclusions. Later exclusions are safe,
-    # but a negated pattern could put a fuzz input back into the context.
+    # Keep the draft SBOM rules last. Its literal command reference exception
+    # is disjoint from fuzz; any other negation needs a full build.
     _, exclusions, following = ignore.read_bytes().rpartition(FUZZ_CONTEXT_RULES)
-    if not exclusions or any(line.strip().startswith(b"!") for line in following.splitlines()):
+    negations = {rule for rule in map(bytes.strip, following.splitlines()) if rule.startswith(b"!")}
+    if not exclusions or negations - {b"!crates/core/tests/reference_docs.rs"}:
         return False
 
     # check.yml checks out the merge candidate. Its diff must match the PR's

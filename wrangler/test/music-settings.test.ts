@@ -176,9 +176,16 @@ test("signed playback controls stay on one existing channel and return only boun
   const lyrics = () => request("lyrics", { page: 1 });
   assert.equal((await setup(t).fetch(lyrics())).status, 404);
   assert.deepEqual(await (await music.fetch(lyrics())).json(), { kind: "lyrics", description: "Fixture lyric" });
+  const invoked_at_ms = NOW * 1000 - 100;
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, channel_id: "200000000000000002" }))).status, 404);
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, requester: "300000000000000002" }))).status, 400);
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, expires_at_ms: NOW * 1000 }))).status, 408);
+  for (const invalid of [undefined, 0, "1800000000000", expires_at_ms]) {
+    assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms: invalid }))).status, 400);
+  }
   const edits = [
     { action: "remove", from: 1 }, { action: "move", from: 6, to: 1 }, { action: "shuffle" }, { action: "loop", mode: "queue" },
-    { action: "seek", seconds: 0 }, { action: "previous" },
+    { action: "seek", seconds: 0 }, { action: "previous" }, { action: "remove_mine", invoked_at_ms },
   ];
   for (const { action, ...fields } of edits) {
     assert.equal((await music.fetch(request(action, fields))).status, 204);

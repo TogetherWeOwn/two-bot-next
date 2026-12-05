@@ -381,6 +381,7 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
             sub("stop", "Stop playback and leave the channel"),
             sub("remove", "Remove an upcoming song")
                 .sub_options(vec![position("from", "Queue position")]),
+            sub("remove-mine", "Remove all your upcoming songs"),
             sub("move", "Move an upcoming song").sub_options(vec![
                 position("from", "Current queue position"),
                 position("to", "New queue position"),
