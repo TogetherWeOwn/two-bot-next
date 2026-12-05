@@ -2,15 +2,27 @@
 
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class PrepushTests(unittest.TestCase):
+    def test_size_exception_is_head_bound_and_never_waives_hard_stop(self):
+        enforce = runpy.run_path(str(ROOT / "scripts/prepush"))["enforce_size"]
+        policy = {"count_files": lambda lines, _: (lines, 0, 1),
+                  "gate_landed": lambda *_: False, "DEFAULT_HARD_STOP_THRESHOLD": 1000}
+        with mock.patch.dict(os.environ, {"TWO_BOT_SIZE_EXCEPTION_HEAD": "candidate"}):
+            enforce(policy, 401, "candidate")
+            for lines, head in [(401, "new-head"), (1000, "candidate")]:
+                with self.subTest(lines=lines, head=head), self.assertRaises(ValueError):
+                    enforce(policy, lines, head)
+
     def test_tracked_executable_entry_points(self):
         for name in (".githooks/pre-push", "scripts/prepush"):
             with self.subTest(name=name):

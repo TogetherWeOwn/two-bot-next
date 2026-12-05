@@ -17,6 +17,12 @@ from script_intake import decode_json
 SCRIPTS = Path(__file__).resolve().parent
 BOAT_OFFLOAD = Path("/home/ubuntu/t3-handoff/bin/t3-boat-offload")
 CHECK_TIMEOUT = 1800
+PREPUSH_TIMEOUT = 150
+REMOTE_CHECK_FAILED = 97
+
+
+class BoatUnavailable(ValueError):
+    """The offloader could not return a Rust check verdict."""
 
 # These cross-package test inputs have no Cargo dependency edge.
 SHARED_INPUTS = {
@@ -112,9 +118,9 @@ def commands(packages):
     return fmt, checks
 
 
-def run_offloaded(root, head, checks):
+def run_offloaded(root, head, checks, *, prepush=False):
     if not BOAT_OFFLOAD.is_file():
-        raise ValueError("Clippy requires the guarded Boat offloader. Use GitHub Actions if it is unavailable.")
+        raise BoatUnavailable("the guarded Boat offloader is missing. Use GitHub Actions.")
     dirty = capture(["git", "status", "--porcelain"], root)
     actual_head = capture(["git", "rev-parse", "HEAD"], root).strip()
     if dirty or actual_head != head:
@@ -132,11 +138,18 @@ def run_offloaded(root, head, checks):
         shell_checks = ('export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 '
                         'CARGO_TERM_QUIET=true; '
                         + " && ".join(shlex.join(check) for check in checks))
+        timeout = PREPUSH_TIMEOUT if prepush else CHECK_TIMEOUT
+        if prepush:
+            # Distinguish an observed Cargo failure from a lost/refused Boat job.
+            shell_checks = f"( {shell_checks} ) || exit {REMOTE_CHECK_FAILED}"
         # The guarded offloader passes --no-env to Boat unless --with-env is requested.
-        subprocess.run([BOAT_OFFLOAD, "run", "--label", "two-bot-affected-rust",
-                        "--no-local-fallback", "--push", source, "--cwd", source.name,
-                        "--timeout", str(CHECK_TIMEOUT), "--", "sh", "-c", shell_checks],
-                       check=True, timeout=CHECK_TIMEOUT + 120)
+        command = [BOAT_OFFLOAD, "run", "--label", "two-bot-affected-rust", "--no-local-fallback",
+                   "--push", source, "--cwd", source.name, "--timeout", str(timeout),
+                   "--", "sh", "-c", shell_checks]
+        result = subprocess.run(command, timeout=timeout + 120)
+        if prepush and result.returncode in (1, 75, 124):
+            raise BoatUnavailable(f"Boat did not return a Rust verdict (exit {result.returncode})")
+        result.check_returncode()
 
 
 def main(argv=None):
@@ -188,7 +201,13 @@ def main(argv=None):
                         if any("bin" in target["kind"] for target in package["targets"])}
             if binaries.intersection(packages):
                 checks.append(["cargo", "build", *flags, "--bins", "--locked"])
-        run_offloaded(root, head, checks)
+        try:
+            run_offloaded(root, head, checks, prepush=args.prepush)
+        except BoatUnavailable as error:
+            if not args.prepush:
+                raise
+            print(f"Pre-push: {error}. Required CI will compile and test this commit.", file=sys.stderr)
+            return 0
         print("Scoped Rust checks passed." if args.prepush else "Scoped Clippy passed. Actions runs tests.")
         return 0
     except subprocess.CalledProcessError as error:

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,9 +65,18 @@ def size_gate(ancestor, head, scratch):
     size = runpy.run_path(str(policy))
     numstat = git("diff", "--numstat", "-z", "--find-renames", "--no-ext-diff",
                   "--no-textconv", ancestor, head)
-    files = size["parse_landed_numstat"](numstat)
-    if not size["gate_landed"](files, ["migrations.lock"]):
-        raise ValueError("the proposed diff exceeds the PR size budget")
+    enforce_size(size, size["parse_landed_numstat"](numstat), head)
+
+
+def enforce_size(size, files, head):
+    excludes = ["migrations.lock"]
+    if os.environ.get("TWO_BOT_SIZE_EXCEPTION_HEAD") == head:
+        counted, _, _ = size["count_files"](files, excludes)
+        if counted < size["DEFAULT_HARD_STOP_THRESHOLD"]:
+            print("Publishing this head for the required GitHub size-exception review.", flush=True)
+            return
+    if not size["gate_landed"](files, excludes):
+        raise ValueError("the proposed diff exceeds the PR size budget. See the pre-push checklist.")
 
 
 def scan_diff(base, ancestor, head, scratch):
@@ -74,11 +84,28 @@ def scan_diff(base, ancestor, head, scratch):
     run("git", "init", "--quiet", "--bare", repository, timeout=10)
     objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
     (repository / "objects/info/alternates").write_bytes(objects)
-    for name in (".gitleaks.toml", ".gitleaksignore"):
-        (repository / name).write_bytes(git("show", f"{base}:{name}"))
-    run("gitleaks", "git", repository, "--redact", "--no-banner", "--ignore-gitleaks-allow",
-        "--config", repository / ".gitleaks.toml", "--gitleaks-ignore-path", repository / ".gitleaksignore",
-        f"--log-opts=--text --diff-merges=first-parent {ancestor}..{head}", timeout=45)
+    for name, default in [(".gitleaks.toml", b"[extend]\nuseDefault = true\n"), (".gitleaksignore", b"")]:
+        tracked = git("ls-tree", base, "--", name)
+        (repository / name).write_bytes(git("show", f"{base}:{name}") if tracked else default)
+    # Gitleaks 8.30.1 needs the same remerge patch-header workaround as CI.
+    shim = scratch / "git"
+    shim.write_text('''#!/bin/bash
+set -o pipefail
+if [[ "${3:-}" == log ]]; then
+    "$TWO_BOT_REAL_GIT" "$@" | sed '/^remerge /d'
+else
+    exec "$TWO_BOT_REAL_GIT" "$@"
+fi
+''')
+    shim.chmod(0o700)
+    env = {**os.environ, "PATH": f"{scratch}{os.pathsep}{os.environ['PATH']}",
+           "TWO_BOT_REAL_GIT": shutil.which("git")}
+    args = ("gitleaks", "git", repository, "--redact", "--no-banner", "--ignore-gitleaks-allow",
+            "--config", repository / ".gitleaks.toml", "--gitleaks-ignore-path", repository / ".gitleaksignore")
+    commits = f"{ancestor}..{head}"
+    run(*args, f"--log-opts=--text --diff-merges=remerge {commits}", env=env, timeout=45)
+    if git("rev-list", "--max-count=1", "--min-parents=3", commits):
+        run(*args, f"--log-opts=--text --diff-merges=first-parent --min-parents=3 {commits}", env=env, timeout=45)
 
 
 def worker(paths, scratch):
