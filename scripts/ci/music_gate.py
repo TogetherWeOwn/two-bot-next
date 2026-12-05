@@ -13,6 +13,7 @@ from script_intake import decode_json
 COUNTERS = ("opus_frames_sent", "close_4017", "media_datagrams")
 STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
 LISTENER_LIMIT = 1024
+MAX_LATENCY_MS = (1 << 64) - 1
 
 
 def count(value) -> bool:
@@ -46,6 +47,12 @@ def receipt(line: dict) -> dict | None:
     ssrc = body.get("ssrc")
     if "ssrc" not in body or (ssrc is not None or body["opus_frames_sent"] > 0) and not valid_ssrc(ssrc):
         return None
+    latency = body.get("start_to_audio_ms")
+    if "start_to_audio_ms" not in body or (
+        not (count(latency) and latency <= MAX_LATENCY_MS)
+        if body["opus_frames_sent"] > 0 else latency is not None
+    ):
+        return None
     return body
 
 
@@ -76,14 +83,21 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     matched = None
     if heard_ssrcs is not None and len(known) == len(player_ssrcs) and heard_ssrcs <= known:
         matched = len(set(delivered) & heard_ssrcs)
+    samples = sorted(r["start_to_audio_ms"] for _, r in measured if r["start_to_audio_ms"] is not None)
+    def percentile(rank: int) -> int | None:
+        return samples[(rank * len(samples) - 1) // 100] if samples else None
+
     out = {"joins": joins, "attempts": len(lines), "unmeasured": len(lines) - len(measured),
            "every_join_once": all(type(i) is int for i in ids) and sorted(ids) == list(range(1, joins + 1)),
            "delivered": len(delivered), "delivered_and_heard": matched,
-           "close_4017": sum(r["close_4017"] for _, r in measured), "media_datagrams": sum(r["media_datagrams"] for _, r in measured)}
+           "close_4017": sum(r["close_4017"] for _, r in measured), "media_datagrams": sum(r["media_datagrams"] for _, r in measured),
+           "start_to_audio": {"samples": len(samples), "failures": len(measured) - len(samples),
+                              "p50_ms": percentile(50), "p95_ms": percentile(95)}}
     # Typed evidence per join; the raw bodies stay out of the log and summary.
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
-                        **({k: r[k] for k in ("self_deaf", *COUNTERS)} if (r := receipt(line)) else {"measured": False})}
+                        **({k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}
+                           if (r := receipt(line)) else {"measured": False})}
                        for line in lines]
     out["listener"] = listener
     stayed = listener["ok"] is True and listener["close_4017"] == 0

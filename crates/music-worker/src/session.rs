@@ -1,6 +1,9 @@
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,7 +21,11 @@ use music_core::card_message::Action;
 use music_core::queue::{Limits, LoopMode, Queue, Track};
 use music_nntune::Client;
 use music_worker::playback::AudioQuality;
-use music_worker::{gateway, stream, voice::Frame, Failure, Stats};
+use music_worker::{
+    gateway, stream,
+    voice::{Frame, StartToAudio},
+    Failure, Stats,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -118,6 +125,9 @@ struct Session {
     job: Option<Job>,
     play: u64,
     published_card: Option<(u64, u64)>,
+    start_to_audio: Option<StartToAudio>,
+    // Zero means no play is waiting for its first successful send.
+    pending_start_play: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -167,7 +177,21 @@ impl Session {
             job: None,
             play: 0,
             published_card: None,
+            start_to_audio: None,
+            pending_start_play: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn accept_current(&mut self) {
+        self.play += 1;
+        let start = self.queue.current().map(|_| {
+            StartToAudio::accepted(Instant::now(), self.play, self.pending_start_play.clone())
+        });
+        self.pending_start_play.store(
+            if start.is_some() { self.play } else { 0 },
+            Ordering::Relaxed,
+        );
+        self.start_to_audio = start;
     }
 
     fn reserve(&mut self, confirmation: &Confirmation) -> Result<(), StatusCode> {
@@ -203,7 +227,7 @@ impl Session {
         self.queue
             .commit_autoplay(pick.revision, pick.track)
             .ok_or(StatusCode::CONFLICT)?;
-        self.play += 1;
+        self.accept_current();
         self.activity = Instant::now();
         self.attribution = Some(name.filter(|_| show_name));
         Ok(())
@@ -238,7 +262,7 @@ impl Session {
                     .add(requester.get(), track, play_next)
                     .map_err(|_| StatusCode::CONFLICT)?;
                 if self.queue.start_next().is_some() {
-                    self.play += 1;
+                    self.accept_current();
                 }
             }
             Control::Pause => self.paused = true,
@@ -357,13 +381,15 @@ impl Session {
         self.stopped = true;
         self.pick = None;
         self.attribution = None;
+        self.pending_start_play.store(0, Ordering::Relaxed);
+        self.start_to_audio = None;
         self.queue.stop();
         self.discard_frames();
     }
 
     fn changed_track(&mut self) {
         self.attribution = None;
-        self.play += 1;
+        self.accept_current();
         self.discard_frames();
     }
 
@@ -389,7 +415,10 @@ impl Session {
                 if let Some(position) = self.queue.position() {
                     self.queue.seek(position + Duration::from_millis(20));
                 }
-                return Frame::Audio(packet);
+                return match self.start_to_audio.take() {
+                    Some(start) => Frame::FirstAudio(packet, start),
+                    None => Frame::Audio(packet),
+                };
             }
             match (&mut job.done).now_or_never() {
                 Some(Ok(Ok(()))) => {}
@@ -403,7 +432,7 @@ impl Session {
             if job.frames.is_some() {
                 self.attribution = None;
                 self.queue.finish();
-                self.play += 1;
+                self.accept_current();
             }
             self.job = None;
         }
@@ -599,7 +628,7 @@ impl PlaybackReports {
             self.finish(sent);
         }
         self.announce(sent);
-        if self.active.is_none() && matches!(frame, Frame::Audio(_)) {
+        if self.active.is_none() && matches!(frame, Frame::Audio(_) | Frame::FirstAudio(..)) {
             if let (Some(track), Ok(now)) = (session.queue.current(), UNIX_EPOCH.elapsed()) {
                 self.active = Some(ReportedPlay {
                     listen: Listen {

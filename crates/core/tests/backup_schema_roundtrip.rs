@@ -975,6 +975,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
         "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
             VALUES ('1', '2', '5acdcf55-7a17-4ade-af91-5c0ef50511a2');
          INSERT INTO music_member_settings VALUES ('1', '2', true);
+         INSERT INTO music_play_history VALUES ('1', '5acdcf55-7a17-4ade-af91-5c0ef50511a2',
+            '2', now(), 'queue');
          INSERT INTO music_member_erasure_fences VALUES
             ('1', sha256('1:2'::bytea), '2026-01-01 00:00Z'),
             ('1', sha256('1:3'::bytea), '2026-01-01 00:00Z'),
@@ -1015,7 +1017,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
             AND EXISTS (SELECT FROM music_member_erasure_fences
                         WHERE member_key = sha256('1:4'::bytea) AND fenced_at = '2026-01-01 00:00Z')
             AND NOT EXISTS (SELECT FROM music_favorites)
-            AND NOT EXISTS (SELECT FROM music_member_settings)",
+            AND NOT EXISTS (SELECT FROM music_member_settings)
+            AND NOT EXISTS (SELECT FROM music_play_history)",
     )
     .fetch_one(pool)
     .await

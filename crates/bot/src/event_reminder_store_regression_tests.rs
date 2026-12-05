@@ -6,7 +6,7 @@
 
 use super::*;
 use two_bot_core::event_reminder_store::{
-    begin_event_reminder_delivery_with_clock, due_event_reminders_before,
+    begin_event_reminder_delivery_with_clock, begin_host_event_write, due_event_reminders_before,
     has_pending_event_reminders_before, EVENT_REMINDER_LEAD_MS,
 };
 
@@ -510,6 +510,15 @@ async fn scheduler_uses_the_guild_rule_and_keeps_the_default_for_other_guilds() 
 
     let db = required_fixture().await;
     let pool = db.pool();
+    join_host(pool, GUILD, T0 - 1).await;
+    let set_lead = async |minutes| {
+        let mut tx = begin_host_event_write(pool, GUILD, U1, T0 as i64)
+            .await
+            .unwrap()
+            .expect("admit current host");
+        set_lead_minutes(&mut tx, minutes).await.unwrap();
+        tx.commit().await.unwrap();
+    };
     let mut later = event(E1, "Guild games");
     let start = T0 + 45 * 60_000;
     later.starts_at = format_iso_ms(start);
@@ -522,17 +531,17 @@ async fn scheduler_uses_the_guild_rule_and_keeps_the_default_for_other_guilds() 
     let rest = executor(&mock);
     assert_eq!(configured_lead_minutes(pool, GUILD).await.unwrap(), 15);
     successful_tick(pool, &rest, GUILD, T0).await;
-    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    set_lead(45).await;
     successful_tick(pool, &rest, GUILD, T0 - 1).await;
     successful_tick(pool, &rest, OTHER_GUILD, T0).await;
     assert!(posts(&mock).is_empty());
 
     let due = candidate(pool, GUILD).await;
-    set_lead_minutes(pool, GUILD, 15).await.unwrap();
+    set_lead(15).await;
     assert!(!begin_event_reminder_delivery(pool, GUILD, &due, T0)
         .await
         .unwrap());
-    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    set_lead(45).await;
     successful_tick(pool, &rest, GUILD, T0).await;
     assert_eq!(posts(&mock).len(), 1);
     let default_window = start - EVENT_REMINDER_LEAD_MS;
@@ -551,18 +560,114 @@ async fn event_template_slots_are_isolated() {
 
     let db = required_fixture().await;
     let pool = db.pool();
+    join_host(pool, GUILD, T0 - 1).await;
+    join_host(pool, OTHER_GUILD, T0 - 1).await;
+    let host_write = async |guild: &'static str| {
+        begin_host_event_write(pool, guild, U1, T0 as i64)
+            .await
+            .unwrap()
+            .expect("admit current host")
+    };
     for title in ["Original", "Updated"] {
         let template = Template {
             title: title.into(),
             description: None,
         };
-        save(pool, GUILD, 1, template).await.unwrap();
+        let mut tx = host_write(GUILD).await;
+        save(&mut tx, 1, template).await.unwrap();
+        tx.commit().await.unwrap();
     }
     let updated = load(pool, GUILD, 1).await.unwrap().unwrap();
     assert_eq!(updated.title, "Updated");
     assert_eq!(load(pool, OTHER_GUILD, 1).await.unwrap(), None);
-    assert!(!delete(pool, OTHER_GUILD, 1).await.unwrap());
-    assert!(delete(pool, GUILD, 1).await.unwrap());
+    for (guild, expected) in [(OTHER_GUILD, false), (GUILD, true)] {
+        let mut tx = host_write(guild).await;
+        assert_eq!(delete(&mut tx, 1).await.unwrap(), expected);
+        tx.commit().await.unwrap();
+    }
     assert_eq!(load(pool, GUILD, 1).await.unwrap(), None);
+    db.close().await.unwrap();
+}
+
+async fn join_host(pool: &PgPool, guild: &str, joined_at: u64) {
+    sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, $3::text::timestamptz)")
+        .bind(guild)
+        .bind(U1)
+        .bind(format_iso_ms(joined_at))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn host_event_writes_refuse_a_purge_and_an_old_membership() {
+    use two_bot_core::website_store::upsert_host_event;
+
+    let guild = "1546451670500643001";
+    let db = required_fixture().await;
+    let pool = db.pool();
+    let host_write = async || {
+        begin_host_event_write(pool, guild, U1, T0 as i64)
+            .await
+            .unwrap()
+    };
+    assert!(host_write().await.is_none());
+    join_host(pool, guild, T0 - 1).await;
+    sqlx::query("UPDATE members SET left_at = now() WHERE guild_id = $1 AND member_id = $2")
+        .bind(guild)
+        .bind(U1)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(host_write().await.is_none());
+    sqlx::query("UPDATE members SET left_at = NULL WHERE guild_id = $1 AND member_id = $2")
+        .bind(guild)
+        .bind(U1)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = host_write().await.expect("admit current host");
+    upsert_host_event(&mut tx, &format_iso_ms(T0), &event(E1, "Games"))
+        .await
+        .unwrap();
+    let mut enqueue = pool.begin().await.unwrap();
+    let lock_error =
+        sqlx::query("LOCK TABLE retention_guild_purge_queue IN ROW EXCLUSIVE MODE NOWAIT")
+            .execute(&mut *enqueue)
+            .await
+            .expect_err("admitted host write blocks a purge enqueue");
+    assert_eq!(
+        lock_error.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    enqueue.rollback().await.unwrap();
+    tx.commit().await.unwrap();
+    let mirrored: String = sqlx::query_scalar(
+        "SELECT name FROM scheduled_events WHERE guild_id = $1 AND event_id = $2",
+    )
+    .bind(guild)
+    .bind(E1)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(mirrored, "Games");
+    assert!(
+        two_bot_cutover::retention::handle_guild_delete(pool, guild, None)
+            .await
+            .unwrap()
+    );
+    assert!(host_write().await.is_none());
+    sqlx::query("DELETE FROM members WHERE guild_id = $1 AND member_id = $2")
+        .bind(guild)
+        .bind(U1)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(two_bot_cutover::retention::cancel_guild_purge(pool, guild)
+        .await
+        .unwrap());
+    assert!(host_write().await.is_none());
+    join_host(pool, guild, T0 + 1).await;
+    assert!(host_write().await.is_none());
     db.close().await.unwrap();
 }

@@ -302,6 +302,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::from_secs(10))
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
     assert!(shared.ready.notified().now_or_never().is_some());
 
     assert_eq!(
@@ -311,6 +312,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
             .status(),
         204
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_none());
     assert!(shared.ready.notified().now_or_never().is_none());
     assert_eq!(
         post(&router, KEY, r#"{"action":"previous"}"#)
@@ -324,6 +326,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::ZERO)
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
 }
 
 #[tokio::test]
@@ -583,10 +586,10 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
     let runner = tokio::runtime::Handle::current();
-    for (sent, packet) in [vec![1], vec![2]].into_iter().enumerate() {
-        let frame = shared.playback_frame(&client, &runner, Some(&mut reporter), sent);
-        assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
-    }
+    let first = shared.playback_frame(&client, &runner, Some(&mut reporter), 0);
+    assert!(matches!(first, Frame::FirstAudio(packet, _) if packet == [1]));
+    let second = shared.playback_frame(&client, &runner, Some(&mut reporter), 1);
+    assert!(matches!(second, Frame::Audio(packet) if packet == [2]));
     reporter.finish(2);
     reporter.finish(2);
     shared.session.lock().unwrap().stop();
@@ -764,13 +767,14 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     release.send(()).unwrap();
     assert!(matches!(
         next_frame(&mut session, &client).await,
-        Frame::Audio(_)
+        Frame::FirstAudio(..)
     ));
 
     timeout(Duration::from_secs(3), async {
         while session.job.is_some() {
             match session.frame(&client, &runtime) {
                 Frame::Audio(_) => {}
+                Frame::FirstAudio(..) => panic!("a play has only one first frame"),
                 Frame::Idle => sleep(Duration::from_millis(5)).await,
                 Frame::End => panic!("the second track should finish without stopping the session"),
             }
