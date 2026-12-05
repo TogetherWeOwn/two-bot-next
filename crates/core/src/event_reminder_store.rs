@@ -7,13 +7,14 @@
 //! erasure and backup/restore. Never prune these facts: they are replay guards,
 //! not expiring telemetry. At capacity new reminders fail closed.
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 use crate::rsvp::MAX_RSVPS_PER_EVENT;
 use crate::scheduled::format_iso_ms;
 
-/// Fixed, non-configurable lead time; the first tick inside this window sends.
-pub const EVENT_REMINDER_LEAD_MS: u64 = 15 * 60 * 1000;
+const DEFAULT_LEAD_MINUTES: i16 = 15;
+/// Default delivery window for a guild without a saved rule.
+pub const EVENT_REMINDER_LEAD_MS: u64 = DEFAULT_LEAD_MINUTES as u64 * 60_000;
 // Leave room in the existing ticker's timeout for scheduled-message cleanup.
 const EVENT_REMINDER_BATCH_LIMIT: i64 = 2;
 /// Replay evidence is retained, not recycled. A full guild stops admission.
@@ -40,7 +41,7 @@ pub async fn due_event_reminders(
     guild: &str,
     now: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_event_reminders_before(pool, guild, now, now.saturating_add(EVENT_REMINDER_LEAD_MS)).await
+    due_event_reminders_before(pool, guild, now, u64::MAX).await
 }
 
 /// Apply an earlier start cutoff before reading any candidate's attendee roster.
@@ -51,6 +52,7 @@ pub async fn due_event_reminders_before(
     now: u64,
     latest_start: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild).await?;
     sqlx::query_as(
         "SELECT e.event_id, e.name, e.starts_at, e.channel_id,
                 ARRAY(SELECT r.user_id FROM event_rsvps r
@@ -72,9 +74,7 @@ pub async fn due_event_reminders_before(
     )
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(
-        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
-    ))
+    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
     .fetch_all(pool)
@@ -89,6 +89,7 @@ pub async fn has_pending_event_reminders_before(
     now: u64,
     latest_start: u64,
 ) -> Result<bool, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild).await?;
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM scheduled_events e
           WHERE e.guild_id = $1 AND e.status = 'scheduled'
@@ -98,11 +99,44 @@ pub async fn has_pending_event_reminders_before(
     )
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(
-        latest_start.min(now.saturating_add(EVENT_REMINDER_LEAD_MS)),
-    ))
+    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
     .fetch_one(pool)
     .await
+}
+
+pub async fn configured_lead_minutes<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+) -> Result<i16, sqlx::Error> {
+    let lead = sqlx::query_scalar("SELECT lead_minutes FROM guild_event_tools WHERE guild_id = $1")
+        .bind(guild)
+        .fetch_optional(executor)
+        .await?;
+    Ok(lead.unwrap_or(DEFAULT_LEAD_MINUTES))
+}
+
+async fn reminder_lead_ms<'e>(
+    executor: impl PgExecutor<'e>,
+    guild: &str,
+) -> Result<u64, sqlx::Error> {
+    Ok(configured_lead_minutes(executor, guild).await? as u64 * 60_000)
+}
+
+async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
+        .bind(guild)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_guild(&mut tx, guild).await?;
+    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
+                 ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
+        .bind(guild).bind(lead).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 /// Revalidate the mirror, attendees and time at dispatch, then atomically arm a
@@ -130,10 +164,8 @@ pub async fn begin_event_reminder_delivery_with_clock(
     clock: &impl Fn() -> u64,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('event_reminders:' || $1, 0))")
-        .bind(guild)
-        .execute(&mut *tx)
-        .await?;
+    lock_guild(&mut tx, guild).await?;
+    let lead_ms = reminder_lead_ms(&mut *tx, guild).await?;
     let now = clock();
     let inserted = sqlx::query(
         "INSERT INTO automation_audit_log
@@ -161,7 +193,7 @@ pub async fn begin_event_reminder_delivery_with_clock(
     .bind(&event.channel_id)
     .bind(&event.starts_at)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(now.saturating_add(EVENT_REMINDER_LEAD_MS)))
+    .bind(format_iso_ms(now.saturating_add(lead_ms)))
     .bind(&event.name)
     .bind(DELIVERY_CAP)
     .bind(&event.attendees)

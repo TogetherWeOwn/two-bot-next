@@ -10,7 +10,7 @@ import { Catalogue } from "../src/music/index.ts";
 // Durable Object is an RPC method for any holder of a stub. Only these are meant
 // to be; every helper is an ECMAScript #private method or an instance field.
 const RPC = new Map<Function, string[]>([
-  [Catalogue, ["alarm", "fetch"]],
+  [Catalogue, ["alarm", "fetch", "sameArtist"]],
   [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "fetch", "lease", "press", "publishCard", "release", "renew", "reportPlayback", "settings", "settleAutoplay", "updateSettings"]],
   [MusicBot, ["command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "launch", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "stopAndConfirm"]],
 ]);

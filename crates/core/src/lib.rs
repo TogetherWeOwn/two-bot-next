@@ -90,6 +90,7 @@ pub mod gateway_session;
 pub mod giveaway;
 #[cfg(feature = "db")]
 pub mod giveaway_store;
+pub mod guild_event_tools;
 pub mod handlers;
 pub mod health;
 pub mod help;

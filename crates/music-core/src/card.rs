@@ -11,7 +11,7 @@ pub const IDLE_ACCENT: u32 = 0xD45656;
 const LIGHT_SURFACE: [u8; 3] = [0xF2, 0xF3, 0xF5];
 const DARK_SURFACE: [u8; 3] = [0x31, 0x33, 0x38];
 const COMPONENTS_V2: u32 = 1 << 15;
-const UP_NEXT: usize = 3;
+pub const UP_NEXT: usize = 3;
 const TEXT_CHARS: usize = 100;
 const IDLE: &str = "Nothing is playing. Queue something with `/music play`.";
 const MARKDOWN: &str = "\\*_~`|><#[]()-+.:@";
@@ -56,7 +56,7 @@ pub struct Track<'a> {
     pub artists: &'a str,
     pub album: Option<&'a str>,
     pub year: Option<u16>,
-    pub number: Option<(u16, u16)>,
+    pub number: Option<(u16, Option<u16>)>,
     pub duration: Duration,
     pub art: Art<'a>,
     /// NNTune's optional `cover_dominant_color` for this image revision.
@@ -215,7 +215,10 @@ fn status_line(card: &Card) -> String {
 fn details(track: &Track, quality: &str) -> Vec<Value> {
     let mut facts: Vec<String> = track.album.map(clean).into_iter().collect();
     facts.extend(track.year.map(|year| year.to_string()));
-    facts.extend(track.number.map(|(n, of)| format!("Track {n}/{of}")));
+    facts.extend(track.number.map(|(n, of)| match of {
+        Some(of) => format!("Track {n}/{of}"),
+        None => format!("Track {n}"),
+    }));
     let secs = track.duration.as_secs();
     facts.push(match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),

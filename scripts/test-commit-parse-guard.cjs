@@ -1,7 +1,7 @@
 'use strict';
 
-// Offline fixture for .github/scripts/commit-parse-guard.cjs. Runs the exact
-// release-please library the pinned action bundles; no token, no network.
+// Offline fixture for .github/scripts/commit-parse-guard.cjs. Runs the pinned
+// release-please parser used by CI without a token or network access.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,7 +15,7 @@ const {
   findUnparseable, squashMessage, checkPullRequest, readExceptions, RELEASE_PR_HEAD_PREFIX,
 } = require(guardPath);
 
-assert.equal(require('release-please/package.json').version, '17.6.0');
+assert.equal(require('release-please/package.json').version, '17.9.0');
 
 const silent = {info() {}, debug() {}, warn() {}, error() {}};
 const releaseNotesEntries = message => parseConventionalCommits([{sha: 'x', message, files: []}], silent);
@@ -217,9 +217,9 @@ const check = read('.github/workflows/check.yml');
 const fixture = 'scripts/fixtures/commit-parser';
 const manifest = JSON.parse(read(`${fixture}/package.json`));
 const lock = JSON.parse(read(`${fixture}/package-lock.json`));
-assert.deepEqual(manifest.dependencies, {'release-please': '17.6.0'});
+assert.deepEqual(manifest.dependencies, {'release-please': '17.9.0'});
 assert.deepEqual(lock.packages[''].dependencies, manifest.dependencies);
-assert.equal(lock.packages['node_modules/release-please'].version, '17.6.0');
+assert.equal(lock.packages['node_modules/release-please'].version, '17.9.0');
 for (const [name, text, directory] of [['supply-chain', supply, 'release-parse'], ['check', check, 'release-fixture']]) {
   assert(text.includes(`${fixture}/package.json`) && text.includes(`${fixture}/package-lock.json`), `${name} must stage both pinned fixture files`);
   assert(text.includes(`npm ci --prefix "$RUNNER_TEMP/${directory}" --ignore-scripts --no-audit --no-fund`), `${name} must install the locked parser without lifecycle scripts`);
