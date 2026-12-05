@@ -3075,6 +3075,7 @@ jobs:
       pr-gate: ${{ steps.pr_gate.outcome }}
       rust: ${{ steps.select.outputs.rust }}
       worker: ${{ steps.select.outputs.worker }}
+      worker-drift-only: ${{ steps.select.outputs.worker-drift-only }}
       parity: ${{ steps.select.outputs.parity }}
       supply: ${{ steps.select.outputs.supply }}
       docs: ${{ steps.select.outputs.docs }}
@@ -3255,12 +3256,11 @@ jobs:
 
           valid_selection() {
             local key row
-            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures nextest; do
+            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures nextest worker-drift-only; do
               IFS= read -r row || return 1
               [[ "$row" == "$key=true" || "$row" == "$key=false" ]] || return 1
             done
-            # A pre-fuzz event base still decides the older lanes. Its
-            # missing output cannot grant a fuzz skip.
+            # Missing optional fuzz evidence cannot grant a fuzz skip.
             if IFS= read -r row; then
               [[ "$row" == fuzz=true || "$row" == fuzz=false ]] || return 1
             fi
@@ -3274,7 +3274,7 @@ jobs:
             db_compat=true
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
-            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
+            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat" worker-drift-only=false)
           fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree
@@ -3282,7 +3282,7 @@ jobs:
           if [[ "$EVENT_NAME" == push && "$REUSE" == true ]]; then
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
-              db-compat=false migrations=false workflow-fixtures=false nextest=false)
+              db-compat=false migrations=false workflow-fixtures=false nextest=false worker-drift-only=false)
             fuzz=false
           elif [[ "$EVENT_NAME" == pull_request && "$REUSE" == false &&
                   ( "$FULL_SUITE" == true || "$FULL_SUITE" == false ) &&
@@ -3969,28 +3969,41 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: require job inputs selection to pass
+        env:
+          SELECTOR_RESULT: ${{ needs.job-inputs.result }}
+          WORKER: ${{ needs.job-inputs.outputs.worker }}
+          WORKER_DRIFT_ONLY: ${{ needs.job-inputs.outputs.worker-drift-only }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          case "$SELECTOR_RESULT:$WORKER:$WORKER_DRIFT_ONLY" in
+            success:true:false|success:false:false) exit 0 ;;
+            success:true:true) [[ "$EVENT_NAME" == pull_request ]] && exit 0 ;;
+          esac
+          echo "Missing or invalid job-inputs selection for worker check." >&2
+          exit 1
       - name: Docs/asset-only fast pass (no worker inputs changed)
         if: needs.job-inputs.outputs.worker == 'false'
-        run: echo "No worker inputs changed per the job-inputs selector; required check passes without the npm suite."
-      # A skipped or failed selector must not make this required check green.
-      - name: require job inputs selection to pass
-        if: needs.job-inputs.result != 'success'
-        run: exit 1
+        run: echo "No worker inputs selected per job-inputs. Running the offline checks."
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true'
         with:
           node-version: 22
-          cache: npm
+          package-manager-cache: false
+          cache: ${{ needs.job-inputs.outputs.worker-drift-only == 'false' && 'npm' || '' }}
           cache-dependency-path: wrangler/package-lock.json
+      - name: Check Rust-to-Worker environment allowlist drift
+        if: needs.job-inputs.outputs.worker-drift-only == 'true'
+        run: node --test test/container-env-drift.test.ts
       - name: Audit Worker dependencies (high/critical gate)
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: npm audit --audit-level=high --include=dev --json
       - run: npm ci
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       - run: npm run typecheck
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       - run: npm test
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       # TOG-9907: named envs do not inherit bindings; fail if any [env.*]
       # omits the Container/DO/exports/vars wiring (staging HTTP 1101).
       # Both [env.staging] and [env.production] must be present; a missing
@@ -4204,7 +4217,7 @@ jobs:
       - name: Verify the missing-digest alert (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_alert.py -v
       - name: Install pinned commit-parser fixture
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         # The PR-side guard uses release-please's pinned conventional-commit
         # parser, in an isolated install with lifecycle scripts disabled.
         run: | # zizmor: ignore[adhoc-packages] pinned commit parser fixture only
@@ -4212,7 +4225,7 @@ jobs:
           cp ../scripts/fixtures/commit-parser/package.json ../scripts/fixtures/commit-parser/package-lock.json "$RUNNER_TEMP/release-fixture/"
           npm ci --prefix "$RUNNER_TEMP/release-fixture" --ignore-scripts --no-audit --no-fund
       - name: Verify the commit-parse guard
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: NODE_PATH="$RUNNER_TEMP/release-fixture/node_modules" node ../scripts/test-commit-parse-guard.cjs
 
   # Single always-run aggregator for the path-filtered matrix. GitHub counts
@@ -4250,6 +4263,7 @@ jobs:
           CONTAINER_INPUTS_RESULT: ${{ needs.container-inputs.result }}
           RUST_SELECTED: ${{ needs.job-inputs.outputs.rust }}
           WORKER_SELECTED: ${{ needs.job-inputs.outputs.worker }}
+          WORKER_DRIFT_ONLY: ${{ needs.job-inputs.outputs.worker-drift-only }}
           PARITY_SELECTED: ${{ needs.job-inputs.outputs.parity }}
           SUPPLY_SELECTED: ${{ needs.job-inputs.outputs.supply }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
@@ -4322,7 +4336,7 @@ jobs:
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
-              for var in ("REUSE", "FULL_SUITE"):
+              for var in ("REUSE", "FULL_SUITE", "WORKER_DRIFT_ONLY"):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
               # Tree-identical reuse: only a main push may attest, with a
@@ -4366,6 +4380,7 @@ jobs:
               full_attest = (
                   os.environ.get("EVENT_NAME") == "pull_request"
                   and os.environ.get("FULL_SUITE") == "true"
+                  and os.environ.get("WORKER_DRIFT_ONLY") == "false"
                   and os.environ.get("COVERAGE_WIDENED") == "true"
                   and all(os.environ.get(result_var) == "success"
                           for job, result_var, _ in gated if job not in {"rust-tests", "nextest"}))
