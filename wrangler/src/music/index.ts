@@ -148,8 +148,12 @@ export class Catalogue extends DurableObject<Env> {
         slot INTEGER, mbid TEXT, artist_mbid TEXT NOT NULL, PRIMARY KEY (slot, mbid)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS artists_match ON artists (slot, artist_mbid, mbid);
-      CREATE TABLE IF NOT EXISTS artist_state (id INTEGER PRIMARY KEY, synced INTEGER, cursor TEXT, basis INTEGER);
-      INSERT OR IGNORE INTO artist_state VALUES (1, NULL, NULL, NULL);
+      CREATE TABLE IF NOT EXISTS artist_state (id INTEGER PRIMARY KEY, synced INTEGER, cursor TEXT);
+      INSERT OR IGNORE INTO artist_state VALUES (1, NULL, NULL);
+      CREATE TRIGGER IF NOT EXISTS invalidate_artist_checkpoint AFTER UPDATE OF cursor ON state BEGIN
+        UPDATE artist_state SET cursor = NULL,
+          synced = CASE WHEN NEW.synced = OLD.synced AND NEW.published = OLD.published THEN synced END WHERE id = 1;
+      END;
     `);
     for (const slot of [0, 1]) {
       this.sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS tracks${slot}
@@ -222,8 +226,8 @@ export class Catalogue extends DurableObject<Env> {
   async #refresh() {
     const { cursor: pending, published, synced, alerted } = this.#state();
     // An older Worker can continue a refresh without populating the artist index.
-    const indexed = this.sql.exec<{ cursor: string | null; basis: number | null }>("SELECT cursor, basis FROM artist_state WHERE id = 1").one();
-    const cursor = pending === indexed.cursor && synced === indexed.basis ? pending : null;
+    const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
+    const cursor = pending === indexed.cursor ? pending : null;
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
     try {
@@ -244,13 +248,13 @@ export class Catalogue extends DurableObject<Env> {
             if (row[2]) this.sql.exec("INSERT INTO artists VALUES (?, ?, ?)", slot, row[0]!, row[2]);
           }
         }
-        this.sql.exec("UPDATE artist_state SET cursor = ?, basis = ? WHERE id = 1", next, synced);
         if (next === null) {
           const now = Date.now();
           this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, now);
           this.sql.exec("UPDATE artist_state SET synced = ? WHERE id = 1", now);
         } else {
           this.sql.exec("UPDATE state SET cursor = ?", next);
+          this.sql.exec("UPDATE artist_state SET cursor = ? WHERE id = 1", next);
         }
       });
       await this.schedule(next === null ? 6 * HOUR : 1);
