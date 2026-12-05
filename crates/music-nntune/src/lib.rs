@@ -31,6 +31,8 @@ pub enum Error {
     Closed,
     Contract,
     Transport,
+    /// NNTune refused the account key (401 or 403); retrying cannot succeed.
+    Refused(StatusCode),
     Status(StatusCode),
 }
 
@@ -140,6 +142,9 @@ impl Client {
         let body = match response.status() {
             StatusCode::OK => bounded(response, 64 * 1024).await?,
             StatusCode::TOO_MANY_REQUESTS => return Err(Error::Busy),
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                return Err(Error::Refused(status))
+            }
             status => return Err(Error::Status(status)),
         };
         serde_json::from_slice(&body).map_err(|_| Error::Contract)
@@ -297,7 +302,8 @@ impl Playback {
         }
         self.fence(previous.as_ref().map(Play::receipt));
         let result = self.client.api("/v1/plays", Some(payload)).await;
-        if matches!(result, Err(Error::Busy)) && previous.is_none() {
+        // Neither a busy nor a refused start created a play to end.
+        if matches!(result, Err(Error::Busy | Error::Refused(_))) && previous.is_none() {
             self.uncertain = None;
         }
         let mut play: Play = result?;

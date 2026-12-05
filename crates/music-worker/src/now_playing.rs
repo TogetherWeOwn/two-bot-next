@@ -86,6 +86,7 @@ pub struct View {
     pub track: Option<Queued>,
     pub position: Duration,
     pub terminal: bool,
+    pub refused: bool,
     pub play: u64,
     pub seeks: u64,
     pub upcoming: Vec<Queued>,
@@ -106,6 +107,7 @@ impl View {
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
             && self.quality == other.quality
+            && self.refused == other.refused
     }
 }
 
@@ -185,6 +187,7 @@ fn payload(
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
         quality: &quality,
+        refused: view.refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
     };
@@ -197,7 +200,8 @@ fn payload(
         ..card
     })
     .body;
-    json!({ "marker": config.marker, "create": create && !view.terminal,
+    let create = create && (!view.terminal || view.refused);
+    json!({ "marker": config.marker, "create": create,
         "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
 }
 
@@ -299,7 +303,8 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut revision = 0u64;
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
-        if first.is_none() && current.track.is_none() {
+        // A refusal before the first card still posts its notice.
+        if first.is_none() && current.track.is_none() && !current.refused {
             if current.terminal {
                 return;
             }
@@ -423,6 +428,48 @@ fn placeholder_configuration_still_requires_a_valid_marker() {
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
+async fn refusal_before_the_first_card_posts_one_notice_card() {
+    for refused in [true, false] {
+        let config = CardConfig::from_env(&|key| {
+            (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+        })
+        .unwrap();
+        let client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let view = || View {
+            favorites: None,
+            status: Status::Stopped,
+            track: None,
+            position: Duration::ZERO,
+            terminal: true,
+            refused,
+            play: 0,
+            upcoming: Vec::new(),
+            shuffle: false,
+            loop_mode: LoopMode::Off,
+            quality: None,
+        };
+        publish(
+            config,
+            Arc::new(client),
+            || Some(view()),
+            |body, _, _| {
+                sent.borrow_mut().push(body);
+                std::future::ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), usize::from(refused));
+        if let Some(card) = sent.first() {
+            assert_eq!(card["create"], true);
+            assert!(card["body"].to_string().contains(music_core::card::REFUSED));
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
 async fn playback_edits_keep_controls_with_cover_placeholder_or_text() {
     const COVER: &str = "https://media.example/cover";
     const PLACEHOLDER: &str = "https://media.example/placeholder";
@@ -501,6 +548,7 @@ async fn playback_edits(
                 favorites: None,
                 status,
                 terminal,
+                refused: false,
                 position: Duration::ZERO,
                 play: 1,
                 seeks: 0,
