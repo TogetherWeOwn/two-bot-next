@@ -60,6 +60,44 @@ fn queue_edits_and_limits() {
 }
 
 #[test]
+fn pending_duplicates_preserve_order_accounting_and_revision() {
+    let exercise = |retry: bool| {
+        let mut queue = queue(false);
+        queue.add(1, track("playing"), false).unwrap();
+        queue.start_next();
+        queue.add(1, track("ahead"), false).unwrap();
+        queue
+            .add_requested(1, track("aBc"), false, Some(1))
+            .unwrap();
+        if retry {
+            for next in [false, true] {
+                assert_eq!(
+                    queue.add_requested(1, track("AbC"), next, Some(2)),
+                    Err(AddError::AlreadyQueued)
+                );
+            }
+        }
+        assert_eq!(order(&queue), ["ahead", "aBc"]);
+        assert_eq!(
+            queue.add(1, track("extra"), false),
+            Err(AddError::MemberCap)
+        );
+        queue.add(2, track("aBc"), false).unwrap();
+        assert_eq!(queue.skip(), Some(&track("ahead")));
+        assert_eq!(queue.skip(), Some(&track("aBc")));
+        assert_eq!(queue.current_request(), Some((1, Some(1))));
+        queue.add(1, track("aBc"), true).unwrap();
+        assert_eq!(order(&queue), ["aBc", "aBc"]);
+        assert_eq!(queue.remove(0), Some(track("aBc")));
+        queue.add(1, track("aBc"), true).unwrap();
+        queue.clear();
+        queue.finish();
+        queue.autoplay_revision().unwrap()
+    };
+    assert_eq!(exercise(true), exercise(false));
+}
+
+#[test]
 fn shuffle_mode_keeps_play_next_ahead_of_ordinary_enqueues() {
     let mut queue = queue(false);
     let rng = &mut StdRng::seed_from_u64(42);

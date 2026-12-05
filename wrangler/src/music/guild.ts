@@ -598,8 +598,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
-      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
-        Math.min(expires, slot.expires!), play_next, requested_at_ms));
+      const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
+        Math.min(expires, slot.expires!), play_next, requested_at_ms);
+      return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }
 

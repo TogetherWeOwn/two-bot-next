@@ -804,8 +804,10 @@ async fn control_enforces_enqueue_limits() {
         StatusCode::CONFLICT
     );
     command["duration_ms"] = json!(20 * 60 * 1000);
+    let recording = |index: usize| format!("10000000-0000-4000-8000-{index:012x}");
     for index in 0..101 {
         command["requester"] = json!((index / 10 + 1).to_string());
+        command["recording_mbid"] = json!(recording(index % 10));
         assert_eq!(
             post(&app, KEY, &command.to_string())
                 .await
@@ -814,15 +816,28 @@ async fn control_enforces_enqueue_limits() {
             StatusCode::NO_CONTENT
         );
         if index == 9 {
-            assert_eq!(
-                post(&app, KEY, &command.to_string())
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::CONFLICT
-            );
+            for next in [false, true] {
+                command["play_next"] = json!(next);
+                let duplicate = post(&app, KEY, &command.to_string()).await.unwrap();
+                assert_eq!(duplicate.status(), StatusCode::OK);
+                assert_eq!(
+                    duplicate.headers()["x-music-enqueue-result"],
+                    "already_queued"
+                );
+            }
+            command["play_next"] = json!(false);
+            command["recording_mbid"] = json!(recording(10));
+            let refused = post(&app, KEY, &command.to_string()).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert!(!refused.headers().contains_key("x-music-enqueue-result"));
         }
     }
+    let duplicate = post(&app, KEY, &command.to_string()).await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert_eq!(
+        duplicate.headers()["x-music-enqueue-result"],
+        "already_queued"
+    );
     command["requester"] = json!("12");
     assert_eq!(
         post(&app, KEY, &command.to_string())
@@ -830,6 +845,28 @@ async fn control_enforces_enqueue_limits() {
             .unwrap()
             .status(),
         StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn overlapping_enqueue_requests_only_add_one_pending_copy() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let app = app(shared.clone());
+    let mut command: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    let recording = "10000000-0000-4000-8000-000000000002";
+    command["recording_mbid"] = json!(recording);
+    let play = command.to_string();
+    command["play_next"] = json!(true);
+    let next = command.to_string();
+    let (a, b) = tokio::join!(post(&app, KEY, &play), post(&app, KEY, &next));
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::NO_CONTENT]);
+    let session = shared.lock().unwrap();
+    assert_eq!(session.queue.upcoming().len(), 1);
+    assert_eq!(
+        session.queue.upcoming().next().unwrap().recording_mbid,
+        recording
     );
 }
 

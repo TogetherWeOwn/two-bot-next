@@ -158,7 +158,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number): Promise<number> {
+    requested_at_ms?: number): Promise<number | "already_queued"> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
@@ -178,6 +178,7 @@ export class MusicBot extends Container<MusicEnv> {
         ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
         ...(playNext && { play_next: true }) }, expires);
     void response.body?.cancel().catch(() => {});
+    if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
   }
 

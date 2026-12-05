@@ -54,6 +54,7 @@ const MAX_ROWS: usize = 25;
 const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
+const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -101,6 +102,7 @@ pub enum Control {
 pub enum Reply {
     Done,
     PoolBusy,
+    AlreadyQueued,
     NowPlaying(Option<Song>),
     Queue {
         page: u32,
@@ -622,14 +624,17 @@ impl MusicControl for SignedMusic {
                 match response.status() {
                     hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
                     hyper::StatusCode::OK if play => {
-                        let body = Limited::new(response.into_body(), PLAY_POOL_BUSY.len())
+                        let limit = PLAY_POOL_BUSY.len().max(PLAY_ALREADY_QUEUED.len());
+                        let body = Limited::new(response.into_body(), limit)
                             .collect()
                             .await
                             .map_err(|_| ControlError::Unavailable)?
                             .to_bytes();
-                        (body.as_ref() == PLAY_POOL_BUSY)
-                            .then_some(Reply::PoolBusy)
-                            .ok_or(ControlError::Unavailable)
+                        match body.as_ref() {
+                            PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
+                            PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
+                            _ => Err(ControlError::Unavailable),
+                        }
                     }
                     _ => Err(ControlError::Unavailable),
                 }
@@ -1135,6 +1140,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
+        Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
