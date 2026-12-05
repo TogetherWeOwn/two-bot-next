@@ -1131,6 +1131,8 @@ equals this run's `<run id>-<run attempt>`, **and** its `deploy_id` equals this
 run's deploy ID: the build ID and deploy ID prove the intended container serves,
 not a previous build of the same SHA still draining. Rollback mode checks the revision
 only, because the serving version was built by an older run.
+The `/readyz` field `statbot_capture_active` requires a ready gateway and both
+configured capture writers to be running with no known capture loss in this process.
 
 | `/readyz` answer | Result |
 |---|---|
