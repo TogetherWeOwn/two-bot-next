@@ -518,7 +518,8 @@ class SupplyChainTests(unittest.TestCase):
                 env = {"PATH": os.environ["PATH"], "JOB_INPUTS_RESULT": "success",
                        "SUPPLY_CHAIN_RESULT": scan, "SUPPLY_SELECTED": selected,
                        # Every other gate is green and selected, or skipped and deselected.
-                       "CHECK_RESULT": "success", "FULL_SUITE": "false", "REUSE": "false"}
+                       "CHECK_RESULT": "success", "FULL_SUITE": "false", "REUSE": "false",
+                       "WORKER_DRIFT_ONLY": "false"}
                 for var in re.findall(r"^\s+(\w+_RESULT): \$\{\{", job, re.M):
                     env.setdefault(var, "success")
                 # ci-ok refuses missing selector outputs, so select every other lane.

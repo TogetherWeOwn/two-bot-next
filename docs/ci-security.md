@@ -729,26 +729,22 @@ are preserved until those callers migrate.
 
 ## Public-hosted runner contract
 
-Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
-reusable nextest. The runner policy fixtures pin the permitted Boat and
-Blacksmith routes.
+The runner policy fixtures pin the permitted Boat and Blacksmith routes.
+Eligible jobs in `check.yml`, the reusable SBOM workflow and the read-only
+release jobs use Boat when `CI_HEAVY_RUNNER` selects `boat` for a first-attempt
+push, schedule or dispatch on protected `main` in the public repository.
+The switch follows GitHub-hosted queue depth. Each job keeps its existing
+fallback when the switch is off or its trust checks fail.
 
-The `rust-tests` job (`rust tests`) runs only in the weekly scheduled run and on manual dispatch,
-so its Boat route (first attempt of a same-repository PR targeting `main`,
-public repository) is dormant.
-Both the original and triggering actors must
-match Boat's allowlist of `Rick7C2` and `togetherweown[bot]`. The prepaid
-reserve switch selects `boat` while starts fit the allowance. The job accepts
-only that label from `CI_HEAVY_RUNNER` and falls back to `ubuntu-latest` for
-any other value, including an unset variable.
-
-Fork PRs, Dependabot, off-list or missing actors, reruns, pushes, queue groups,
-schedules, and manual dispatches use `ubuntu-latest`. GitHub retains the
-original actor on a rerun and may report a different triggering actor.
-Reruns use the hosted route even when both actors are allowlisted. The workflow
-tests pin the job's expression and event set. External pinned reusable workflows
-use their own runner policy. A plan limit can still delay or refuse a job that
-has already been assigned to Boat before the reserve switch changes.
+Both the original and triggering actors must be `Rick7C2`, `togetherweown[bot]`
+or `two-ops-two-bot-next[bot]`, and Boat's public-repository allowlist must also
+authorize them. GitHub retains the original actor on a rerun and may report a
+different triggering actor. Reruns, off-main refs, fork PRs and off-list actors
+use the existing fallback. Merge groups also use their existing fallback
+because the event cannot identify the head repository of each included PR.
+The `rust-tests` job keeps its same-repository PR guard and runs only on the
+weekly schedule and manual dispatch. A Boat limit can delay or refuse an
+assigned job even after the queue switch changes.
 
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
 Blacksmith runner through `CI_BLACKSMITH_2VCPU` for same-repository PRs and
@@ -759,8 +755,8 @@ GitHub merge-group events lack the source repositories of all member PRs.
 Verify queue trust before enabling the merge queue with Blacksmith routing.
 
 The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
-`pr-lint` and `gitleaks` in `supply-chain.yml`, and the required size gate in
-`pr-size.yml` use the same validated 2 vCPU variable on same-repository
+and `pr-lint`, `gitleaks` and the required size gate in `supply-chain.yml`
+use the same validated 2 vCPU variable on same-repository
 `pull_request` events. The size gate also uses it on same-repository
 `pull_request_review` events. These routes use `ubuntu-latest` for forks,
 missing or unapproved labels, and events outside those PR triggers.
@@ -769,14 +765,16 @@ The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
 Fuzz compilation and the CI SBOM jobs can use this route on same-repository
 PRs into `main` and on `main` pushes, schedules and dispatches. Only
-`check.yml` opts into SBOM runner routing. The SBOM verifier uses the scan
+`check.yml` opts into this fallback. The SBOM verifier uses the scan
 job's runner type because the Docker image store determines whether an image ID
-is a config or manifest digest. Both jobs use GitHub runners for release
-inventories. Main image builds and protected staging and production jobs use
+is a config or manifest digest. Release attachment, main image builds and
+protected staging and production jobs use
 GitHub runners. Container smoke can use Blacksmith on the same-repository
 PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
 `ubuntu-latest`. Delete the repo variable to turn the pilot off while
 preserving the account-wide cutoff.
+
+Boat is trusted to build and verify release SBOMs on eligible main runs.
 
 The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
 runs so the committed latency baseline uses the same runner class. A main-branch
@@ -806,10 +804,11 @@ a fresh Linux VM for each job and deletes it when the job ends. It supports job
 and service containers, cache and artifact actions. The `boat` label selects
 4 vCPU, 8 GB RAM and 4 GB swap. The `rust-tests` job keeps its existing pinned
 images, service limits, disk guard and 45-minute timeout. `ci-ok` waits for the
-job and requires success whenever the Rust selector selects it. Only GitHub-hosted
-pushes to `main` can save the shared Rust cache, which the hosted nextest lane
-restores on runs with R2 credentials. GitHub scopes caches written by PR jobs
-to the PR merge ref, outside the main cache scope.
+job and requires success whenever it is scheduled and the Rust selector selects
+it. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
+written by PR jobs to their PR merge refs. Main pushes and dispatches of the
+reusable `nextest` job stay on GitHub-hosted runners and skip the Cargo Actions
+cache restore because they can receive shared R2 cache credentials.
 
 [Blacksmith's 2 vCPU Ubuntu runner](https://docs.blacksmith.sh/blacksmith-runners/overview#x64-runners)
 provides an ephemeral VM with 8 GB of RAM and 80 GB of disk. The runtime database

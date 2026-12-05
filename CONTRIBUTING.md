@@ -378,8 +378,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_night
 
 ### Pull-request size labels and required size gate
 
-`.github/workflows/pr-size.yml` uses one runner to refresh the advisory label
-and run the required `pr-size-gate / gate` check. The label is `size/S` (up to
+`.github/workflows/supply-chain.yml` runs `pr-size-gate / gate`, `pr-lint`
+and `gitleaks` in one workflow. The size job also refreshes the advisory label. The label is `size/S` (up to
 100 counted lines), `size/M` (up to 400), `size/L` (up to 1,000) or `size/XL`.
 The job maintains one advisory comment for pull requests over 400 counted lines.
 A label or advisory comment failure leaves the required verdict to the gate.
@@ -392,8 +392,12 @@ Hand-written migration SQL counts. The caller pins the shared workflow at an
 org commit and supplies this repo's generated path exclusion.
 [Org PR size policy](https://github.com/TogetherWeOwn/.github/blob/main/STANDARD.md)
 
-A separate read-only job uses the same org pin and tallies merged pull requests
-by advisory label each Monday.
+`check` waits for the current PR head's cheap gate and, on PRs into `main`,
+the organization-required PR standards run. If a metadata edit or an approved
+size exception fixes a gate after `check` has stopped, rerun `check` on that head.
+
+The read-only `pr-size` workflow uses the same org pin and tallies merged pull
+requests by advisory label each Monday.
 
 ### Issues
 
@@ -742,10 +746,14 @@ explicit opt-ins until migrated separately.
 The `wrangler/` Worker/DO wrapper has its own `npm ci`, `npm run typecheck`
 and `npm test`. The `worker check` lane in `.github/workflows/check.yml` also
 runs `npm audit --audit-level=high --include=dev --json` from `wrangler/` before
-installation whenever worker inputs are selected (including full main and
-scheduled runs). It audits the committed lockfile, including dev tooling, and
-prints npm's machine-readable JSON report directly in the CI step log. High or
-critical advisories and registry errors fail the lane and therefore `ci-ok`;
+installation on full Worker runs, including full main and scheduled runs.
+A draft or out-of-date PR limited to verified regular Rust source additions
+or edits uses the standalone environment allowlist test when those files
+have no other Worker test readers. Ready heads eligible for tree reuse run
+the full Worker suite so an identical `main` tree can reuse the required results.
+The audit checks the committed lockfile, including dev tooling, and prints
+npm's machine-readable JSON report in the CI step log. High or critical
+advisories and registry errors fail the lane and therefore `ci-ok`;
 low/moderate advisories remain visible but do not fail it. There are no audit
 suppressions. Fix new high/critical findings before merging; any proposed
 exception needs an explicit tracking note and expiry, not a silent ignore.

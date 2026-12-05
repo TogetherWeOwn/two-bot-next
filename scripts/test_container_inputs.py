@@ -369,8 +369,12 @@ class WorkflowSurfaceTests(unittest.TestCase):
 
     def test_selector_job_exists_and_needs_nothing(self):
         self.assertRegex(self.text, r"(?m)^  container-inputs:\s*$")
-        self.assertNotIn("needs:", self.selector.split("steps:")[0],
-                         "selector must run without waiting on the test jobs")
+        # The selector may wait only on the cheap `job-inputs` PR gate
+        # (#3210), never on the test jobs.
+        head = self.selector.split("steps:")[0]
+        needs = re.findall(r"(?m)^    needs:\s*(.+)$", head)
+        self.assertIn(needs, ([], ["job-inputs"], ["[job-inputs]"]),
+                      "selector must run without waiting on the test jobs")
 
     def test_selector_runs_before_container_job(self):
         self.assertLess(self.text.index("  container-inputs:"),

@@ -51,7 +51,7 @@ def install():
 
 def size_gate(ancestor, head, scratch):
     # Reuse the implementation pinned by the required pr-size job.
-    workflow = Path(".github/workflows/pr-size.yml").read_text()
+    workflow = Path(".github/workflows/supply-chain.yml").read_text()
     pin = re.search(r"TogetherWeOwn/\.github/\.github/workflows/pr-size-gate\.yml@([0-9a-f]{40})", workflow)
     if pin is None:
         raise ValueError("the PR size workflow must pin its shared implementation")
