@@ -64,7 +64,7 @@ use tracing::warn;
 use twilight_gateway::Event;
 use twilight_model::{
     application::interaction::{
-        application_command::CommandOptionValue, Interaction, InteractionData,
+        application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
     gateway::GatewayReaction,
@@ -271,6 +271,13 @@ struct BusyTarget {
     interaction_id: u64,
     token: String,
     flow: Option<two_bot_core::interaction_scope::FlowMeta>,
+    callback: BusyCallback,
+}
+
+enum BusyCallback {
+    Standard,
+    AutomodPreview(Instant),
+    SharedDeferSlash(Instant),
 }
 
 /// The shared command runtime: one router + one REST executor + the sqlx
@@ -901,17 +908,15 @@ impl CommandRuntime {
     fn admit_interaction(
         self: &Arc<Self>,
         interaction: Interaction,
-        receipt: PreviewReceipt,
+        receipt: CommandReceipt,
         ack: Option<InteractionAck>,
     ) -> bool {
-        let busy = self.busy_target(&interaction);
-        let deadline = matches!(&interaction.data, Some(InteractionData::ApplicationCommand(data)) if data.name == "automod-preview")
-            .then(|| receipt.callback_deadline());
+        let busy = self.busy_target(&interaction, Some(&receipt));
         let slot = match interaction.author_id() {
             Some(user) => match self.user_slots.acquire(user.get()) {
                 Some(slot) => Some(slot),
                 None => {
-                    self.reply_busy(busy, deadline, ack);
+                    self.reply_busy(busy, ack);
                     return false;
                 }
             },
@@ -942,7 +947,7 @@ impl CommandRuntime {
             two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work)),
         );
         if !admitted {
-            self.reply_busy(busy, deadline, ack);
+            self.reply_busy(busy, ack);
         }
         admitted
     }
@@ -960,28 +965,42 @@ impl CommandRuntime {
     }
 
     /// Where to send the busy reply, for interactions that accept one.
-    fn busy_target(&self, interaction: &Interaction) -> Option<BusyTarget> {
+    fn busy_target(
+        &self,
+        interaction: &Interaction,
+        receipt: Option<&CommandReceipt>,
+    ) -> Option<BusyTarget> {
         let known = self.application_id.load(Ordering::Relaxed);
         if !accepts_busy_reply(interaction)
             || (known != 0 && interaction.application_id.get() != known)
         {
             return None;
         }
+        let callback = match (interaction.kind, interaction.data.as_ref(), receipt) {
+            (
+                InteractionType::ApplicationCommand,
+                Some(InteractionData::ApplicationCommand(data)),
+                Some(receipt),
+            ) => match data.name.as_str() {
+                "automod-preview" => BusyCallback::AutomodPreview(receipt.callback_deadline()),
+                name if self.shared_defer_handler(name).is_some() => {
+                    BusyCallback::SharedDeferSlash(receipt.received_at)
+                }
+                _ => BusyCallback::Standard,
+            },
+            _ => BusyCallback::Standard,
+        };
         Some(BusyTarget {
             interaction_id: interaction.id.get(),
             token: interaction.token.clone(),
             flow: two_bot_discord::flow::interaction_meta(interaction),
+            callback,
         })
     }
 
     /// Tell the invoker to retry: one callback on a small dedicated lane. When
     /// that lane is saturated too, the event is dropped with only a log line.
-    fn reply_busy(
-        self: &Arc<Self>,
-        target: Option<BusyTarget>,
-        deadline: Option<Instant>,
-        ack: Option<InteractionAck>,
-    ) {
+    fn reply_busy(self: &Arc<Self>, target: Option<BusyTarget>, ack: Option<InteractionAck>) {
         let Some(target) = target else {
             return;
         };
@@ -991,24 +1010,31 @@ impl CommandRuntime {
             // Shedding load is a member-visible failure: the busy reply
             // carries the flow's reference like any other error.
             two_bot_core::interaction_scope::record_failure("dispatch_busy");
-            if let Some(deadline) = deadline {
-                runtime
-                    .answer_preview(
-                        target.interaction_id,
-                        &target.token,
-                        preview_response(BUSY_REPLY),
-                        deadline,
-                    )
-                    .await;
-                return;
-            }
-            if let Err(error) = runtime
-                .executor
-                .answer_interaction(target.interaction_id, &target.token, &ephemeral(BUSY_REPLY))
-                .await
-            {
+            let id = target.interaction_id;
+            let token = &target.token;
+            let response = ephemeral(BUSY_REPLY);
+            let result = match target.callback {
+                BusyCallback::AutomodPreview(deadline) => {
+                    return runtime
+                        .answer_preview(id, token, preview_response(BUSY_REPLY), deadline)
+                        .await;
+                }
+                BusyCallback::SharedDeferSlash(received) => {
+                    runtime
+                        .executor
+                        .answer_interaction_since_receipt(id, token, &response, received)
+                        .await
+                }
+                BusyCallback::Standard => {
+                    runtime
+                        .executor
+                        .answer_interaction(id, token, &response)
+                        .await
+                }
+            };
+            if let Err(error) = result {
                 warn!(
-                    interaction_id = target.interaction_id.to_string(),
+                    interaction_id = id.to_string(),
                     reason = discord_class(&error),
                     "busy reply failed"
                 );
@@ -1263,7 +1289,7 @@ impl CommandRuntime {
                     // same one-call ephemeral busy reply as the shared lanes
                     // instead of silence. The busy target is captured before
                     // the handler moves the interaction.
-                    let busy = self.busy_target(&interaction);
+                    let busy = self.busy_target(&interaction, None);
                     let interaction_id = interaction.id.get();
                     let user = interaction.author_id().map(|id| id.get());
                     let flow = two_bot_discord::flow::interaction_meta(&interaction);
@@ -1276,7 +1302,7 @@ impl CommandRuntime {
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);
-                        self.reply_busy(busy, None, ack);
+                        self.reply_busy(busy, ack);
                     }
                     admitted
                 } else {
@@ -1285,12 +1311,12 @@ impl CommandRuntime {
                         else {
                             return false;
                         };
-                        PreviewReceipt {
+                        CommandReceipt {
                             utc_ms,
                             received_at,
                         }
                     } else {
-                        PreviewReceipt::now()
+                        CommandReceipt::now()
                     };
                     self.admit_interaction(interaction, receipt, ack)
                 }
@@ -1398,12 +1424,13 @@ impl CommandRuntime {
                 self.answer(
                     interaction,
                     with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+                    None,
                 )
                 .await;
             }
             return;
         };
-        if !self.defer(interaction, "self-role").await {
+        if !self.defer(interaction, "self-role", None).await {
             return;
         }
         let result = service.handle(&input).await;
@@ -1444,6 +1471,7 @@ impl CommandRuntime {
         self.answer(
             interaction,
             with_refusal_reference(ephemeral(EXPIRED_COMPONENT_REPLY)),
+            None,
         )
         .await;
     }
@@ -1611,7 +1639,7 @@ impl CommandRuntime {
     /// commands own their defer/audit lifecycle. Unwired builtins
     /// get an unavailable reply; router Ignore (unknown/guild) stays silent.
     pub(crate) async fn on_interaction(&self, interaction: &Interaction) {
-        let receipt = PreviewReceipt::now();
+        let receipt = CommandReceipt::now();
         let live = self.live_source();
         self.on_interaction_at(interaction, live.as_ref(), receipt)
             .await;
@@ -1627,7 +1655,7 @@ impl CommandRuntime {
         interaction: &Interaction,
         live: Option<&LiveSettings>,
     ) {
-        self.on_interaction_at(interaction, live, PreviewReceipt::now())
+        self.on_interaction_at(interaction, live, CommandReceipt::now())
             .await;
     }
 
@@ -1635,7 +1663,7 @@ impl CommandRuntime {
         &self,
         interaction: &Interaction,
         live: Option<&LiveSettings>,
-        receipt: PreviewReceipt,
+        receipt: CommandReceipt,
     ) {
         let application_id = self.application_id.load(Ordering::Relaxed);
         if application_id != 0 && interaction.application_id.get() != application_id {
@@ -1730,7 +1758,7 @@ impl CommandRuntime {
         {
             match handler {
                 ComponentHandler::GiveawayEntry => {
-                    if self.defer(interaction, "giveaway").await {
+                    if self.defer(interaction, "giveaway", None).await {
                         self.giveaways.enter(interaction, custom_id).await;
                     }
                 }
@@ -1756,6 +1784,8 @@ impl CommandRuntime {
                 return;
             }
         };
+        let owner = self.shared_defer_handler(&name);
+        let callback_receipt = owner.map(|_| receipt.received_at);
         // V4 `kick` collision: this router is the only answerer. The guild
         // fence, the moderation gate and the Kick Members check run first, and
         // a moderator who passes them is never turned into a voter (a target
@@ -1798,7 +1828,7 @@ impl CommandRuntime {
                 )
                 .await;
             } else {
-                self.answer(interaction, response).await;
+                self.answer(interaction, response, callback_receipt).await;
             }
             return;
         }
@@ -1807,13 +1837,17 @@ impl CommandRuntime {
         };
         if handler == HandlerId::GamePrice {
             let Some(title) = game_price_title(interaction) else {
-                self.answer(interaction, ephemeral("Enter a full game title."))
-                    .await;
+                self.answer(
+                    interaction,
+                    ephemeral("Enter a full game title."),
+                    Some(receipt.received_at),
+                )
+                .await;
                 return;
             };
             if let Some(lookup) = self.game_price.get() {
                 if self
-                    .defer(interaction, two_bot_core::commands::GAME_PRICE_COMMAND)
+                    .defer(interaction, &name, Some(receipt.received_at))
                     .await
                 {
                     let reply = lookup.reply(title, two_bot_core::metrics::global()).await;
@@ -1911,48 +1945,20 @@ impl CommandRuntime {
                     ephemeral("The command list is still refreshing. Try /help again shortly.")
                 }
             };
-            self.answer(interaction, response).await;
+            self.answer(interaction, response, None).await;
             return;
         }
-        // No `"help"` entry: the help arm above owns `/help` and returns
-        // first, so an owner-map entry could never execute.
-        let owner = match name.as_str() {
-            "privacy" => Some(HandlerId::Privacy),
-            "game-mix" => Some(HandlerId::GameMix),
-            "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
-                Some(HandlerId::AutomationAdmin)
-            }
-            "giveaway" => Some(HandlerId::Giveaway),
-            "feed-add" => Some(HandlerId::FeedAdd),
-            "feed-remove" => Some(HandlerId::FeedRemove),
-            "feed-pause" => Some(HandlerId::FeedPause),
-            "feed-resume" => Some(HandlerId::FeedResume),
-            "feed-list" => Some(HandlerId::FeedList),
-            "feed-inspect" => Some(HandlerId::FeedInspect),
-            // Member verbs are owned only while the consumer exists; without
-            // it they keep the immediate, non-deferred unavailable reply.
-            "tempban-list" if self.member.is_some() => Some(HandlerId::TempbanList),
-            "ban" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Ban)),
-            "tempban" if self.member.is_some() => {
-                Some(HandlerId::Moderation(ModerationAction::TempBan))
-            }
-            "kick" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Kick)),
-            "timeout" if self.member.is_some() => {
-                Some(HandlerId::Moderation(ModerationAction::Timeout))
-            }
-            "warn" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Warn)),
-            // The staff ledger read shares the member consumer's presence:
-            // without it the immediate unavailable reply is kept.
-            "moderation-recent" if self.member.is_some() => Some(HandlerId::ModerationRecent),
-            _ => None,
-        };
         if owner != Some(handler) {
-            self.answer(interaction, ephemeral(UNAVAILABLE_REPLY)).await;
+            self.answer(interaction, ephemeral(UNAVAILABLE_REPLY), callback_receipt)
+                .await;
             return;
         }
         // Acknowledge before any database wait or Discord cleanup. If the
         // acknowledgement fails, do not mutate state without a reply path.
-        if !self.defer(interaction, &name).await {
+        if !self
+            .defer(interaction, &name, Some(receipt.received_at))
+            .await
+        {
             return;
         }
         match name.as_str() {
@@ -2110,6 +2116,42 @@ impl CommandRuntime {
         }
     }
 
+    /// The slash commands that use the shared defer. Admission uses this
+    /// same map to give their busy replies the original receipt budget.
+    fn shared_defer_handler(&self, name: &str) -> Option<HandlerId> {
+        match name {
+            "privacy" => Some(HandlerId::Privacy),
+            "game-mix" => Some(HandlerId::GameMix),
+            "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
+                Some(HandlerId::AutomationAdmin)
+            }
+            "giveaway" => Some(HandlerId::Giveaway),
+            "feed-add" => Some(HandlerId::FeedAdd),
+            "feed-remove" => Some(HandlerId::FeedRemove),
+            "feed-pause" => Some(HandlerId::FeedPause),
+            "feed-resume" => Some(HandlerId::FeedResume),
+            "feed-list" => Some(HandlerId::FeedList),
+            "feed-inspect" => Some(HandlerId::FeedInspect),
+            // Member verbs and the staff ledger use the shared defer only
+            // when their consumer is wired.
+            "tempban-list" if self.member.is_some() => Some(HandlerId::TempbanList),
+            "ban" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Ban)),
+            "tempban" if self.member.is_some() => {
+                Some(HandlerId::Moderation(ModerationAction::TempBan))
+            }
+            "kick" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Kick)),
+            "timeout" if self.member.is_some() => {
+                Some(HandlerId::Moderation(ModerationAction::Timeout))
+            }
+            "warn" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Warn)),
+            "moderation-recent" if self.member.is_some() => Some(HandlerId::ModerationRecent),
+            name if self.interactions.router.game_price_owns_command(name) => {
+                Some(HandlerId::GamePrice)
+            }
+            _ => None,
+        }
+    }
+
     /// One member verb through the shared consumer. The router has already
     /// fenced the guild, the feature gate and the handler permission, and the
     /// owner mapping in `on_interaction` only admits these verbs while the
@@ -2130,7 +2172,8 @@ impl CommandRuntime {
         action: TicketAction,
     ) {
         if let Err(error) = tickets.authorize(interaction, action) {
-            self.answer(interaction, ephemeral(error.to_string())).await;
+            self.answer(interaction, ephemeral(error.to_string()), None)
+                .await;
             return;
         }
         if self
@@ -2986,22 +3029,14 @@ impl CommandRuntime {
 
     /// Answer an interaction through the shared executor. The token never
     /// appears in logs — only the interaction id and error.
-    async fn defer(&self, interaction: &Interaction, command: &str) -> bool {
-        match self
-            .executor
-            .answer_interaction_with_blocked_retry(
-                interaction.id.get(),
-                &interaction.token,
-                &InteractionResponse {
-                    kind: InteractionResponseType::DeferredChannelMessageWithSource,
-                    data: Some(InteractionResponseData {
-                        flags: Some(MessageFlags::EPHEMERAL),
-                        ..Default::default()
-                    }),
-                },
-            )
-            .await
-        {
+    async fn defer(
+        &self,
+        interaction: &Interaction,
+        command: &str,
+        received: Option<Instant>,
+    ) -> bool {
+        let response = two_bot_discord::interactions::deferred_response(true);
+        match self.send_callback(interaction, &response, received).await {
             Ok(()) => true,
             Err(err) => {
                 warn!(interaction_id = %interaction.id.get(), command, reason = discord_class(&err), "command defer failed");
@@ -3010,17 +3045,33 @@ impl CommandRuntime {
         }
     }
 
-    async fn answer(&self, interaction: &Interaction, response: InteractionResponse) {
-        if let Err(err) = self
-            .executor
-            .answer_interaction_with_blocked_retry(
-                interaction.id.get(),
-                &interaction.token,
-                &response,
-            )
-            .await
-        {
+    async fn answer(
+        &self,
+        interaction: &Interaction,
+        response: InteractionResponse,
+        received: Option<Instant>,
+    ) {
+        if let Err(err) = self.send_callback(interaction, &response, received).await {
             warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "sticky reply failed");
+        }
+    }
+
+    async fn send_callback(
+        &self,
+        interaction: &Interaction,
+        response: &InteractionResponse,
+        received: Option<Instant>,
+    ) -> Result<(), two_bot_discord::DiscordError> {
+        let id = interaction.id.get();
+        let token = &interaction.token;
+        if let Some(received) = received {
+            self.executor
+                .answer_interaction_since_receipt(id, token, response, received)
+                .await
+        } else {
+            self.executor
+                .answer_interaction_with_blocked_retry(id, token, response)
+                .await
         }
     }
 
@@ -3708,12 +3759,12 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     router
 }
 
-struct PreviewReceipt {
+struct CommandReceipt {
     utc_ms: u64,
     received_at: Instant,
 }
 
-impl PreviewReceipt {
+impl CommandReceipt {
     fn callback_deadline(&self) -> Instant {
         self.received_at
             + Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS)
