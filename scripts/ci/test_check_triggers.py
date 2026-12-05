@@ -15,7 +15,7 @@ Guards (indentation aware, stdlib only, hermetic, no GitHub needed):
   here) and no label events (they would cancel an in-progress run).
 - no paths/branches filter on the trigger: a filtered trigger leaves
   required checks pending (see scripts/ci/test_required_checks.py).
-- push to main, the weekly schedule and the release dispatch are untouched.
+- push to main, the weekly Sunday schedule and manual dispatch stay available.
 - concurrency still cancels superseded PR runs instead of stacking them.
 """
 
@@ -33,20 +33,19 @@ BANNED_PR_TYPES = {"edited", "labeled", "unlabeled", "converted_to_draft"}
 PENDING_FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore"}
 
 
-def section_lines(text, header, indent):
+def section_lines(lines, header, indent):
     """Return the raw lines belonging to the block opened by `header`."""
-    lines = text.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.strip() == header)
-    base = len(lines[start]) - len(lines[start].lstrip())
+    header_line = " " * indent + header
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == header_line), len(lines))
     body = []
     for line in lines[start + 1:]:
         if not line.strip():
             continue
         depth = len(line) - len(line.lstrip())
-        if depth <= base and re.match(r"^\s*\S", line):
+        if depth <= indent:
             break
         body.append(line)
-    return body, base
+    return body
 
 
 def flow_list(value):
@@ -59,8 +58,7 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
         cls.text = WORKFLOW.read_text()
 
     def on_block(self):
-        on_block, _ = section_lines(self.text, "on:", 0)
-        return on_block
+        return section_lines(self.text.splitlines(), "on:", 0)
 
     def pr_types(self):
         on_block = self.on_block()
@@ -119,9 +117,11 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
             if len(line) - len(line.lstrip()) > push_indent and line.strip().startswith("branches:")
         )
         self.assertEqual(flow_list(branches_line.split("branches:", 1)[1]), ["main"])
-        self.assertTrue(
-            any(re.match(r"^\s*schedule:\s*$", line) for line in on_block),
-            "weekly full-matrix schedule must stay",
+        schedule = section_lines(on_block, "schedule:", 2)
+        self.assertEqual(
+            [line.strip() for line in schedule],
+            ["- cron: '9 4 * * 0'"],
+            "the full-matrix schedule must run Sundays at 04:09 UTC",
         )
         self.assertTrue(
             any(re.match(r"^\s*workflow_dispatch:\s*$", line) for line in on_block),
@@ -129,7 +129,7 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
         )
 
     def test_concurrency_cancels_superseded_runs(self):
-        concurrency_block, _ = section_lines(self.text, "concurrency:", 0)
+        concurrency_block = section_lines(self.text.splitlines(), "concurrency:", 0)
         group_line = next(line for line in concurrency_block if line.strip().startswith("group:"))
         group = group_line.split("group:", 1)[1]
         self.assertIn("github.event.pull_request.number", group)

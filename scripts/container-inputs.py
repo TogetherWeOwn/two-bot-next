@@ -6,6 +6,7 @@ Decides whether a change can alter the runtime image built from
 tooling skip the ~15-minute amd64 release build. CI selects the full build
 for an undecidable diff, an unrecognized path, or a non-PR event. Selection
 neither deploys staging nor proves that an image is eligible for deployment.
+Rust sources of the standalone Music player crates can also skip the build.
 
 The dependency-layer file list is not duplicated here: every Dockerfile
 COPY source parsed by ``dockerfile_dependency_sources`` must satisfy
@@ -50,6 +51,12 @@ EXACT_IMAGE_INPUTS = frozenset({
     "migrations.lock",
     "wrangler/wrangler.toml",  # pins the deployed image reference
 })
+
+# The Dockerfile compiles `two-bot`, which links music-core but none of
+# these crates. The offline fixtures check the locked dependency graph.
+# Their manifests still feed the Dockerfile's workspace-wide cargo fetch.
+PLAYER_SOURCE_CRATES = ("music-audio", "music-nntune", "music-worker", "music-worker-dave")
+PLAYER_SOURCE_PREFIXES = tuple(f"crates/{crate}/src/" for crate in PLAYER_SOURCE_CRATES)
 
 # Directory prefixes whose contents can change the image. Workflow edits
 # change what the image gate means, so they re-validate the image rather
@@ -126,6 +133,10 @@ def dockerfile_dependency_sources(root=ROOT):
 
 def is_image_input(path):
     """True when a repo-relative path can change the runtime image."""
+    # Match the Git path as reported so an unfamiliar path cannot become
+    # eligible for the exception through whitespace or prefix stripping.
+    if path.startswith(PLAYER_SOURCE_PREFIXES) and path.endswith(".rs"):
+        return False
     # Strip a leading "./" only: lstrip("./") would also eat the dot of
     # dotfiles (".dockerignore" -> "dockerignore") and break exact matches.
     path = path.strip()

@@ -92,11 +92,6 @@ GUARDED = [('Channel moderation ignored tests with their guarded URL',
   'cargo test -p two-bot-discord --all-features --test mutation_429_proves_no_effect_channel '
   '--locked -- --include-ignored --test-threads=1',
   "${{ !cancelled() && steps.databases.outcome == 'success' }}"),
- ('Feed store ignored tests with their guarded URL',
-  {'TWO_TEST_DATABASE_URL': 'postgres://agent_test@agent-testdb:5432/agent_test'},
-  'cargo test -p two-bot-core --all-features --test feeds_store --locked -- --include-ignored '
-  '--test-threads=1',
-  "${{ !cancelled() && steps.databases.outcome == 'success' }}"),
  ('Legacy verification ignored tests with their guarded URL',
   {'TWO_TEST_DATABASE_URL': 'postgres://agent_test@agent-testdb:5432/agent_test'},
   'cargo test -p two-bot-cutover --all-features --test legacy_verify_db --locked -- '

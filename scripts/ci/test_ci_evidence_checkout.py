@@ -31,16 +31,22 @@ class CiEvidenceCheckoutTests(unittest.TestCase):
         )
         job = workflow["jobs"]["ci-evidence"]
         self.assertEqual(job["needs"], "ci-ok")
-        self.assertEqual(job["if"], "${{ !cancelled() && github.event_name == 'pull_request' }}")
+        self.assertEqual(
+            job["if"],
+            "${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}",
+        )
         self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
-        checkout, publish = job["steps"]
+        cancellation_guard, checkout, publish = job["steps"]
+        self.assertEqual(
+            cancellation_guard["name"], "Require evidence upstream to finish without cancellation"
+        )
         self.assertEqual(set(checkout), {"uses", "with"})
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertEqual(set(checkout["with"]),
                          {"sparse-checkout", "sparse-checkout-cone-mode", "persist-credentials"})
         self.assertEqual(checkout["with"]["sparse-checkout-cone-mode"], "false")
         self.assertEqual(checkout["with"]["persist-credentials"], "false")
-        self.assertEqual(set(publish), {"env", "run"})
+        self.assertEqual(set(publish), {"name", "env", "run"})
         self.assertEqual(publish["env"], {
             "GH_TOKEN": "${{ github.token }}",
             "EVIDENCE_HEAD": "${{ github.event.pull_request.head.sha }}",
@@ -77,6 +83,7 @@ class CiEvidenceCheckoutTests(unittest.TestCase):
             fake_gh.chmod(0o700)
             env = {
                 "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "GH_TOKEN": "fixture-token",
                 "GITHUB_REPOSITORY": REPO,
                 "GITHUB_EVENT_NAME": "pull_request",
                 "EVIDENCE_HEAD": HEAD,
@@ -116,7 +123,7 @@ class CiEvidenceCheckoutTests(unittest.TestCase):
                 for name, run, jobs, summary, error in cases:
                     with self.subTest(version=version, case=name):
                         summary_file = Path(env["GITHUB_STEP_SUMMARY"])
-                        summary_file.unlink(missing_ok=True)
+                        summary_file.write_text("")
                         result = subprocess.run(
                             ["bash", "-eo", "pipefail", "-c", publish["run"]], cwd=worktree,
                             env={**env, "RUN_ROW": run, "JOB_ROWS": jobs}, text=True,

@@ -33,6 +33,8 @@ What it proves on the deployed staging bot (stdlib only, no third-party code):
   name_panel the room's name after the rename cycle renders from its template
              (not the "<display>'s room" fallback): what the `/name` panel's
              Current-name line would show
+  room naming (--room-naming) reads the occupied, empty and occupied-again
+             fixture names on the same room within the rename timing budget
 
 The limit check exercises the channel field `/limit` and `/unlimit` write;
 privacy reads the public @everyone baseline (no Connect deny) and the
@@ -85,6 +87,11 @@ from script_intake import (
     read_with_overflow,
     unique_object as _unique_json_object,
 )
+from staging_voice_smoke import (
+    SmokeError,
+    evaluate_naming_observations,
+    validate_naming_observations,
+)
 
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
@@ -100,6 +107,10 @@ OWNER_BITS = VIEW | CONNECT | MANAGE
 STAGING_PRODUCT_BOT_ID = "1469137636663758888"
 VOICE_TYPES = (2, 13)
 FALLBACK = re.compile(r"^.+['’]s room$")
+OCCUPIED_NAME = "Synthetic lobby occupied"
+EMPTY_NAME = "Synthetic lobby empty"
+RENAME_COOLDOWN_SECONDS = 300
+RENAME_READBACK_MS = 5_000
 # Marker appended to the staging creator's name for the rename case. The run
 # restores the original name in a finally block; a name already carrying the
 # marker means a previous run did not restore, and the rename is skipped.
@@ -125,8 +136,7 @@ MAX_BODY_BYTES = 64 * 1024
 BODY_CAP = MAX_BODY_BYTES
 
 # Timing-input bound (seconds). Every synthetic deadline is a live gateway
-# wait, and the workflow budget is one run: voice-synthetic.yml runs this
-# script with timeout-minutes: 10, so 600 s is the largest meaningful value.
+# wait, and the workflow budget is one run. Cap CLI timing inputs at 600 s.
 # A larger deadline only probes a run the workflow would kill first, and a
 # non-finite one (NaN/inf) would hang or skip the wait silently. All four
 # timing inputs (flag and env-var sourced) go through timing_seconds, which
@@ -494,6 +504,19 @@ def evaluate(obs):
         out.append(check("name_panel", False,
                          obs.get("panel_note") or
                          f"post-rename room name {panel!r} is missing or the fallback"))
+    if "room_naming" in obs:
+        try:
+            results = evaluate_naming_observations(
+                *validate_naming_observations(obs["room_naming"]))
+        except SmokeError as error:
+            out.append(check("room-naming-input", False, str(error)))
+        else:
+            for result, elapsed in zip(results, obs["rename_latency_ms"]):
+                timely = elapsed is not None and 0 <= elapsed <= RENAME_READBACK_MS
+                detail = f"{result.reason}; eligibility to readback={elapsed} ms"
+                if elapsed is None and (note := obs.get("room_naming_note")):
+                    detail = f"{detail}; {note}"
+                out.append(check(result.name, result.verdict == "pass" and timely, detail))
     return out
 
 
@@ -915,11 +938,107 @@ def run_live(args, token):
         signal.signal(signal.SIGALRM, previous)
 
 
+def naming_interrupted(event, guild, room_id, bot_id):
+    data = event["d"]
+    return data.get("guild_id") == guild and (
+        (event["t"] == "CHANNEL_DELETE" and data.get("id") == room_id)
+        or (event["t"] == "VOICE_STATE_UPDATE" and data.get("channel_id") == room_id
+            and data.get("user_id") != bot_id))
+
+
+def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room):
+    """Confirm names with a voice echo, a scoped channel update and a REST read."""
+    readbacks = obs["room_naming"]["readbacks"]
+    occupied = False
+    interrupted = False
+
+    def observe(event):
+        nonlocal occupied, interrupted
+        data = event["d"]
+        if data.get("guild_id") != guild:
+            return
+        interrupted |= naming_interrupted(event, guild, room_id, session.me)
+        if (event["t"] == "VOICE_STATE_UPDATE" and data.get("user_id") == session.me
+                and "channel_id" in data):
+            occupied = data["channel_id"] == room_id
+
+    def readback(index):
+        try:
+            room = read_room()
+            if not isinstance(room, dict):
+                raise ValueError("room name readback was not an object")
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            obs["room_naming_note"] = f"{type(error).__name__} reading room name"
+            return None
+        observed = time.monotonic()
+        if room.get("id") == room_id:
+            readbacks[index] = {
+                "room_id": room_id, "humans": int(occupied), "name": room.get("name"),
+                "observed_at_ms": time.time_ns() // 1_000_000,
+            }
+        return observed
+
+    for event in session.events[mark:]:
+        observe(event)
+    if interrupted or not occupied:
+        return
+    readback(0)
+    if not readbacks[0] or readbacks[0]["name"] != OCCUPIED_NAME:
+        return
+
+    def transition(index, destination, expected, cooldown_at):
+        sent = time.monotonic()
+        eligible = max(sent, cooldown_at)
+        deadline = eligible + RENAME_READBACK_MS / 1_000
+        echoed = False
+        updated_at = None
+
+        def ready(event):
+            nonlocal echoed, updated_at
+            observe(event)
+            data = event["d"]
+            if data.get("guild_id") == guild:
+                if event["t"] == "VOICE_STATE_UPDATE" and data.get("user_id") == session.me:
+                    echoed = "channel_id" in data and data["channel_id"] == destination
+                if (event["t"] == "CHANNEL_UPDATE" and data.get("id") == room_id
+                        and data.get("name") == expected and updated_at is None):
+                    updated_at = time.monotonic()
+            return interrupted or (echoed and updated_at is not None)
+
+        try:
+            move(destination)
+            pump(ready, deadline)
+        finally:
+            # The return echo bounds dispatches buffered during the empty GET.
+            if index == 2 and (interrupted or not echoed):
+                readbacks[1] = None
+                obs["rename_latency_ms"][0] = None
+        if interrupted or not echoed or updated_at is None:
+            return None
+        observed = readback(index)
+        if observed is None:
+            return None
+        if updated_at < eligible:
+            elapsed_ms = math.floor((updated_at - eligible) * 1_000)
+        else:
+            elapsed_ms = math.ceil((observed - eligible) * 1_000)
+        obs["rename_latency_ms"][index - 1] = elapsed_ms
+        return sent
+
+    # Creation already carries the occupied name and spends no rename budget.
+    # The leave request precedes the first possible dispatch and therefore
+    # anchors a conservative lower bound on eligibility for the return.
+    left = transition(1, None, EMPTY_NAME, 0)
+    if left is not None and readbacks[1] and readbacks[1]["name"] == EMPTY_NAME:
+        transition(2, room_id, OCCUPIED_NAME, left + RENAME_COOLDOWN_SECONDS)
+
+
 def _exercise(args, token, restore_read):
     work_input = os.environ.get("VOICE_WORK_SECONDS")
     work_seconds = timing_seconds(work_input) if work_input is not None else math.inf
-    if args.grace + args.delete_slack >= work_seconds:
-        raise Refusal("grace and delete slack leave no time for setup in the voice work budget")
+    naming_seconds = RENAME_COOLDOWN_SECONDS + RENAME_READBACK_MS / 1_000 if args.room_naming else 0
+    if naming_seconds + args.grace + args.delete_slack >= work_seconds:
+        raise Refusal("naming, grace and delete slack leave no time for setup in the voice work budget")
     deadline = time.monotonic() + work_seconds
 
     def work(operation, *args):
@@ -943,6 +1062,10 @@ def _exercise(args, token, restore_read):
 
     obs = {"grace_seconds": args.grace, "statuses": [], "deleted": False,
            "received_delta": None, "refused_delta": {}}
+    if args.room_naming:
+        obs["room_naming"] = {"occupied_name": OCCUPIED_NAME, "empty_name": EMPTY_NAME,
+                              "readbacks": [None, None, None]}
+        obs["rename_latency_ms"] = [None, None]
     metrics_token = os.environ.get("TWO_STAGING_METRICS_TOKEN")
 
     def sample_metrics():
@@ -954,6 +1077,7 @@ def _exercise(args, token, restore_read):
     before, (received_before, refused_before) = sample_metrics()
     s = work(Session, token)
     joined = False
+    naming_active = False
     try:
         if not pump(lambda e: e["t"] == "GUILD_CREATE" and e["d"]["id"] == args.guild, time.monotonic() + 30):
             raise RuntimeError("the test bot is not in the staging guild (no GUILD_CREATE)")
@@ -1164,6 +1288,11 @@ def _exercise(args, token, restore_read):
                 obs["panel_name"] = rest(token, f"/channels/{room_id}").get("name")
             except Exception as exc:
                 obs["panel_note"] = f"{type(exc).__name__} reading the room name for the panel"
+            if args.room_naming:
+                naming_active = True
+                observe_room_names(obs, s, args.guild, room_id, mark,
+                                   lambda channel: work(s.voice, args.guild, channel), pump,
+                                   lambda: rest(token, f"/channels/{room_id}"))
             # Hop from our own room straight back into the creator: a member
             # doing this must get a new room, not stay in the lobby. The hop
             # counts only when the landing channel is corroborated by a
@@ -1174,6 +1303,16 @@ def _exercise(args, token, restore_read):
             rejoin_mark = len(s.events)
             work(s.voice, args.guild, args.creator)
             again = pump(landed((room_id,)), time.monotonic() + args.create_within)
+            if naming_active and obs["room_naming"]["readbacks"][2] and (
+                not again or any(naming_interrupted(e, args.guild, room_id, s.me)
+                                 for e in s.events[rejoin_mark:])
+            ):
+                # Check dispatches buffered during the final REST read before
+                # accepting its occupancy witness. The rejoin echo bounds them.
+                obs["room_naming"]["readbacks"][2] = None
+                obs["rename_latency_ms"][1] = None
+                obs["room_naming_note"] = "gateway could not confirm final room occupancy"
+            naming_active = False
             rejoin_to = again["d"]["channel_id"] if again else None
             if (rejoin_to is None or rejoin_to == args.creator
                     or rejoin_to == room_id or rejoin_to in pre_existing_ids):
@@ -1197,6 +1336,13 @@ def _exercise(args, token, restore_read):
         if room_id and obs.get("rejoin_room_id") and rejoin_mark is not None:
             if created_room(rejoin_mark, obs["rejoin_room_id"]) is None:
                 obs["rejoin_room_id"] = None
+    except (OSError, http.client.HTTPException, ValueError, DeadlineExceeded) as error:
+        if not naming_active:
+            raise
+        obs["room_naming_note"] = f"{type(error).__name__} during room naming or rejoin"
+        obs["room_naming"]["readbacks"][2] = None
+        obs["rename_latency_ms"][1] = None
+        return obs
     finally:
         if joined:
             try:
@@ -1253,6 +1399,7 @@ def parse_args(argv=None):
     p.add_argument("--delete-slack", type=timing_seconds, default=20.0,
                    metavar="SECONDS")
     p.add_argument("--evidence", default=None)
+    p.add_argument("--room-naming", action="store_true", help="verify the staging naming fixture")
     p.add_argument("--dry-run", action="store_true",
                    help="print the mutation plan without contacting Discord")
     return p.parse_args(argv)
@@ -1280,6 +1427,8 @@ def print_dry_run_plan(args):
         "probed value with a read-back, then PATCHes the initial value "
         "back (restore)",
     )))
+    if args.room_naming:
+        print("4. room naming: leave and return to the same room and read back both names")
 
 
 def main(argv=None):
@@ -1304,9 +1453,10 @@ def main(argv=None):
     for c in checks:
         print(f"{c['verdict']:4} {c['check']:9} {c['detail']}")
     if args.evidence:
+        naming = {key: obs[key] for key in ("room_naming", "rename_latency_ms") if key in obs}
         with open(args.evidence, "w") as fh:
             json.dump({"checks": checks, "room_id": obs.get("room_id"), "guild": args.guild,
-                       "creator": args.creator}, fh, indent=2)
+                       "creator": args.creator, **naming}, fh, indent=2)
     return 1 if any(c["verdict"] == "FAIL" for c in checks) else 0
 
 
