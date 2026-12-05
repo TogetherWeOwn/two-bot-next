@@ -538,7 +538,18 @@ pub async fn upsert_event(
     event: &ScheduledEvent,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    crate::event_instance_store::lock_guild(&mut tx, guild_id).await?;
+    upsert_event_in(&mut tx, guild_id, observed_at, event).await?;
+    tx.commit().await
+}
+
+/// Update the mirror within a caller's transaction and retention fence.
+pub async fn upsert_event_in(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    guild_id: &str,
+    observed_at: &str,
+    event: &ScheduledEvent,
+) -> Result<(), sqlx::Error> {
+    crate::event_instance_store::lock_guild(tx, guild_id).await?;
     let written = sqlx::query(
         "INSERT INTO scheduled_events
            (guild_id, event_id, name, starts_at, channel_id, description, status, updated_at)
@@ -557,7 +568,7 @@ pub async fn upsert_event(
     .bind(&event.description)
     .bind(event.status.as_str())
     .bind(observed_at)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if written.rows_affected() != 0
         || matches!(
@@ -565,10 +576,9 @@ pub async fn upsert_event(
             EventStatus::Completed | EventStatus::Cancelled
         )
     {
-        crate::event_instance_store::observe_in(&mut tx, guild_id, observed_at, event, false)
-            .await?;
+        crate::event_instance_store::observe_in(tx, guild_id, observed_at, event, false).await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 impl crate::scheduled_events::ScheduledEventMirror for Pool<Postgres> {

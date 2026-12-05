@@ -510,6 +510,11 @@ async fn scheduler_uses_the_guild_rule_and_keeps_the_default_for_other_guilds() 
 
     let db = required_fixture().await;
     let pool = db.pool();
+    let set_lead = async |minutes| {
+        let mut tx = pool.begin().await.unwrap();
+        set_lead_minutes(&mut tx, GUILD, minutes).await.unwrap();
+        tx.commit().await.unwrap();
+    };
     let mut later = event(E1, "Guild games");
     let start = T0 + 45 * 60_000;
     later.starts_at = format_iso_ms(start);
@@ -522,17 +527,17 @@ async fn scheduler_uses_the_guild_rule_and_keeps_the_default_for_other_guilds() 
     let rest = executor(&mock);
     assert_eq!(configured_lead_minutes(pool, GUILD).await.unwrap(), 15);
     successful_tick(pool, &rest, GUILD, T0).await;
-    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    set_lead(45).await;
     successful_tick(pool, &rest, GUILD, T0 - 1).await;
     successful_tick(pool, &rest, OTHER_GUILD, T0).await;
     assert!(posts(&mock).is_empty());
 
     let due = candidate(pool, GUILD).await;
-    set_lead_minutes(pool, GUILD, 15).await.unwrap();
+    set_lead(15).await;
     assert!(!begin_event_reminder_delivery(pool, GUILD, &due, T0)
         .await
         .unwrap());
-    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    set_lead(45).await;
     successful_tick(pool, &rest, GUILD, T0).await;
     assert_eq!(posts(&mock).len(), 1);
     let default_window = start - EVENT_REMINDER_LEAD_MS;
@@ -564,5 +569,52 @@ async fn event_template_slots_are_isolated() {
     assert!(!delete(pool, OTHER_GUILD, 1).await.unwrap());
     assert!(delete(pool, GUILD, 1).await.unwrap());
     assert_eq!(load(pool, GUILD, 1).await.unwrap(), None);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_event_writes_refuse_a_purge_and_an_old_membership() {
+    use two_bot_core::event_reminder_store::begin_host_event_write;
+    use two_bot_core::website_store::upsert_event_in;
+
+    let db = required_fixture().await;
+    let pool = db.pool();
+    let join = async |joined_at| {
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, $2, $3::text::timestamptz)")
+            .bind(GUILD)
+            .bind(U1)
+            .bind(format_iso_ms(joined_at))
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let host_write = async || {
+        begin_host_event_write(pool, GUILD, U1, T0 as i64)
+            .await
+            .unwrap()
+    };
+    assert!(host_write().await.is_none());
+    join(T0 - 1).await;
+    let mut tx = host_write().await.expect("admit current host");
+    upsert_event_in(&mut tx, GUILD, &format_iso_ms(T0), &event(E1, "Games"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    two_bot_cutover::retention::handle_guild_delete(pool, GUILD, None)
+        .await
+        .unwrap();
+    assert!(host_write().await.is_none());
+    sqlx::query("DELETE FROM members WHERE guild_id = $1 AND member_id = $2")
+        .bind(GUILD)
+        .bind(U1)
+        .execute(pool)
+        .await
+        .unwrap();
+    two_bot_cutover::retention::cancel_guild_purge(pool, GUILD)
+        .await
+        .unwrap();
+    assert!(host_write().await.is_none());
+    join(T0 + 1).await;
+    assert!(host_write().await.is_none());
     db.close().await.unwrap();
 }
