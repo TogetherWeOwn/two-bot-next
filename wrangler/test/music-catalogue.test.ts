@@ -70,6 +70,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
             case "/fixture-ranks": return Response.json(this.ranks);
+            case "/fixture-similar": return Response.json(this.sameArtist(new URL(request.url).searchParams.get("seed")));
             case "/fixture-freeze": { // stops this isolate's clock at the current millisecond
               const frozen = Date.now();
               Date.now = () => frozen;
@@ -102,7 +103,9 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   let gate = newGate();
   const arrivals: number[] = []; // when each control call reached the Worker, before its Durable Object
   let gateEnteredAt = 0; // when the Durable Object last reached a held gate
-  let pages = [fixtures.first, fixtures.last];
+  const [seed] = fixtures.first.items;
+  const related = { ...seed, mbid: "10000000-0000-4000-8000-000000000003", title: "Another Song", artist: "Alias", artist_credit: [] };
+  let pages = [fixtures.first, { ...fixtures.last, items: [...fixtures.last.items, related] }];
   const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
   let access: Record<string, string> = pair;
   const options = (suffix = "") => convertV4MiniflareOptions({
@@ -143,6 +146,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
     return result.json();
   };
   const step = () => fixture("step");
+  const similar = (seed: string) => fixture(`similar?seed=${seed}`);
   const route = "/internal/search";
   const ask = (body: string) => signed(route, "POST", undefined, body);
   const live = (q: string) => JSON.stringify({ q, expires_at_ms: Date.now() + 5_000 });
@@ -169,9 +173,13 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST", undefined, "payload"))).status, 400);
   assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
   assert.equal(await step(), 1);
+  assert.equal(await similar(seed.mbid), null);
   assert.deepEqual(await (await search("rain")).json(), []);
   await mf.setOptions(options("\n// reload with cursor persisted"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.deepEqual(await similar(seed.mbid), { artist_mbid: seed.artist_mbid, recordings: [seed.mbid, related.mbid] });
+  assert.equal(await similar(fixtures.last.items[0].mbid), null);
+  assert.equal(await similar("invalid"), null);
   assert.deepEqual((await (await search("cafe koji")).json()).map((row) => row.title), ["Café Rain"]);
   assert.deepEqual(await (await search('" AND *')).json(), []);
   assert.equal((await search("a".repeat(161))).status, 400);
@@ -235,6 +243,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(await (await search("night rain")).json(), initial);
   assert.equal(await step(), 60_000); // 503 preserves the published snapshot.
   assert.deepEqual(await (await search("night rain")).json(), initial);
+  assert.deepEqual((await similar(seed.mbid)).recordings, [seed.mbid, related.mbid]);
   redirect = true;
   const before = calls.length;
   await step();
@@ -258,6 +267,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   }
   assert.equal(await refresh, 6 * 60 * 60 * 1000);
   assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
+  assert.equal(await similar(seed.mbid), null);
   // A half-set Access pair is a configuration error: no NNTune call is made.
   access = { NNTUNE_ACCESS_CLIENT_ID: pair.NNTUNE_ACCESS_CLIENT_ID };
   await mf.setOptions(options("\n// reload with half an Access pair"));
