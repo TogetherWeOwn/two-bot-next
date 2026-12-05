@@ -4,13 +4,17 @@ Draft for one protected history page. The protected run fills the placeholders
 using restricted evidence references. Keep credentials, raw Discord payloads
 and member data out of this record.
 
+Complete the record against a release with the
+[protected runner and its 120-second cap](https://github.com/TogetherWeOwn/two-bot-next/pull/3104)
+and [live capture readiness](https://github.com/TogetherWeOwn/two-bot-next/pull/3154).
+
 | Evidence | Protected-run record |
 | --- | --- |
 | Same-release disclosure | `[release SHA]`, `[published policy URL and revision]`, `[publication verified at UTC]`. Confirm the live policy covers the approved Discord history scope before any apply. Use the [website disclosure draft](#website-disclosure-draft). |
 | Approved scope | `[guild ID]`, `[announcement channel ID]`, `[reviewer and approval reference]`, `[365-day public-history evidence]`. Verify this one channel stayed public throughout the lookback and passes the current channel and parent eligibility checks. Record the protected Environment's scoped database and Discord access checks at `[evidence reference]`. |
 | Capture readiness | `[qualified deployment SHA]`, `[readiness and controlled capture smoke evidence with UTC time]`, `[retention Execute evidence]`. Confirm HTTP 200 with `statbot_capture_active: true` from `/readyz` on that deployment and verify retention is executing. |
 | Cursor and preview | `[exclusive capture-start snowflake]`, `[stored checkpoint or start]`, `[row and time caps]`, `[approved dry-run link]`, `[source row count and verdict]`. Use the same scope, cutoff, checkpoint and caps for preview and apply. Use `start` only with no stored checkpoint. Otherwise pin the exact stored snowflake. Cap the run at one page, 100 source rows and 120 seconds. |
-| Scoped restore rehearsal | `[fresh backup reference and UTC time]`, `[isolated copy branch and readback evidence]`, `[rehearsal verdict]`. On the isolated copy, check the cursor and affected-day baseline, then verify the page and its inverse against the expected raw keys, daily counts and cursor. The protected runner requires the rehearsal to pass before it commits the page. |
+| Scoped restore rehearsal | `[backup reference and UTC time]`, `[isolated copy branch and readback evidence]`, `[rehearsal verdict]`. At apply, the backup must be from the same UTC day and at most two hours old. On the isolated copy, check the cursor and affected-day baseline, then verify the page and its inverse against the expected raw keys, daily counts and cursor. The protected runner requires the rehearsal to pass before it commits the page. |
 
 Hold on missing or mismatched evidence. An empty preview calls for no history
 write. Recheck the checkpoint before retrying an uncertain run. For a committed
