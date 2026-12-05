@@ -481,6 +481,10 @@ async fn exercise(pool: &PgPool) -> TestResult {
     Box::pin(zero_row_receipt_completion_is_unmatched_receipt(pool)).await?;
     Box::pin(settlement_timeout_note_and_ambiguous_class(pool)).await?;
     Box::pin(timeout_note_store_failure_stays_non_fatal(pool)).await?;
+    Box::pin(
+        crate::self_role_handlers::tests::home_pilot_admits_with_a_stale_settings_revision(pool),
+    )
+    .await?;
     Ok(())
 }
 
