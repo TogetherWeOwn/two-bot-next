@@ -14,6 +14,36 @@ live-guild fence below refuses the production guild without an
 owner-approved rollout flag. No command in this file was run against a
 live database or Discord to write it; see [Verification](#verification).
 
+## Prepare the protected Statbot history cutoff
+
+Use the approved capture-start UTC timestamp and the record ID from the
+restricted evidence packet. Run this command locally with Python 3.11 or newer.
+It reads only its arguments and prints a JSON receipt.
+
+```sh
+python3 scripts/statbot_capture_cutoff.py \
+  --capture-start-utc '2026-12-05T10:23:45.678Z' \
+  --source-evidence-ref 'capture-smoke/run-123' \
+  --checkpoint 'start'
+```
+
+The values above are synthetic. Supply an explicit `Z` or `+00:00` timestamp
+that falls on a millisecond boundary. Use an evidence record ID of 1–128 ASCII
+characters that begins with a letter or digit and can include `.`, `_`, `/` or
+`-`. Set `--checkpoint` to `start` only after confirming no checkpoint exists.
+Otherwise supply the exact stored snowflake, which must be strictly below the
+cutoff.
+
+Confirm `round_trip_utc` is the recorded instant and retain the receipt with the
+approved evidence. `before_snowflake` is a decimal string so every digit survives
+copying through JSON. The cutoff is the lowest snowflake in the capture-start
+millisecond, so an exclusive `before` excludes every message in that millisecond.
+The `preview` and `apply` fields give the `mode`, `before` and `cursor` inputs for
+the [protected workflow](https://github.com/TogetherWeOwn/two-bot-next/pull/3104).
+Pin the same `before` value in `STATBOT_BACKFILL_BEFORE`. Keep the cutoff and
+checkpoint identical from preview to apply. If the checkpoint changes, verify
+the new checkpoint and obtain a fresh preview before applying.
+
 ## 1. Rate limits: the 50/s budget and `Retry-After`
 
 Discord caps bots at 50 requests/second globally. Both REST paths below
