@@ -69,7 +69,9 @@ bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
 Keep capture off until the protected production deploy offers `enable_statbot_capture`. That input
-sets the managed Container's channel, member and voice/presence capture bindings.
+sets the managed Container's channel, member, lifecycle and voice/presence capture bindings.
+The pipeline benchmark replays the lifecycle writer's member joins with the other three, so the
+16-exchange and 20% budgets cover the same flags the release enables.
 Use the exact main capture-budget run ID and arm the one-shot IDENTIFY directive
 before initial activation. A later promotion must explicitly retain capture or use
 the protected rollback with the previously pinned capture-off pair.

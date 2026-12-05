@@ -16,7 +16,9 @@ use twilight_gateway::{Event, EventTypeFlags};
 use two_bot::{channel_activity, event_capture};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::GatewaySession;
-use two_bot_cutover::gateway_session::{GatewayCapture, GatewaySessionStore};
+use two_bot_cutover::gateway_session::{
+    GatewayCapture, GatewaySessionStore, LifecycleCapture,
+};
 use two_bot_discord::{NoClassification, NoInvites, Pipeline};
 use two_bot_testsupport::pipeline_integrity::{
     add_observer, completed_statement_profile, ServerDelta,
@@ -127,17 +129,19 @@ async fn commit(
     event: &Event,
     cursor: &GatewaySession,
     capture: Option<GatewayCapture>,
+    lifecycle: &[LifecycleCapture],
 ) -> Result<()> {
     pipeline.handle_at(
         event,
         &two_bot_core::format_iso_millis(cursor.updated_at_ms),
     );
     store
-        .commit_dispatch_with_capture(
+        .commit_dispatch_with_captures(
             cursor,
             pipeline.handlers().store().take_batch(),
             None,
             capture,
+            lifecycle,
         )
         .await?;
     Ok(())
@@ -173,11 +177,14 @@ fn replay_event(second: u64, slot: u64, cursor: &GatewaySession) -> (&'static st
             json!({"guild_id":GUILD.to_string(),"user":{"id":(100+second).to_string()},
             "status":"online","client_status":{},"activities":[]}),
         ),
-        _ => {
+        // Even seconds replay a role change, odd seconds a join. Real joins are
+        // far rarer, so the join writer is measured at a deliberately high rate.
+        _ if second.is_multiple_of(2) => {
             let mut data = member(100 + second, at_ms);
             data["roles"] = json!(["11"]);
             ("GUILD_MEMBER_UPDATE", data)
         }
+        _ => ("GUILD_MEMBER_ADD", member(1_000 + second, at_ms)),
     }
 }
 
@@ -189,6 +196,12 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         env("TWO_EVENT_STORE_CAPTURE").as_deref(),
         retention.as_deref(),
     );
+    let lifecycle_on = gateway_capture::deployment_guild(
+        GUILD,
+        env("TWO_EVENT_STORE_LIFECYCLE").as_deref(),
+        retention.as_deref(),
+    )
+    .is_some();
     let channel_flag = env("TWO_EVENT_STORE_CHANNEL_ACTIVITY");
     let voice_on = event_capture::enabled(
         env("TWO_VOICE_PRESENCE_CAPTURE").as_deref(),
@@ -229,7 +242,7 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             "GUILD_MEMBER_ADD",
             member(id, epoch),
         ))?;
-        commit(&pipeline, &store, &event, &cursor, None).await?;
+        commit(&pipeline, &store, &event, &cursor, None, &[]).await?;
     }
     sqlx::raw_sql("SELECT 'pipeline-accounting-start'")
         .execute(pool)
@@ -269,7 +282,7 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         let family = match event {
             Event::MessageCreate(_) => &mut messages,
             Event::VoiceStateUpdate(_) | Event::PresenceUpdate(_) => &mut voice_presence,
-            Event::MemberUpdate(_) => &mut members,
+            Event::MemberUpdate(_) | Event::MemberAdd(_) => &mut members,
             _ => return Err("unexpected replay family".into()),
         };
         family.events += 1;
@@ -280,7 +293,15 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         let raw = member_scope.and_then(|guild| {
             gateway_capture::translate(guild, &event, pipeline.cache(), pipeline.handlers().store())
         });
-        commit(&pipeline, &store, &event, &cursor, raw).await?;
+        let lifecycle = match &event {
+            Event::MemberAdd(joined) if lifecycle_on => vec![LifecycleCapture {
+                event_type: "GUILD_MEMBER_ADD",
+                user_id: Some(joined.user.id),
+                ..LifecycleCapture::default()
+            }],
+            _ => Vec::new(),
+        };
+        commit(&pipeline, &store, &event, &cursor, raw, &lifecycle).await?;
         let (statements, commits) = queries.take(None);
         family.statements += statements;
         family.dispatches += commits;
@@ -319,14 +340,15 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             .into_iter()
             .collect();
     let wanted = [
-        ("MESSAGE_CREATE", channel_on, 20),
-        ("VOICE_STATE_UPDATE", voice_on, 10),
-        ("PRESENCE_UPDATE", voice_on, 1),
-        ("GUILD_MEMBER_UPDATE", member_scope.is_some(), 1),
+        ("MESSAGE_CREATE", channel_on, 20 * SECONDS),
+        ("VOICE_STATE_UPDATE", voice_on, 10 * SECONDS),
+        ("PRESENCE_UPDATE", voice_on, SECONDS),
+        ("GUILD_MEMBER_UPDATE", member_scope.is_some(), SECONDS.div_ceil(2)),
+        ("GUILD_MEMBER_ADD", lifecycle_on, SECONDS / 2),
     ]
     .into_iter()
     .filter(|&(_, enabled, _)| enabled)
-    .map(|(kind, _, rate)| (kind.to_owned(), rate * SECONDS as i64))
+    .map(|(kind, _, count)| (kind.to_owned(), count as i64))
     .collect();
     if rows != wanted {
         return Err(format!("capture row counts disagree with replay: {rows:?}").into());
@@ -353,7 +375,8 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         "backend": "pg", "total": total.report(),
         "families": {"channel_activity": messages.report(), "voice_presence": voice_presence.report(),
             "member_update": members.report()},
-        "capture": {"channel_activity": channel_on, "voice_presence": voice_on, "member_update": member_scope.is_some()},
+        "capture": {"channel_activity": channel_on, "voice_presence": voice_on, "member_update": member_scope.is_some(),
+            "member_lifecycle": lifecycle_on},
         "capture_rows": rows, "server_statement_calls": server.statements.values().sum::<i64>(),
         "server_commits": server.commits,
     }))

@@ -610,6 +610,20 @@ class StaticGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
             verify(paired, [], paired, active, activate=True)
 
+    def test_capture_flip_covers_every_flag_its_consumers_require(self):
+        # /stats registration and the event-store lag sampler gate on capture
+        # flags in the bot. If the protected flip leaves one off, the surface
+        # stays dark after a green capture release.
+        flag = re.compile(r'"(TWO_(?:EVENT_STORE|VOICE_PRESENCE)_[A-Z_]+)"')
+        stats = (ROOT / "crates/bot/src/home_stats_command.rs").read_text()
+        stats = stats[stats.index("fn capture_enabled"):stats.index("fn range")]
+        main = (ROOT / "crates/bot/src/main.rs").read_text()
+        sizing = main[main.index("let statbot_sizing"):main.index("let sizing_task")]
+        for name, source in (("/stats", stats), ("sizing sampler", sizing)):
+            required = set(flag.findall(source.replace("std::env::var(", "").replace(").ok().as_deref()", "")))
+            self.assertTrue(required, name)
+            self.assertLessEqual(required, event_social.MEASURED_CAPTURE_FLAGS, name)
+
     def test_statbot_capture_binding_gate(self):
         measured = sorted(event_social.MEASURED_CAPTURE_FLAGS)
         unmeasured = sorted(event_social.CAPTURE_FLAGS - event_social.MEASURED_CAPTURE_FLAGS)[0]
@@ -3193,7 +3207,7 @@ class RenderTests(unittest.TestCase):
 
         def replay(enabled, trips):
             return {"backend": "pg", "disposable_databases_dropped": True,
-                    "capture": dict.fromkeys(("channel_activity", "voice_presence", "member_update"), enabled),
+                    "capture": dict.fromkeys(("channel_activity", "voice_presence", "member_update", "member_lifecycle"), enabled),
                     "total": {"events": 960, "db_round_trips": trips, "db_round_trips_per_event": trips / 960,
                               "sqlx_statements": trips - 960, "dispatch_commits": 960,
                               "capture_worker_commits": 0}}
