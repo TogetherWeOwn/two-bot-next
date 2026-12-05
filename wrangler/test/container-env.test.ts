@@ -475,6 +475,15 @@ test("the allowlist is explicit, non-secret and disjoint from NOT_FORWARDED", ()
   }
 });
 
+test("the private Music fixture binding reaches only the staging Container", () => {
+  const key = "TWO_MUSIC_FIXTURE_IDS";
+  const fixture = { [key]: "1,2,3,4" };
+  assert.equal(forwardedFlagVars({ ...fixture, TWO_DEPLOY_ENV: "staging" })[key], undefined);
+  assert.equal(containerEnv(fixture)[key], undefined);
+  assert.equal(containerEnv({ ...fixture, TWO_DEPLOY_ENV: "production" })[key], undefined);
+  assert.equal(containerEnv({ ...fixture, TWO_DEPLOY_ENV: "staging" })[key], fixture[key]);
+});
+
 test("the v12 publication instant comes only from deployment configuration", () => {
   const instant = "2026-12-01T20:30:00Z";
   assert.equal(containerEnv({})["V12_EFFECTIVE_AT"], undefined);
