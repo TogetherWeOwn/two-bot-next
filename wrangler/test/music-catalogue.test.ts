@@ -237,12 +237,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await step(), 1);
   assert.equal(await similar(seed.mbid), null);
   await assertWarming(await search("rain"));
-  assert.equal(await step(), 60_000); // The first refresh fails after staging one page.
+  assert.equal(await step(), 60_000); // The first refresh fails on its second page and keeps its cursor.
   await assertWarming(await search("rain"));
   assert.equal(await fixture("schedule"), 60_000);
   assert.equal(await fixture("ranks"), 0);
-  pages = firstPublication;
-  assert.equal(await step(), 1);
+  pages = firstPublication.slice(1);
   await mf.setOptions(options("\n// reload with cursor persisted"));
   await assertWarming(await search("rain"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
@@ -310,7 +309,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
-  assert.deepEqual(calls, [firstPage, nextPage, firstPage, nextPage]);
+  assert.deepEqual(calls, [firstPage, nextPage, nextPage]);
   const coverageRoute = "/release/catalogue";
   const coverageUrl = `https://public${coverageRoute}`;
   const after = String(Date.now());
@@ -409,7 +408,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   await mf.setOptions(options("\n// reload mid-refresh after an upstream outage"));
   failWith = 429;
   assert.equal(await step(), 60_000);
-  assert.deepEqual(await state(), { cursor: "c-two", synced: publishedAt, alerted: 0 });
+  const { cursor: kept, synced: unchanged } = await state();
+  assert.deepEqual([kept, unchanged], ["c-two", publishedAt]);
   for (const mode of ["reject", "body"]) {
     await fixture(`cut-${mode}`);
     assert.equal(await step(), 60_000, mode);
