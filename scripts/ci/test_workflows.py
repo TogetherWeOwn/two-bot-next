@@ -258,8 +258,8 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "501d0e21e2ae027b10547d9c4deed10b416db969383578b0e710851f811b9f0d",
+    "deploy-music-production.yml": "4a6c35ef2af19ccd834f07630f0aa8f48a0d04bc6aba75b35fe8830f7fafbe77",
+    "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -9957,6 +9957,10 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(len(deploys), 1)
             self.assertIn("--config music.wrangler.toml", deploys[0])
             self.assertIn('--tag "$SHA"', deploys[0])
+            relay = f'music-deploy.py deploy-followups --env {job_id} --sha "$SHA"'
+            self.assertLess(deploys[0].index(relay), deploys[0].index("wrangler deploy"))
+            if job_id == "production":
+                self.assertIn('if [ "$ACTION" = production ] && [ -f music-followups.wrangler.toml ]; then', deploys[0])
             self.assertTrue(all("CLOUDFLARE_API_TOKEN" not in str(step) for step in steps[:3]))
         names = [step.get("name") for step in jobs["production"]["steps"]]
         gates = {step["name"]: step for step in jobs["production"]["steps"] if step.get("name")}
@@ -9991,6 +9995,9 @@ for (const optIn of ["false", "true"]) {
             self.assertNotIn("--env production", step["run"])
             # deploy-music-production's staging-first proof never accepts these uploads.
             self.assertIn('--message "music qualify run $GITHUB_RUN_ID', step["run"])
+            relay = 'music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA"'
+            self.assertLess(step["run"].index(relay), step["run"].index("wrangler deploy"))
+        self.assertIn('if [ "$JOINS" = 0 ]; then', deploys[1]["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
         self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])

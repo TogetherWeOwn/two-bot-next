@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
 import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, UNAVAILABLE } from "../src/music/guild.ts";
-import { control, followUp, interaction, type Press } from "../src/music/interactions.ts";
+import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
+import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
 
@@ -26,12 +29,13 @@ test("custom_id decoding matches music-core's Control::parse fixture", () => {
 
 async function endpoint(t: TestContext, outcome: () => Promise<string | null> = async () => null) {
   const keys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
-  const [presses, pending, posts] = [[] as Press[], [] as Promise<unknown>[], [] as { url: string; body: unknown }[]];
-  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => (posts.push({ url, body: JSON.parse(String(init.body)) }), status(204)()));
+  const [presses, pending, deliveries] = [[] as Press[], [] as Promise<unknown>[], [] as string[][]];
+  const fetch = t.mock.method(globalThis, "fetch", async () => status(503)());
   const env = {
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_APP_1: APP, MUSIC_BOT_PUBKEY_1: hex(await crypto.subtle.exportKey("raw", keys.publicKey)),
     GUILD_MUSIC: { getByName: (name: string) => ({ press: (press: Press) => (assert.equal(name, GUILD), presses.push(press), outcome()) }) },
-  } as unknown as MusicEnv;
+    DISCORD_FOLLOWUPS: { deliver: async (...args: string[]) => (deliveries.push(args), true) },
+  } as unknown as InteractionEnv;
   const send = async (payload: unknown, { path = "/interactions/1", time = Date.now(), tamper = false, settle = true } = {}) => {
     const body = typeof payload === "string" ? payload : JSON.stringify(payload);
     const timestamp = String(Math.floor(time / 1000));
@@ -43,7 +47,7 @@ async function endpoint(t: TestContext, outcome: () => Promise<string | null> = 
     assert.equal(response.headers.get(REQUEST_ID_HEADER), REQUEST_ID);
     return { status: response.status, json: response.status === 200 ? await response.json() : null };
   };
-  return { send, presses, posts, pending, env };
+  return { send, presses, deliveries, pending, env, fetch };
 }
 
 const click = (overrides: Record<string, unknown> = {}) => ({
@@ -76,37 +80,101 @@ test("only a signed, fresh, prompt request to a pooled identity's endpoint is an
   assert.equal(presses.length, 0);
 });
 
-test("a follow-up Discord rejects before it has seen the ACK is retried", async (t) => {
+test("Discord relay retries only a 404", async (t) => {
   const answers: number[] = [];
-  const calls = t.mock.method(globalThis, "fetch", async () => status(answers.shift() ?? 404)());
-  // Retried until accepted, given up after the last delay, and final on any other answer.
-  for (const [replies, total] of [[[404, 404, 204], 3], [[404, 404, 404, 404], 6], [[400], 7]] as const) {
+  const calls = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, "manual");
+    return status(answers.shift() ?? 404)();
+  });
+  for (const [replies, total, delivered] of [[[404, 404, 204], 3, true], [[404, 404, 404], 6, false], [[302], 7, false]] as const) {
     answers.splice(0, Infinity, ...replies);
-    await followUp(APP, TOKEN, ENDED, [1, 1]);
+    assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
 });
 
-test("a press is ACKed with a deferred update first and only refusals follow up", async (t) => {
+test("Discord relay refuses unsafe path inputs and returns a bounded transport failure", async (t) => {
+  const calls = t.mock.method(globalThis, "fetch", async () => { throw Error(`upstream error for ${TOKEN}`); });
+  const deliver = new DiscordFollowups({} as ExecutionContext, {}).deliver;
+  for (const token of ["a/b", ".", "..", "a%2fb", "a\n", "x".repeat(513)]) {
+    assert.equal(await deliver(APP, token, ENDED), false);
+  }
+  assert.equal(await deliver("../not-an-app", TOKEN, ENDED), false);
+  assert.equal(await deliver(APP, TOKEN, "x".repeat(2_001)), false);
+  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(await deliver(APP, TOKEN, ENDED), false);
+  assert.equal(calls.mock.callCount(), 1);
+});
+
+test("signed card presses ACK first and hand refusals to RPC without a Worker fetch", async (t) => {
   const log = t.mock.method(console, "warn", () => {});
   let resolve: (value: string | null) => void = () => {};
-  const { send, presses, posts, pending } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
+  const { send, presses, deliveries, pending, fetch } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
   assert.deepEqual(await send(click(), { settle: false }), { status: 200, json: { type: 6 } });
   assert.deepEqual(presses, [{ ...PRESS, until: presses[0]!.until }]); // the ACK went out while the press is still unanswered
   assert.ok(Math.abs(presses[0]!.until - (Date.now() + 5 * 60_000)) < 2_000); // the signature's own acceptance deadline
   resolve(null);
   await Promise.all(pending);
-  assert.deepEqual(posts, []);
+  assert.deepEqual(deliveries, []);
+  assert.equal(fetch.mock.callCount(), 0);
   assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6); // the legacy channel field
   const refused = await endpoint(t, async () => NOT_LISTENING);
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
-  assert.deepEqual(refused.posts, [{ url: `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}`,
-    body: { content: `${NOT_LISTENING}\n-# Ref: ${REQUEST_ID}`, flags: 64, allowed_mentions: { parse: [] } } }]);
+  assert.deepEqual(refused.deliveries, [[APP, TOKEN, `${NOT_LISTENING}\n-# Ref: ${REQUEST_ID}`]]);
+  assert.equal(refused.fetch.mock.callCount(), 0);
   const failed = await endpoint(t, async () => { throw Error("DO reset"); });
   await failed.send(click());
-  assert.equal((failed.posts[0]?.body as { content: string }).content, `${UNAVAILABLE}\n-# Ref: ${REQUEST_ID}`);
+  assert.deepEqual(failed.deliveries, [[APP, TOKEN, `${UNAVAILABLE}\n-# Ref: ${REQUEST_ID}`]]);
+  assert.equal(failed.fetch.mock.callCount(), 0);
+  refused.env.DISCORD_FOLLOWUPS.deliver = async () => { throw Error(`RPC failed for ${TOKEN}`); };
+  await refused.send(click());
   const logged = [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID })];
-  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged]);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged, logged,
+    [JSON.stringify({ event: "music_followup_failed", request_id: REQUEST_ID })]]);
+});
+
+test("workerd delivers a signed refusal through the named relay and the relay rejects HTTP", { timeout: 15_000 }, async (t) => {
+  const source = (path: string) => JSON.stringify(new URL(path, import.meta.url).pathname);
+  const bundle = async (contents: string) => (await build({
+    stdin: { contents, resolveDir: new URL(".", import.meta.url).pathname },
+    bundle: true, write: false, format: "esm", platform: "neutral", external: ["cloudflare:workers"],
+  })).outputFiles[0]!.text;
+  const [music, relay] = await Promise.all([bundle(`import music from ${source("../src/music/index.ts")};
+    export default { fetch(request, env, ctx) {
+      const guild = { getByName: () => ({ press: async () => ${JSON.stringify(ENDED)} }) };
+      return music.fetch(request, { ...env, GUILD_MUSIC: guild }, ctx);
+    } };`), bundle(`export { default, DiscordFollowups } from ${source("../src/music/discord-followups.ts")};`)]);
+  const keys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+  const delivery = Promise.withResolvers<{ url: string; body: unknown }>();
+  const musicFetches: string[] = [];
+  const mf = new Miniflare(convertV4MiniflareOptions({ workers: [
+    { name: "music", modules: true, script: music, compatibilityDate: "2026-09-29",
+      bindings: { MUSIC_POOL_SIZE: "1", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_APP_1: APP,
+        MUSIC_BOT_PUBKEY_1: hex(await crypto.subtle.exportKey("raw", keys.publicKey)) },
+      serviceBindings: { DISCORD_FOLLOWUPS: { name: "relay", entrypoint: "DiscordFollowups" } },
+      outboundService: (request: Request) => (musicFetches.push(request.url), new Response(null, { status: 500 })),
+    },
+    { name: "relay", modules: true, script: relay, compatibilityDate: "2026-09-29",
+      outboundService: async (request: Request) => {
+        delivery.resolve({ url: request.url, body: await request.json() });
+        return new Response(null, { status: 204 });
+      },
+    },
+  ] }));
+  t.after(() => mf.dispose());
+  const body = JSON.stringify(click());
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = hex(await crypto.subtle.sign("Ed25519", keys.privateKey, new TextEncoder().encode(timestamp + body)));
+  const request = { method: "POST", body, headers: { "x-signature-ed25519": signature,
+    "x-signature-timestamp": timestamp, [REQUEST_ID_HEADER]: REQUEST_ID } };
+  const url = "https://music.example/interactions/1";
+  assert.equal((await (await mf.getWorker("relay")).fetch(url, request)).status, 404);
+  const response = await mf.dispatchFetch(url, request);
+  assert.equal(response.headers.get(REQUEST_ID_HEADER), REQUEST_ID);
+  assert.deepEqual(await response.json(), { type: 6 });
+  assert.deepEqual(await delivery.promise, { url: `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}`,
+    body: { content: `${ENDED}\n-# Ref: ${REQUEST_ID}`, flags: 64, allowed_mentions: { parse: [] } } });
+  assert.deepEqual(musicFetches, []);
 });
 
 test("a foreign or malformed press is refused at once without reaching the session", async (t) => {

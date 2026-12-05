@@ -429,8 +429,9 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertIn("IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}", job)
         self.assertIn("id: build", job)
         self.assertIn("tags: ${{ env.IMAGE }}", job)
-        # container-smoke, its deliberate-breakage proof, and the JSON-log smoke.
-        self.assertEqual(job.count("IMAGE_ID: ${{ steps.build.outputs.imageid }}"), 3)
+        # The three smoke checks and the main archive all use the built image ID.
+        self.assertEqual(job.count("IMAGE_ID: ${{ steps.build.outputs.imageid }}"), 4)
+        self.assertIn(')" = "$IMAGE_ID"\n          docker image save "$IMAGE"', job)
         self.assertIn('python3 scripts/container-smoke.py "$IMAGE_ID"', job)
         self.assertIn('python3 scripts/test-logging-container.py "$IMAGE_ID"', job)
         self.assertIn('python3 scripts/container-smoke.py "$IMAGE_ID" "--$budget-max-bytes" 1', job)
