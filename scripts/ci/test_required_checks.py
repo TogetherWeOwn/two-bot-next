@@ -131,7 +131,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("name"), "fuzz compile")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
+        self.assertEqual(job.get("if"), "needs.job-inputs.outputs.fuzz != 'false'")
         self.assertEqual(job.get("runs-on"), HEAVY_BLACKSMITH_RUNNER)
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
@@ -625,6 +625,19 @@ class RequiredChecksReportTests(unittest.TestCase):
             for result in ("", "cancelled", "failure"):
                 with self.subTest(job=job, result=result):
                     self.assertEqual(self.run_aggregator("ci-ok", {job: result}, selected="false"), 1)
+
+    def test_fuzz_skip_is_independent_of_rust_and_requires_an_explicit_false(self):
+        for rust, fuzz, result, want in (
+            ("true", "false", "skipped", 0),
+            ("false", "true", "skipped", 1),
+            ("true", "", "skipped", 1),
+            ("true", "invalid", "skipped", 1),
+            ("true", "false", "failure", 1),
+        ):
+            with self.subTest(rust=rust, fuzz=fuzz, result=result):
+                self.assertEqual(self.run_aggregator(
+                    "ci-ok", {"fuzz-compile": result},
+                    mode={"RUST_SELECTED": rust, "FUZZ_SELECTED": fuzz}), want)
 
     def test_docs_fixture_route_preserves_unrelated_regressions(self):
         jobs = self.workflows["check.yml"]["jobs"]
