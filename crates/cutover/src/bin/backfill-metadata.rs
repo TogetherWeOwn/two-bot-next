@@ -207,6 +207,9 @@ fn history_bounds(args: &Args, mode: &str, now: OffsetDateTime) -> Result<Histor
             .map_err(|_| "Invalid history checkpoint.")?,
         _ => return Err("Apply requires --expected-cursor=start or the stored checkpoint.".into()),
     };
+    if matches!(checkpoint, Checkpoint::Stored(id) if id >= cutoff) {
+        return Err("History checkpoint must be below the ceiling.".into());
+    }
     Ok(HistoryBounds { cutoff, checkpoint })
 }
 
@@ -440,6 +443,10 @@ mod tests {
 
     #[tokio::test]
     async fn history_inputs_refuse_a_future_cutoff_and_an_unpinned_apply() {
+        assert!(
+            std::env::var_os("TWO_DATABASE_URL").is_none(),
+            "the ordering proof needs open_db to exit when reached"
+        );
         let now = OffsetDateTime::now_utc();
         let past = snowflake_at(now - time::Duration::days(1));
         let future = snowflake_at(now + time::Duration::minutes(5));
@@ -463,6 +470,10 @@ mod tests {
                 unpinned
             );
         }
+        assert_eq!(
+            history_bounds(&argv("apply", past, Some(&past.to_string())), "apply", now),
+            Err("History checkpoint must be below the ceiling.".into())
+        );
         for cursor in ["", "0", "abc"] {
             assert!(history_bounds(&argv("apply", past, Some(cursor)), "apply", now).is_err());
         }
