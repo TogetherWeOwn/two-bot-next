@@ -1,10 +1,12 @@
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use twilight_model::application::interaction::{
     application_command::{CommandDataOption, CommandOptionValue},
     Interaction, InteractionData,
 };
 use two_bot_core::{
-    event_reminder_store::{begin_host_event_write, configured_lead_minutes, set_lead_minutes},
+    event_reminder_store::{
+        begin_host_event_write, configured_lead_minutes, set_lead_minutes, HostEventWrite,
+    },
     guild_event_tools::{templates, LEAD_MAX, LEAD_MIN, TEMPLATE_SLOTS},
     message_safety::neutralize_mentions,
     self_roles::DISCORD_EPOCH_MS,
@@ -52,7 +54,7 @@ pub(crate) async fn execute(
         let minutes = match get("minutes") {
             Some(Integer(value)) if (LEAD_MIN..=LEAD_MAX).contains(value) => {
                 let mut tx = host_write(pool, &guild, interaction).await?;
-                set_lead_minutes(&mut tx, &guild, *value as i16)
+                set_lead_minutes(&mut tx, *value as i16)
                     .await
                     .map_err(store_error)?;
                 tx.commit().await.map_err(store_error)?;
@@ -80,7 +82,7 @@ pub(crate) async fn execute(
             .transpose()?;
         let template = templates::Template { title, description };
         let mut tx = host_write(pool, &guild, interaction).await?;
-        templates::save(&mut *tx, &guild, *slot, template)
+        templates::save(&mut tx, *slot, template)
             .await
             .map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
@@ -88,7 +90,7 @@ pub(crate) async fn execute(
     }
     if name == "delete" {
         let mut tx = host_write(pool, &guild, interaction).await?;
-        let removed = templates::delete(&mut *tx, &guild, *slot)
+        let removed = templates::delete(&mut tx, *slot)
             .await
             .map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
@@ -116,11 +118,11 @@ pub(crate) async fn execute(
     Err(INVALID)
 }
 
-async fn host_write(
+async fn host_write<'guild>(
     pool: &PgPool,
-    guild: &str,
+    guild: &'guild str,
     interaction: &Interaction,
-) -> Result<Transaction<'static, Postgres>, &'static str> {
+) -> Result<HostEventWrite<'guild>, &'static str> {
     let member = interaction.author_id().ok_or(INVALID)?.to_string();
     let created_ms = ((interaction.id.get() >> 22) + DISCORD_EPOCH_MS) as i64;
     begin_host_event_write(pool, guild, &member, created_ms)
