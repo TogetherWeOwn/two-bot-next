@@ -174,9 +174,11 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
-                   if step.get("name") == "Install pinned cargo-fuzz"]
+                   if re.search(r"\bcargo\s+install\b[^\n]*\bcargo-fuzz\b", step.get("run", ""))]
         self.assertEqual(len(install), 1)
         self.assertEqual(install[0].get("run"), "cargo install cargo-fuzz --version 0.13.2 --locked")
+        self.assertNotIn("SCCACHE_RECACHE", text)
+        self.assertNotIn("--zero-stats", text)
         self.assertIn("nightly-2026-10-01", text)
         self.assertNotIn("max_total_time", text)
 
@@ -233,9 +235,11 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn('if timeout 30s sccache "$stable_rustc" --print cfg', probe["run"])
         self.assertIn('timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
         self.assertEqual(restore["if"], start["if"])
-        self.assertTrue(restore["with"]["cache-bin"].startswith(
-            "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && "
-        ))
+        self.assertEqual(restore["continue-on-error"], "true")
+        self.assertEqual(restore["with"]["cache-bin"],
+                         "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' }}")
+        self.assertEqual(restore["with"]["cache-targets"], "false")
+        self.assertEqual(restore["with"]["save-if"], "${{ github.event_name == 'push' }}")
         self.assertEqual(enable["if"], "steps.fuzz_cache_ready.outputs.enabled == 'true'")
         self.assertIn("RUSTC_WRAPPER=sccache", enable["run"])
         self.assertIn("SCCACHE_IGNORE_SERVER_IO_ERROR=1", enable["run"])
@@ -248,6 +252,40 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertLess(steps.index(restore), steps.index(enable))
         self.assertLess(steps.index(enable), steps.index(install))
         self.assertLess(steps.index(install), steps.index(compile_step))
+
+    def test_fuzz_cache_probe_requires_both_compilers(self):
+        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        probe = next(step for step in steps if step.get("id") == "fuzz_cache_ready")
+        stub = textwrap.dedent("""\
+            rustup() {
+                case "$*" in
+                    "which rustc") echo stable ;;
+                    "which --toolchain nightly-2026-10-01 rustc") echo nightly ;;
+                    *) return 2 ;;
+                esac
+            }
+            sccache() {
+                test "$*" != "$UNAVAILABLE --print cfg"
+            }
+            timeout() {
+                test "$1" = 30s || return 2
+                shift
+                "$@"
+            }
+            """)
+        for unavailable in ("", "stable", "nightly"):
+            with self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                output.touch()
+                run = subprocess.run(
+                    ["bash", "-c", stub + probe["run"]],
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "UNAVAILABLE": unavailable},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(output.read_text(), "" if unavailable else "enabled=true\n")
+                if unavailable:
+                    self.assertIn("will compile without sccache", run.stdout)
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
