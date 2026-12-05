@@ -44,10 +44,29 @@ type Card = {
   message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; proofs: number;
 };
 
-/** A cleanup failure with a fixed reason code, safe to log. */
-class CleanupError extends Error {}
+/** A cleanup failure with a fixed reason code, safe to log; a 429 carries its Retry-After in ms (0 when malformed). */
+class CleanupError extends Error {
+  readonly retryAfter: number | undefined;
+  constructor(reason: string, retryAfter?: number) {
+    super(reason);
+    this.retryAfter = retryAfter;
+  }
+}
 function fail(reason: string): never {
   throw new CleanupError(reason);
+}
+// A Retry-After longer than this is malformed: the existing backoff applies instead.
+const MAX_RETRY_AFTER_S = 24 * 60 * 60;
+/** Discord's Retry-After as ms: decimal seconds, positive and at most a day; otherwise undefined. */
+export function retryAfterMs(header: string | null): number | undefined {
+  if (header === null || !/^\d{1,6}(?:\.\d{1,3})?$/.test(header)) return undefined;
+  const seconds = Number(header);
+  return seconds > 0 && seconds <= MAX_RETRY_AFTER_S ? Math.ceil(seconds * 1000) : undefined;
+}
+/** Fails `<label>_429` with Discord's valid Retry-After, or 0 so the existing backoff applies. Consumes the body. */
+async function rateLimited(label: string, response: Response): Promise<never> {
+  await response.body?.cancel();
+  throw new CleanupError(`${label}_429`, retryAfterMs(response.headers.get("retry-after")) ?? 0);
 }
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
@@ -810,7 +829,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", now + retryDelay(card.failures + 1, now - card.ended), card.marker);
     }
     await this.#arm();
-    for (const card of cards) await this.#cleanCard(card, now);
+    // A rate-limited identity waits out Discord's Retry-After before its next request.
+    const limited = new Map<number, number>();
+    for (const card of cards) {
+      const until = limited.get(card.identity);
+      if (until === undefined) {
+        const wait = await this.#cleanCard(card, now);
+        if (wait !== undefined) limited.set(card.identity, now + wait);
+      } else this.sql.exec("UPDATE cards SET due = max(due, ?) WHERE marker = ?", until, card.marker);
+    }
   }
 
   /**
@@ -818,7 +845,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * user in the channel carrying the exact marker, scanning history from the
    * create boundary to the scan's start.
    */
-  async #cleanCard(card: Card, now: number) {
+  async #cleanCard(card: Card, now: number): Promise<number | undefined> {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
     try {
       if (!token) fail("unconfigured");
@@ -829,6 +856,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const response = await discord(token, `/channels/${card.channel}/messages/${id}`, "DELETE");
         if (response.status === 204) return;
         // Already gone only on Discord's Unknown Message or Unknown Channel; any other 404 is retried.
+        if (response.status === 429) await rateLimited("delete", response);
         if (!await gone(response, UNKNOWN_MESSAGE, UNKNOWN_CHANNEL)) fail(`delete_${response.status}`);
       };
       if (card.message) {
@@ -885,8 +913,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         console.error(JSON.stringify({ event: "music_card_cleanup_exhausted", failures, state: card.state,
           reason: error instanceof CleanupError ? error.message : "unexpected" }));
       }
+      // A valid Retry-After only ever extends the backoff; malformed timing keeps it.
+      const wait = error instanceof CleanupError ? error.retryAfter : undefined;
       this.sql.exec("UPDATE cards SET failures = ?, alerted = ?, due = ? WHERE marker = ?",
-        failures, Number(exhausted || card.alerted === 1), now + retryDelay(failures, now - card.ended), card.marker);
+        failures, Number(exhausted || card.alerted === 1), now + Math.max(retryDelay(failures, now - card.ended), wait ?? 0), card.marker);
+      return wait;
     }
   }
 
@@ -894,6 +925,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async #read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
+      if (response.status === 429) await rateLimited(label, response);
       if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
@@ -942,7 +974,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  #retire(marker: string) {
+  #retire(marker: string): undefined {
     this.sql.exec("DELETE FROM cards WHERE marker = ?", marker);
   }
 
