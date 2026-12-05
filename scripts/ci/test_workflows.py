@@ -5918,7 +5918,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
                         .issubset(workflow["on"]["push"]["paths"]))
         job = workflow["jobs"]["analyze"]
-        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && vars.CODEQL_ADVANCED_SETUP == 'true'")
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
         analysis = job["steps"][-1]

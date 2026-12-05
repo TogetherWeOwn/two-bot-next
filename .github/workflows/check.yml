@@ -3286,14 +3286,15 @@ jobs:
             ! IFS= read -r row
           }
 
-          # `nextest` defaults on only for PRs; other events run that lane
-          # through the weekly schedule or a manual dispatch.
+          # The advisory `rust nextest` lane repeats the gating sweep, so the
+          # full plan leaves it off. It runs weekly, on dispatch and on a PR
+          # that changes its own inputs (the selector's `nextest`).
           db_compat=false
           if [[ "$EVENT_NAME" == pull_request ]]; then
             db_compat=true
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
-            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat" worker-drift-only=false)
+            "db-compat=$db_compat" migrations=true workflow-fixtures=true nextest=false worker-drift-only=false)
           fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree

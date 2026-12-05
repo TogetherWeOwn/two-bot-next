@@ -432,6 +432,12 @@ class SelectionTests(unittest.TestCase):
                       ["scripts/ci/test_workflows.py"], ["docs/guide.md"], ["Cargo.lock"]):
             with self.subTest(paths=paths):
                 self.assertFalse(inputs.workflow_selection(paths, [])[inputs.NEXTEST])
+        # check.yml's fallback full plan (ready up-to-date PRs, non-PR events)
+        # must not select the lane either.
+        workflow = (ROOT / ".github/workflows/check.yml").read_text()
+        fallback = re.search(r'result=\$\(printf .*?rust=true .*?worker-drift-only=false\)', workflow, re.S)
+        self.assertIsNotNone(fallback)
+        self.assertIn(" nextest=false ", fallback.group(0))
 
     def test_fuzz_crate_exclusions_are_outside_the_locked_dependency_graph(self):
         lock = tomllib.loads((ROOT / "fuzz/Cargo.lock").read_text())
