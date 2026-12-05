@@ -3252,10 +3252,6 @@ jobs:
               }; then
                 result="$plan"
                 FULL_SUITE=false
-              elif grep -qxF 'worker-drift-only=true' <<< "$plan"; then
-                # Ready Rust-only PRs keep full Rust coverage. Their Worker
-                # result cannot serve as full-suite evidence for main reuse.
-                result=${result/worker-drift-only=false/worker-drift-only=true}
               fi
             else
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"

@@ -733,7 +733,7 @@ class GitCandidateSelectionTests(unittest.TestCase):
                 self.assertEqual(inputs.draft_can_defer_sbom(
                     self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
 
-    def test_ready_pr_uses_the_event_base_selector_for_narrow_plans(self):
+    def test_pr_modes_use_the_event_base_selector_for_narrow_plans(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
         path.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
@@ -763,23 +763,25 @@ class GitCandidateSelectionTests(unittest.TestCase):
         rust_merge = self.git("rev-parse", "HEAD")
 
         # A checkout-local copy cannot decide which suites run.
-        for checkout, candidate, candidate_head, expected, drift in (
-            (merge, merge, head, "false", "false"),
-            (merge, head, head, "true", "false"),
-            (mixed_merge, mixed_merge, mixed_head, "true", "false"),
-            (rust_merge, rust_merge, rust_head, "true", "true"),
-            (rust_merge, rust_head, rust_head, "true", "false"),
+        for checkout, candidate, candidate_head, full, expected, drift in (
+            (merge, merge, head, "true", "false", "false"),
+            (merge, head, head, "true", "true", "false"),
+            (mixed_merge, mixed_merge, mixed_head, "true", "true", "false"),
+            (rust_merge, rust_merge, rust_head, "true", "true", "false"),
+            (rust_merge, rust_merge, rust_head, "false", "false", "true"),
+            (rust_merge, rust_head, rust_head, "true", "true", "false"),
         ):
-            with self.subTest(candidate=candidate, head=candidate_head):
+            with self.subTest(candidate=candidate, head=candidate_head, full=full):
                 self.git("switch", "-q", "--detach", checkout)
                 path.write_text("raise SystemExit('checkout selector must not run')\n")
-                plan = self.select_jobs(base, candidate_head, candidate, FULL_SUITE="true", PR_DRAFT="false")
+                plan = self.select_jobs(base, candidate_head, candidate, FULL_SUITE=full, PR_DRAFT="false")
                 self.assertEqual(plan.pop("full-suite"), expected)
                 self.assertEqual(tuple(plan), inputs.OUTPUTS)
                 self.assertEqual(plan[inputs.FUZZ], "true")
                 self.assertEqual(plan[WORKER_DRIFT_ONLY], drift, plan)
-                for lane in (RUST, WORKER, SUPPLY, inputs.MIGRATIONS, inputs.DB_COMPAT,
-                             inputs.WORKFLOW_FIXTURES):
+                for lane in (RUST, WORKER, SUPPLY, inputs.WORKFLOW_FIXTURES):
+                    self.assertEqual(plan[lane], "true" if drift == "true" else expected, lane)
+                for lane in (inputs.MIGRATIONS, inputs.DB_COMPAT):
                     self.assertEqual(plan[lane], expected, lane)
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):

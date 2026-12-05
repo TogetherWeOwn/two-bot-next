@@ -3,8 +3,8 @@
 
 Generalizes the merged TOG-12056 container-inputs pattern to the whole
 matrix: PRs that touch only worker UI or unrelated docs skip the ~30-minute
-Rust jobs, and PRs limited to Rust source changes can use a focused Worker
-drift test. Fail-closed end to end:
+Rust jobs, and affected-only runs for Rust source diffs can use a focused
+Worker drift test. Fail-closed end to end:
 any unrecognized path selects every job, so release-candidate and staging
 validation (push to main always selects everything) never lose coverage.
 
@@ -13,8 +13,9 @@ Job map (each a pure function of the changed paths):
   ``community-db`` and ``feeds-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
-- ``worker-drift-only``: run the standalone environment drift test in
-  place of the npm steps. Other Worker checks still follow ``worker``.
+- ``worker-drift-only``: on an affected-only run, use the standalone
+  environment drift test in place of the npm steps. Other Worker checks
+  still follow ``worker``.
 - ``parity``: the ``parity-docs`` job (baseline ancestry + link guard).
 - ``supply``: the ``supply-chain`` SBOM/vulnerability scan. Runs when Rust
   code, dependency manifests, the runtime image inputs, ``.github/**`` or
