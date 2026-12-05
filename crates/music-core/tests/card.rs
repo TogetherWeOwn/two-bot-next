@@ -108,6 +108,10 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         "the playing row is page one only"
     );
     assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
+    assert!(disabled(
+        &render(&card(Status::Stopped, None)).body,
+        "Queue"
+    ));
 }
 
 #[test]

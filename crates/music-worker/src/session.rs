@@ -485,8 +485,11 @@ impl Session {
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             Action::QueuePrev | Action::QueueNext | Action::QueueLast if playing => {
-                let page = self.queue_page.ok_or(StatusCode::PRECONDITION_FAILED)?;
                 let pages = self.queue_pages();
+                let page = self
+                    .queue_page
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?
+                    .min(pages);
                 self.queue_page = Some(match button {
                     Action::QueuePrev => page.saturating_sub(1).max(1),
                     Action::QueueNext => (page + 1).min(pages),
@@ -502,6 +505,7 @@ impl Session {
 
     fn stop(&mut self) {
         self.stopped = true;
+        self.queue_page = None;
         self.pick = None;
         self.attribution = None;
         self.pending_start_play.store(0, Ordering::Relaxed);
@@ -511,6 +515,9 @@ impl Session {
     }
 
     fn changed_track(&mut self) {
+        if self.queue.current().is_none() {
+            self.queue_page = None;
+        }
         self.attribution = None;
         self.accept_current();
         self.discard_frames();
@@ -979,7 +986,12 @@ async fn control(
                         Control::Status
                             | Control::Stop
                             | Control::Card {
-                                button: Action::Stop | Action::Favorite | Action::Queue,
+                                button: Action::Stop
+                                    | Action::Favorite
+                                    | Action::Queue
+                                    | Action::QueuePrev
+                                    | Action::QueueNext
+                                    | Action::QueueLast,
                                 ..
                             }
                     )

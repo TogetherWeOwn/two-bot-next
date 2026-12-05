@@ -194,7 +194,11 @@ fn render_queue(
         {"label": "Clear queue", "value": "clear_queue", "description": "Remove every waiting song"},
         {"label": "Clear history", "value": "clear_history", "description": "Forget this server's played songs"},
     ]});
-    let mut tag = format!("**QUEUE** · {} songs", card.more + card.up_next.len() + 1);
+    let songs = card.more + card.up_next.len() + 1;
+    let mut tag = format!(
+        "**QUEUE** · {songs} song{}",
+        if songs == 1 { "" } else { "s" }
+    );
     if card.shuffle {
         tag += " · Shuffled";
     }
@@ -400,7 +404,7 @@ fn controls(card: &Card) -> Vec<Value> {
         button(toggle.0, toggle.1, toggle.2, 1, toggle.3),
         button("skip", "nt_skip", "Skip", 2, idle),
         button("stop", "nt_stop", "Stop", 4, false),
-        button("queue", "nt_queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, false),
+        button("queue", "nt_queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, idle),
     ]})];
     if !idle {
         let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});

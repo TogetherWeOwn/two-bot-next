@@ -102,7 +102,7 @@ impl View {
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.seeks == other.seeks
-            && self.queue_page == other.queue_page
+            && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites

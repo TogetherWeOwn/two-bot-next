@@ -1,6 +1,6 @@
 import { boundedBody } from "./control.ts";
 import { errorCard, ERROR_FLAGS } from "./error-card.ts";
-import { DJ_ONLY, ENDED, type MusicEnv, NOT_LISTENING, poolSize, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { DJ_ONLY, ENDED, HISTORY_OFF, type MusicEnv, NOT_LISTENING, poolSize, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
@@ -10,7 +10,7 @@ import { type QueueComponents, queueSelection } from "./history.ts";
 // Built on use: guild.ts and this module import each other.
 const title = (text: string) => new Map([
   [ENDED, "Player ended"], [STALE, "Old card"], [NOT_LISTENING, "Not in voice"],
-  [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"],
+  [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"], [HISTORY_OFF, "History off"],
 ]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;

@@ -572,6 +572,30 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
   assert.equal(replies.at(-1)?.flags, 64);
 });
 
+test("without MUSIC_HISTORY, Reverse and Clear queue still work for a manager and History says it is off", async (t) => {
+  const { send, env } = await endpoint(t);
+  const marker = control(ID)!.marker, commands: string[] = [], replies: Record<string, unknown>[] = [];
+  const { music } = guild(t, status(500), {
+    MUSIC_DJ_ROLE_ID: ROLE,
+    MUSIC_BOT: { getByName: () => ({ command: async (_r: unknown, _m: string, { action }: { action: string }) => (commands.push(action), status(204)()) }) } as MusicEnv["MUSIC_BOT"],
+  });
+  env.GUILD_MUSIC = { getByName: () => music } as MusicEnv["GUILD_MUSIC"];
+  env.DISCORD_FOLLOWUPS.deliverOutcome = (app, token, content, components) => deliverFollowup(app, token, content, [], false, components);
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init: RequestInit) => new URL(input).pathname.includes("/voice-states/")
+    ? Response.json({ user_id: USER, channel_id: CHANNEL }) : (replies.push(JSON.parse(String(init.body))), status(204)()));
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, marker);
+  await music.cardSettled(1, 1, marker, MESSAGE);
+  let next = 1n;
+  const press = (action: string) => click({
+    id: String(BigInt(PRESS_ID) + next++), message: { id: OTHER, flags: 64 }, member: { user: { id: USER }, roles: [ROLE], permissions: "0" },
+    data: { component_type: 3, custom_id: `twmq:${marker}:${MESSAGE}:manage`, values: [action] },
+  });
+  for (const action of ["reverse_queue", "clear_queue", "clear_history"]) await send(press(action));
+  assert.deepEqual(commands, ["reverse_queue", "clear_queue"]);
+  assert.match(JSON.stringify(replies.at(-1)?.components), /History off/);
+});
+
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
   let next = 1n; // each press is a new interaction
   const fresh = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), ...change });

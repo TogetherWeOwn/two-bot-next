@@ -110,6 +110,7 @@ export const ENDED = "This player has ended.";
 export const STALE = "This card is out of date. Use the newest one.";
 export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
+export const HISTORY_OFF = "History isn't turned on for this server yet.";
 export const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
 
 export function poolSize(env: MusicEnv): number {
@@ -457,7 +458,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const button = control(press.customId);
     const queue = queueControl(press.customId);
     const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
-    if (!marker || (queue && this.env.MUSIC_HISTORY !== "1")) return ENDED;
+    if (!marker) return ENDED;
+    if (queue && this.env.MUSIC_HISTORY !== "1" && queue.action !== "reverse_queue" && queue.action !== "clear_queue") return HISTORY_OFF;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
       `SELECT slots.*, cards.message AS card_message FROM slots
        LEFT JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch AND cards.marker = ? AND cards.ended IS NULL
