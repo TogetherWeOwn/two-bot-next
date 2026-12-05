@@ -60,6 +60,30 @@ fn queue_edits_and_limits() {
 }
 
 #[test]
+fn shuffle_mode_keeps_play_next_ahead_of_ordinary_enqueues() {
+    let mut queue = queue(false);
+    let rng = &mut StdRng::seed_from_u64(42);
+    queue.add(1, track("a"), false).unwrap();
+    queue.add(1, track("b"), false).unwrap();
+    queue.add(2, track("next"), true).unwrap();
+    assert!(!queue.shuffle_enabled());
+    queue.toggle_shuffle(rng);
+    assert!(queue.shuffle_enabled());
+    queue.add(2, track("c"), false).unwrap();
+    assert_eq!(order(&queue)[0], "next");
+    let mut remaining = order(&queue)[1..].to_vec();
+    remaining.sort_unstable();
+    assert_eq!(remaining, ["a", "b", "c"]);
+    queue.toggle_shuffle(rng);
+    queue.add(2, track("d"), false).unwrap();
+    assert!(!queue.shuffle_enabled());
+    assert_eq!(order(&queue).last(), Some(&"d"));
+    queue.toggle_shuffle(rng);
+    queue.stop();
+    assert!(!queue.shuffle_enabled());
+}
+
+#[test]
 fn loop_skip_seek_and_previous() {
     let mut queue = queue(false);
     queue.add(1, track("first"), false).unwrap();
@@ -80,6 +104,42 @@ fn loop_skip_seek_and_previous() {
     assert_eq!(queue.skip(), None);
     queue.stop();
     assert_eq!(queue.previous(), None);
+}
+
+#[test]
+fn previous_preserves_the_member_cap_and_retains_history_on_refusal() {
+    let mut queue = queue(false);
+    queue.add(1, track("previous"), false).unwrap();
+    queue.add(2, track("playing"), false).unwrap();
+    queue.start_next();
+    queue.skip();
+    for id in ["a", "b", "c"] {
+        queue.add(1, track(id), false).unwrap();
+    }
+    assert_eq!(queue.previous(), None);
+    assert_eq!(queue.current(), Some(&track("playing")));
+    assert_eq!(order(&queue), ["a", "b", "c"]);
+    assert_eq!(queue.remove(0), Some(track("a")));
+    assert_eq!(queue.previous(), Some(&track("previous")));
+    assert_eq!(order(&queue), ["playing", "b", "c"]);
+}
+
+#[test]
+fn previous_can_replay_an_entry_already_in_the_queue_at_the_member_cap() {
+    let mut queue = queue(false);
+    for id in ["previous", "playing", "upcoming"] {
+        queue.add(1, track(id), false).unwrap();
+    }
+    queue.set_loop(LoopMode::Queue);
+    queue.start_next();
+    queue.finish();
+    assert_eq!(order(&queue), ["upcoming", "previous"]);
+    assert_eq!(queue.previous(), Some(&track("previous")));
+    assert_eq!(order(&queue), ["playing", "upcoming"]);
+    assert_eq!(
+        queue.add(1, track("extra"), false),
+        Err(AddError::MemberCap)
+    );
 }
 
 #[test]

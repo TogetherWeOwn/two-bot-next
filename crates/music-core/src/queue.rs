@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::seq::SliceRandom;
+use rand::RngExt;
 
 const RECENT_TRACKS: usize = 50;
 
@@ -38,11 +39,13 @@ pub enum AddError {
 struct Entry {
     track: Arc<Track>,
     requester: Option<u64>,
+    priority: bool,
 }
 
 /// Public views expose tracks without their requesters. Drop or stop on session teardown.
 pub struct Queue {
     loop_mode: LoopMode,
+    shuffle_enabled: bool,
     revision: u64,
     limits: Limits,
     upcoming: VecDeque<Entry>,
@@ -62,6 +65,7 @@ impl Queue {
             recent: VecDeque::new(),
             position: Duration::ZERO,
             loop_mode: LoopMode::Off,
+            shuffle_enabled: false,
             revision: 0,
         }
     }
@@ -69,19 +73,13 @@ impl Queue {
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
         self.check_length(&track)?;
-        let requester = Some(requester);
-        let count = self
-            .upcoming
-            .iter()
-            .chain(&self.current)
-            .filter(|entry| entry.requester == requester)
-            .count();
-        if count >= self.limits.per_member {
+        if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
         }
         let entry = Entry {
             track: Arc::new(track),
-            requester,
+            requester: Some(requester),
+            priority: play_next,
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -98,7 +96,21 @@ impl Queue {
             .ok_or(AddError::TrackLength)
     }
 
+    fn request_count(&self, requester: u64) -> usize {
+        self.upcoming
+            .iter()
+            .chain(&self.current)
+            .filter(|entry| entry.requester == Some(requester))
+            .count()
+    }
+
     fn push(&mut self, entry: Entry) {
+        if self.shuffle_enabled {
+            let first = self.priority_prefix();
+            let index = rand::rng().random_range(first..=self.upcoming.len());
+            self.upcoming.insert(index, entry);
+            return;
+        }
         if !self.limits.fair {
             self.upcoming.push_back(entry);
             return;
@@ -155,6 +167,26 @@ impl Queue {
         self.bump();
     }
 
+    fn priority_prefix(&self) -> usize {
+        self.upcoming
+            .iter()
+            .take_while(|entry| entry.priority)
+            .count()
+    }
+
+    pub fn toggle_shuffle(&mut self, rng: &mut impl rand::Rng) {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        if self.shuffle_enabled {
+            let first = self.priority_prefix();
+            self.upcoming.make_contiguous()[first..].shuffle(rng);
+            self.bump();
+        }
+    }
+
+    pub fn shuffle_enabled(&self) -> bool {
+        self.shuffle_enabled
+    }
+
     pub fn clear(&mut self) {
         self.upcoming.clear();
         self.bump();
@@ -170,6 +202,10 @@ impl Queue {
     pub fn set_loop(&mut self, mode: LoopMode) {
         self.loop_mode = mode;
         self.bump();
+    }
+
+    pub fn loop_mode(&self) -> LoopMode {
+        self.loop_mode
     }
 
     pub fn seek(&mut self, position: Duration) -> bool {
@@ -208,7 +244,10 @@ impl Queue {
                 return Some(self.start(finished));
             }
             if loop_mode == LoopMode::Queue && finished.requester.is_some() {
-                self.push(finished.clone());
+                self.push(Entry {
+                    priority: false,
+                    ..finished.clone()
+                });
             }
             self.previous = Some(finished);
             self.bump();
@@ -218,11 +257,23 @@ impl Queue {
 
     /// Rewind one track. Resume the interrupted track next, from its start.
     pub fn previous(&mut self) -> Option<&Track> {
+        let previous = self.previous.as_ref()?;
+        if previous
+            .requester
+            .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member)
+            && !self
+                .upcoming
+                .iter()
+                .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
+        {
+            return None;
+        }
         let entry = self.previous.take()?;
         // A queue loop may already have put this exact entry back in rotation.
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
-        if let Some(interrupted) = self.current.take() {
+        if let Some(mut interrupted) = self.current.take() {
+            interrupted.priority = true;
             self.upcoming.push_front(interrupted);
         }
         Some(self.start(entry))
@@ -244,6 +295,7 @@ impl Queue {
             return None;
         }
         Some(self.start(Entry {
+            priority: false,
             track: Arc::new(track),
             requester: None,
         }))

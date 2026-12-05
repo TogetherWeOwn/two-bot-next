@@ -57,7 +57,7 @@ pub const FROZEN_E2E: &[FrozenE2e] = &[
     },
     FrozenE2e {
         name: "welcome-preview",
-        success_shape: "Deferred private preview of the current welcome and picker for a fixed synthetic newcomer; no delivery, member lookup or state mutation. Disabled or invalid configuration returns private guidance.",
+        success_shape: "Deferred private preview of the current welcome and picker for a fixed synthetic newcomer. Optional bot access check reports the postable destination, unavailable, or unknown. Disabled or invalid configuration returns private guidance. Zero welcome posts, member writes or pings.",
         permission_name: "ManageGuild",
         denials: &["Perm:ManageServerRequired"],
     },

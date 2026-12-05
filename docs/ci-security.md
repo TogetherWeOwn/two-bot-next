@@ -675,8 +675,8 @@ are preserved until those callers migrate.
 ## Public-hosted runner contract
 
 Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
-reusable nextest and the SBOM verification job. The runner policy fixtures
-pin the permitted Boat and Blacksmith routes.
+reusable nextest. The runner policy fixtures pin the permitted Boat and
+Blacksmith routes.
 
 The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
 so its Boat route (first attempt of a same-repository PR targeting `main`,
@@ -712,14 +712,16 @@ missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation and CI SBOM image scanning can use this route on
-same-repository PRs into `main` and on `main` pushes, schedules
-and dispatches. Only `check.yml` opts into SBOM image scan routing. SBOMs for
-release publication, main image builds, the SBOM verifier and protected staging
-and production jobs use GitHub runners. Container smoke can use Blacksmith on
-the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
-`ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
-the account-wide cutoff.
+Fuzz compilation and the CI SBOM jobs can use this route on same-repository
+PRs into `main` and on `main` pushes, schedules and dispatches. Only
+`check.yml` opts into SBOM runner routing. The SBOM verifier uses the scan
+job's runner type because the Docker image store determines whether an image ID
+is a config or manifest digest. Both jobs use GitHub runners for release
+inventories. Main image builds and protected staging and production jobs use
+GitHub runners. Container smoke can use Blacksmith on the same-repository
+PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
+`ubuntu-latest`. Delete the repo variable to turn the pilot off while
+preserving the account-wide cutoff.
 
 The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
 runs so the committed latency baseline uses the same runner class. A main-branch

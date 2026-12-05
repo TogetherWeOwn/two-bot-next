@@ -137,7 +137,8 @@ pub(crate) struct Track {
     reader: Option<Box<FlacReader<'static>>>,
     decoder: FlacDecoder,
     pub(crate) rate: u32,
-    end: Option<i64>,
+    pub(crate) bits_per_sample: Option<u32>,
+    pub(crate) end: Option<i64>,
     next: Option<i64>,
     pub(crate) gain: Gain,
     samples: Vec<f32>,
@@ -158,12 +159,14 @@ impl Track {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let decoder = FlacDecoder::try_new(params, &Default::default()).map_err(flac_error)?;
+        let bits_per_sample = params.bits_per_sample;
         // FLAC's STREAMINFO frame count is an unsigned 36-bit field.
         let end = track.num_frames.map(|frames| frames as i64);
         Ok(Self {
             reader: Some(Box::new(reader)),
             decoder,
             rate,
+            bits_per_sample,
             end,
             next: Some(0),
             gain: Gain::new(rate),

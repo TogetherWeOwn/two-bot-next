@@ -461,13 +461,19 @@ class ChangedCrateSelectionTests(unittest.TestCase):
         self.assertEqual(set(result["legs"]), set(full_leg_ids(planner)))
         self.assertFalse(result["widened"])
 
-    def test_leaf_crate_change_selects_no_dedicated_legs(self):
+    def test_leaf_crate_change_keeps_the_required_cutover_db_legs(self):
         planner = load_planner(self)
-        selected = self.selected(planner, ["crates/bot/src/main.rs"])
-        for pkg in ("two-bot-core", "two-bot-discord", "two-bot-cutover",
-                    "two-bot-store"):
-            self.assert_pkg_legs(planner, selected, pkg, False)
-        self.assertTrue(set(planner.ALWAYS_ON_LEGS) <= selected)
+        result = make_plan(planner, ["crates/bot/src/main.rs"], shards=4)
+        required = [
+            "cutover-raid_list_db", "cutover-reengagement_list_db",
+            "cutover-game_activity_report_db", "cutover-legacy_verify_db",
+            "cutover-legacy_tls_fence", "cutover-staging_migrate_db",
+        ]
+        self.assertFalse(result["widened"])
+        self.assertEqual(set(result["legs"]), {"sweep-nonignored", "sweep-ignored", *required})
+        dedicated = [leg for shard in planner.execution_shards(result) for leg in shard
+                     if not leg.startswith("sweep-")]
+        self.assertCountEqual(dedicated, required)
 
     def test_docs_only_change_selects_exactly_the_always_on_set(self):
         planner = load_planner(self)
