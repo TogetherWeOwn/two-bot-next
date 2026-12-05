@@ -125,13 +125,14 @@ no permanent staging keepalive, host timer or new always-on cost is authorized.
   main, not the PR.
 
 Live runs retry up to twice after 60 s only when the pause and another
-450-second attempt fit the original staging grant and the runner budget
+630-second attempt fit the original staging grant and the runner budget
 anchored at the voice job's first step. Runner queue time still counts against
 the original grant. When voice is required, the first step checks that the
 grant has time for the entire attempt before checkout. The workflow checks both
-deadlines before every attempt and retry pause. The 300-second work cutoff
-supports the 180-second empty-room grace and leaves 150 seconds for separately
-bounded restoration.
+deadlines before every attempt and retry pause. The 480-second work cutoff
+covers the rename cooldown and room deletion wait. The separately bounded
+restoration reserve is 150 seconds. With naming enabled, the configured empty
+grace and delete slack must sum to less than 175 seconds.
 Evidence JSON is uploaded as the `voice-synthetic-<run id>` artifact for 14 days. A reusable
 workflow caller can provide the optional `artifact_invocation` label to append
 `-<label>` to that artifact and the `staging-use-voice-start-<run id>-<attempt>`
@@ -213,17 +214,36 @@ instead of being renamed over. Restore runs whenever a rename was attempted
 and the live name differs from the original, so a rename Discord applied but
 whose response was lost is still restored.
 
-## Offline occupied and empty room naming receipt
+## Occupied, empty and occupied-again names
 
-The ordinary synthetic reads a template name on the created room and verifies
-empty-room deletion. Its optional `rename` check acts on the creator. For name
-changes on the same temporary room, use the local readback mode of
-`staging_voice_smoke.py`. It takes observations from a disposable fixture and
-uses no credentials or network. The receipt describes only the supplied
-fixture, which cannot establish live release acceptance.
+The protected workflow runs `--room-naming` against the same temporary room.
+The staging creator template selects a fixture branch only when the synthetic
+bot owns the room. Configure it as
+`{{OWNER:<test-bot-id> ?? {{OWNER ?? Synthetic lobby occupied // Synthetic lobby empty}} // <existing-template>}}`
+on the staging creator. The existing template is the other branch.
+The synthetic confirms its own departures and arrivals through the staging
+gateway and reads the names back through Discord REST. The return happens
+before the empty-room grace expires, then the bot stays in the room while
+the 300,000 ms rename cooldown runs. The usual second-room and deletion
+checks run afterwards.
 
-Save the fixture as `observations.json`. Record the distinct expected names
-from a fixture template that renders the same occupied name on return. Supply
+Both renames require a readback within 5,000 ms of eligibility. The leave
+request starts that first window and gives a conservative earliest possible
+start for the return cooldown. The bot starts its cooldown when it dequeues
+the empty rename. Because the synthetic cannot see that instant, the elapsed
+time for the return also includes the delay from leaving to that dequeue.
+The workflow retains all three readbacks and both elapsed times in the voice
+evidence artifact so a failed run shows the measured margin for each transition.
+
+### Offline replay
+
+The `room_naming` object from the live artifact can be replayed with
+`staging_voice_smoke.py`. The offline mode uses the same name and occupancy
+checks and requires no credentials or network. Timing is enforced in the
+live workflow.
+
+Save the object or a local fixture as `observations.json`. Record the distinct
+expected names from a template that renders the same occupied name on return. Supply
 three readback slots in order: occupied, empty before cleanup, and occupied
 again. Each slot binds the room's read-back
 name and observed human count to the same room ID and a strictly increasing
@@ -313,5 +333,5 @@ Actions, then **voice-synthetic**, then **Run workflow** on `main`. Locally (sta
 only):
 
 ```sh
-TWO_VOICE_SYNTHETIC_BOT_TOKEN=... python3 scripts/staging_voice_synthetic.py --evidence out.json
+TWO_VOICE_SYNTHETIC_BOT_TOKEN=... python3 scripts/staging_voice_synthetic.py --room-naming --evidence out.json
 ```

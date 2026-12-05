@@ -1869,7 +1869,7 @@ class ExistingSafetyControls(unittest.TestCase):
         self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && "
                          "(!inputs.deploy_staging_call || github.run_attempt == 1)")
         self.assertEqual(job["environment"], "voice-synthetic")
-        self.assertEqual(job["timeout-minutes"], "10")
+        self.assertEqual(job["timeout-minutes"], "13")
         self.assertEqual(job["permissions"], {"contents": "read"})
         self.assertNotIn("continue-on-error", job)
         live = [step for step in step_runs(job)
@@ -1877,7 +1877,7 @@ class ExistingSafetyControls(unittest.TestCase):
         self.assertEqual(len(live), 1)
         self.assertNotIn("if", live[0])
         self.assertNotIn("continue-on-error", live[0])
-        self.assertIn('python3 scripts/staging_voice_synthetic.py --evidence', live[0]["run"])
+        self.assertIn('python3 scripts/staging_voice_synthetic.py --room-naming --evidence', live[0]["run"])
         self.assertIn("for attempt in 1 2 3; do", live[0]["run"])
         self.assertIn('if [ "$attempt" != 3 ]; then reserve_attempt 60 sleep 60 fi',
                       ' '.join(live[0]["run"].split()))

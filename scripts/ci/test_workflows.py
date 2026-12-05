@@ -4353,8 +4353,8 @@ def voice_synthetic_errors(workflow):
         errors.append(f"{name}:synthetic: must run only from main with the required attempt guard")
     if job.get("permissions") != {"contents": "read"}:
         errors.append(f"{name}:synthetic: must keep contents:read only")
-    if job.get("timeout-minutes") != "10":
-        errors.append(f"{name}:synthetic: timeout must stay 10 minutes")
+    if job.get("timeout-minutes") != "13":
+        errors.append(f"{name}:synthetic: timeout must stay 13 minutes")
     if not runner_allowed("synthetic", job.get("runs-on")):
         errors.append(f"{name}:synthetic: must use the explicit ubuntu-latest runner for job 'synthetic'")
     for key in ("env", "uses", "services", "container", "continue-on-error", "strategy", "concurrency"):
@@ -4379,6 +4379,7 @@ def voice_synthetic_errors(workflow):
         if checkout != {"uses": STAGING_CHECKOUT_USES,
                         "with": {"persist-credentials": "false", "fetch-depth": "1",
                                  "sparse-checkout": "/scripts/staging_voice_synthetic.py\n"
+                                                    "/scripts/staging_voice_smoke.py\n"
                                                     "/scripts/script_intake.py\n",
                                  "sparse-checkout-cone-mode": "false"}}:
             errors.append(f"{name}:synthetic: checkout must be pinned, sparse and wait for the budget check")
@@ -4391,7 +4392,7 @@ def voice_synthetic_errors(workflow):
         elif (voice.get("id") != "voice" or job.get("outputs") != {"exercised": "${{ steps.voice.outputs.exercised }}"}
               or (on.get("workflow_call") or {}).get("outputs") != {"exercised": {"value": "${{ jobs.synthetic.outputs.exercised }}"}}
               or run.count("exercised=true") != 1
-              or not re.search(r'(?m)^  if timeout .*scripts/staging_voice_synthetic\.py .*; then\n    printf .*exercised=true.* >> "\$GITHUB_OUTPUT"\n    exit 0$', run)):
+              or not re.search(r'(?m)^  if timeout .*scripts/staging_voice_synthetic\.py --room-naming .*; then\n    printf .*exercised=true.* >> "\$GITHUB_OUTPUT"\n    exit 0$', run)):
             errors.append(f"{name}: only a completed voice scenario may attest exercise")
         if upload.get("with", {}).get("name") != (
                 "voice-synthetic-${{ github.run_id }}"
@@ -8202,6 +8203,8 @@ class WorkflowTests(unittest.TestCase):
             lambda w: w["jobs"]["synthetic"].__setitem__("environment", "staging"),
             lambda w: w["on"].__setitem__("push", None),
             lambda w: w["jobs"]["synthetic"]["steps"][-2].__setitem__("run", "wrangler deploy"),
+            lambda w: w["jobs"]["synthetic"]["steps"][-2].update(
+                run=w["jobs"]["synthetic"]["steps"][-2]["run"].replace(" --room-naming", "")),
             lambda w: w["jobs"]["staging-window"]["steps"][-1].update(run="true"),
             lambda w: w["jobs"]["synthetic"]["steps"][0].__setitem__("env", {"T": "${{ secrets.TWO_VOICE_SYNTHETIC_BOT_TOKEN }}"}),
             lambda w: w["jobs"]["synthetic"]["steps"][1]["with"].pop("sparse-checkout"),
@@ -8686,13 +8689,13 @@ for (const optIn of ["false", "true"]) {
         exercised = run(voice, 1304, 4000000, anchor=started)
         self.assertEqual(exercised.returncode, 0, exercised.stdout)
         self.assertEqual(exercised.stdout.splitlines(), [
-            "voice invoked", "-s", "KILL", "450s", "python3", "scripts/staging_voice_synthetic.py",
-            "--evidence", "voice-synthetic-1-1.json", "exercised=true",
+            "voice invoked", "-s", "KILL", "630s", "python3", "scripts/staging_voice_synthetic.py",
+            "--room-naming", "--evidence", "voice-synthetic-1-1.json", "exercised=true",
         ])
-        self.assertEqual(run(budget, 1300, 1752000, anchor=1000).returncode, 1)
+        self.assertEqual(run(budget, 1300, 1932000, anchor=1000).returncode, 1)
 
         # Actions' default success guard skips checkout and Run on refusal.
-        for grant in (1000000, 1452000, "4e6"):
+        for grant in (1000000, 1632000, "4e6"):
             with self.subTest(grant=grant):
                 refused = run(budget, 1000, grant)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
@@ -8702,8 +8705,8 @@ for (const optIn of ["false", "true"]) {
 
         # Checkout can consume the remaining margin. Early admission conveys
         # no authority to the Run step, which checks the original grant again.
-        self.assertEqual(run(budget, 1000, 1453000).returncode, 0)
-        for now, anchor, grant in ((1001, 1000, 1453000), (1388, 1300, 4000000),
+        self.assertEqual(run(budget, 1000, 1633000).returncode, 0)
+        for now, anchor, grant in ((1001, 1000, 1633000), (1388, 1300, 4000000),
                                    (1000, 1001, 4000000), (1000, "", 4000000)):
             with self.subTest(now=now, anchor=anchor, grant=grant):
                 refused = run(voice, now, grant, anchor=anchor)
@@ -8722,8 +8725,8 @@ for (const optIn of ["false", "true"]) {
         fake = ('date() { printf "%s\n" "$tick"; }; '
                 'timeout() { printf "%s\n" "$3"; tick=$((tick+8)); return "$STATUS"; }; '
                 'sleep() { printf "pause\n"; tick=$((tick+$1)); };\n')
-        for grant, anchor, now, status, count in ((999000, 990, 1000, 0, 0), (1451000, 990, 1000, 0, 0),
-                                                  (1519000, 990, 1000, 1, 1), (4000000, 975, 1000, 1, 1),
+        for grant, anchor, now, status, count in ((999000, 990, 1000, 0, 0), (1631000, 990, 1000, 0, 0),
+                                                  (1699000, 990, 1000, 1, 1), (4000000, 975, 1000, 1, 1),
                                                   (4000000, 990, 1000, 0, 1), (4000000, 990, 1215, 0, 0),
                                                   (4000000, "", 1000, 0, 0)):
             with self.subTest(grant=grant, anchor=anchor, now=now, status=status):
@@ -8734,7 +8737,7 @@ for (const optIn of ["false", "true"]) {
                                              "VOICE_WORK_SECONDS": voice["env"]["VOICE_WORK_SECONDS"],
                                              "STATUS": str(status), "RUN_ID": "1", "GITHUB_OUTPUT": "/dev/stdout"})
                 self.assertEqual(result.returncode, status or int(not count), result.stderr)
-                self.assertEqual(result.stdout.splitlines().count("450s"), count)
+                self.assertEqual(result.stdout.splitlines().count("630s"), count)
                 self.assertEqual("exercised=true" in result.stdout.splitlines(), bool(count and not status))
                 self.assertNotIn("pause", result.stdout)
 
