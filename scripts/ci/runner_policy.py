@@ -93,7 +93,7 @@ CHECK_PR_GATES = {
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
 CHECK_HEAVY_PR_JOBS = {
     "audio-receive", "check", "coverage-shard", "patch-coverage", "ignored-db-stores",
-    "moderation-db", "db-compatibility", "community-db", "feeds-db", "worker",
+    "moderation-db", "db-compatibility", "community-db", "worker",
 }
 CHECK_RUNNERS = {
     **dict.fromkeys(CHECK_PR_GATES, with_boat_main(PR_GATE_RUNNER)),
