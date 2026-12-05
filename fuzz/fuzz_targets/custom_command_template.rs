@@ -17,6 +17,7 @@ const MAX_CTX_FIELD_CHARS: usize = 512;
 /// At most template + four context fields; extras are ignored.
 const MAX_FIELDS: usize = 5;
 
+// The first field holds the template. The remaining fields supply context.
 const TEMPLATE_IDX: usize = 0;
 const USER_IDX: usize = 1;
 const USERNAME_IDX: usize = 2;
