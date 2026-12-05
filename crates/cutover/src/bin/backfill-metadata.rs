@@ -114,8 +114,8 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .and_then(|id| id.parse().ok())
         .ok_or("Invalid channel ID.")?;
     let scope = HistoryChannel { guild, channel };
-    let live = open_db(args, true).await;
     if matches!(mode, "restore" | "recovery-preflight") {
+        let live = open_db(args, true).await;
         let receipt = parse_receipt(args.get("restore-receipt").unwrap_or_default())?;
         let copy = isolated_copy().await?;
         if mode == "recovery-preflight" {
@@ -139,23 +139,14 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         return write_history_summary(format_args!("Scoped backfill restore verified."));
     }
-    let cursor = scope.cursor(live.pool()).await.map_err(|e| e.to_string())?;
-    let expected = args.get("expected-cursor").unwrap_or("resume");
-    if expected != "resume"
-        && cursor.map_or_else(|| "start".into(), |id| id.to_string()) != expected
-    {
-        return Err("Stored cursor differs from the requested checkpoint.".into());
-    }
+    let bounds = history_bounds(args, mode, OffsetDateTime::now_utc())?;
+    let live = open_db(args, true).await;
+    let (cursor, before) = bounds.page_before(live.pool(), scope).await?;
     let token = std::env::var("DISCORD_TOKEN").map_err(|_| "Discord token required.")?;
     let rest = RestClient::from_env(token, None)
         .await
         .map_err(|_| "Discord admission unavailable.")?;
-    let cutoff = args
-        .get("before")
-        .and_then(|id| id.parse().ok())
-        .ok_or("Invalid history ceiling.")?;
-    let before = Some(cursor.map_or(cutoff, |stored| stored.min(cutoff)));
-    let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, before, rows)
+    let page = backfill_history::read_bounded_page(live.pool(), &rest, scope, Some(before), rows)
         .await
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
@@ -177,6 +168,70 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
     )
     .await?;
     write_history_summary(format_args!("{report}"))
+}
+
+/// The checkpoint the operator pinned for this page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checkpoint {
+    /// Dry-run discovery only: accept whatever cursor is stored.
+    Resume,
+    /// No stored cursor may exist.
+    Start,
+    /// The stored cursor must equal this snowflake.
+    Stored(Id<MessageMarker>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryBounds {
+    cutoff: Id<MessageMarker>,
+    checkpoint: Checkpoint,
+}
+
+/// Validate the cutoff and checkpoint inputs before opening Postgres or
+/// contacting Discord. Apply must pin `start` or the stored snowflake.
+fn history_bounds(args: &Args, mode: &str, now: OffsetDateTime) -> Result<HistoryBounds, String> {
+    let cutoff: Id<MessageMarker> = args
+        .get("before")
+        .and_then(|id| id.parse().ok())
+        .ok_or("Invalid history ceiling.")?;
+    let created = two_bot_cutover::snowflake_to_date_ms(&cutoff.to_string()).map(i128::from);
+    if created.is_none_or(|ms| ms > now.unix_timestamp_nanos() / 1_000_000) {
+        return Err("History ceiling is in the future.".into());
+    }
+    let checkpoint = match (mode, args.get("expected-cursor")) {
+        ("dry-run", None | Some("resume")) => Checkpoint::Resume,
+        (_, Some("start")) => Checkpoint::Start,
+        (_, Some(id)) if id != "resume" => id
+            .parse()
+            .map(Checkpoint::Stored)
+            .map_err(|_| "Invalid history checkpoint.")?,
+        _ => return Err("Apply requires --expected-cursor=start or the stored checkpoint.".into()),
+    };
+    Ok(HistoryBounds { cutoff, checkpoint })
+}
+
+impl HistoryBounds {
+    /// Refuse a stored cursor that differs from the pinned checkpoint, then
+    /// return it with the exclusive ceiling for the bounded read.
+    async fn page_before(
+        self,
+        pool: &sqlx::PgPool,
+        scope: HistoryChannel,
+    ) -> Result<(Option<Id<MessageMarker>>, Id<MessageMarker>), String> {
+        let cursor = scope.cursor(pool).await.map_err(|e| e.to_string())?;
+        let pinned = match self.checkpoint {
+            Checkpoint::Resume => true,
+            Checkpoint::Start => cursor.is_none(),
+            Checkpoint::Stored(id) => cursor == Some(id),
+        };
+        if !pinned {
+            return Err("Stored cursor differs from the requested checkpoint.".into());
+        }
+        Ok((
+            cursor,
+            cursor.map_or(self.cutoff, |stored| stored.min(self.cutoff)),
+        ))
+    }
 }
 
 async fn apply_history_page(
@@ -364,6 +419,102 @@ mod tests {
         assert_eq!(scope.cursor(copy.pool()).await.unwrap(), None);
         live.close().await.unwrap();
         copy.close().await.unwrap();
+    }
+
+    fn snowflake_at(at: OffsetDateTime) -> Id<MessageMarker> {
+        let millis = (at.unix_timestamp_nanos() / 1_000_000).try_into().unwrap();
+        two_bot_cutover::date_to_snowflake(millis).parse().unwrap()
+    }
+
+    fn argv(mode: &str, before: Id<MessageMarker>, cursor: Option<&str>) -> Args {
+        let mut argv = vec![
+            format!("--protected-history={mode}"),
+            "--guild=10".into(),
+            "--channel=20".into(),
+            "--max-rows=1".into(),
+            format!("--before={before}"),
+        ];
+        argv.extend(cursor.map(|c| format!("--expected-cursor={c}")));
+        Args::parse(&argv)
+    }
+
+    #[tokio::test]
+    async fn history_inputs_refuse_a_future_cutoff_and_an_unpinned_apply() {
+        let now = OffsetDateTime::now_utc();
+        let past = snowflake_at(now - time::Duration::days(1));
+        let future = snowflake_at(now + time::Duration::minutes(5));
+        for mode in ["dry-run", "apply"] {
+            assert_eq!(
+                history_bounds(&argv(mode, future, Some("start")), mode, now),
+                Err("History ceiling is in the future.".into())
+            );
+        }
+        // The dry-run entry point refuses before opening Postgres: no database
+        // URL is configured for this call, so reaching `open_db` would exit.
+        assert_eq!(
+            protected_history(&argv("dry-run", future, None), "dry-run").await,
+            Err("History ceiling is in the future.".into())
+        );
+        let unpinned =
+            Err("Apply requires --expected-cursor=start or the stored checkpoint.".into());
+        for cursor in [None, Some("resume")] {
+            assert_eq!(
+                history_bounds(&argv("apply", past, cursor), "apply", now),
+                unpinned
+            );
+        }
+        for cursor in ["", "0", "abc"] {
+            assert!(history_bounds(&argv("apply", past, Some(cursor)), "apply", now).is_err());
+        }
+        let bounds = |mode, cursor| history_bounds(&argv(mode, past, cursor), mode, now);
+        let checkpoint = |mode, cursor| bounds(mode, cursor).map(|b| b.checkpoint);
+        assert_eq!(checkpoint("dry-run", None), Ok(Checkpoint::Resume));
+        assert_eq!(
+            checkpoint("dry-run", Some("resume")),
+            Ok(Checkpoint::Resume)
+        );
+        assert_eq!(checkpoint("apply", Some("start")), Ok(Checkpoint::Start));
+        assert_eq!(
+            bounds("apply", Some("15")),
+            Ok(HistoryBounds {
+                cutoff: past,
+                checkpoint: Checkpoint::Stored(Id::new(15))
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_checkpoint_refuses_before_the_bounded_read() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
+        let live = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+        let scope = HistoryChannel {
+            guild: Id::new(10),
+            channel: Id::new(20),
+        };
+        let cutoff = snowflake_at(OffsetDateTime::now_utc() - time::Duration::days(1));
+        let stored = snowflake_at(OffsetDateTime::now_utc() - time::Duration::days(2));
+        let gate =
+            |checkpoint| HistoryBounds { cutoff, checkpoint }.page_before(live.pool(), scope);
+        let refused = Err("Stored cursor differs from the requested checkpoint.".into());
+
+        assert_eq!(gate(Checkpoint::Stored(stored)).await, refused);
+        assert_eq!(gate(Checkpoint::Start).await, Ok((None, cutoff)));
+        assert_eq!(gate(Checkpoint::Resume).await, Ok((None, cutoff)));
+        sqlx::query("INSERT INTO public.backfill_cursors (family, cursor) VALUES ($1, $2)")
+            .bind("history-metadata:10:20")
+            .bind(stored.to_string())
+            .execute(live.pool())
+            .await
+            .unwrap();
+        assert_eq!(gate(Checkpoint::Start).await, refused);
+        assert_eq!(gate(Checkpoint::Stored(cutoff)).await, refused);
+        // A valid pinned preview reaches the bounded read below the checkpoint.
+        assert_eq!(
+            gate(Checkpoint::Stored(stored)).await,
+            Ok((Some(stored), stored))
+        );
+        assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(stored));
+        live.close().await.unwrap();
     }
 
     #[test]
