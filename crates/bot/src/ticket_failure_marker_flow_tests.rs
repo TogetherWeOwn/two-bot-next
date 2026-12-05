@@ -108,7 +108,8 @@ async fn mock() -> MockRest {
 #[tokio::test]
 async fn ticket_evidence_failure_in_a_flow_shows_its_reference_and_fails_the_flow() {
     let mock = mock().await;
-    // A closed pool proves the failure is raised before any store access.
+    // A closed pool proves `execute` fails before it touches the store (the
+    // decorating lookup afterwards fails fast and is swallowed).
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");

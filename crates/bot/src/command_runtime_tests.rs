@@ -13458,7 +13458,8 @@ async fn privacy_deletion_store_outage_in_a_flow_shows_its_reference() {
     mock.shutdown().await;
 }
 
-/// A deletion refusal (`InvalidArgument`: unknown or unsettled request) uses
+/// A deletion status or receipt refusal (`InvalidArgument`: unknown or unsettled
+/// request) uses
 /// the same retry copy as an outage but is the member's own state, so the reply
 /// carries no `Ref:` and the flow completes `ok`.
 #[tokio::test]
