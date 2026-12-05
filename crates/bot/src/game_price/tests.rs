@@ -132,6 +132,19 @@ async fn lookup_errors_and_input_do_not_leak_data() {
         (Err(Failure::Limited), Failure::Limited, 2),
         (Err(Failure::Timeout), Failure::Timeout, 2),
         (Ok("invalid JSON".into()), Failure::Unavailable, 2),
+        (
+            Ok(GAME.replace(
+                "\n    }\n  ]",
+                "\n    },\n    {\"id\": \"0\", \"display\": {\"name\": \"Portal 2\"}}\n  ]",
+            )),
+            Failure::NotFound,
+            1,
+        ),
+        (
+            Ok(GAME.replace("c0775a65-2bb8-40b1-a843-9bbeabf520bf", "../")),
+            Failure::Unavailable,
+            2,
+        ),
     ] {
         let (lookup, calls) = lookup(search);
         let metrics = Metrics::default();
@@ -343,8 +356,9 @@ fn retry_after_accepts_monthly_delays_and_rejects_malformed_values() {
         Some(now + Duration::from_secs(31 * 24 * 60 * 60))
     );
 
-    for value in ["", "+5", "-5", "5.5", "5, 6", "18446744073709551616"] {
-        headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+    let overflow = (u128::from(u64::MAX) + 1).to_string();
+    for value in ["", "+5", "-5", "5.5", "5, 6", overflow.as_str()] {
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
         assert_eq!(
             UpstreamError::from_response(status, &headers, now).retry_at,
             None
@@ -352,7 +366,7 @@ fn retry_after_accepts_monthly_delays_and_rejects_malformed_values() {
     }
     headers.insert(
         RETRY_AFTER,
-        HeaderValue::from_static("18446744073709551615"),
+        HeaderValue::from_str(&u64::MAX.to_string()).unwrap(),
     );
     assert_eq!(
         UpstreamError::from_response(status, &headers, now).retry_at,
