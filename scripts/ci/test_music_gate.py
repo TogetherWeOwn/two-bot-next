@@ -43,6 +43,22 @@ def gate(rows, joins=50, listener=None):
 
 
 class MusicGateTests(unittest.TestCase):
+    def test_saturation_requires_refusal_confirmed_exit_and_reused_slot_with_playback(self):
+        sessions = [{"identity": identity, "epoch": epoch, "receipt": json.dumps({**DELIVERED, "ssrc": 12})}
+                    for identity, epoch in ((1, 5), (2, 8), (3, 2), (1, 6))]
+        answer = {"fourth_refused": True, "exit_confirmed": True, "sessions": sessions}
+        for status, value, passed in [
+            ("200", answer, True), ("502", answer, False),
+            ("200", {**answer, "fourth_refused": False}, False),
+            ("200", {**answer, "exit_confirmed": False}, False),
+            ("200", {**answer, "sessions": sessions[:3] + [{**sessions[3], "epoch": 5}]}, False),
+            ("200", {**answer, "sessions": sessions[:3] + [{**sessions[3], "receipt": "{}"}]}, False),
+        ]:
+            result = subprocess.run([sys.executable, str(GATE), "saturation", status], input=json.dumps(value),
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0 if passed else 1)
+            self.assertIs(json.loads(result.stdout)["pass"], passed)
+
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
         self.assertTrue(gate(lines([DELIVERED] * 50)))
         self.assertTrue(gate(lines([DELIVERED] * 49 + [FAILED])))

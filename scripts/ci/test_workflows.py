@@ -260,7 +260,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
-    "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
+    "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -10022,6 +10022,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
+        self.assertFalse([error for error in workflow_policy_errors(self.workflows) if name in error])
         workflow = self.workflows[name]
         job = workflow["jobs"]["qualify"]
         self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
@@ -10042,7 +10043,8 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('if [ "$JOINS" = 0 ]; then', deploys[1]["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
+        for identity in (1, 2, 3):
+            self.assertIn(f'MUSIC_BOT_TOKEN_{identity}: "disarmed"', deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
         self.assertLess(deploys[0]["run"].index("deploy-music-production.yml/runs"), deploys[0]["run"].index("wrangler deploy"))
         # The first join waits for the freshly enabled route to serve the armed Worker.
@@ -10050,12 +10052,16 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
         # Pool 1 arms only S1; S2 stays off Cloudflare as the DAVE listener, ready before the first join.
-        self.assertIn("--var MUSIC_POOL_SIZE:1 --var", deploys[0]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_2: "disarmed"', deploys[0]["run"])
+        self.assertIn('pool=1', deploys[0]["run"])
+        self.assertIn('pool=3', deploys[0]["run"])
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool"', deploys[0]["run"])
+        self.assertIn('player_2=disarmed', deploys[0]["run"])
+        self.assertIn('music_gate.py saturation "$status"', deploys[0]["run"])
+        self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["MUSIC_BOT_TOKEN_3"])
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]
-        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
+        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3"), armed.index("held=$(gh api"))
         join_loop = armed.split("for (( join = 1;", 1)[1]
         before_post = join_loop.split("do\n", 1)[1].split(': > "$scratch/receipt"', 1)[0]
         for running in ("true", "false"):
