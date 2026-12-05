@@ -690,6 +690,8 @@ mod edit_budget_tests {
     fn playing(upcoming: Option<u8>) -> View {
         View {
             favorites: None,
+            requester: None,
+            opened_ms: 0,
             status: Status::Playing,
             track: Some(track(1)),
             position: Duration::ZERO,
@@ -698,7 +700,7 @@ mod edit_budget_tests {
             seeks: 0,
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
-            upcoming: upcoming.into_iter().map(track).collect(),
+            upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
             shuffle: false,
             loop_mode: LoopMode::Off,
             quality: None,
@@ -757,7 +759,7 @@ mod edit_budget_tests {
                     return None;
                 }
                 let mut view = playing((millis >= 500).then_some(2));
-                view.favorites = Some((millis < 1_500).then(|| "Requester fixture".to_owned()));
+                view.favorites = Some((millis < 1_500).then_some(7));
                 if millis >= 500 {
                     view.status = Status::Paused;
                 }
@@ -790,8 +792,8 @@ mod edit_budget_tests {
         assert!(sent[1].1.contains(r#""label":"Play""#));
         assert!(sent[1].1.contains("Queue alpha"));
         assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains("Current setting"));
-        assert!(sent[2].1.contains("Requester fixture"));
-        assert!(!sent[3].1.contains("Requester fixture"));
+        assert!(sent[2].1.contains("<@7>"));
+        assert!(!sent[3].1.contains("<@7>"));
     }
 
     #[tokio::test(start_paused = true)]
