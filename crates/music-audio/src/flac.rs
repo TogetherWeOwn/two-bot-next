@@ -103,7 +103,9 @@ impl<R: RangeReader> RangeSource<R> {
 
 fn track_gain_db(mut comments: &[u8]) -> Option<f32> {
     fn integer(bytes: &mut &[u8]) -> Option<u32> {
-        Some(u32::from_le_bytes(*bytes.split_off_first_chunk::<4>()?))
+        let (value, rest) = bytes.split_first_chunk::<4>()?;
+        *bytes = rest;
+        Some(u32::from_le_bytes(*value))
     }
 
     fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
