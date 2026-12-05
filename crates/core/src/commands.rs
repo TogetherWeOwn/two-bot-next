@@ -583,8 +583,11 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             ]),
         ]),
         CommandDefinition::new("reopen", REOPEN_DESCRIPTION).options(vec![
-            CommandOption::new("kind", "Which picker to reopen.", CommandOptionType::String)
-                .required()
+            CommandOption::new(
+                "kind",
+                "Which picker to reopen. Omit to use the current onboarding mode.",
+                CommandOptionType::String,
+            )
                 .choices(vec![
                     CommandChoice {
                         name: "Games".to_owned(),
