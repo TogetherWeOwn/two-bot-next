@@ -5,19 +5,20 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
-const key = Buffer.alloc(32, 7);
+const key = Buffer.alloc(32, 0xab);
+const coverageKey = Buffer.alloc(32, 8);
 const origin = "https://api.nntune.com";
 const canary = "canary-query-forest canary-name canary-nick 889902336000000077";
 const fixtures = JSON.parse(await readFile(new URL("./fixtures/music/catalogue.json", import.meta.url), "utf8"));
 
-function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1000), body = "") {
+function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1000), body = "", secret = key, direction = 1) {
   const nonce = randomBytes(16);
   const number = (value: number) => {
     const bytes = Buffer.alloc(8);
     bytes.writeBigUInt64BE(BigInt(value));
     return bytes;
   };
-  const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
+  const mac = createHmac("sha256", secret).update("two-music-control-v1").update(Buffer.from([direction]));
   for (const field of [method, target]) mac.update(number(Buffer.byteLength(field))).update(field);
   mac.update(createHash("sha256").update(body).digest()).update(number(time)).update(nonce);
   return { method, body: body || undefined, headers: {
@@ -35,7 +36,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       // private MUSIC_CONTROL service-binding entrypoint.
       export default {
         fetch(request, env, ctx) {
-          if (new URL(request.url).hostname === "public") return worker.fetch(request);
+          if (new URL(request.url).hostname === "public") return worker.fetch(request, env, ctx);
           return fetch("https://gate.fixture/arrived").then(() => new MusicControl(ctx, env).fetch(request));
         },
       };
@@ -43,6 +44,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       export class FixtureCatalogue extends Catalogue {
         delay = null;
         ranks = 0;
+        probes = 0;
         constructor(ctx, env) {
           super(ctx, env);
           // Count ranking queries without giving Catalogue an RPC-visible hook.
@@ -73,6 +75,10 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-similar": return Response.json(this.sameArtist(new URL(request.url).searchParams.get("seed")));
             case "/fixture-legacy-page": return Response.json(this.sql.exec("UPDATE state SET cursor = cursor").toArray());
             case "/fixture-legacy-publish": return Response.json(this.sql.exec("UPDATE state SET published = 1 - published, cursor = NULL").toArray());
+            case "/fixture-probes": return Response.json(this.probes);
+            case "/release/catalogue":
+              this.probes++;
+              return super.fetch(request);
             case "/fixture-freeze": { // stops this isolate's clock at the current millisecond
               const frozen = Date.now();
               Date.now = () => frozen;
@@ -91,6 +97,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-step":
               await super.alarm();
               return Response.json(this.delay);
+            case "/fixture-change-index": {
+              const { published } = this.sql.exec("SELECT published FROM state").one();
+              this.sql.exec("UPDATE tracks" + published + " SET mbid = '10000000-0000-4000-8000-000000000003'");
+              return Response.json(null);
+            }
             default: return super.fetch(request);
           }
         }
@@ -110,11 +121,15 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   let pages = [fixtures.first, { ...fixtures.last, items: [...fixtures.last.items, related] }];
   const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
   let access: Record<string, string> = pair;
+  let releaseBindings: Record<string, string | { id: string }> = {
+    MUSIC_CATALOGUE_HMAC: coverageKey.toString("hex"), CF_VERSION_METADATA: { id: "fixture-version" },
+  };
   const options = (suffix = "") => convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0]!.text + suffix, compatibilityDate: "2026-09-29",
     durableObjects: { CATALOGUE: { className: "FixtureCatalogue", useSQLite: true } },
     bindings: {
       MUSIC_CONTROL_HMAC: key.toString("hex"),
+      ...releaseBindings,
       NNTUNE_API_BASE: origin, NNTUNE_API_KEY: "ntk_fixture_only", ...access,
     },
     outboundService: async (request: Request) => {
@@ -239,14 +254,31 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
   assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=${fixtures.first.next_cursor}`]);
+  const coverageRoute = "/release/catalogue";
+  const coverageUrl = `https://public${coverageRoute}`;
+  const after = String(Date.now());
+  const proof = (body = after, target = coverageUrl, secret = coverageKey) => signed(target, "POST", undefined, body, secret, 3);
+  const coverage = () => mf.dispatchFetch(coverageUrl, proof());
+  assert.equal((await mf.dispatchFetch(`https://worker${coverageRoute}`, proof())).status, 404);
+  assert.equal((await mf.dispatchFetch(coverageUrl, { method: "POST" })).status, 401);
+  assert.equal((await mf.dispatchFetch(coverageUrl, proof(after, coverageUrl, key))).status, 401);
+  assert.equal((await mf.dispatchFetch(coverageUrl, proof(after, `https://different${coverageRoute}`))).status, 401);
+  assert.equal((await mf.dispatchFetch(coverageUrl, proof("1".repeat(17)))).status, 401);
+  assert.equal(await fixture("probes"), 0);
+  assert.equal((await mf.dispatchFetch(coverageUrl, proof(String(Date.now() - 600_001)))).status, 400);
+  const once = proof();
+  assert.equal((await mf.dispatchFetch(`https://public${coverageRoute}`, once)).status, 202);
+  assert.equal((await mf.dispatchFetch(`https://public${coverageRoute}`, once)).status, 401);
   pages = [fixtures.first, fixtures.first];
   await step();
+  assert.equal((await coverage()).status, 202);
   await fixture("legacy-page");
   assert.equal(await step(), 1);
   assert.equal(calls.at(-1), `${origin}/v1/tracks?limit=100`);
   assert.deepEqual((await similar(seed.mbid)).recordings, [seed.mbid, related.mbid]);
   pages = [fixtures.first];
   assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
+  assert.equal((await coverage()).status, 202);
   assert.deepEqual(await (await search("night rain")).json(), initial);
   assert.equal(await step(), 60_000); // 503 preserves the published snapshot.
   assert.deepEqual(await (await search("night rain")).json(), initial);
@@ -276,6 +308,26 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await refresh, 6 * 60 * 60 * 1000);
   assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
   assert.equal(await similar(seed.mbid), null);
+  const receiptProbe = proof();
+  const complete = await mf.dispatchFetch(coverageUrl, receiptProbe);
+  const account = { count: 1, sha256: createHash("sha256").update(fixtures.last.items[0].mbid + "\n").digest("hex") };
+  assert.equal(complete.headers.get("x-music-version-id"), "fixture-version");
+  assert.equal(complete.headers.get("cache-control"), "no-store");
+  const receipt = await complete.text();
+  const signedReceipt = `two-music-catalogue-receipt-v1\n${receiptProbe.headers["x-music-nonce"]}\nfixture-version\n${receipt}`;
+  assert.equal(complete.headers.get("x-music-receipt-mac"), createHmac("sha256", coverageKey).update(signedReceipt).digest("hex"));
+  assert.deepEqual(JSON.parse(receipt), { account, search: account });
+  await fixture("change-index");
+  const divergent = await (await coverage()).json() as { account: unknown; search: { count: number } };
+  assert.deepEqual(divergent.account, account);
+  assert.equal(divergent.search.count, account.count);
+  assert.notDeepEqual(divergent.search, account);
+  for (const [secret, status, arrivals] of [[coverageKey, 503, 1], [key, 401, 0], [null, 404, 0]] as const) {
+    releaseBindings = secret ? { MUSIC_CATALOGUE_HMAC: secret.toString("hex").toUpperCase() } : {};
+    await mf.setOptions(options(`\n// reload for coverage status ${status}`));
+    assert.equal((await mf.dispatchFetch(coverageUrl, proof(after, coverageUrl, secret ?? coverageKey))).status, status);
+    assert.equal(await fixture("probes"), arrivals);
+  }
   // A half-set Access pair is a configuration error: no NNTune call is made.
   access = { NNTUNE_ACCESS_CLIENT_ID: pair.NNTUNE_ACCESS_CLIENT_ID };
   await mf.setOptions(options("\n// reload with half an Access pair"));

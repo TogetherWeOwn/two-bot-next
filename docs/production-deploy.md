@@ -1444,6 +1444,7 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
 | `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
+| `catalogue-staging`, `catalogue-production` | Compares NNTune's intended fingerprint with a fresh, complete service-account sweep and the published search index on the serving SHA. Records the three counts and digests. |
 
 The initial active production pool has one player. Two-bot declares
 `TWO_MUSIC_ENABLED` in `[env.production.vars]`. `check-env-bindings.py`
@@ -1492,6 +1493,16 @@ and valid, otherwise none of them, so fixture playback never runs with a
 partial credential. NNTune's default plan allows three concurrent streams and
 no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
+**Catalogue coverage.** Set `MUSIC_CATALOGUE_ORIGIN` to the Worker HTTPS origin
+in each protected Environment. Set `MUSIC_CATALOGUE_HMAC` in the same Environment
+and Worker before upload, using distinct 32-byte lowercase hex keys per environment.
+Rehearse on staging Workers.dev while `staging_interactions` is enabled. The probe
+works at pool zero and needs a fresh full sweep and index scan within 590 seconds.
+
+Dispatch from protected main with the serving `sha` and NNTune's independent
+`expected_catalogue` as `count:sha256`. Count unique playable recording MBIDs and
+hash their sorted lowercase ASCII, each followed by LF. Retain the passing run.
+
 For a staging playback proof, install the staging secrets first and use the
 same `MUSIC_CONTROL_HMAC` on `two-bot-next-staging`. Deploy the staging
 slash-command bot with its `MUSIC_CONTROL` service binding and run the
@@ -1534,9 +1545,8 @@ Clear the Discord endpoint URLs when handing off the apps.
    starts the container and reaches the guild. Watch for at least 30 minutes
    and through the first runs of scheduled work. Roll back on a regression.
 
-When `catalogue-production` is available, retain the fingerprint comparison
-for the serving Music SHA. Verify catalogue search and playback of an
-admitted track during the launch smoke.
+Run `catalogue-production` on the serving Music SHA and retain the three counts
+and digests. Search for a new ingest and confirm audible playback in the guild.
 
 **First-launch rollback:** verify `PRODUCTION_AUTO_PROMOTE_DISABLED=true`
 before dispatching the rollback and set it to `true` if needed. Restore the

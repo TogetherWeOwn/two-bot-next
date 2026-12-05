@@ -18,6 +18,7 @@ local claim:
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0
   deploy-followups  upload and verify the private Discord delivery Worker
+  catalogue    compare intended, account and published search fingerprints
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -25,11 +26,17 @@ Run from wrangler/ with Cloudflare credentials in the environment.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import re
+import secrets
+import struct
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -46,6 +53,8 @@ RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19
 NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
 OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CATALOGUE_ROUTE = "/release/catalogue"
+MAX_CATALOGUE_IDS = 1_000_000
 
 
 class Refused(Exception):
@@ -154,6 +163,96 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _open(request: urllib.request.Request):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
+
+
+def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Request:
+    body = str(after).encode("ascii")
+    stamp = int(time.time())
+    nonce = secrets.token_bytes(16)
+    target = origin + CATALOGUE_ROUTE
+    message = b"two-music-control-v1\x03"
+    for field in (b"POST", target.encode("ascii")):
+        message += struct.pack(">Q", len(field)) + field
+    message += hashlib.sha256(body).digest() + struct.pack(">Q", stamp) + nonce
+    return urllib.request.Request(target, data=body, method="POST", headers={
+        "x-music-timestamp": str(stamp), "x-music-nonce": nonce.hex(),
+        "x-music-signature": hmac.digest(key, message, "sha256").hex(),
+    })
+
+
+def catalogue_receipt(raw: bytes) -> dict:
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if len(raw) > 1024 or not isinstance(evidence, dict) or set(evidence) != {"account", "search"}:
+            raise ValueError("unexpected evidence")
+        for value in evidence.values():
+            if (not isinstance(value, dict) or set(value) != {"count", "sha256"}
+                    or type(value["count"]) is not int or not 0 <= value["count"] <= MAX_CATALOGUE_IDS
+                    or not isinstance(value["sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"])):
+                raise ValueError("invalid fingerprint")
+    except (ValueError, RecursionError):
+        raise Refused("malformed catalogue evidence") from None
+    return evidence
+
+
+def verify_catalogue(env: str, sha: str, repo: str) -> None:
+    expected = os.environ.get("EXPECTED_CATALOGUE", "")
+    match = re.fullmatch(r"([1-9][0-9]{0,6}):([a-f0-9]{64})", expected)
+    if not match or int(match[1]) > MAX_CATALOGUE_IDS:
+        raise Refused("expected catalogue must be a positive count and lowercase SHA-256 digest")
+    intended = {"count": int(match[1]), "sha256": match[2]}
+    origin = os.environ.get("MUSIC_CATALOGUE_ORIGIN", "")
+    key = os.environ.get("MUSIC_CATALOGUE_HMAC", "")
+    if (len(origin) > 261 or not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", origin)
+            or not re.fullmatch(r"[a-f0-9]{64}", key)):
+        raise Refused("catalogue HTTPS origin and release key are required")
+    signing_key = bytes.fromhex(key)
+    version = served(env)
+    version_id = version.get("id")
+    if not isinstance(version_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", version_id):
+        raise Refused("the serving music Worker version is unknown")
+    proven(version, {"staging"} if env == "staging" else {"production", "drain"}, sha, repo)
+
+    after = int(time.time() * 1000)
+    deadline = time.monotonic() + 590
+    while time.monotonic() < deadline:
+        try:
+            request = catalogue_request(origin, signing_key, after)
+            with _open(request) as response:
+                if response.status == 200 and response.headers.get("x-music-version-id") == version_id:
+                    raw = response.read(1025)
+                    nonce = request.get_header("X-music-nonce")
+                    message = f"two-music-catalogue-receipt-v1\n{nonce}\n{version_id}\n".encode("ascii") + raw
+                    mac = response.headers.get("x-music-receipt-mac", "")
+                    if not re.fullmatch(r"[a-f0-9]{64}", mac) or not hmac.compare_digest(
+                            mac, hmac.digest(signing_key, message, "sha256").hex()):
+                        raise Refused("catalogue receipt authentication failed")
+                    evidence = catalogue_receipt(raw)
+                    break
+                if response.status != 202:
+                    raise Refused("catalogue probe could not verify the serving Worker")
+        except (OSError, ValueError, http.client.HTTPException):
+            raise Refused("catalogue probe failed") from None
+        time.sleep(3)
+    else:
+        raise Refused("no fresh complete catalogue snapshot before the deadline")
+    if time.monotonic() >= deadline or served(env).get("id") != version_id:
+        raise Refused("catalogue evidence expired or the serving Worker changed")
+    evidence["intended"] = intended
+    report = json.dumps(evidence, sort_keys=True)
+    print(report)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a") as out:
+            out.write(f"```json\n{report}\n```\n")
+    if evidence["account"] != intended or evidence["search"] != intended:
+        raise Refused("catalogue counts or digests differ")
 
 
 def cloudflare_request(path: str) -> urllib.request.Request:
@@ -396,7 +495,7 @@ def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -416,7 +515,9 @@ def main(argv: list[str]) -> int:
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "deploy-followups":
+        if args.check == "catalogue":
+            verify_catalogue(args.env, args.sha, args.repo)
+        elif args.check == "deploy-followups":
             if not args.run:
                 raise Refused("deploy-followups requires the current upload message")
             subprocess.run(["npx", "--no-install", "wrangler", "deploy", "--config", FOLLOWUPS_CONFIG,

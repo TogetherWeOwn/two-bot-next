@@ -13,10 +13,13 @@ on:
         description: "staging uploads the SHA to staging; production promotes a SHA staging already serves; drain sets the live production pool to 0"
         required: true
         type: choice
-        options: [staging, production, drain]
+        options: [staging, production, drain, catalogue-staging, catalogue-production]
       sha:
         description: "Full 40-hex commit on main with green ci-ok and worker check (drain: the SHA production already serves)"
         required: true
+        type: string
+      expected_catalogue:
+        description: "For catalogue only, NNTune's intended count:sha256 fingerprint"
         type: string
       staging_interactions:
         description: Enable staging S1/S2 and their signed Discord interactions for launch proof
@@ -25,9 +28,9 @@ on:
 
 permissions: {}
 
-# One music deploy at a time, FIFO: a queued drain is never dropped or cancelled.
+# Deployments and drains share one FIFO queue. A catalogue sweep has its own queue.
 concurrency:
-  group: deploy-music
+  group: ${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}
   cancel-in-progress: false
   queue: max
 
@@ -58,7 +61,6 @@ jobs:
           import json, os, re, subprocess, sys
 
           repo, sha, action = os.environ["GITHUB_REPOSITORY"], os.environ["SHA"], os.environ["ACTION"]
-          environment = "staging" if action == "staging" else "production"
           ACTIONS_APP_ID = 15368  # only GitHub Actions may vouch for a check run
           REQUIRED_CHECKS = ("ci-ok", "worker check")
 
@@ -72,8 +74,9 @@ jobs:
               except (subprocess.CalledProcessError, ValueError):
                   refuse(f"could not read {what} from the GitHub API; failing closed")
 
-          if action not in ("staging", "production", "drain"):
+          if action not in ("staging", "production", "drain", "catalogue-staging", "catalogue-production"):
               refuse("unknown action")
+          environment = "staging" if action in ("staging", "catalogue-staging") else "production"
           if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":
               refuse("staging interactions can only be enabled by the staging action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
@@ -152,7 +155,7 @@ jobs:
   staging:
     name: music staging
     needs: guard
-    if: inputs.action == 'staging'
+    if: inputs.action == 'staging' || inputs.action == 'catalogue-staging'
     runs-on: ubuntu-latest
     timeout-minutes: 60 # the staging upload builds the music-worker container image
     environment: staging
@@ -177,8 +180,22 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
+      - &catalogue_probe
+        name: Verify the served catalogue
+        if: startsWith(inputs.action, 'catalogue-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_CATALOGUE_HMAC: ${{ secrets.MUSIC_CATALOGUE_HMAC }}
+          MUSIC_CATALOGUE_ORIGIN: ${{ vars.MUSIC_CATALOGUE_ORIGIN }}
+          EXPECTED_CATALOGUE: ${{ inputs.expected_catalogue }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 scripts/music-deploy.py catalogue --env "$TARGET" --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       # --keep-vars preserves other operator-set staging vars.
       - name: Recheck that the admitted CI attempt is still current and green
+        if: inputs.action == 'staging'
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN: ${{ needs.guard.outputs.ci_run }}
@@ -197,6 +214,7 @@ jobs:
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
+        if: inputs.action == 'staging'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -229,6 +247,7 @@ jobs:
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
+        if: inputs.action == 'staging'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -246,7 +265,7 @@ jobs:
   production:
     name: music ${{ inputs.action }}
     needs: guard
-    if: inputs.action == 'production' || inputs.action == 'drain'
+    if: inputs.action == 'production' || inputs.action == 'drain' || inputs.action == 'catalogue-production'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
@@ -270,6 +289,7 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
+      - *catalogue_probe
       - name: Staging first and single-deployment handoff
         if: inputs.action == 'production'
         env:
@@ -298,6 +318,7 @@ jobs:
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
+        if: inputs.action == 'production' || inputs.action == 'drain'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -314,6 +335,7 @@ jobs:
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
       - name: Verify the served version
+        if: inputs.action == 'production' || inputs.action == 'drain'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
