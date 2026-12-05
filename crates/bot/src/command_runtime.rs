@@ -343,12 +343,13 @@ pub struct CommandRuntime {
     /// Interaction IDs ingress yielded to the `/music` observer. A republication
     /// can retire or reassign the command between ingress and the ordered
     /// worker, so the observer follows this one decision instead of re-reading
-    /// the live registry. Bounded: the observer runs within milliseconds.
+    /// the live registry. Bounded; the ordered worker can lag behind a slow
+    /// writer, and autocomplete keystrokes count, so the window is generous.
     music_yielded: Mutex<VecDeque<u64>>,
 }
 
 /// Recent `/music` yields kept for the observer; far above any ingress backlog.
-const MUSIC_YIELD_WINDOW: usize = 256;
+const MUSIC_YIELD_WINDOW: usize = 4096;
 
 // Each in-flight LFG execution holds up to two connections of the shared pool;
 // the gateway checkpoint writer must still find one free.

@@ -14455,6 +14455,14 @@ async fn music_ingress_decisions_hold_while_the_registry_flips_underneath() {
         }
         flips.store(false, Ordering::Relaxed);
     });
+    // Pin both outcomes so the assertion cannot pass vacuously.
+    let (retired_ping, owned_ping) = (music_invocation(7300, 9002), music_invocation(7301, 9002));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    decisions.push((retired_ping.clone(), runtime.yield_to_music(&retired_ping)));
+    identities.replace_guild(1111, GUILD, &owned).unwrap();
+    decisions.push((owned_ping.clone(), runtime.yield_to_music(&owned_ping)));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    assert!(!decisions[decisions.len() - 2].1 && decisions[decisions.len() - 1].1);
     // The registry ends retired, yet every ingress decision stands unchanged.
     for (invocation, decision) in &decisions {
         assert!(!runtime.music_owns_interaction(invocation));
