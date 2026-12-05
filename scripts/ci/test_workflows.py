@@ -6956,6 +6956,86 @@ class WorkflowTests(unittest.TestCase):
                 for skip in skips:
                     self.assertNotIn(skip, test_path, f"nonignored sweep excludes {test_path}")
 
+    def test_raw_retention_acceptance_runs_only_in_required_disposable_sweep(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores = jobs["ignored-db-stores"]
+        coverage = jobs["coverage-shard"]
+        archive = jobs["coverage-archive-shard"]
+        targets = {"retention_raw_expiry", "retention_raw_expiry_bounds",
+                   "retention_guarded_purge_raw_expiry"}
+        for job in (stores, coverage):
+            for step in job["steps"]:
+                for target in targets:
+                    self.assertNotRegex(step.get("run", ""), rf"--test\s+{target}\b")
+
+        # PRs run every sweep partition on coverage shards. Pushes move two
+        # partitions to archive shards that share the same steps and services.
+        self.assertEqual(coverage["if"], stores["if"])
+        self.assertEqual(jobs["coverage-plan"]["if"], coverage["if"])
+        self.assertEqual(
+            coverage["strategy"]["matrix"],
+            "${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix"
+            " || needs.coverage-plan.outputs.local-matrix) }}",
+        )
+        self.assertEqual(archive["strategy"]["matrix"],
+                         "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}")
+        self.assertEqual(archive["steps"], coverage["steps"])
+        self.assertEqual(archive["services"], coverage["services"])
+        [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
+        for job_id, env in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
+                            ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
+            self.assertIn(job_id, jobs["ci-ok"]["needs"])
+            self.assertEqual(aggregate["env"][env], f"${{{{ needs.{job_id}.result }}}}")
+            self.assertIn(f'("{job_id}", "{env}", ', aggregate["run"])
+
+        # The removed stores step used this exact disposable database.
+        [legs] = [step for step in coverage["steps"] if step.get("id") == "legs"]
+        self.assertEqual(legs["env"]["TWO_TEST_DATABASE_URL"],
+                         "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
+        self.assertEqual(coverage["services"]["agent-testdb"]["image"],
+                         stores["services"]["agent-testdb"]["image"])
+        steps_by_id = {step["id"]: step for step in coverage["steps"] if "id" in step}
+        self.assertIn("createdb -h agent-testdb -U agent_test two_bot_test_ci",
+                      steps_by_id["prepare_test_databases"]["run"])
+        for step_id in ("prepare_test_databases", "verify_disposable_postgres"):
+            self.assertIn(f"steps.{step_id}.outcome == 'success'", legs["if"])
+
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        self.assertIn("crates/cutover", workspace["members"])
+        manifest = tomllib.loads((ROOT / "crates/cutover/Cargo.toml").read_text())
+        registered = {target["name"]: target["path"] for target in manifest["test"]}
+        [block] = re.findall(r"^if selected sweep-nonignored; then\n(.*?)\nfi$",
+                             legs["run"], re.MULTILINE | re.DOTALL)
+        [command] = shell_logical_lines(block.strip())
+        cargo, _, libtest = command.partition(" -- ")
+        self.assertEqual(shlex.split(cargo), [
+            "test_run", "$COV", "llvm-cov", "--workspace", "--lib", "--bins", "--tests",
+            "--features", "two-bot-core/db", "--locked", "--no-fail-fast", "--no-report",
+        ])
+        # Only skip pairs follow the separator: a bare filter or --ignored
+        # could silently drop these non-ignored acceptance tests.
+        args = shlex.split(libtest)
+        self.assertEqual(len(args) % 2, 0)
+        self.assertTrue(all(arg == "--skip" for arg in args[::2]), args)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                path = ROOT / "crates/cutover" / registered[target]
+                source = path.read_text()
+                tests = re.findall(r"(?m)^#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                                   r"(?:#\[[^\n]*\]\n)*(?:async )?fn (\w+)\(", source)
+                self.assertTrue(tests)
+                self.assertNotRegex(source, r"(?m)^#\[[^\n]*\bignore\b")
+                self.assertEqual(
+                    [(name, skip) for name in tests for skip in args[1::2] if skip in name], [])
+                # The URL read panics when unset, so a pass proves Postgres ran.
+                # Two targets read it in a `#[path]` support module.
+                texts = [source] + [(path.parent / support).read_text() for support in
+                                    re.findall(r'(?m)^#\[path = "([^"]+)"\]', source)]
+                self.assertTrue(any(
+                    re.search(r'std::env::var\("TWO_TEST_DATABASE_URL"\)\s*\.expect\(', text)
+                    for text in texts
+                ))
+
     def test_runtime_postgres_wal_budget_is_bounded(self):
         # Keep the broader runtime-lane budget from main; the smaller target is
         # specific to the longer rust-tests coverage replay.
