@@ -672,7 +672,7 @@ test("a command's cold start retries one failed start within the same epoch and 
     const cutoff = Date.now() + 20_000;
     await bounded.instance.launch(room, cutoff);
     assert.equal(waits.length, 1);
-    assert.ok(waits[0] > 0 && waits[0] <= 20_000, String(waits[0]));
+    assert.ok(waits[0] > 0 && waits[0] <= 17_000, String(waits[0])); // the deadline less the command reserve
     assert.equal(bounded.starts[1].cancellationOptions?.abort instanceof AbortSignal, true);
   } finally { AbortSignal.timeout = real; }
 
@@ -684,7 +684,7 @@ test("a command's cold start retries one failed start within the same epoch and 
 
   // No deadline (qualification joins) or too little time left: today's single start.
   for (const [label, limit, qualification] of [["no deadline", undefined, undefined], ["expired", Date.now() - 1, undefined],
-    ["too little time", Date.now() + 1_000, undefined], ["qualification", later(), true]] as const) {
+    ["too little time", Date.now() + 9_000, undefined], ["unsafe deadline", Number.NaN, undefined], ["qualification", later(), true]] as const) {
     const single = scripted("fail", "ok");
     await assert.rejects(single.instance.launch({ ...room, ...(qualification ? { qualification } : {}) }, limit), /start 1 failed/, label);
     assert.equal(single.starts.length, 1, label);
@@ -698,6 +698,18 @@ test("a command's cold start retries one failed start within the same epoch and 
   assert.equal(wedged.starts.length, 1);
   assert.equal((wedged.values.get("session") as { phase: string }).phase, "retiring");
   assert.ok(!wedged.calls.some((call) => call.startsWith("release")));
+
+  // Time lost to the destroy, or a stop during it, ends the retry before a second start.
+  const slow = scripted("fail", "ok");
+  const slowDestroy = slow.instance.destroy;
+  slow.instance.destroy = async () => { await slowDestroy.call(slow.instance); await new Promise((resolve) => setTimeout(resolve, 600)); };
+  await assert.rejects(slow.instance.launch(room, Date.now() + 10_400), /start 1 failed/);
+  assert.equal(slow.starts.length, 1);
+  const stopDuring = scripted("fail", "ok");
+  const destroyed = stopDuring.instance.destroy;
+  stopDuring.instance.destroy = async () => { await destroyed.call(stopDuring.instance); stopDuring.instance.stopped = 5; };
+  await assert.rejects(stopDuring.instance.launch(room, later()), /start 1 failed/);
+  assert.equal(stopDuring.starts.length, 1);
 
   // A stop during the first attempt wins: no second start.
   let failFirst!: () => void;

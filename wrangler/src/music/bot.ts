@@ -17,8 +17,10 @@ const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
-// A retried cold start needs at least this long before the enqueue deadline to be worth a second allocation.
-const START_RETRY_MIN_MS = 5_000;
+// A retried cold start needs this long before the enqueue deadline: a realistic start, plus the
+// voice-state read and control request that still follow it. The retry is aborted that much early.
+const START_RETRY_RESERVE_MS = 3_000;
+const START_RETRY_MIN_MS = 10_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
@@ -147,13 +149,14 @@ export class MusicBot extends Container<MusicEnv> {
       try {
         await start();
       } catch (error) {
-        const left = deadline === undefined || session.qualification ? 0 : deadline - Date.now();
+        const left = () => deadline === undefined || !Number.isSafeInteger(deadline) || session.qualification ? 0 : deadline - Date.now();
         // Retry once with a clean container, only while this epoch, the stop marker and the deadline allow it.
-        if (left < START_RETRY_MIN_MS || bot.stopped >= session.epoch
+        if (left() < START_RETRY_MIN_MS || bot.stopped >= session.epoch
           || (await bot.ctx.storage.get<number>(FENCE) ?? 0) !== session.epoch) throw error;
         await bot.destroy().catch(() => {});
-        if (bot.ctx.container?.running || bot.stopped >= session.epoch) throw error;
-        await start({ abort: AbortSignal.timeout(Math.max(0, deadline! - Date.now())) });
+        // The destroy takes time too: recheck everything before a credentialed process is started again.
+        if (bot.ctx.container?.running || bot.stopped >= session.epoch || left() < START_RETRY_MIN_MS) throw error;
+        await start({ abort: AbortSignal.timeout(left() - START_RETRY_RESERVE_MS) });
       }
     })();
     bot.launching = run.catch(() => {});
