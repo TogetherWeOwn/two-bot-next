@@ -1042,7 +1042,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
     def test_consumer_jobs_wait_on_selector(self):
         for job in ("check", "rust-tests", "coverage-plan", "coverage-shard",
                     "patch-coverage", "ignored-db-stores",
-                    "ignored-db-runtime", "community-db", "feeds-db",
+                    "ignored-db-runtime", "community-db",
                     "worker", "supply-chain", "ci-ok",
                     "fuzz-compile"):
             head = self.text.split(f"\n  {job}:")[1].split("steps:", 1)[0]
@@ -1076,7 +1076,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
                     "parity-docs", "community-db",
-                    "feeds-db", "moderation-db", "fuzz-compile"):
+                    "moderation-db", "fuzz-compile"):
             self.assertIn(job, head)
         body = self.text.split("\n  ci-ok:")[1]
         self.assertIn("SUPPLY_SELECTED", body)

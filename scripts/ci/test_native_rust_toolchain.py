@@ -257,7 +257,7 @@ class NativeRustToolchainTest(unittest.TestCase):
                 "check": "rustfmt, clippy", "rust-tests": "rustfmt, clippy", "coverage-plan": "",
                 "coverage-shard": "rustfmt, clippy", "ignored-db-stores": "rustfmt, clippy",
                 "ignored-db-runtime": "rustfmt, clippy", "moderation-db": "clippy",
-                "community-db": "clippy", "feeds-db": "clippy", "fuzz-compile": "rust-src",
+                "community-db": "clippy", "fuzz-compile": "rust-src",
             },
             "helix-token-fuzz-smoke.yml": {"helix-token-smoke": "rust-src"},
             "vote-kick-fuzz-smoke.yml": {"vote-kick-smoke": "rust-src"},

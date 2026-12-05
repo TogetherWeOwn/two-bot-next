@@ -47,10 +47,13 @@ explicitly deselects it.
   accepted URL (`cargo llvm-cov --no-report` per suite, merged with a final
   `cargo llvm-cov report --workspace --lcov` — without `--workspace` the
   report scopes to the root package only and exports an empty report): the
-  channel-moderation, feeds-store,
+  channel-moderation,
   legacy-verify and staging-migrate suites under the exact `agent_test` URL,
   the internal-events, raid-list and reengagement-list suites under the
   empty-password form, and member-moderation behind `MEMBER_TESTDB`.
+  Every Rust-selected run requires the dedicated `core-feeds_store` and
+  `core-stream_live_store` legs against the exact `agent_test` URL. The
+  feed-store leg is the sole CI execution of its ignored tests.
   Shortfalls and missing or empty reports fail the PR. Diff paths Git
   C-quotes (non-ASCII or escaped file names) are decoded to the same
   repository-relative names the LCOV report uses, so they count like any

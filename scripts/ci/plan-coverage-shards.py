@@ -253,6 +253,7 @@ SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
     "core-feeds_store",
+    "core-stream_live_store",
     "cutover-legacy_verify_db",
     "cutover-legacy_tls_fence",
     "cutover-staging_migrate_db",

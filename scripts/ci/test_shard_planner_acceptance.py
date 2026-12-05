@@ -466,6 +466,7 @@ class ChangedCrateSelectionTests(unittest.TestCase):
         result = make_plan(planner, ["crates/bot/src/main.rs"], shards=4)
         required = [
             "core-feeds_store",
+            "core-stream_live_store",
             "cutover-raid_list_db", "cutover-reengagement_list_db",
             "cutover-game_activity_report_db", "cutover-legacy_verify_db",
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",

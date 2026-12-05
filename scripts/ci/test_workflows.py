@@ -59,7 +59,7 @@ JOB_INVENTORY = {
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "community-db", "feeds-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -5447,7 +5447,7 @@ def workflow_policy_errors(workflows):
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                   "ignored-db-runtime", "moderation-db",
-                  "community-db", "feeds-db", "fuzz-compile"),
+                  "community-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5951,7 +5951,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                           "ignored-db-runtime", "moderation-db",
-                          "community-db", "feeds-db", "fuzz-compile"),
+                          "community-db", "fuzz-compile"),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6943,7 +6943,7 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         sweeps = ["sweep-nonignored", "sweep-ignored"]
-        required_db_legs = ["core-feeds_store", "core-member_moderation_db"]
+        required_db_legs = ["core-feeds_store", "core-stream_live_store", "core-member_moderation_db"]
         plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
@@ -12341,7 +12341,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db", "feeds-db",
+            "moderation-db", "community-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():
