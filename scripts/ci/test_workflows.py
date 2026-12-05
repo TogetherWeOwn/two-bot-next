@@ -13082,6 +13082,9 @@ for (const optIn of ["false", "true"]) {
             "pipeline-benchmark.yml": "timings compare a GitHub-hosted baseline",
             "pr-evidence.yml": "T0 evidence publisher; its runner changes under T0 review",
         }
+        # Org reusable calls run the central workflow's own runner; the replay
+        # treats them as neutral. Any new external call must be listed here.
+        neutral_calls = {("review-rules.yml", "review-rules"), ("test-guard.yml", "test-guard")}
         triggers = {"pull_request", "merge_group", "push"}
         pr_ci = {name for name, workflow in self.workflows.items() if triggers & set(workflow["on"])}
         self.assertLessEqual(set(github_only), pr_ci, "remove allowlisted workflows that no longer run PR CI")
@@ -13125,6 +13128,8 @@ for (const optIn of ["false", "true"]) {
                 with self.subTest(workflow=name, job=job_id):
                     self.assertNotIn("${{", job.get("name", job_id), "required check names stay literal")
                     if "uses" in job:
+                        if not job["uses"].startswith("./.github/workflows/"):
+                            self.assertIn((name, job_id), neutral_calls)
                         continue
                     runs_on = job["runs-on"]
                     self.assertIsInstance(runs_on, str)

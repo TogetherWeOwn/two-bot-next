@@ -750,8 +750,11 @@ Every `check.yml` job, including the reusable Nextest and SBOM image jobs,
 and every job in `ci-speed.yml` and `mutation.yml` also
 uses Boat for first-attempt PRs from the same repository into `main` when both
 actors are trusted and the switch is on. Other PRs use each job's existing
-fallback. Because no job in these workflows stays on GitHub during overflow,
-the Boat overflow replay skips them. `supply-chain.yml`, `codeql.yml`,
+fallback. Every job in these workflows reads the switch, so the Boat overflow
+replay skips them. Merge-queue runs, reruns, stacked PRs and the main-push
+`container` and Nextest jobs still use their GitHub fallback by design. The
+org reusable calls in `review-rules.yml` and `test-guard.yml` keep the central
+workflow's runner, which the replay treats as neutral. `supply-chain.yml`, `codeql.yml`,
 `staging-migrate-reviewed.yml`, `pipeline-benchmark.yml` and the T0
 `pr-evidence.yml` stay on GitHub;
 `test_pr_ci_jobs_follow_the_boat_switch` pins both lists. Boat's
