@@ -390,11 +390,8 @@ impl MusicControl for SignedMusic {
             let recording;
             let (write, saved, refused) = match &command {
                 PlaylistCommand::List(page) => {
-                    let rows = playlist_store(
-                        "list",
-                        music_member::playlists(pool, &guild, &member, interaction),
-                    )
-                    .await?;
+                    let list = music_member::playlists(pool, &guild, &member, interaction);
+                    let rows = playlist_store("list", list).await?;
                     return Ok(playlist_page(&rows, *page));
                 }
                 PlaylistCommand::Rename(id, name) => (
@@ -420,11 +417,8 @@ impl MusicControl for SignedMusic {
                     )
                 }
             };
-            let result = playlist_store(
-                "write",
-                music_member::write_playlist(pool, &guild, &member, interaction, write),
-            )
-            .await?;
+            let write = music_member::write_playlist(pool, &guild, &member, interaction, write);
+            let result = playlist_store("write", write).await?;
             Ok(if result { saved } else { refused }.into())
         })
     }
@@ -745,10 +739,9 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             })
         };
         if let Value::SubCommandGroup(options) = &sub.value {
-            if interaction.kind != InteractionType::ApplicationCommand {
-                return None;
-            }
-            let [action] = options.as_slice() else {
+            let (InteractionType::ApplicationCommand, [action]) =
+                (interaction.kind, options.as_slice())
+            else {
                 return None;
             };
             let member = interaction.member.as_ref()?.user.as_ref()?;

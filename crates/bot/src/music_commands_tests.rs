@@ -266,8 +266,7 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
         async move {
             let replies = answer(music, Replies::default(), (channel, 2), sub).await;
             assert_eq!(replies.1.lock().unwrap().join(","), "defer,complete");
-            let sent = replies.0.lock().unwrap().pop().unwrap();
-            text(&sent).to_owned()
+            text(&replies.0.into_inner().unwrap()[0]).to_owned()
         }
     };
     let id = |id: i64| json!({"name":"id","type":3,"value":id.to_string()});
