@@ -826,10 +826,11 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
 def staging_error_rate_gate_errors(workflows):
     """The error-rate promotion gate is dispatch-gated rehearsal plus live plumbing.
 
-    The input has exactly three pinned dispatch-only readers: run identity,
-    soak hold, and error-rate gate. The first two distinguish expected-red
-    proofs and prevent interrupting an observation window; only the gate
-    judges the rehearsal firing. It scrapes live staging /ops/metrics otherwise,
+    The input has exactly six pinned dispatch-only readers: run identity,
+    soak hold, admission, prepare, error-rate gate and preview exclusion. The
+    first two distinguish expected-red proofs and prevent interrupting an
+    observation window; admission only tolerates an inert main advance for a
+    pinned expected-red rehearsal; only the gate judges the rehearsal firing. It scrapes live staging /ops/metrics otherwise,
     failing the stage so auto-rollback runs. The scrape token is optional
     (absent means a recorded skip, pinned in the gate script's tests); the
     rehearsal path needs no secret. No production input/binding may carry it.
@@ -852,8 +853,8 @@ def staging_error_rate_gate_errors(workflows):
                 errors.append(f"{name}: error-rate gate marker {marker} outside deploy-staging/deploy-production")
     staging = workflows.get("deploy-staging.yml") or {}
     text = str(staging)
-    if text.count("inputs.inject_error_rate_spike") != 5:
-        errors.append("deploy-staging.yml: rehearsal input belongs only to identity, hold, prepare, error gate and preview exclusion")
+    if text.count("inputs.inject_error_rate_spike") != 6:
+        errors.append("deploy-staging.yml: rehearsal input belongs only to identity, hold, admission, prepare, error gate and preview exclusion")
     if staging.get("run-name") != REHEARSAL_RUN_NAME:
         errors.append("deploy-staging.yml: rehearsal identity must be pinned to the dispatch-only switch")
     hold = ((staging.get("jobs") or {}).get("soak-hold") or {}).get("steps") or []
@@ -10400,33 +10401,110 @@ for (const optIn of ["false", "true"]) {
 
         steps = self.workflows["deploy-staging.yml"]["jobs"]["deploy"]["steps"]
         sha_step = next(s for s in steps if s.get("name") == "Deploy SHA must be exact and reachable from main")
+        # The only tolerated advance leaves every path but crates/ and docs/ identical (top-anchored: the job runs from wrangler/).
         git = '''git() {
             case "$*" in
                 'rev-parse HEAD') printf '%s\n' "$SOURCE_SHA" ;;
                 'rev-parse FETCH_HEAD') printf '%s\n' "$MAIN_TIP" ;;
                 'fetch origin main') return "$FETCH_STATUS" ;;
+                "diff --quiet $GITHUB_SHA $MAIN_TIP -- :(top) :(top,exclude)crates :(top,exclude)docs") return "$DIFF_STATUS" ;;
+                "merge-base --is-ancestor $GITHUB_SHA $MAIN_TIP") return "$ANCESTOR_STATUS" ;;
                 config*|'merge-base --is-ancestor '*) return 0 ;;
                 *) return 2 ;;
             esac
         }\n'''
         tip, prior = "a" * 40, "b" * 40
-        for source, workflow, recovery, fetch, allowed in (
-            (tip, tip, "false", "0", True),       # current ordinary deploy
-            (prior, prior, "false", "0", False), # main advanced in the queue
-            (prior, tip, "false", "0", False),   # qualification pin raced dispatch
-            (prior, tip, "true", "0", True),      # explicit prior-main recovery
-            (prior, prior, "true", "0", False),   # recovery still uses current workflow
-            (prior, tip, "true", "2", False),     # fresh main lookup failed
+        # (source, workflow head, recovery, rehearsal, fetch, tooling diff, ancestor, allowed)
+        for source, workflow, recovery, rehearsal, fetch, diff, ancestor, allowed in (
+            (tip, tip, "false", "false", "0", "1", "0", True),       # current ordinary deploy
+            (prior, prior, "false", "false", "0", "0", "0", False),  # main advanced in the queue
+            (prior, tip, "false", "false", "0", "0", "0", False),    # qualification pin raced dispatch
+            (prior, tip, "true", "false", "0", "0", "0", True),      # explicit prior-main recovery
+            (prior, prior, "true", "false", "0", "0", "0", False),   # recovery still uses current workflow
+            (prior, tip, "true", "false", "2", "0", "0", False),     # fresh main lookup failed
+            (prior, prior, "true", "true", "0", "0", "0", True),     # rehearsal: main advanced without tooling changes
+            (prior, prior, "true", "true", "0", "1", "0", False),    # rehearsal: tooling changed, fresh dispatch
+            (prior, prior, "true", "true", "0", "0", "1", False),    # rehearsal: head is not an ancestor of main
+            (prior, prior, "true", "true", "0", "128", "0", False),  # rehearsal: diff unreadable fails closed
+            (prior, prior, "false", "true", "0", "0", "0", False),   # rehearsal switch alone needs the recovery pin
+            (tip, prior, "false", "true", "0", "0", "0", False),     # stale head without recovery stays refused
+            (prior, prior, "true", "true", "2", "0", "0", False),    # rehearsal: fresh main lookup failed
         ):
-            with self.subTest(source=source, workflow=workflow, recovery=recovery, fetch=fetch):
+            with self.subTest(source=source, workflow=workflow, recovery=recovery, rehearsal=rehearsal,
+                              fetch=fetch, diff=diff, ancestor=ancestor):
                 result = subprocess.run(
                     ["bash", "-e", "-c", git + sha_step["run"]], capture_output=True, text=True, timeout=10,
                     env={"GITHUB_WORKSPACE": ".", "GITHUB_ENV": "/dev/stdout", "WORKFLOW_REF": "refs/heads/main",
                          "SOURCE_SHA": source, "GITHUB_SHA": workflow, "MAIN_TIP": tip,
-                         "RECOVER_PRIOR_SHA": recovery, "FETCH_STATUS": fetch},
+                         "RECOVER_PRIOR_SHA": recovery, "ROLLBACK_REHEARSAL": rehearsal,
+                         "FETCH_STATUS": fetch, "DIFF_STATUS": diff, "ANCESTOR_STATUS": ancestor},
                 )
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                 self.assertEqual(f"DEPLOY_SHA={source}" in result.stdout, allowed)
+                if allowed and workflow != tip:
+                    self.assertIn("Main advanced in the queue without changing deploy tooling", result.stdout)
+                if not allowed and fetch == "0":
+                    self.assertIn("Staging dispatch superseded by main" if workflow != tip
+                                  else "Prior-main pins require recover_prior_sha", result.stderr)
+
+    def test_rehearsal_admission_diffs_the_whole_tree_from_the_wrangler_directory(self):
+        """Real git, run from wrangler/ like the job: only crates/ and docs/ may advance."""
+        import subprocess
+        import tempfile
+
+        deploy = self.workflows["deploy-staging.yml"]["jobs"]["deploy"]
+        admit = next(s for s in deploy["steps"] if s.get("name") == "Deploy SHA must be exact and reachable from main")["run"]
+        self.assertEqual(deploy["defaults"]["run"]["working-directory"], "wrangler")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+                   "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+            def git(cwd, *args):
+                return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True,
+                                      text=True, timeout=30).stdout.strip()
+
+            origin, work = root / "origin", root / "work"
+            origin.mkdir()
+            git(origin, "init", "-b", "main")
+            names = ("wrangler/w", "scripts/s", ".github/g", "crates/c", "docs/d", "Dockerfile", "Cargo.lock")
+            for name in names:
+                (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                (origin / name).write_text("base\n")
+            git(origin, "add", "-A")
+            git(origin, "commit", "-m", "base")
+            head = git(origin, "rev-parse", "HEAD")
+            git(root, "clone", str(origin), str(work))
+            git(work, "checkout", "--detach", head)
+
+            def admit_with(rehearsal):
+                return subprocess.run(
+                    ["bash", "-e", "-c", admit], cwd=work / "wrangler", capture_output=True, text=True, timeout=30,
+                    env=env | {"GITHUB_WORKSPACE": str(work), "GITHUB_ENV": str(root / "env"), "GITHUB_SHA": head,
+                               "SOURCE_SHA": head, "WORKFLOW_REF": "refs/heads/main", "RECOVER_PRIOR_SHA": "true",
+                               "ROLLBACK_REHEARSAL": rehearsal})
+
+            def advance(name):
+                (origin / name).write_text("changed\n")
+                git(origin, "commit", "-qam", f"change {name}")
+
+            self.assertEqual(admit_with("true").returncode, 0)  # head is still main
+            advance("crates/c")
+            advance("docs/d")
+            ok = admit_with("true")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("Main advanced in the queue without changing deploy tooling", ok.stdout)
+            self.assertNotEqual(admit_with("false").returncode, 0)  # a normal dispatch is still superseded
+            for name in names:
+                if name.startswith(("crates/", "docs/")):
+                    continue
+                with self.subTest(changed=name):
+                    advance(name)
+                    refused = admit_with("true")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("Staging dispatch superseded by main", refused.stderr)
+                    git(origin, "reset", "-q", "--hard", "HEAD~1")
 
     def test_deploy_identity_follows_the_pin(self):
         staging = self.workflows["deploy-staging.yml"]
