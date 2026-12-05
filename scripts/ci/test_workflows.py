@@ -8060,7 +8060,8 @@ class WorkflowTests(unittest.TestCase):
             "mutation_429_proves_no_effect_channel",
         ):
             for job_id, job in jobs.items():
-                if job_id == "coverage-shard":
+                # coverage-archive-shard reuses the coverage-shard steps.
+                if job_id in ("coverage-shard", "coverage-archive-shard"):
                     continue
                 with self.subTest(target=target, job=job_id):
                     for step in job.get("steps", []):
