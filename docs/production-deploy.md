@@ -1186,7 +1186,15 @@ and `sha` set to the full 40-character lowercase candidate commit.
    child run ID; a missing ID refuses without redispatch or guessing "latest".
 2. Waits up to 70 minutes for that run, including queue time. The initial
    lookup of the exact child run can retry twice on HTTP 404, 500, 502, 503
-   or 504, with delays of 5 and 10 seconds. A timeout does
+   or 504, with delays of 5 and 10 seconds. Every later read (polling, jobs,
+   artifacts) repeats twice, with the same delays, on HTTP 500, 502, 503, 504
+   or a request that got no HTTP answer, then fails `github_request_transient_failure`
+   (`github_transport_failure` when the wrapper's own pipe or 45-second limit trips); other
+   statuses fail `github_request_failed_no_retry` at once. The dispatch is
+   never repeated. The child's admission step refuses a queued proof only when `main`
+   advanced past the workflow head with a change outside `crates/` and `docs/`
+   (`Staging dispatch superseded by main`): queue time behind a normal staging
+   deploy alone does not fail it. A timeout does
    not cancel the child: inspect the exact `child_run_id` in the wrapper log
    and its staging outcome without redispatching. The snapshot, deploy and
    rollout readiness steps must pass, the injected error-rate gate must fail,

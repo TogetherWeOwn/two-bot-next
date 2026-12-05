@@ -344,6 +344,7 @@ jobs:
           WORKFLOW_REF: ${{ github.ref }}
           RECOVER_PRIOR_SHA: ${{ inputs.recover_prior_sha }}
           REVIEWED_PLAN: ${{ inputs.reviewed_plan }}
+          ROLLBACK_REHEARSAL: ${{ github.event_name == 'workflow_dispatch' && inputs.inject_error_rate_spike }}
         run: |
           [ "$WORKFLOW_REF" = "refs/heads/main" ] || { echo "::error::This job must run from main (workflow ref: $WORKFLOW_REF)" >&2; exit 1; }
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -357,7 +358,23 @@ jobs:
           # Check the fetched tip after acquiring the lock; dispatch and queue
           # admission are not freshness checks. Refuse before staging writes.
           if [ -z "${REVIEWED_PLAN:-}" ]; then
-            test "$GITHUB_SHA" = "$(git rev-parse FETCH_HEAD)" || { echo "::error::Staging dispatch superseded by main; start a fresh dispatch" >&2; exit 1; }
+            main_tip="$(git rev-parse FETCH_HEAD)"
+            if [ "$GITHUB_SHA" != "$main_tip" ]; then
+              # An expected-red rollback rehearsal restores the prior pair and
+              # never keeps its deploy, and its candidate is pinned, so queue
+              # time alone must not refuse it. Accept only an advance that
+              # leaves every tooling path (workflows, scripts, wrangler, build
+              # inputs) byte-identical; anything else needs a fresh dispatch.
+              # Pathspecs are top-anchored: this job runs from wrangler/.
+              if [ "$RECOVER_PRIOR_SHA" = true ] && [ "$ROLLBACK_REHEARSAL" = true ] \
+                && git merge-base --is-ancestor "$GITHUB_SHA" "$main_tip" \
+                && git diff --quiet "$GITHUB_SHA" "$main_tip" -- ':(top)' ':(top,exclude)crates' ':(top,exclude)docs'; then
+                echo "Main advanced in the queue without changing deploy tooling; the rehearsal keeps workflow head $GITHUB_SHA"
+              else
+                echo "::error::Staging dispatch superseded by main; start a fresh dispatch" >&2
+                exit 1
+              fi
+            fi
             if [ "$SOURCE_SHA" != "$GITHUB_SHA" ] && [ "$RECOVER_PRIOR_SHA" != true ]; then
               echo "::error::Prior-main pins require recover_prior_sha or reviewed_plan" >&2
               exit 1
