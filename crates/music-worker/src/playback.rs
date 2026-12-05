@@ -81,7 +81,7 @@ pub(crate) async fn play_fixture_with(
     .unwrap_or((Err(Failure::Gateway), None))
 }
 
-/// The longest qualification listen: the staging job's two hours.
+/// The longest qualification listen: two hours, above the staging job's 115-minute listen window.
 const MAX_LISTEN_SECONDS: u64 = 2 * 60 * 60;
 
 /// The qualification listener: joins `MUSIC_CHANNEL_ID` as a silent DAVE
@@ -115,7 +115,7 @@ pub(crate) async fn listen_with(
             .ok_or(Failure::Config)
     };
     let prepared = (|| {
-        // A zero or runaway duration is not a qualification run: the staging job is capped at two hours.
+        // A zero or runaway duration is not a qualification run.
         let seconds = number("MUSIC_LISTEN_SECONDS")?;
         if !(1..=MAX_LISTEN_SECONDS).contains(&seconds) {
             return Err(Failure::Config);
@@ -165,10 +165,7 @@ pub(crate) async fn listen_with(
             Ok(_) if stats.unobserved => Err(Failure::Unobserved),
             other => other,
         };
-        (
-            result,
-            (result.is_ok() && !stats.unobserved).then_some(stats),
-        )
+        (result, result.is_ok().then_some(stats))
     })
     .await
     .unwrap_or((Err(Failure::Gateway), None))

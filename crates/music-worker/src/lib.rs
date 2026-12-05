@@ -28,6 +28,8 @@ pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
     /// Inbound UDP datagrams other than keepalive echoes, discovery replies and receiver reports.
+    /// The listener counts only the player's announced-SSRC media read after DAVE is ready and
+    /// after discovery.
     pub media_datagrams: u64,
     /// Player only: the SSRC assigned by Discord to this transport.
     pub ssrc: Option<u32>,
