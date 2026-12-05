@@ -324,6 +324,7 @@ pub const MUSIC_COMMANDS: &[&str] = &["music"];
 pub const MUSIC_QUERY_MAX: u32 = 160;
 pub const MUSIC_QUEUE_PAGES: i64 = 100;
 pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
+pub const MUSIC_SEEK_MAX_SECONDS: i64 = 1200;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
@@ -363,6 +364,16 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("pause", "Pause playback"),
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
+            sub("seek", "Jump to a position in the current song").sub_options(vec![
+                CommandOption::new(
+                    "seconds",
+                    "Seconds from the start",
+                    CommandOptionType::Integer,
+                )
+                .required()
+                .int_range(0, MUSIC_SEEK_MAX_SECONDS),
+            ]),
+            sub("previous", "Play the previous song"),
             sub("stop", "Stop playback and leave the channel"),
             sub("remove", "Remove an upcoming song")
                 .sub_options(vec![position("from", "Queue position")]),

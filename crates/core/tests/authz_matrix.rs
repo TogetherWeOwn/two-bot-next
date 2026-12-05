@@ -35,7 +35,7 @@ fn guild(fixture: &Value) -> u64 {
 }
 
 fn router(fixture: &Value) -> InteractionRouter {
-    let router = InteractionRouter::new(RouterGates {
+    let mut router = InteractionRouter::new(RouterGates {
         configured_guild: Some(guild(fixture)),
         scorecard: true,
         automations: true,
@@ -48,7 +48,9 @@ fn router(fixture: &Value) -> InteractionRouter {
         onboarding_picker: true,
         session_picker: true,
     });
-    router.enable_home_stats(fixture["application_id"].as_u64().expect("application_id"));
+    let application_id = fixture["application_id"].as_u64().expect("application_id");
+    router.enable_mod_preflight(application_id);
+    router.enable_home_stats(application_id);
     router
 }
 
@@ -148,8 +150,8 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 50 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 500, "matrix size drifted");
+    // 51 routes x 10 roles: a silently emptied fixture must not pass.
+    assert_eq!(checked, 510, "matrix size drifted");
 }
 
 #[test]
@@ -173,6 +175,7 @@ fn guild_fence_and_unresolved_permissions() {
                         | "automod-preview"
                         | "tempban-list"
                         | "moderation-recent"
+                        | "mod-preflight"
                 );
             let open = route_row["allow"] == "*";
             let expected_key = if is_moderation {

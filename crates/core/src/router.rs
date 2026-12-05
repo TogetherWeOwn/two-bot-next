@@ -59,6 +59,7 @@ use std::sync::atomic::{
 };
 use std::sync::OnceLock;
 
+use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
 use super::backup::guild_config::{
@@ -67,7 +68,7 @@ use super::backup::guild_config::{
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS,
+    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -133,12 +134,15 @@ pub const MODERATION_DISABLED_REPLY: &str = "Moderation is not enabled on this s
 /// Scorecard gate: env-gated, not a Discord role — say who enables it.
 pub const SCORECARD_DISABLED_REPLY: &str = "Attendance capture is not enabled on this server. Ask a server admin to enable it in the bot configuration — this is a host setting, not a Discord role.";
 
+pub const MOD_PREFLIGHT_COMMAND: &str = "mod-preflight";
+
 /// Slash names routed but absent from the default published set.
 /// Dispatch shadows each name (see `route_slash`), so a custom row under
 /// one could publish yet never execute. [`crate::custom_commands::reserved_command_names`]
 /// mirrors this set on the write path (`/command`, imports), so writes
 /// refuse the names instead of accepting rows that can never publish.
-pub const DARK_RESERVED_NAMES: &[&str] = &["lockdown-preview", "automod-preview"];
+pub const DARK_RESERVED_NAMES: &[&str] =
+    &["lockdown-preview", "automod-preview", MOD_PREFLIGHT_COMMAND];
 
 // --- handler identity ----------------------------------------------------------
 
@@ -181,6 +185,7 @@ pub enum HandlerId {
     AutomodPreview,
     TempbanList,
     ModerationRecent,
+    ModPreflight,
 }
 
 /// Which feature slice owns a routed component / modal submit (parity §2).
@@ -330,6 +335,7 @@ pub enum RouterRefusal {
     AutomodPreviewPermission,
     TempbanListPermission,
     ModerationRecentPermission,
+    ModPreflightPermission,
 }
 
 impl RouterRefusal {
@@ -351,6 +357,7 @@ impl RouterRefusal {
             Self::AutomodPreviewPermission => "You need the Manage Server permission to use /automod-preview. Ask a server admin to grant it.".to_owned(),
             Self::TempbanListPermission => "You need the Ban Members permission to use /tempban-list. Ask a server moderator or admin to grant it.".to_owned(),
             Self::ModerationRecentPermission => "You need the Moderate Members permission to use /moderation-recent. Ask a server moderator or admin to grant it.".to_owned(),
+            Self::ModPreflightPermission => "You need the Moderate Members permission and access to this channel to use /mod-preflight.".to_owned(),
             // Names the Discord permission (Ban Members, …) and the slash
             // command, not the internal `moderation.ban` action id.
             Self::ModerationPermission(action) => {
@@ -470,6 +477,7 @@ pub enum ComponentOutcome {
 pub struct InteractionRouter {
     gates: RouterGates,
     staging_automod_preview: OnceLock<()>,
+    mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
     music: OnceLock<()>,
     home_stats: OnceLock<()>,
@@ -498,6 +506,7 @@ impl InteractionRouter {
         Self {
             gates,
             staging_automod_preview: OnceLock::new(),
+            mod_preflight_application: None,
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
             home_stats: OnceLock::new(),
@@ -506,6 +515,25 @@ impl InteractionRouter {
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
+    }
+
+    /// Activate the read-only preflight for the token-derived application in its paired guild.
+    pub fn enable_mod_preflight(&mut self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        if assert_activation_permitted(
+            guild.as_deref(),
+            Some(&application_id.to_string()),
+            LiveCapability::ModPreflight,
+        )
+        .is_ok()
+        {
+            self.mod_preflight_application = Some(application_id);
+        }
+    }
+
+    #[must_use]
+    pub fn mod_preflight_application(&self) -> Option<u64> {
+        self.mod_preflight_application
     }
 
     /// Open staging preview publication after attaching the gateway's AutoMod runtime.
@@ -816,6 +844,23 @@ impl InteractionRouter {
         guild_id: Option<u64>,
         actor_permissions: Option<u64>,
     ) -> Option<SlashOutcome> {
+        if name == MOD_PREFLIGHT_COMMAND {
+            return Some(
+                if !self.guild_ok(guild_id) || self.mod_preflight_application.is_none() {
+                    SlashOutcome::Refuse {
+                        refusal: RouterRefusal::GuildRestricted,
+                    }
+                } else if !Self::permission_allowed(name, guild_id, actor_permissions) {
+                    SlashOutcome::Refuse {
+                        refusal: RouterRefusal::ModPreflightPermission,
+                    }
+                } else {
+                    SlashOutcome::Handled {
+                        handler: HandlerId::ModPreflight,
+                    }
+                },
+            );
+        }
         // Moderation carries its own guild fence (refusal, not silence).
         let moderation = match name {
             "tempban-list" => Some((HandlerId::TempbanList, RouterRefusal::TempbanListPermission)),
@@ -1383,6 +1428,15 @@ impl InteractionRouter {
                 .any(|cmd| cmd.name == crate::commands::GAME_PRICE_COMMAND)
         {
             merged.commands.push(crate::commands::game_price_command());
+        }
+        if self.mod_preflight_application.is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(
+                CommandDefinition::new(
+                    MOD_PREFLIGHT_COMMAND,
+                    "Privately check the bot's permissions in this channel",
+                )
+                .permissions(PERM_MODERATE_MEMBERS),
+            );
         }
         if self.home_stats.get().is_some() && merged.commands.len() < GUILD_COMMAND_LIMIT {
             merged.commands.push(crate::commands::home_stats_command());

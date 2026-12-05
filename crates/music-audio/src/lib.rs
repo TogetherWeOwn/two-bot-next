@@ -71,6 +71,11 @@ impl Playback {
         self.track.rate
     }
 
+    /// Source frame count when the FLAC header declares one.
+    pub fn source_frames(&self) -> Option<u64> {
+        self.track.end.and_then(|end| u64::try_from(end).ok())
+    }
+
     /// Replace `output` with the next interleaved stereo chunk. Returns false
     /// at end of track, after all real samples have cleared the resampler.
     pub fn read(&mut self, output: &mut Vec<f32>) -> io::Result<bool> {

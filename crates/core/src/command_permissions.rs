@@ -94,8 +94,9 @@ use PolicyHook::{
 /// publication slice), in-place saved-response correction `/command-edit`
 /// (49), management-only `/command-clone` (50), and the Next-only private
 /// automod verdict preview `/automod-preview` (51, dark until its
-/// publication slice), and the staff overview `/stats` (52).
-pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
+/// publication slice), `/mod-preflight` (52), and the staff overview `/stats` (53).
+/// Only `/game-mix` and `/stats` admit Administrator alone.
+pub const COMMAND_PERMISSIONS: [CommandPermission; 54] = [
     row(1, "rank", BuiltinSlash, 0, None),
     row(2, "leaderboard", BuiltinSlash, 0, None),
     row(31, "help", BuiltinSlash, 0, None),
@@ -104,7 +105,7 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
     row(37, "giveaway", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(42, "welcome-preview", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(43, "game-mix", BuiltinSlash, PERM_MANAGE_GUILD, None),
-    row(52, "stats", BuiltinSlash, PERM_MANAGE_GUILD, None),
+    row(53, "stats", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(
         3,
         "ban",
@@ -176,6 +177,13 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
     row(
         47,
         "moderation-recent",
+        BuiltinSlash,
+        PERM_MODERATE_MEMBERS,
+        None,
+    ),
+    row(
+        52,
+        "mod-preflight",
         BuiltinSlash,
         PERM_MODERATE_MEMBERS,
         None,
