@@ -906,6 +906,11 @@ def prepare(args, client):
         container["image_build_context"] = str(source.parent.parent)
     containers[0]["image_vars"] = {"BOT_BUILD_REVISION": revision, "BOT_BUILD_ID": build_id,
                                       "BOT_DEPLOY_ID": deploy_id}
+    if image_context := getattr(args, "image_context", None):
+        context = Path(image_context).resolve()
+        containers[0]["image"] = str(context / "Dockerfile")
+        containers[0]["image_build_context"] = str(context)
+        del containers[0]["image_vars"]
     containers[0]["rollout_kind"] = "full_auto"
     # The Worker edge has no container probe, so edge span lines would log the
     # visible `unknown` bucket; stamping the same commit here lets them carry
@@ -1225,6 +1230,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--config", default="wrangler.toml")
     parser.add_argument("--deploy-config", default="staging-deploy.json")
+    parser.add_argument("--image-context", help="prepared local CI image stamp context")
     parser.add_argument("--evidence", default="staging-rollout-evidence.json")
     parser.add_argument("--verify-timeout-seconds", type=int, default=VERIFY_TIMEOUT_SECONDS,
                         help="verify deadline in seconds (1–600; default: 600)")

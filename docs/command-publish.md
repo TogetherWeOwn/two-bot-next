@@ -50,6 +50,8 @@ for GET-only acceptance evidence and the removal rule.
 `/game-price title:<full game title>` replies privately with the lowest current
 US price and recorded all-time low in USD. Each figure credits the store and
 links to its product page. The reply includes a game’s IGDB link when supplied.
+Each successful reply also links to the Game Data API quickstart with the same
+`utm_campaign=discord_game_price` tag for everyone.
 The only outbound lookup inputs are the title, resolved catalog ID and US region.
 Successful and definitive no-match lookups are cached for 60 seconds. The
 Container handles at most one uncached lookup every three seconds.
