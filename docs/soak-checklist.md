@@ -1324,10 +1324,10 @@ Run compiling commands on the controller through `python3 scripts/cargo_cache.py
 
 - **Method:** `automated` (not an execution verdict).
 - **Action:** Run the clearance pin and the boot composition fixture for the live pair with a self-role component and every other capability.
-- **Expected:** The live pair routes self-role components and refuses every other capability; other identity pairs route no self-role component.
+- **Expected:** The live pair routes self-role components and clears the private current-channel permission read. Other live capabilities are refused, and other identity pairs route no self-role component.
 - **Evidence:** Attach exact-head fixture commands and PASS/NEEDS WORK result with sanitized request/response timestamps or signature/integrity assertion; fixture proof only, not a deployed-network soak receipt.
 - **Owner:** [TOG-11140](/TOG/issues/TOG-11140)
-- **Verification:** python3 scripts/cargo_cache.py run -- test -p two-bot-core --lib activation_shipped_clearance_is_self_roles_only && python3 scripts/cargo_cache.py run -- test -p two-bot activation_boot_publishes_only_permitted_capabilities
+- **Verification:** python3 scripts/cargo_cache.py run -- test -p two-bot-core --lib activation_shipped_clearance_excludes_moderation_writes && python3 scripts/cargo_cache.py run -- test -p two-bot activation_boot_publishes_only_permitted_capabilities
 
 ### s13-e2082e4: e2082e4 — TOG-5357: gate MessageContent intent on automod/tickets
 

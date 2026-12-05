@@ -232,6 +232,7 @@ fn refusal_name(refusal: RouterRefusal) -> &'static str {
         RouterRefusal::AutomodPreviewPermission => "automod-preview-permission",
         RouterRefusal::TempbanListPermission => "tempban-list-permission",
         RouterRefusal::ModerationRecentPermission => "moderation-recent-permission",
+        RouterRefusal::ModPreflightPermission => "mod-preflight-permission",
     }
 }
 
