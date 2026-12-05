@@ -1,5 +1,6 @@
-use std::process::Command;
+use std::process::{Command, Output};
 
+use sqlx::PgPool;
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
@@ -19,6 +20,149 @@ fn message(at: OffsetDateTime, sequence: u64, author: Option<u64>) -> Historical
         id: Id::new(id),
         author: author.map(Id::new),
     }
+}
+
+fn run_recovery(live: &str, copy: &str, receipt: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
+    command
+        .env_clear()
+        .env("TWO_DATABASE_URL", live)
+        .env("TWO_DATABASE_TLS", "local-only")
+        .env("TWO_ANALYTICS_BACKFILL_ENABLED", "1")
+        .env("STATBOT_COPY_DATABASE_URL", copy)
+        .args([
+            "--protected-history=recovery-preflight",
+            "--guild=10000000000000010",
+            "--channel=20",
+            "--max-rows=2",
+            "--restore-receipt",
+            receipt,
+        ]);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    command.output().unwrap()
+}
+
+async fn history_state(pool: &PgPool) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array(
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY family) FROM backfill_cursors c),
+            (SELECT jsonb_agg(to_jsonb(e) ORDER BY dedup_key) FROM event_store e),
+            (SELECT jsonb_agg(to_jsonb(d) ORDER BY guild_id, channel_id, day)
+             FROM backfill_metadata_daily_counts d))",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn assert_recovery(output: Output, expected: &str) {
+    let diagnostic = format!("{expected}\n");
+    if expected == "investigate" {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+    } else {
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, diagnostic.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
+    let copy = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+    let (authority, _) = url.rsplit_once('/').unwrap();
+    let fixture_url = |db: &TestDatabase| {
+        let url = format!(
+            "{authority}/{}",
+            db.pool().connect_options().get_database().unwrap()
+        );
+        two_bot_testsupport::guard_database_url(&url).unwrap();
+        url
+    };
+    let copy_url = fixture_url(&copy);
+    let scope = HistoryChannel {
+        guild: Id::new(10_000_000_000_000_010),
+        channel: Id::new(20),
+    };
+    let now = OffsetDateTime::now_utc();
+    let page = [
+        message(now - Duration::days(1), 0, Some(40)),
+        message(now - Duration::days(31), 0, Some(41)),
+    ];
+    let baseline = history_state(copy.pool()).await;
+    for (commits, superseded, expected) in [
+        (true, false, "exact-match"),
+        (false, false, "unchanged-baseline"),
+        (true, true, "investigate"),
+    ] {
+        let live = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+        let live_url = fixture_url(&live);
+        let mut pending = None;
+        let applied = rehearse_and_apply(live.pool(), copy.pool(), scope, None, &page, |r| {
+            assert_eq!((r.change.raw, r.change.days), (1, 1));
+            let at = r.at.format(&Rfc3339).unwrap();
+            pending = Some((at, r.baseline.clone()));
+            if commits {
+                Ok(())
+            } else {
+                Err(HistoryError::Invalid)
+            }
+        })
+        .await;
+        assert_eq!(applied.is_ok(), commits);
+        let (at, hash) = pending.unwrap();
+        let receipt = format!("{at} {hash} 1 1");
+        if superseded {
+            let next = message(now - Duration::days(32), 0, Some(42));
+            scope
+                .record_page(live.pool(), Some(page[1].id), &[next])
+                .await
+                .unwrap();
+        }
+        let before = history_state(live.pool()).await;
+        assert_recovery(run_recovery(&live_url, &copy_url, &receipt), expected);
+        assert_eq!(history_state(live.pool()).await, before);
+        if expected == "exact-match" {
+            for wrong in [
+                format!("{at} {} 1 1", "f".repeat(64)),
+                format!("{at} {hash} 2 1"),
+            ] {
+                assert_recovery(run_recovery(&live_url, &copy_url, &wrong), "investigate");
+                assert_eq!(history_state(live.pool()).await, before);
+            }
+            // A different day can diverge even when the inverse removes
+            // exactly the counts in the receipt.
+            sqlx::query(
+                "INSERT INTO backfill_metadata_daily_counts VALUES ($1, '20', $2, 1, now())",
+            )
+            .bind(scope.guild.to_string())
+            .bind((now - Duration::days(33)).date())
+            .execute(live.pool())
+            .await
+            .unwrap();
+            let diverged = history_state(live.pool()).await;
+            assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
+            assert_eq!(history_state(live.pool()).await, diverged);
+
+            // A baseline cursor and daily image alone cannot rule out remnants.
+            sqlx::raw_sql(
+                "DELETE FROM backfill_cursors; DELETE FROM backfill_metadata_daily_counts",
+            )
+            .execute(live.pool())
+            .await
+            .unwrap();
+            let remnants = history_state(live.pool()).await;
+            assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
+            assert_eq!(history_state(live.pool()).await, remnants);
+        }
+        live.close().await.unwrap();
+    }
+    assert_eq!(history_state(copy.pool()).await, baseline);
+    copy.close().await.unwrap();
 }
 
 #[tokio::test]

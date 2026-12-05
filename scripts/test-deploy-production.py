@@ -318,9 +318,7 @@ class StaticGuardTests(unittest.TestCase):
         # else (another workflow, another branch, queued/cancelled) never
         # reaches the guard.
         run_trigger = "\n".join(triggers["workflow_run"])
-        # Both staging and CI completions notify: whichever finishes last on
-        # the same SHA promotes (10-20 race: staging green 23 min before CI).
-        self.assertIn("workflows: [deploy-staging, check]", run_trigger)
+        self.assertIn("workflows: [deploy-staging]", run_trigger)
         self.assertIn("types: [completed]", run_trigger)
         self.assertIn("branches: [main]", run_trigger)
         # schedule: the daily backstop for a soaked commit the event missed.
@@ -611,6 +609,55 @@ class StaticGuardTests(unittest.TestCase):
             verify([], paired[:1], [], inactive)
         with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
             verify(paired, [], paired, active, activate=True)
+
+    def test_statbot_capture_binding_gate(self):
+        measured = sorted(event_social.MEASURED_CAPTURE_FLAGS)
+        unmeasured = sorted(event_social.CAPTURE_FLAGS - event_social.MEASURED_CAPTURE_FLAGS)[0]
+        change_refused = "statbot_capture_change_requires_explicit_qualified_deploy_or_rollback"
+        cases = (
+            ("ordinary deploy", [], False, False, VERSION, None, False),
+            ("retain capture", measured, True, False, VERSION, None, False),
+            ("disable capture", measured, False, False, VERSION, change_refused, False),
+            ("partial capture", measured[:1], True, True, VERSION, change_refused, False),
+            ("unmeasured capture", [*measured, unmeasured], True, True, VERSION, change_refused, False),
+            ("unarmed activation", [], True, False, VERSION, "statbot_first_identify_not_armed", False),
+            ("armed activation", [], True, True, VERSION, None, True),
+            ("stale snapshot", [], False, False, OLD_VERSION, "statbot_prior_pair_changed", False),
+            ("missing snapshot", [], False, False, None, "Production binding evidence is unavailable", False),
+        )
+        script = event_social.SCRIPT
+        for name, flags, enable, armed, snapshot, error, fresh in cases:
+            bindings = [{"name": flag, "type": "plain_text", "text": "1"} for flag in flags]
+            resources = {
+                f"{script}/deployments": {"deployments": [{"versions": [
+                    {"version_id": VERSION, "percentage": 100}
+                ]}]},
+                f"{script}/versions/{VERSION}": {"id": VERSION, "resources": {"bindings": bindings}},
+                f"{script}/versions?per_page=1": {"items": [{"id": VERSION}]},
+                f"{script}/secrets": [],
+            }
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if snapshot is not None:
+                    (root / "production-rollback-snapshot.json").write_text(json.dumps({"serving_version": snapshot}))
+                env = {
+                    "RUNNER_TEMP": tmp,
+                    "ENABLE_STATBOT_CAPTURE": str(enable).lower(),
+                    "STATBOT_IDENTIFY_ARMED": str(armed).lower(),
+                }
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(event_social, "Client") as client, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    client.return_value.api.side_effect = resources.__getitem__
+                    status = event_social.main(env)
+                    if snapshot is None:
+                        client.return_value.api.assert_not_called()
+                if error is None:
+                    self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (0, "false\n", ""))
+                else:
+                    self.assertEqual((status, stdout.getvalue()), (1, ""))
+                    self.assertIn(error, stderr.getvalue())
+                self.assertEqual((root / "statbot-fresh-required").exists(), fresh)
 
     def test_snapshot_and_auto_rollback_share_the_reviewed_script(self):
         snapshot = inline_script(SNAPSHOT_STEP)
@@ -1091,8 +1138,7 @@ class StaticGuardTests(unittest.TestCase):
         for name, field in (("WORKFLOW_RUN_SHA", "head_sha"),
                             ("WORKFLOW_RUN_CONCLUSION", "conclusion"),
                             ("WORKFLOW_RUN_UPDATED_AT", "updated_at"),
-                            ("WORKFLOW_RUN_PATH", "path"),
-                            ("WORKFLOW_RUN_EVENT", "event")):
+                            ("WORKFLOW_RUN_PATH", "path")):
             with self.subTest(name=name):
                 self.assertIn(name, env)
                 self.assertEqual(value(env[name]), "${{ github.event.workflow_run." + field + " }}")
@@ -1119,7 +1165,7 @@ class GuardBehaviourTests(unittest.TestCase):
     def guard(self, sha=SHA, rollback="", image=None, takeover="false", allow_unstaged="false",
               ref="refs/heads/main", auto="", resolved_sha=None, event="workflow_dispatch",
               run_sha="", run_conclusion="", run_updated="", hold="", auto_disabled="", spike="",
-              run_path="", run_event="", cutover_hold="", release_plan="", release_pins="",
+              run_path=".github/workflows/deploy-staging.yml", cutover_hold="", release_plan="", release_pins="",
               repository_id="1396224242", ref_protected="true", run_attempt="1", enable_event_social="false",
               enable_statbot_capture="false", budget_id="", **responses):
         if image is None:
@@ -1253,7 +1299,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 "WORKFLOW_RUN_SHA": run_sha, "WORKFLOW_RUN_CONCLUSION": run_conclusion,
                 "WORKFLOW_RUN_UPDATED_AT": run_updated, "HOLD_UNTIL": hold,
                 "AUTO_DISABLED": auto_disabled,
-                "WORKFLOW_RUN_PATH": run_path, "WORKFLOW_RUN_EVENT": run_event,
+                "WORKFLOW_RUN_PATH": run_path,
                 "INJECT_ERROR_RATE_SPIKE": spike, "CUTOVER_HOLD": cutover_hold,
                 "ENABLE_EVENT_SOCIAL": enable_event_social,
                 "ENABLE_STATBOT_CAPTURE": enable_statbot_capture, "STATBOT_BUDGET_RUN_ID": budget_id,
@@ -2250,20 +2296,17 @@ class GuardBehaviourTests(unittest.TestCase):
         self.assertEqual(calls[0][0], f"repos/{REPO}/actions/workflows/deploy-staging.yml/runs")
 
     def test_staging_completion_before_ci_skips_green_ci_pending(self):
-        # 10-20 race: deploy-staging finished ~23 min before check.yml on the
-        # same SHA. The staging-triggered run must skip green, not refuse;
-        # the CI completion promotes.
+        # A newer CI attempt may start while staging is running.
         for status in ("queued", "in_progress", "waiting"):
             with self.subTest(status=status):
                 pending = workflow_run(status=status, conclusion=None)
                 code, outputs, summary, _, stdout = self.guard(
                     event="workflow_run", sha="", run_sha=SHA, run_conclusion="success",
-                    run_path=".github/workflows/deploy-staging.yml", run_event="push",
                     **{"ci-runs": {"total_count": 1, "workflow_runs": [pending]}, "ci-run": pending})
                 self.assertEqual(code, 0, stdout)
                 self.assertEqual(outputs["skip"], "ci-pending")
                 self.assertEqual(outputs["sha"], SHA)
-                self.assertIn("still running", summary)
+                self.assertIn("the daily backstop retries", summary)
 
     def test_completed_red_ci_still_refuses_automatic_run(self):
         red = workflow_run(conclusion="failure")
@@ -2278,48 +2321,13 @@ class GuardBehaviourTests(unittest.TestCase):
             **{"ci-runs": {"total_count": 1, "workflow_runs": [pending]}, "ci-run": pending}),
             "no successful completed verdict")
 
-    def test_ci_completion_on_latest_staged_sha_promotes(self):
-        # CI finished last: the check-triggered run promotes the latest staged
-        # SHA through every gate (ci-ok, worker check, staging, soak).
-        code, outputs, summary, calls, stdout = self.guard(
-            event="workflow_run", sha="", run_sha=SHA, run_conclusion="success",
-            run_path=".github/workflows/check.yml", run_event="push",
-            **{"production-readyz": {"status": 200, "build_revision": "f" * 40}})
-        self.assertEqual(code, 0, stdout)
-        self.assertEqual(outputs["sha"], SHA)
-        self.assertEqual(outputs["skip"], "")
-        self.assertEqual(outputs["auto"], "true")
-        self.assertEqual(outputs["takeover"], "true")
-        self.assertEqual(calls[0][0], f"repos/{REPO}/actions/workflows/deploy-staging.yml/runs")
-        self.assertTrue(any(path.endswith("/check-runs") for path, _ in calls))
-
-    def test_ci_completion_before_staging_skips_green_staging_pending(self):
-        # CI finished first (or on a superseded commit): its SHA is not the
-        # latest staged one, so it skips green and the staging completion
-        # promotes. No gate reads beyond the staging lookup.
-        ci_sha = "d" * 40
-        code, outputs, summary, calls, stdout = self.guard(
-            event="workflow_run", sha="", run_sha=ci_sha, run_conclusion="success",
-            run_path=".github/workflows/check.yml", run_event="push")
-        self.assertEqual(code, 0, stdout)
-        self.assertEqual(outputs["skip"], "staging-pending")
-        self.assertEqual(outputs["sha"], ci_sha)
-        self.assertEqual([path for path, _ in calls],
-                         [f"repos/{REPO}/actions/workflows/deploy-staging.yml/runs"])
-        self.assertIn("nothing to promote", summary)
-
-    def test_ci_completion_red_or_not_push_skips_green(self):
-        for conclusion, event, reason in (("failure", "push", "ci-not-green"),
-                                          ("cancelled", "push", "ci-not-green"),
-                                          ("success", "pull_request", "ci-not-push"),
-                                          ("success", "schedule", "ci-not-push")):
-            with self.subTest(conclusion=conclusion, event=event):
-                code, outputs, _, calls, _ = self.guard(
-                    event="workflow_run", sha="", run_sha=SHA, run_conclusion=conclusion,
-                    run_path=".github/workflows/check.yml", run_event=event)
-                self.assertEqual(code, 0)
-                self.assertEqual(outputs["skip"], reason)
-                self.assertEqual(calls, [])
+    def test_only_staging_completion_can_notify_production(self):
+        for path in ("", ".github/workflows/check.yml", ".github/workflows/other.yml"):
+            with self.subTest(path=path):
+                result = self.guard(event="workflow_run", sha="", run_sha=SHA,
+                                    run_conclusion="success", run_path=path)
+                self.assertRefused(result, "unexpected workflow completion")
+                self.assertEqual(result[3], [])
 
     def test_target_older_than_live_skips_green(self):
         # The live build already contains the target: deploying it would be
@@ -3152,17 +3160,19 @@ class ShellStepTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
-    def render(self, config=None, sha=SHA, run_id="700", attempt="1", deploy_id=DEPLOY_ID):
+    def render(self, config=None, sha=SHA, run_id="700", attempt="1", deploy_id=DEPLOY_ID,
+               image_context=None):
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             source = WRANGLER_TOML
             if config is not None:
                 source = Path(tmp) / "wrangler.toml"
                 source.write_text(config)
             out = Path(tmp) / "deploy.json"
+            image_args = ["--image-context", str(image_context)] if image_context is not None else []
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "render", "--config", str(source), "--out", str(out),
                  "--sha", sha, "--run-id", run_id, "--attempt", attempt,
-                 "--deploy-id", deploy_id],
+                 "--deploy-id", deploy_id, *image_args],
                 capture_output=True, text=True, timeout=60,
             )
             return result.returncode, json.loads(out.read_text()) if out.exists() else None
@@ -3194,6 +3204,17 @@ class RenderTests(unittest.TestCase):
                 verify_budget(replay(False, off), replay(True, on))
         with self.assertRaises(ValueError):
             verify_budget(replay(False, 12527), replay(False, 15011))
+
+    def test_recovery_render_uses_the_admitted_image_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            context = Path(tmp).resolve()
+            code, rendered = self.render(image_context=context)
+        self.assertEqual(code, 0)
+        container = rendered["env"]["production"]["containers"][0]
+        self.assertEqual(container["image"], str(context / "Dockerfile"))
+        self.assertEqual(container["image_build_context"], str(context))
+        self.assertNotIn("image_vars", container)
+        self.assertEqual(rendered["env"]["production"]["vars"]["CONTAINER_RELEASE"], SHA)
 
     def test_render_changes_only_paths_and_the_build_arguments(self):
         code, rendered = self.render()

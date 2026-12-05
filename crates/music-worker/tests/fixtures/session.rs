@@ -232,6 +232,75 @@ async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
 }
 
 #[tokio::test]
+async fn remove_mine_keeps_current_playback_and_other_requesters_in_order() {
+    let mut session = Session::new();
+    session.started_at = UNIX_EPOCH + Duration::from_millis(100);
+    let shared = Arc::new(shared(session, String::new()));
+    let router = app(shared.clone());
+    let recording = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");
+    for (n, requester) in [(0, "1"), (1, "2"), (2, "1"), (2, "3"), (3, "1"), (4, "2")] {
+        let body = json!({
+            "action": "enqueue", "recording_mbid": recording(n),
+            "duration_ms": 30_000, "requester": requester,
+        });
+        assert_eq!(
+            post(&router, KEY, &body.to_string())
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+    }
+    let seek = r#"{"action":"seek","seconds":10}"#;
+    assert_eq!(post(&router, KEY, seek).await.unwrap().status(), 204);
+    let snapshot = || {
+        let session = shared.lock().unwrap();
+        let queue = &session.queue;
+        (
+            session.play,
+            queue.current().unwrap().recording_mbid.clone(),
+            queue.position(),
+            queue
+                .upcoming()
+                .map(|track| track.recording_mbid.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let before = snapshot();
+    let remove = r#"{"action":"remove_mine","requester":"1","invoked_at_ms":101}"#;
+    for (key, body, status) in [
+        ("ffffffffffffffffffffffffffffffff", remove, 401),
+        (KEY, r#"{"action":"remove_mine","invoked_at_ms":101}"#, 400),
+        (
+            KEY,
+            r#"{"action":"remove_mine","requester":"0","invoked_at_ms":101}"#,
+            400,
+        ),
+        (
+            KEY,
+            r#"{"action":"remove_mine","requester":"1","invoked_at_ms":99}"#,
+            409,
+        ),
+    ] {
+        assert_eq!(post(&router, key, body).await.unwrap().status(), status);
+        assert_eq!(snapshot(), before);
+    }
+
+    for _ in 0..2 {
+        assert_eq!(post(&router, KEY, remove).await.unwrap().status(), 204);
+        assert_eq!(
+            snapshot(),
+            (
+                1,
+                recording(0),
+                Some(Duration::from_secs(10)),
+                vec![recording(1), recording(2), recording(4)]
+            )
+        );
+    }
+}
+
+#[tokio::test]
 async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
     let shared = Arc::new(shared(Session::new(), String::new()));
     let router = app(shared.clone());
@@ -519,6 +588,74 @@ fn post_candidates([a, b]: [&'static str; 2]) -> axum::routing::MethodRouter {
 }
 
 #[tokio::test]
+async fn similar_uses_last_fifty_and_yields_to_an_enqueue_in_flight() {
+    let recordings: Vec<_> = (0..=50)
+        .map(|n| format!("10000000-0000-4000-8000-{n:012}"))
+        .collect();
+    for enqueue in [false, true] {
+        let mut session = Session::new();
+        for recording_mbid in &recordings {
+            let track = Track {
+                recording_mbid: recording_mbid.clone(),
+                duration: Duration::from_secs(1),
+            };
+            session.queue.add(1, track, false).unwrap();
+            session.queue.start_next();
+            session.queue.finish();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+        let shared = Arc::new(shared(session, endpoint));
+        let router = app(shared.clone());
+        let catalogue = recordings.clone();
+        let (sent, mut committed) = mpsc::unbounded_channel();
+        let callback = Router::new()
+            .route("/autoplay/candidates", axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-music-seed"], catalogue[50].as_str());
+                Json(json!({"switch_revision": 8, "similar": {"artist_mbid": RECORDING, "recordings": catalogue}}))
+            }))
+            .route("/autoplay/similar", axum::routing::post(move |Json(mut body): Json<serde_json::Value>| async move {
+                assert_eq!(body.as_object_mut().unwrap().remove("switch_revision"), Some(json!(8)));
+                if enqueue {
+                    assert_eq!(post(&router, KEY, &enqueue_body()).await.unwrap().status(), 204);
+                }
+                body["action"] = json!("commit_similar");
+                let request = axum::http::Request::post("/control")
+                    .header(SESSION, KEY)
+                    .header("x-music-command-expires", u64::MAX.to_string())
+                    .body(Body::from(body.to_string())).unwrap();
+                let status = router.oneshot(request).await.unwrap().status();
+                sent.send(status).unwrap();
+                status
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+        let eligible = recordings[0].clone();
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |request| {
+                assert_eq!(request.url().path(), format!("/v1/tracks/{eligible}"));
+                Ok(reqwest::Response::from(axum::http::Response::new(
+                    json!({"mbid": eligible, "duration_ms": 1000}).to_string(),
+                )))
+            });
+        let task = tokio::spawn(shared.clone().run_autoplay(Arc::new(client)));
+        shared.autoplay_ready.notify_one();
+        let status = timeout(Duration::from_secs(3), committed.recv())
+            .await
+            .unwrap();
+        assert_eq!(status.unwrap(), if enqueue { 409 } else { 204 });
+        let session = shared.lock().unwrap();
+        let current = session.queue.current().unwrap();
+        assert_eq!(
+            current.recording_mbid,
+            if enqueue { RECORDING } else { &recordings[0] }
+        );
+        task.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let (capture, mut captured) = mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -767,6 +904,45 @@ async fn paused_track_can_idle_out_without_starting_a_producer() {
     assert!(matches!(session.frame(&client, &runtime), Frame::End));
     assert!(session.stopped);
     assert!(session.queue.current().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconciliation_holds_empty_voice_and_ends_on_lost_presence() {
+    let shared = shared(queued_session(), String::new());
+    let mut answers = [Presence::Empty, Presence::Empty, Presence::Occupied].into_iter();
+    let check = || {
+        std::future::ready(answers.next().map(|presence| RoomStatus {
+            stay_247: true,
+            pause_when_empty: true,
+            presence,
+        }))
+    };
+    let verify = async {
+        sleep(Duration::from_millis(1)).await;
+        assert!(shared.lock().unwrap().is_paused());
+        assert!(shared.lock().unwrap().stay_247);
+        sleep(Duration::from_secs(60)).await;
+        assert!(!shared.lock().unwrap().is_paused());
+    };
+    tokio::join!(shared.reconcile_room(7, check), verify);
+    assert!(shared.lock().unwrap().stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_empty_room_ends_after_grace() {
+    let shared = shared(queued_session(), String::new());
+    let start = TurnDeadline::now();
+    shared
+        .reconcile_room(7, || {
+            std::future::ready(Some(RoomStatus {
+                stay_247: false,
+                pause_when_empty: true,
+                presence: Presence::Empty,
+            }))
+        })
+        .await;
+    assert!(shared.lock().unwrap().stopped);
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
 }
 
 #[tokio::test]

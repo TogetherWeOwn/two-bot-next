@@ -21,17 +21,20 @@ const RECEIPT_MS = 125_000;
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number };
+type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
+type ContainerCommand = Enqueue | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || !["/heartbeat", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates"].includes(pathname)
+  if (request.method !== "POST" || search || !["/heartbeat", "/occupancy", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates", "/autoplay/similar"].includes(pathname)
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
   if (pathname === "/listen") return bot.reportPlayback(Number(raw), key, request);
+  if (pathname === "/occupancy") return bot.occupancy(Number(raw), key);
   if (pathname.startsWith("/autoplay")) return bot.confirmAutoplay(Number(raw), key, request);
   const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
   return new Response(null, { status: beat ? 204 : 409,
@@ -98,10 +101,10 @@ export class MusicBot extends Container<MusicEnv> {
   static async #launch(bot: MusicBot, session: Session): Promise<void> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
-    const accent = !session.qualification && bot.env.MUSIC_PLACEHOLDER_IMAGE_URL
+    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
+    const accent = card
       ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
       : "state";
-    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity, accent);
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -127,7 +130,7 @@ export class MusicBot extends Container<MusicEnv> {
         abort: AbortSignal.timeout(QUALIFICATION_START_MS),
       } } : {}),
       startOptions: { envVars: {
-        ...card,
+        ...(card ? { ...card, MUSIC_CARD_ACCENT: accent } : {}),
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
@@ -214,10 +217,11 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
-    return MusicBot.#sendCommand(bot, room, command, expires);
+    const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
+    return MusicBot.#sendCommand(bot, room, body, expires);
   }
 
-  static async #sendCommand(bot: MusicBot, room: Session, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
+  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
@@ -265,6 +269,30 @@ export class MusicBot extends Container<MusicEnv> {
     // Only if this launch is still the current one after the await.
     if ((await MusicBot.#session(this))?.key === key) await this.destroy();
     return false;
+  }
+
+  async occupancy(epoch: number, key: string): Promise<Response> {
+    const live = async () => {
+      const session = await MusicBot.#session(this);
+      return session?.epoch === epoch && session.key === key && session.phase === "running"
+        && !session.qualification && this.stopped < epoch && this.ctx.container?.running ? session : undefined;
+    };
+    const session = await live();
+    if (!session) return new Response(null, { status: 409 });
+    const guild = this.env.GUILD_MUSIC.getByName(session.guild);
+    const presence = async () => {
+      const callback = this.env.TWO_BOT;
+      if (!callback) return "unverifiable";
+      const target = { guild_id: session.guild, channel_id: session.channel };
+      const response = await readback({ callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" },
+        "humans-present", target, AbortSignal.timeout(3_000));
+      if (!response.ok) return "unverifiable";
+      const body = await response.json<{ presence: string }>();
+      return body.presence === "occupied" || body.presence === "empty" ? body.presence : "unverifiable";
+    };
+    const [settings, state] = await Promise.all([guild.settings(), presence().catch(() => "unverifiable")]);
+    if (!await live()) return new Response(null, { status: 409 });
+    return privateJson({ stay_247: settings.stay_247, pause_when_empty: settings.pause_when_empty, presence: state });
   }
 
   async reportPlayback(epoch: number, key: string, request: Request): Promise<Response> {
@@ -376,15 +404,25 @@ export class MusicBot extends Container<MusicEnv> {
     if (path === "/autoplay/revision") return privateJson(await revision());
     const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     const callback = this.env.TWO_BOT;
-    if (!token || !callback) return refused();
-    const input = { room: session, token, callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" };
+    const input = token && callback ? { room: session, token, callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" } : undefined;
+    const similarEnabled = this.env.MUSIC_SIMILAR_AUTOPLAY === "1";
     try {
+      if (path === "/autoplay/similar" && similarEnabled) return await MusicBot.#commitSimilar(this, session, request);
       if (path === "/autoplay/candidates") {
         const enabled = await revision();
-        if (enabled === null) return refused();
-        return await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled);
+        if (enabled !== null) {
+          return input ? await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled) : refused();
+        }
+        const seed = request.headers.get("x-music-seed");
+        if (!similarEnabled || !seed) return refused();
+        const similarRevision = () => guild.autoplayRevision(session.identity, epoch, "similar");
+        const switch_revision = await similarRevision();
+        if (switch_revision === null) return refused();
+        const similar = await this.env.CATALOGUE.getByName("nntune").sameArtist(seed);
+        return similar && this.stopped < epoch && await similarRevision() === switch_revision
+          ? privateJson({ switch_revision, similar }) : refused();
       }
-      if (path !== "/autoplay") return refused();
+      if (path !== "/autoplay" || !input) return refused();
       const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
       const { confirmation, switch_revision } = JSON.parse(new TextDecoder().decode(body));
       if (confirmation.guild_id !== session.guild || typeof confirmation.user_id !== "string"
@@ -413,6 +451,34 @@ export class MusicBot extends Container<MusicEnv> {
       return privateJson({ attempt_id, show_name, display_name });
     } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
     return refused();
+  }
+
+  static async #commitSimilar(bot: MusicBot, session: Stored, request: Request): Promise<Response> {
+    const { guild, identity, epoch } = session;
+    const refused = () => new Response(null, { status: 409 });
+    const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
+    if (!body) return refused();
+    const { switch_revision, queue_revision, recording_mbid, duration_ms } = JSON.parse(new TextDecoder().decode(body));
+    if (!Number.isSafeInteger(queue_revision) || queue_revision < 0 || !Number.isSafeInteger(duration_ms)
+      || typeof recording_mbid !== "string") return refused();
+    const owner = bot.env.GUILD_MUSIC.getByName(guild);
+    const attempt = crypto.randomUUID().replaceAll("-", "");
+    const expires = await owner.admitAutoplay(guild, identity, epoch, switch_revision, attempt, "similar");
+    const live = await MusicBot.#session(bot);
+    const container = bot.ctx.container;
+    const remaining = (expires ?? 0) - Date.now();
+    if (remaining <= 0 || live?.epoch !== epoch || live.key !== session.key || live.phase !== "running"
+      || bot.stopped >= epoch || !container?.running) return refused();
+    // Keep the guild turn through the actor's queue commit, or through its deadline on an uncertain reply.
+    const response = await container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
+      method: "POST", signal: AbortSignal.timeout(remaining),
+      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
+      body: JSON.stringify({ action: "commit_similar", queue_revision, recording_mbid, duration_ms }),
+    });
+    await response.body?.cancel();
+    if (response.status !== 204) return refused();
+    await owner.settleAutoplay(identity, epoch, attempt);
+    return new Response(null, { status: 204 });
   }
 
   async reserveAutoplay(epoch: number, body: string, expires: number): Promise<boolean> {

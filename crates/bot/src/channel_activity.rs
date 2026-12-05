@@ -12,6 +12,8 @@ use twilight_model::{
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
 use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
 
+use crate::event_capture::{CaptureHealth, CaptureWriter};
+
 type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
 const BATCH: usize = 128;
@@ -97,6 +99,7 @@ pub struct Capture {
     guild: Snowflake,
     sender: mpsc::Sender<Row>,
     metrics: &'static Metrics,
+    health: CaptureHealth,
 }
 
 impl Capture {
@@ -111,15 +114,28 @@ impl Capture {
         let guild = Snowflake::new_checked(guild)?;
         let (sender, receiver) = mpsc::channel(QUEUE);
         let metrics = metrics::global();
-        let task = tokio::spawn(write_batches(pool, guild.to_string(), receiver, metrics));
+        let health = CaptureHealth::new();
+        let writer = CaptureWriter(health.clone());
+        let task = tokio::spawn(write_batches(
+            pool,
+            guild.to_string(),
+            receiver,
+            metrics,
+            writer,
+        ));
         Some((
             Self {
                 guild,
                 sender,
                 metrics,
+                health,
             },
             task,
         ))
+    }
+
+    pub fn health(&self) -> CaptureHealth {
+        self.health.clone()
     }
 
     /// Returns whether a valid guild-scoped partial edit was recognized, even
@@ -142,6 +158,7 @@ impl Capture {
                 }
             }
             Err(error) => {
+                self.health.invalidate();
                 let reason = match error {
                     TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
                     TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
@@ -232,11 +249,13 @@ async fn write_batches(
     guild: String,
     mut receiver: mpsc::Receiver<Row>,
     metrics: &Metrics,
+    writer: CaptureWriter,
 ) {
     let mut rows = Vec::with_capacity(BATCH);
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if !matches!(result, Ok(Ok(()))) {
+            writer.0.invalidate();
             metrics
                 .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
             metrics.db_error("other");
@@ -341,6 +360,7 @@ mod tests {
                 guild,
                 sender,
                 metrics: metrics::global(),
+                health: CaptureHealth::new(),
             },
             receiver,
         )
@@ -416,6 +436,7 @@ mod tests {
         let (mut capture, receiver) = queue(2);
         capture.metrics = &DROP_METRICS;
         enqueue(&capture, 0..1);
+        assert!(capture.health().healthy());
         let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
             {"id": "5", "owner_id": USER},
             {"id": "6", "owner_id": USER}
@@ -428,6 +449,7 @@ mod tests {
             0,
         );
         assert_eq!(receiver.len(), 1);
+        assert!(!capture.health().healthy());
         drop(receiver);
         enqueue(&capture, 2..3);
 
@@ -439,8 +461,16 @@ mod tests {
             .unwrap();
         let (capture, receiver) = queue(QUEUE);
         enqueue(&capture, 0..3);
+        let writer = CaptureWriter(capture.health());
         drop(capture);
-        write_batches(db.pool().clone(), GUILD.to_owned(), receiver, &DROP_METRICS).await;
+        write_batches(
+            db.pool().clone(),
+            GUILD.to_owned(),
+            receiver,
+            &DROP_METRICS,
+            writer,
+        )
+        .await;
         db.close().await.unwrap();
 
         let text = DROP_METRICS.render(None);

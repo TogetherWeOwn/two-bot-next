@@ -3,6 +3,7 @@ import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
+import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
@@ -22,6 +23,27 @@ export type InteractionEnv = MusicEnv;
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
 export type PressResult = string | { message: string; components?: QueueComponents } | null;
+
+type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
+
+async function relayOutcome(deliver: () => Promise<FollowupOutcome>): Promise<FollowupOutcome> {
+  try {
+    return await deliver();
+  } catch {
+    // RPC errors can echo input.
+    return "rpc_failure";
+  }
+}
+
+function recordFollowup(ctx: InteractionContext, requestId: string, delivery: "card_reply" | "lyrics_initial", result: unknown) {
+  const outcome = result === "success" || result === "discord_refusal" ? result : "rpc_failure";
+  const fields = { request_id: requestId, delivery, outcome };
+  const event = outcome === "success" ? "music_followup_outcome" : "music_followup_failed";
+  const line = JSON.stringify({ event, ...fields });
+  if (outcome === "success") console.info(line);
+  else console.warn(line);
+  ctx.tracing?.enterSpan("music_followup_outcome", (span) => { span.setAttributes(fields); });
+}
 
 export function control(customId: unknown): { marker: string; revision: string; action: string } | undefined {
   const match = typeof customId === "string" ? CONTROL.exec(customId) : null;
@@ -60,7 +82,7 @@ export function press(payload: Record<string, any>, identity: number, guild: str
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(
-  request: Request, env: InteractionEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  request: Request, env: InteractionEnv, ctx: InteractionContext,
   requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
@@ -92,8 +114,17 @@ export async function interaction(
   if (control(pressed.customId)?.action === "lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
       embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
-    ctx.waitUntil(env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token)
-      .catch(() => env.DISCORD_FOLLOWUPS.editLyrics(application, token, LYRICS_UNAVAILABLE, true).catch(() => false)));
+    ctx.waitUntil((async () => {
+      let outcome: FollowupOutcome | undefined;
+      try {
+        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token);
+      } catch {
+        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, LYRICS_UNAVAILABLE));
+      }
+      if (outcome !== undefined) {
+        recordFollowup(ctx, requestId, "lyrics_initial", outcome);
+      }
+    })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
   ctx.waitUntil((async () => {
@@ -105,10 +136,8 @@ export async function interaction(
     }
     if (!result) return;
     const { message, components } = typeof result === "string" ? { message: refusalContent(result) } : result;
-    try {
-      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, message, components)) return;
-    } catch { /* the binding may be unavailable */ }
-    console.warn(JSON.stringify({ event: "music_followup_failed", request_id: requestId }));
+    const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
+    recordFollowup(ctx, requestId, "card_reply", outcome);
   })());
   return Response.json({ type: 6 });
 }

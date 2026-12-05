@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::Value;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::ActionExecutor;
 
@@ -28,6 +29,7 @@ pub struct MemberAccess {
     user_id: u64,
     owner: bool,
     permissions: u64,
+    voice_eligible: bool,
     pub role_ids: Vec<String>,
 }
 
@@ -70,6 +72,13 @@ impl MemberAccess {
             user_id,
             owner,
             permissions,
+            voice_eligible: matches!(member.get("pending"), None | Some(Value::Bool(false)))
+                && match member.get("communication_disabled_until") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(until)) => OffsetDateTime::parse(until, &Rfc3339)
+                        .is_ok_and(|until| until <= OffsetDateTime::now_utc()),
+                    _ => false,
+                },
             role_ids,
         })
     }
@@ -172,17 +181,40 @@ impl MemberAccess {
         let Some(expected) = channel_id.parse::<u64>().ok().filter(|id| *id != 0) else {
             return Ok(false);
         };
-        let channel = tokio::time::timeout(
+        let Some(channel) = Self::fetch_channel(executor, expected).await? else {
+            return Ok(false);
+        };
+        self.permits_channel(&channel, expected, post)
+    }
+
+    async fn fetch_channel(
+        executor: &ActionExecutor,
+        expected: u64,
+    ) -> Result<Option<Value>, AccessUnavailable> {
+        tokio::time::timeout(
             Duration::from_secs(5),
             executor.get_json_checked(&format!("/channels/{expected}")),
         )
         .await
         .map_err(|_| AccessUnavailable)?
-        .map_err(|_| AccessUnavailable)?;
-        let Some(channel) = channel else {
+        .map_err(|_| AccessUnavailable)
+    }
+
+    /// Scheduled voice and stage events need a matching, joinable channel.
+    pub async fn permits_event_channel(
+        &self,
+        executor: &ActionExecutor,
+        channel_id: u64,
+        kind: u64,
+    ) -> Result<bool, AccessUnavailable> {
+        if !self.voice_eligible || !matches!(kind, 2 | 13) {
+            return Ok(false);
+        }
+        let Some(channel) = Self::fetch_channel(executor, channel_id).await? else {
             return Ok(false);
         };
-        self.permits_channel(&channel, expected, post)
+        Ok(channel["type"].as_u64() == Some(kind)
+            && self.permits_channel(&channel, channel_id, false)?)
     }
 
     fn permits_channel(

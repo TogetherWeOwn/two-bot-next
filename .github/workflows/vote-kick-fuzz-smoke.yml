@@ -5,8 +5,6 @@ name: vote_kick fuzz smoke
 # seed corpus: no secrets, no deployment, no write to the repository.
 
 on:
-  push:
-    branches: [ci/vote-kick-fuzz-smoke]
   workflow_dispatch:
 
 permissions: {}

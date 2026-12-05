@@ -787,10 +787,11 @@ switches permit it and omits the hosted-baseline comparison. Check the actual
 runner label before using a probe result because a closed cutoff falls back to
 GitHub runners.
 
-Fuzz compilation uses sccache for Rust compiler outputs on the existing trusted
-cache scope. Each PR's writes stay on its merge ref. A failed cache startup
-probe leaves the compiler unwrapped. The SBOM image scan still builds without
-shared caches, and the benchmark keeps its existing Cargo cache.
+Fuzz and coverage compilation use sccache on the trusted cache scope. PRs
+into `main` can restore compiler outputs. Only `main` writes them. A failed
+startup probe leaves the compiler unwrapped. The runtime image, Worker npm
+downloads and benchmark Cargo cache also save only on `main`. The SBOM image
+scan builds without a shared cache.
 
 This contract is for a **public repository**. GitHub's
 [standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)

@@ -7,12 +7,15 @@ It is not a full-bot or real-guild soak, and cannot authorize a production resiz
 
 ## Reproduce
 
-The non-required **pipeline benchmark** workflow runs on changes to its driver,
-comparator or baseline, supports `workflow_dispatch` once merged, and is called
-by the existing **nightly** workflow. It is not part of required `check`.
-It selects standard GitHub-hosted `ubuntu-latest` explicitly under the
+The **pipeline benchmark** workflow runs on PR changes to the gateway pipeline,
+heartbeat replay, dispatch persistence, benchmark tooling, Rust toolchain,
+fixtures or baseline. The weekly **nightly** workflow covers broader Rust
+changes, including lockfile-only changes. Use `workflow_dispatch` for an
+on-demand baseline. The benchmark is outside required `check`.
+PR and scheduled runs use standard GitHub-hosted `ubuntu-latest` under the
 [public runner contract](ci-security.md#public-hosted-runner-contract), with an ephemeral Rust job container and
 job-private Postgres service DNS, without publishing host ports; never staging/production.
+The manual `blacksmith_probe` input selects the pilot runner on `main`.
 The workflow uploads the JSON report and tested head SHA, including on failure.
 
 Pull-request and manual runs also upload `gateway-heartbeat-replay.json`. This

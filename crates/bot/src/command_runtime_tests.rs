@@ -77,8 +77,12 @@ mod giveaway_countdown_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "home_stats_acceptance_tests.rs"]
+mod home_stats_acceptance_tests;
 #[path = "mod_preflight_acceptance.rs"]
 mod mod_preflight_acceptance;
+#[path = "next_event_acceptance_tests.rs"]
+mod next_event_acceptance_tests;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
@@ -984,6 +988,7 @@ async fn activation_boot_resumed_uses_current_clearance_and_checks_identity() {
                     "reopen",
                     "welcome-preview",
                     "game-mix",
+                    "next-event",
                     "mod-preflight"
                 ],
                 "unrelated core commands remain; uncleared surfaces are replaced"
@@ -1112,7 +1117,8 @@ async fn activation_boot_from_env_fixture() {
                 "privacy",
                 "reopen",
                 "welcome-preview",
-                "game-mix"
+                "game-mix",
+                "next-event"
             ]
         );
         assert!(!runtime.router().gates().moderation);
@@ -6065,6 +6071,7 @@ fn production_router_matches_composed_production_wiring() {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
             HandlerId::ScorecardAttendance,
             HandlerId::AutomationAdmin,
             HandlerId::AutomationCustom,

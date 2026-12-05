@@ -107,7 +107,8 @@ class RecoveryWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "output"
             refused_inputs = (
-                {"EVENT_NAME": "workflow_run", "WORKFLOW_RUN_SHA": "a" * 40},
+                {"EVENT_NAME": "workflow_run", "WORKFLOW_RUN_SHA": "a" * 40,
+                 "WORKFLOW_RUN_PATH": ".github/workflows/deploy-staging.yml", "WORKFLOW_RUN_CONCLUSION": "success"},
                 {"EVENT_NAME": "schedule"}, {"GITHUB_REPOSITORY": "fork/two-bot-next"},
                 {"GITHUB_REPOSITORY_ID": "1"}, {"GITHUB_REF": "refs/heads/other"},
                 {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_RUN_ATTEMPT": "2"},

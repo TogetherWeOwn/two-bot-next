@@ -2,6 +2,8 @@
 """Offline tests for music-deploy.py and the committed production music config."""
 
 import contextlib
+import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -76,6 +78,45 @@ def player_evidence():
 
 
 class MusicDeployTest(unittest.TestCase):
+    def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
+        version_id = "00000000-0000-4000-8000-000000000001"
+        intended = {"count": 2, "sha256": "a" * 64}
+        different = {"count": 2, "sha256": "b" * 64}
+        env = {"EXPECTED_CATALOGUE": "2:" + "a" * 64, "MUSIC_CATALOGUE_HMAC": "a" * 64,
+               "MUSIC_CATALOGUE_ORIGIN": "https://music.example.com", "GITHUB_STEP_SUMMARY": ""}
+        for account, search, served_id, mode, error in (
+                (intended, intended, version_id, "valid", None),
+                (different, intended, version_id, "valid", "counts or digests differ"),
+                (intended, different, version_id, "valid", "counts or digests differ"),
+                (intended, intended, "other", "valid", "could not verify the serving Worker"),
+                (intended, intended, version_id, "unsigned", "receipt authentication failed"),
+                (intended, intended, version_id, "replayed", "receipt authentication failed"),
+                (intended, intended, version_id, "tampered", "receipt authentication failed"),
+                ({**intended, "private": "canary"}, intended, version_id, "valid", "malformed catalogue evidence")):
+            def open_probe(request):
+                raw = json.dumps({"account": account, "search": search}).encode()
+                nonce = request.get_header("X-music-nonce") if mode != "replayed" else "0" * 32
+                message = f"two-music-catalogue-receipt-v1\n{nonce}\n{served_id}\n".encode() + raw
+                response = io.BytesIO(raw + b" " if mode == "tampered" else raw)
+                response.status = 200
+                response.headers = {"x-music-version-id": served_id}
+                if mode != "unsigned":
+                    response.headers["x-music-receipt-mac"] = hmac.digest(
+                        bytes.fromhex(env["MUSIC_CATALOGUE_HMAC"]), message, "sha256").hex()
+                return response
+
+            live = {**version(), "id": version_id}
+            stdout = io.StringIO()
+            verdict = self.assertRaisesRegex(music.Refused, error) if error else contextlib.nullcontext()
+            with (mock.patch.dict("os.environ", env), mock.patch.object(music, "served", return_value=live),
+                  mock.patch.object(music, "proven"), mock.patch.object(music, "_open", side_effect=open_probe),
+                  contextlib.redirect_stdout(stdout)):
+                with verdict:
+                    music.verify_catalogue("staging", SHA, REPO)
+                if not error:
+                    self.assertEqual(json.loads(stdout.getvalue()), dict.fromkeys(("account", "search", "intended"), intended))
+                self.assertNotIn("canary", stdout.getvalue())
+
     def test_single_version_refuses_splits(self):
         self.assertEqual(music.single_version({"versions": [{"version_id": "v1", "percentage": 100}]}), "v1")
         for status in ({}, {"versions": []}, {"versions": [{"version_id": "v1", "percentage": 90}]},
@@ -192,6 +233,29 @@ class MusicDeployTest(unittest.TestCase):
                     mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
+
+    def test_reviewed_inactive_exit_requires_the_same_live_record_in_both_reads(self):
+        approved = hashlib.sha256(f"{NS}:{APP}:{S2}:2026-01-02T03:04:05+00:00".encode()).hexdigest()
+        inactive = player(S2, state="inactive")
+        direct = f"{APP_PATH}/instances/{S2}"
+        evidence = player_evidence() | {INSTANCES: envelope([player(S1), inactive]), direct: envelope(inactive)}
+        with mock.patch.object(music, "FIRST_LAUNCH_INACTIVE_EXIT", approved, create=True), \
+                mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+            music.verify_player_exits(NS, APP)
+            rejected = (
+                {direct: envelope(player(S2, state="inactive", stopped="2026-01-02T03:04:06Z"))},
+                {direct: envelope(player(S2, state="running"))},
+                {direct: envelope(player(S2, state="stopped"))},
+                {direct: envelope(player(S2, state="inactive", started_at=STOP))},
+                {direct: envelope(player(S2, state="inactive", location="ENAM"))},
+                {INSTANCES: envelope([player(S1, state="inactive"), inactive])},
+                {INSTANCES: envelope([player(S1)])},
+            )
+            for overrides in rejected:
+                with self.subTest(overrides=overrides), \
+                        mock.patch.object(music, "cloudflare_evidence", side_effect=(evidence | overrides).__getitem__), \
+                        self.assertRaises(music.Refused):
+                    music.verify_player_exits(NS, APP)
 
     def test_persisted_player_missing_from_list_needs_a_direct_exit_record(self):
         evidence = player_evidence() | {INSTANCES: envelope([player(S1)])}

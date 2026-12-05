@@ -222,9 +222,9 @@
       "options": [
         {
           "name": "kind",
-          "description": "Which picker to reopen.",
+          "description": "Which picker to reopen. Omit to use the current onboarding mode.",
           "type": "string",
-          "required": true,
+          "required": false,
           "min_value": null,
           "max_value": null,
           "max_length": null,

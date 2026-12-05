@@ -80,6 +80,7 @@ mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
+mod home_stats_command;
 #[cfg(test)]
 mod hotpath_settings_test_support;
 mod interaction_admission;
@@ -116,6 +117,7 @@ mod moderation_release_cli;
 mod music_callback;
 mod music_capture;
 mod n8n_webhook;
+mod next_event_command;
 #[cfg(test)]
 mod observability_event_conformance_tests;
 mod onboarding;
@@ -777,6 +779,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let token = token.to_owned();
         let failure_slot = state.failure.clone();
         let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
+        let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
@@ -1187,6 +1190,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
+                    if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
+                        let _ = statbot_capture_writers.set(writers);
+                    }
                     // Voice-room game names need GUILD_PRESENCES; record
                     // whether this boot requested it so a missing game
                     // rename is diagnosable from logs alone (the flag may

@@ -11,8 +11,8 @@
 //! The missing behavior: `accepts_interaction` takes GamePicker and
 //! SessionPicker components only, and several picker replies tell the
 //! member to "open the menu and try again" — but no command opens a menu.
-//! The fix routes ONE self-service slash command (`/reopen`, kind
-//! games/session — invocation shape pinned in the core crate's frozen
+//! The fix routes ONE self-service slash command (`/reopen`, optional
+//! games/session kind — invocation shape pinned in the core crate's
 //! `onboarding_reopen_picker_acceptance`) through the EXISTING onboarding
 //! pipeline:
 //!
@@ -24,6 +24,7 @@
 //!   picks through the existing `picker_components` renderer — games where
 //!   the game picker is live (legacy/anchor, mirroring the component gates),
 //!   session where the session picker is live (session mode);
+//! - omitting kind opens the picker enabled by the current mode;
 //! - opening a menu is read-only: zero role grants/removals, channel posts,
 //!   funnel/prompt records, invites or voice moves;
 //! - disabled/unavailable kinds, malformed invocations and failed lookups
@@ -154,11 +155,15 @@ fn reopen(kind: &str) -> Interaction {
 }
 
 fn reopen_with_options(options: Value) -> Interaction {
+    reopen_with_data(json!({"id": "444", "name": "reopen", "type": 1, "options": options}))
+}
+
+fn reopen_with_data(data: Value) -> Interaction {
     serde_json::from_value(json!({
         "attachment_size_limit": 10485760, "application_id": "111", "authorizing_integration_owners": {"0": "22"},
         "id": "333", "token": "mock-callback", "type": 2, "version": 1, "guild_id": "22",
         "member": member_value("44", false),
-        "data": {"id": "444", "name": "reopen", "type": 1, "options": options},
+        "data": data,
     }))
     .expect("valid reopen slash fixture")
 }
@@ -283,6 +288,16 @@ async fn assert_zero_menu_effects(db: &TestSchema, mock: &MockRest) {
         posts(mock).is_empty(),
         "opening a menu posts no welcome/farewell"
     );
+    for request in mock.requests() {
+        assert!(
+            request.method == "GET"
+                || (request.method == "POST" && request.path.ends_with("/callback"))
+                || (request.method == "PATCH" && request.path.ends_with("/messages/@original")),
+            "unexpected write while opening a menu: {} {}",
+            request.method,
+            request.path
+        );
+    }
     assert_eq!(
         event_count(db).await,
         0,
@@ -429,6 +444,52 @@ async fn reopen_session_menu_lists_current_configured_choices() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
+async fn reopen_without_kind_opens_the_current_modes_picker_privately() {
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let shooters = role_id_for("shooters");
+        let session_picks = build_session_picks("10", "11");
+        let games = picker_components(Some(PickerKind::Games), &[shooters.as_str()], &[]);
+        let session = picker_components(Some(PickerKind::Session), &[], &session_picks);
+        for (mode, expected) in [
+            ("legacy", &games),
+            ("anchor", &games),
+            ("session", &session),
+        ] {
+            let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState {
+                roles: HashSet::from([shooters.clone()]),
+                ..ReopenDiscordState::default()
+            })))
+            .await;
+            let runtime = runtime(&db.pool, &mock, &vars(mode, false));
+            let interaction = reopen_with_data(json!({"id": "444", "name": "reopen", "type": 1}));
+            assert!(
+                runtime.accepts_interaction(&interaction),
+                "capture in {mode}"
+            );
+            runtime.handle(job(interaction), NOW).await.unwrap();
+
+            assert_deferred_first(&mock);
+            let body = single_edit_body(&mock);
+            assert_mention_safe(&body);
+            assert_eq!(
+                body["components"],
+                serde_json::to_value(expected).unwrap(),
+                "bare /reopen uses the current mode's picker ({mode})"
+            );
+            assert_zero_menu_effects(&db, &mock).await;
+        }
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 // RED at baseline: no capture, no menus. Every open re-reads the member —
 // a stale role snapshot from an earlier open must not leak into a later one.
 #[tokio::test]
@@ -489,7 +550,11 @@ async fn reopen_games_rereads_roles_on_every_open() {
 async fn reopen_disabled_kind_guides_without_a_menu() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
-        for (mode, kind) in [("session", "games"), ("legacy", "session")] {
+        for (mode, kind) in [
+            ("session", "games"),
+            ("legacy", "session"),
+            ("anchor", "session"),
+        ] {
             let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState::default()))).await;
             let runtime = runtime(&db.pool, &mock, &vars(mode, false));
             runtime.handle(job(reopen(kind)), NOW).await.unwrap();
@@ -525,14 +590,22 @@ async fn reopen_disabled_kind_guides_without_a_menu() {
     }
 }
 
-// RED at baseline: no capture, so malformed invocations vanish silently
-// instead of guiding. The guidance names both valid choices.
+// Malformed options receive private guidance that names both valid choices.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_missing_or_unknown_kind_names_both_choices() {
+async fn reopen_malformed_options_name_both_choices() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
-        for options in [Value::Array(vec![]), kind_option("ranked")] {
+        for options in [
+            kind_option("ranked"),
+            kind_option(""),
+            json!([{"name": "kind", "type": 5, "value": true}]),
+            json!([{"name": "other", "type": 3, "value": "games"}]),
+            json!([
+                {"name": "kind", "type": 3, "value": "games"},
+                {"name": "kind", "type": 3, "value": "session"},
+            ]),
+        ] {
             let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState::default()))).await;
             let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
             runtime

@@ -96,6 +96,20 @@ fn layouts_match_fixtures_and_discord_limits() {
 }
 
 #[test]
+fn absent_art_and_placeholder_use_the_text_only_fixture() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+    card.placeholder = None;
+    card.accent = Accent::Cover;
+    card.track.as_mut().unwrap().cover_dominant_color = Some("#9090d0");
+    let rendered = render(&card);
+    validate(&rendered.body, REVISION);
+    assert!(!rendered.art_contract_failure);
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/card_playing_malformed.json")).unwrap();
+    assert_eq!(rendered.body, expected);
+}
+
+#[test]
 fn image_urls_are_used_exactly_as_returned() {
     let thumbnail = |art| {
         let mut card = card(Status::Playing, track(art, Source::Queue));

@@ -11,16 +11,21 @@ type Worker = GuildRoomWorker<Arc<Store>, Http>;
 
 /// The read result's channel references.
 fn room_ids(reply: Option<MyRoomsReply>) -> Option<Vec<u64>> {
-    reply.map(|reply| reply.rooms)
+    reply.map(|reply| {
+        reply
+            .rooms
+            .into_iter()
+            .map(|room| room.channel_id)
+            .collect()
+    })
 }
 
-/// Discovery returns channel references only: no privacy word or ACL
-/// classification may appear in a listed row.
+/// Discovery does not classify room access.
 fn assert_unlabelled(row: &str) {
     let lower = row.to_ascii_lowercase();
     assert!(
         !lower.contains("public") && !lower.contains("private"),
-        "channel reference only, no privacy label: {row}"
+        "no privacy label: {row}"
     );
 }
 
@@ -255,6 +260,7 @@ fn read_runtime(
         while let Some(command) = rx.recv().await {
             backpressure.release_for(&command);
             apply_command(&mut worker, command, 0, &backpressure);
+            worker.drive_staged_ownership(0).await;
         }
         worker
     });
@@ -394,6 +400,81 @@ async fn myroom_uses_authenticated_current_owner_not_original_creator_or_another
         );
     }
     assert_read_only(fixture).await;
+}
+
+#[tokio::test]
+async fn myroom_counts_connected_accounts_and_observes_limit_updates() {
+    let fixture = read_fixture().await;
+    let initial = read(&fixture.runtime, MEMBER).await;
+    assert!(response_text(&initial).contains("<#500> · 0 connected · 8-seat limit"));
+
+    // Both accounts actually occupy a seat, regardless of bot classification.
+    let bot = 7_000_000_000_000_000_001;
+    let unknown = 7_000_000_000_000_000_002;
+    fixture.live.voice_update(bot, Some(500), Some(true));
+    fixture.live.voice_update(unknown, Some(500), None);
+    let occupied = read(&fixture.runtime, MEMBER).await;
+    let text = response_text(&occupied);
+    assert!(
+        text.contains("<#500> · 2 connected · 8-seat limit"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&bot.to_string()) && !text.contains(&unknown.to_string()),
+        "{text}"
+    );
+
+    fixture.live.voice_update(unknown, Some(501), None);
+    fixture.live.voice_update(bot, None, Some(true));
+    let mut updated = channel(500, 2, Some(CATEGORY));
+    updated.user_limit = Some(0);
+    fixture.live.upsert_channel(updated);
+    let changed = read(&fixture.runtime, MEMBER).await;
+    let text = response_text(&changed);
+    assert!(
+        text.contains("<#500> · 0 connected · Unlimited seats"),
+        "{text}"
+    );
+    assert!(
+        text.contains("<#501> · 1 connected · 8-seat limit"),
+        "{text}"
+    );
+    assert_read_only(fixture).await;
+}
+
+#[tokio::test]
+async fn myroom_capacity_follows_committed_ownership_transfer() {
+    let (live, store, http, trace) = owned_room();
+    let store = Arc::new(store);
+    let worker = GuildRoomWorker::load(live.clone(), store.clone(), http)
+        .await
+        .unwrap();
+    let (runtime, task) = read_runtime(live, store.clone(), trace, worker);
+    let room_line = "<#500> · 2 connected · 8-seat limit";
+    assert!(response_text(&read(&runtime, MEMBER).await).contains(room_line));
+    assert!(!response_text(&read(&runtime, OTHER).await).contains("<#500>"));
+
+    let transfer = runtime
+        .run_ownership(
+            GUILD,
+            MEMBER,
+            false,
+            OwnershipCommand::Transfer { target_id: OTHER },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        transfer,
+        format!("Transferred ownership of this room to <@{OTHER}>.")
+    );
+    assert_eq!(store.rooms.lock().unwrap()[&500].owner_id, OTHER);
+
+    let former_owner = read(&runtime, MEMBER).await;
+    assert_eq!(response_text(&former_owner), myroom_render(&[], None));
+    let new_owner = read(&runtime, OTHER).await;
+    assert!(response_text(&new_owner).contains(room_line));
+    drop(runtime);
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -716,6 +797,11 @@ async fn myroom_queued_read_disconnects_before_dispatch_then_reconnect_reads_new
     }]);
     let mut initial = command_snapshot();
     initial.channels.push(closed);
+    initial.members.push(VoiceMember {
+        member_id: OTHER,
+        channel_id: 500,
+        bot: Some(false),
+    });
     live.publish(initial);
     let mut worker = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace.clone()))
         .await
@@ -739,9 +825,13 @@ async fn myroom_queued_read_disconnects_before_dispatch_then_reconnect_reads_new
         apply_command(&mut worker, command, 0, &backpressure);
     });
     assert_eq!(
-        room_ids(initial_rooms),
-        Some(vec![500]),
-        "closed initial generation is still listed"
+        initial_rooms.unwrap().rooms,
+        vec![MyRoom {
+            channel_id: 500,
+            connected: 1,
+            user_limit: Some(8),
+        }],
+        "the closed room has capacity facts from the initial generation"
     );
 
     let (disconnected_response, ()) = tokio::join!(read(&runtime, MEMBER), async {
@@ -753,6 +843,7 @@ async fn myroom_queued_read_disconnects_before_dispatch_then_reconnect_reads_new
     });
     let disconnected_text = response_text(&disconnected_response).to_ascii_lowercase();
     assert!(!disconnected_text.contains("<#500>"), "{disconnected_text}");
+    assert!(!disconnected_text.contains("connected") && !disconnected_text.contains("seat"));
     assert!(
         disconnected_text.contains("try again") || disconnected_text.contains("unavailable"),
         "{disconnected_text}"
@@ -762,7 +853,9 @@ async fn myroom_queued_read_disconnects_before_dispatch_then_reconnect_reads_new
     // The new generation is explicitly open. Nothing from the earlier
     // generation's Connect deny may surface in this read result.
     let mut replacement = command_snapshot();
-    replacement.channels.push(channel(500, 2, Some(CATEGORY)));
+    let mut open = channel(500, 2, Some(CATEGORY));
+    open.user_limit = Some(3);
+    replacement.channels.push(open);
     live.publish(replacement);
     let (new_rooms, ()) = tokio::join!(runtime.run_myrooms(GUILD, MEMBER), async {
         let command = rx.recv().await.expect("fresh read after reconnect");
@@ -785,6 +878,7 @@ async fn myroom_queued_read_disconnects_before_dispatch_then_reconnect_reads_new
         .find(|line| line.contains("<#500>"))
         .unwrap();
     assert_unlabelled(row);
+    assert_eq!(row, "<#500> · 0 connected · 3-seat limit");
     drop(runtime);
     assert!(
         rx.recv().await.is_none(),
@@ -825,6 +919,7 @@ fn complete_rows(text: &str, expected: &BTreeSet<u64>) -> BTreeSet<u64> {
         assert!(expected.contains(&id), "only owned room ids: {line}");
         assert!(shown.insert(id), "no duplicate room: {line}");
         assert_unlabelled(line);
+        assert_eq!(line, format!("<#{id}> · 0 connected · 8-seat limit"));
     }
     shown
 }
@@ -836,8 +931,7 @@ async fn myroom_many_long_ids_complete_at_whole_row_boundary_with_omitted_accoun
     // mention will be cut mid-row. RoomHttp's private loopback
     // constructor is not accessible here: this pins its real responder input,
     // not an observed RoomHttp transport request.
-    // Unlabelled 19-digit rows are 23 scalars each, so 100 of them exceed the
-    // 2000-scalar budget and force a bounded omission.
+    // 100 capacity rows with 19-digit IDs exceed the 2000-scalar budget.
     let ids: BTreeSet<u64> = (0..100)
         .map(|index| 1_000_000_000_000_000_000 + index)
         .collect();

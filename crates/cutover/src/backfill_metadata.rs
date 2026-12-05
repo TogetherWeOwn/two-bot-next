@@ -29,6 +29,8 @@ pub struct HistoryChannel {
 
 #[derive(Debug, Error)]
 pub enum HistoryError {
+    #[error("production capture readiness unavailable")]
+    CaptureUnavailable,
     #[error("invalid or non-advancing history page or cursor")]
     Invalid,
     #[error("history cursor advanced concurrently; resume from the checkpoint")]

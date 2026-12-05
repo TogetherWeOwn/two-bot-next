@@ -62,10 +62,14 @@ use std::sync::OnceLock;
 use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
-    core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, PERM_MODERATE_MEMBERS,
+    core_commands, merge_registry, next_event_command, CommandDefinition, CustomCommand,
+    MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, NEXT_EVENT_COMMAND,
+    PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -155,12 +159,14 @@ pub const DARK_RESERVED_NAMES: &[&str] =
 pub enum HandlerId {
     Rank,
     Leaderboard,
+    NextEvent,
     Help,
     Privacy,
     Reopen,
     WelcomePreview,
     GameMix,
     GamePrice,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -481,6 +487,7 @@ pub struct InteractionRouter {
     lobby_beacon: OnceLock<()>,
     music: OnceLock<bool>,
     music_published: AtomicBool,
+    home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -511,6 +518,7 @@ impl InteractionRouter {
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
             music_published: AtomicBool::new(false),
+            home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -582,6 +590,24 @@ impl InteractionRouter {
     /// Publish `/music` and yield it to the bot-crate music handler.
     pub fn enable_music(&self, lyrics: bool) {
         let _ = self.music.set(lyrics);
+    }
+
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
+    }
+
+    #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
     }
 
     /// A saved custom `/music` can share the name, so confirm the built-in
@@ -705,8 +731,12 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
         ] {
             register(id);
+        }
+        if next_event_guild(gates.configured_guild) {
+            register(HandlerId::NextEvent);
         }
         if member_present {
             register(HandlerId::TempbanList);
@@ -987,6 +1017,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
+            NEXT_EVENT_COMMAND => Row {
+                handler: HandlerId::NextEvent,
+                gate: RowGate::Always,
+                permission_refusal: None,
+            },
             // Next-only discovery surface: always on, open to
             // everyone, answered from the live publish set.
             "help" => Row {
@@ -1021,6 +1056,11 @@ impl InteractionRouter {
             },
             "game-mix" => Row {
                 handler: HandlerId::GameMix,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
+            "stats" if self.home_stats_enabled() => Row {
+                handler: HandlerId::HomeStats,
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
@@ -1111,7 +1151,9 @@ impl InteractionRouter {
             _ => return None,
         };
 
-        if !self.guild_ok(guild_id) {
+        if !self.guild_ok(guild_id)
+            || (row.handler == HandlerId::NextEvent && !next_event_guild(guild_id))
+        {
             return Some(SlashOutcome::Ignore);
         }
         let pilot_enabled =
@@ -1234,6 +1276,7 @@ impl InteractionRouter {
     fn all_builtin_names() -> HashSet<String> {
         core_commands()
             .iter()
+            .chain(std::iter::once(&next_event_command()))
             .chain(std::iter::once(&scorecard_attendance_command()))
             .chain(automation_commands().iter())
             .chain(announcement_commands().iter())
@@ -1257,6 +1300,9 @@ impl InteractionRouter {
         }
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
+        }
+        if self.home_stats_enabled() {
+            reserved.insert("stats".to_owned());
         }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
@@ -1383,7 +1429,10 @@ impl InteractionRouter {
         custom: &[CustomCommand],
         withhold_builtin: Option<&str>,
     ) -> Result<MergedRegistry, RegistryError> {
-        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(6);
+        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(7);
+        if next_event_guild(self.gates.configured_guild) {
+            extra.push(vec![next_event_command()]);
+        }
         if self.gates.scorecard {
             extra.push(vec![scorecard_attendance_command()]);
         }
@@ -1484,8 +1533,19 @@ impl InteractionRouter {
                 .permissions(PERM_MODERATE_MEMBERS),
             );
         }
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
+        }
         Ok(merged)
     }
+}
+
+/// Staging uses the same command with its own guild-scoped mirror and REST reads.
+#[must_use]
+pub fn next_event_guild(guild_id: Option<u64>) -> bool {
+    guild_id.is_some_and(|id| {
+        LIVE_GUILD_ID.parse::<u64>() == Ok(id) || STAGING_GUILD_ID.parse::<u64>() == Ok(id)
+    })
 }
 
 #[cfg(test)]
@@ -2202,7 +2262,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Catalogue } from "./index.ts";
 import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
@@ -8,13 +9,15 @@ import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnab
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 import { SNOWFLAKE } from "./discord-ids.ts";
-import type { DiscordFollowups } from "./discord-followups.ts";
+import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyPage, historyRequest, queueComponents, queueControl, trackTitle } from "./history.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
 export interface MusicEnv extends LyricsEnv {
   DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
+  CATALOGUE: DurableObjectNamespace<Catalogue>;
+  MUSIC_SIMILAR_AUTOPLAY?: string;
   LISTENBRAINZ_TOKEN?: string;
   MUSIC_HISTORY?: string;
   MUSIC_DJ_ROLE_ID?: string;
@@ -52,6 +55,7 @@ function fail(reason: string): never {
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
 type AutoplayMode = "off" | "similar" | "radio";
+type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
@@ -509,19 +513,36 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return now < press.until && this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length === 1;
   }
 
-  /** Start an ephemeral view only for a live card and a member in its voice channel. */
-  async lyricView(press: Press, token: string): Promise<void> {
+  /** Report the initial ephemeral edit to the HTTP caller while the live view continues here. */
+  async lyricView(press: Press, token: string): Promise<FollowupOutcome | undefined> {
     const { guild, identity, channel, user, message } = press;
     const app = this.env[`MUSIC_BOT_APP_${identity}`];
     if (!app || !lyricsEnabled(this.env) || !this.#claimPress(press)) return;
-    const edit = (text: string, initial = true) => this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, initial);
     const marker = press.customId.split(":")[1] ?? "";
     const [slot] = this.#rows<Slot>(`SELECT slots.* FROM slots JOIN cards USING (identity, epoch, channel)
       WHERE identity = ? AND channel = ? AND marker = ? AND message = ? AND ended IS NULL
       AND expires > ? AND stopping = 0 AND identity <= ?`, identity, channel, marker, message, Date.now(), poolSize(this.env));
-    if (!slot) { await edit(ENDED); return; }
     const key = `${identity}:${user}`;
-    if (this.#lyricViews.has(key) || this.#lyricViews.size >= 8) { await edit(LYRICS_UNAVAILABLE); return; }
+    let settleInitial: (outcome: FollowupOutcome | undefined) => void = () => {};
+    const first = new Promise<FollowupOutcome | undefined>((resolve) => { settleInitial = resolve; });
+    const edit = async (text: string, initial: boolean) => {
+      if (!initial) return this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, false);
+      try {
+        const outcome = await this.env.DISCORD_FOLLOWUPS.editLyricsOutcome(app, token, text);
+        settleInitial(outcome);
+        return outcome === "success";
+      } catch {
+        settleInitial("rpc_failure");
+        throw new Error("lyrics follow-up RPC failed");
+      }
+    };
+    // A playback failure before the first edit makes the fallback the initial delivery.
+    // Later fallbacks preserve the first result already reported to the caller.
+    const fallback = () => edit(LYRICS_UNAVAILABLE, true).catch(() => false);
+    if (!slot || this.#lyricViews.has(key) || this.#lyricViews.size >= 8) {
+      await edit(slot ? LYRICS_UNAVAILABLE : ENDED, true).catch(fallback);
+      return first;
+    }
     this.#lyricViews.add(key);
     this.ctx.waitUntil((async () => {
       const bot = this.#bot(identity);
@@ -532,11 +553,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           identity, room.epoch, Date.now(), poolSize(this.env));
         return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
       }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
-    })().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
+    })().catch(fallback).finally(() => {
+      settleInitial(undefined);
+      this.#lyricViews.delete(key);
+    }));
+    return first;
   }
 
   async #play(body: Uint8Array): Promise<Response> {
-    const reply = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+    const headers = { "cache-control": "no-store" };
+    const reply = (status: number) => new Response(null, { status, headers });
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
@@ -550,14 +576,25 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
-    if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
+    const pool = poolSize(this.env);
+    if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
       const metadata = await listenMetadata(this.env, recording);
       const duration = metadata?.durationMs;
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
-      if ("busy" in grant) return reply(409);
+      if ("busy" in grant) {
+        // Confirm capacity after allocation: expired, stopping and draining leases can also deny a grant.
+        const now = Date.now();
+        const { occupied } = this.sql.exec<{ occupied: number }>(
+          `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
+             AND expires > ? AND stopping = 0 AND NOT EXISTS (SELECT 1 FROM slots WHERE channel = ?)`,
+          pool, now, channel).one();
+        // The relay strips 4xx bodies. Only 204 acknowledges an enqueue.
+        if (occupied === pool && expires > now) return Response.json({ kind: "pool_busy" }, { headers });
+        return reply(409);
+      }
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
@@ -586,7 +623,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
         || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
         || (action === "queue" || lyrics ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
-        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
+        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS
+        || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
@@ -671,22 +709,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       autoplay_mode, accent: row.accent };
   }
 
-  autoplayRevision(identity: number, epoch: number): number | null {
-    return this.#autoplayRevision(identity, epoch, Date.now() + 1);
+  autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
+    return this.#autoplayRevision(identity, epoch, Date.now() + 1, mode);
   }
 
-  #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
+  #autoplayRevision(identity: number, epoch: number, expires: number, mode: ActiveAutoplay): number | null {
+    if (mode !== "radio" && (mode !== "similar" || this.env.MUSIC_SIMILAR_AUTOPLAY !== "1")) return null;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
-    // Similar has no candidates until the local catalogue picker is wired.
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING.radio)[0]?.revision ?? null;
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING[mode])[0]?.revision ?? null;
   }
 
-  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, mode: ActiveAutoplay = "radio"): number | null {
     this.#bind(guild);
     const expires = Date.now() + AUTOPLAY_TURN_MS;
     if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
-      || this.#autoplayRevision(identity, epoch, expires) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+      || this.#autoplayRevision(identity, epoch, expires, mode) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
     return expires;
   }

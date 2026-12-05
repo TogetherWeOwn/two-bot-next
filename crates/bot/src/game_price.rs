@@ -29,6 +29,7 @@ const QUICKSTART_LINK: &str = concat!(
 const TIMEOUT: Duration = Duration::from_secs(3);
 const TTL: Duration = Duration::from_secs(60);
 const MISS_INTERVAL: Duration = Duration::from_secs(3);
+const CACHE_CAPACITY: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -180,11 +181,19 @@ impl PriceLookup {
         }
         if result.is_ok() || result == Err(Failure::NotFound) {
             let mut cache = self.cache.lock().await;
-            if cache.replies.len() < 128 {
-                cache
+            if cache.replies.len() >= CACHE_CAPACITY {
+                let oldest = cache
                     .replies
-                    .insert(title.to_owned(), (Instant::now(), result.clone()));
+                    .iter()
+                    .min_by_key(|(_, (inserted_at, _))| *inserted_at)
+                    .map(|(title, _)| title.clone());
+                if let Some(title) = oldest {
+                    cache.replies.remove(&title);
+                }
             }
+            cache
+                .replies
+                .insert(title.to_owned(), (Instant::now(), result.clone()));
         }
         (result, false)
     }

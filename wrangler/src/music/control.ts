@@ -9,16 +9,19 @@ const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle", "previous"
 export type PlayerCommand =
   | { action: typeof SIMPLE_ACTIONS[number] | "status" | "reverse_queue" | "clear_queue" }
   | { action: "remove"; from: number }
+  | { action: "remove_mine"; invoked_at_ms: number }
   | { action: "move"; from: number; to: number }
   | { action: "seek"; seconds: number }
   | { action: "loop"; mode: "off" | "track" | "queue" };
 
 export function playerCommand(action: unknown, fields: Record<string, unknown>): PlayerCommand | undefined {
-  const { from, to, mode, seconds } = fields;
+  const { from, to, mode, seconds, invoked_at_ms } = fields;
   const count = Object.keys(fields).length;
   const position = (value: unknown): value is number =>
     typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100;
   if (action === "remove" && count === 1 && position(from)) return { action, from };
+  if (action === "remove_mine" && count === 1 && typeof invoked_at_ms === "number"
+    && Number.isSafeInteger(invoked_at_ms) && invoked_at_ms > 0) return { action, invoked_at_ms };
   if (action === "move" && count === 2 && position(from) && position(to)) return { action, from, to };
   if (action === "seek" && count === 1 && typeof seconds === "number"
     && Number.isInteger(seconds) && seconds >= 0 && seconds <= 1200) return { action, seconds };
@@ -61,7 +64,7 @@ export async function boundedBody(
 }
 
 /** Verifies the envelope over the method, exact target, body hash, time and nonce. */
-export async function verifiedNonce(request: Request, secret: string, now: number) {
+export async function verifiedNonce(request: Request, secret: string, now: number, scope: "control" | "catalogue" = "control") {
   const nonce = request.headers.get("x-music-nonce");
   const nonceBytes = hex(nonce, 16);
   const mac = hex(request.headers.get("x-music-signature"), 32);
@@ -69,16 +72,27 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   const rawTime = request.headers.get("x-music-timestamp") ?? "";
   const time = Number(rawTime);
   if (!nonceBytes || !mac || !keyBytes || !/^\d{1,12}$/.test(rawTime) || Math.abs(time - now) > 60) return;
-  const body = await boundedBody(request, MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
+  const catalogue = scope === "catalogue";
+  const body = await boundedBody(request, catalogue ? 16 : MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
   if (!body) return;
   const url = new URL(request.url);
-  const data = await envelope(1, request.method, url.pathname + url.search, body, time, nonceBytes);
+  const target = url.pathname + url.search;
+  const data = await envelope(catalogue ? 3 : 1, request.method, catalogue ? url.origin + target : target, body, time, nonceBytes);
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
 }
 
+export async function catalogueReceiptMac(secret: string, nonce: string, version: string, body: string) {
+  const keyBytes = hex(secret, 32);
+  if (!keyBytes) throw Error("invalid catalogue release key");
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const data = utf8.encode(`two-music-catalogue-receipt-v1\n${nonce}\n${version}\n${body}`);
+  const mac = await crypto.subtle.sign("HMAC", key, data);
+  return Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "favorites-for" | "confirm" | "favorite" | "history", payload: object,
+  secret: string, route: "channel-members" | "humans-present" | "favorites-for" | "confirm" | "favorite" | "history", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);

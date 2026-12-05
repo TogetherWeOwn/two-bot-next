@@ -169,6 +169,16 @@ impl Queue {
         Some(Arc::unwrap_or_clone(entry.track))
     }
 
+    /// Remove only this requester's pending entries, keeping the remaining order.
+    pub fn remove_requester(&mut self, requester: u64) {
+        let before = self.upcoming.len();
+        self.upcoming
+            .retain(|entry| entry.requester != Some(requester));
+        if self.upcoming.len() != before {
+            self.bump();
+        }
+    }
+
     pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
         if to >= self.upcoming.len() {
             return None;
@@ -307,6 +317,10 @@ impl Queue {
 
     pub fn recently_played(&self, recording_mbid: &str) -> bool {
         self.recent.iter().any(|id| id == recording_mbid)
+    }
+
+    pub fn last_played_mbid(&self) -> Option<&str> {
+        self.recent.front().map(String::as_str)
     }
 
     pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
