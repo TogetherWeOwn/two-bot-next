@@ -376,7 +376,10 @@ async fn start_entry_opens_and_completes_the_private_picker() {
                 ("GET", path) if path.ends_with("/members/44") =>
                     json!({"user":{"id":"44"},"roles":[],"pending":discord_pending.load(Ordering::Relaxed)}),
                 ("GET", path) if path.ends_with("/roles") => json!([{"id":guild,"permissions":"1024"}]),
-                ("GET", "/channels/10") => json!({"id":"10","guild_id":guild,"type":0,"permission_overwrites":[]}),
+                ("GET", "/channels/10") => {
+                    discord_pending.fetch_xor(true, Ordering::Relaxed);
+                    json!({"id":"10","guild_id":guild,"type":0,"permission_overwrites":[]})
+                }
                 ("GET", path) if path == format!("/guilds/{guild}") => json!({"id":guild,"owner_id":"888"}),
                 _ => panic!("unexpected start-entry request: {} {path}", request.method),
             };
@@ -413,6 +416,9 @@ async fn start_entry_opens_and_completes_the_private_picker() {
         assert_eq!(reply()["components"][0]["components"][0]["custom_id"], START_SESSION_SELECT_ID);
         assert_eq!(counts(), (opens + 1, completions));
         run(start_interaction(START_SESSION_SELECT_ID, 3, "999", 64), NOW + 2).await.unwrap();
+        assert!(reply()["content"].as_str().unwrap().contains("Accept the server rules"));
+        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 0);
+        run(start_interaction(START_SESSION_SELECT_ID, 3, "999", 64), NOW + 3).await.unwrap();
         assert!(reply()["content"].as_str().unwrap().contains("<#10>"));
         assert_eq!(counts(), (opens + 1, completions + 1));
         assert!(posts(&mock).is_empty());

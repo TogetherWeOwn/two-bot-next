@@ -9,6 +9,7 @@ use twilight_model::application::interaction::application_command::CommandOption
 use twilight_model::application::interaction::{Interaction, InteractionData};
 use twilight_model::channel::message::{component::ComponentType, MessageFlags};
 use twilight_model::gateway::event::Event;
+use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
 use two_bot_core::settings::SettingsCache;
@@ -464,13 +465,9 @@ impl OnboardingRuntime {
     }
 
     fn owns_start_control(&self, interaction: &Interaction) -> bool {
-        use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
-
-        if interaction.guild_id.map(|id| id.get()) != Some(self.guild_id)
-            || !matches!(
-                self.guild_id.to_string().as_str(),
-                TWO_GUILD_ID | TWO_STAGING_GUILD_ID
-            )
+        let guild = self.guild_id.to_string();
+        if !matches!(guild.as_str(), TWO_GUILD_ID | TWO_STAGING_GUILD_ID)
+            || interaction.guild_id.map(|id| id.get()) != Some(self.guild_id)
         {
             return false;
         }
@@ -859,12 +856,6 @@ impl OnboardingRuntime {
                 .preview_game_selection(config, interaction, &keys, user.id.get())
                 .await;
         }
-        let from_start = is_start_control(interaction);
-        if from_start {
-            if let Err(content) = self.start_member_roles(user.id.get()).await {
-                return self.reply(interaction, content).await;
-            }
-        }
         // The caller has confirmed ingress defer and committed the delivery
         // receipt. Never issue a second initial callback from a feature worker.
         let keys: Vec<_> = values.iter().map(String::as_str).collect();
@@ -910,7 +901,7 @@ impl OnboardingRuntime {
             // member's command. Only failure to finish the defer stays retryable.
             return self.reply(interaction, content).await;
         }
-        if from_start && matches!(result, Ok(true)) {
+        if is_start_control(interaction) && matches!(result, Ok(true)) {
             two_bot_core::metrics::global().onboarding_start(true);
         }
         Ok(())
@@ -1018,11 +1009,10 @@ impl OnboardingRuntime {
             PickerKind::Games => &[],
             PickerKind::Session => &config.session_picks,
         };
-        let apply_id = match (from_start, kind) {
-            (true, PickerKind::Games) => Some(START_GAME_SELECT_ID),
-            (true, PickerKind::Session) => Some(START_SESSION_SELECT_ID),
-            _ => None,
-        };
+        let apply_id = from_start.then_some(match kind {
+            PickerKind::Games => START_GAME_SELECT_ID,
+            PickerKind::Session => START_SESSION_SELECT_ID,
+        });
         let components =
             picker_components_with_apply_id(Some(kind), &role_refs, session_picks, apply_id);
         let caption = match kind {
@@ -1077,6 +1067,11 @@ impl OnboardingRuntime {
                 &|channel| visible.contains(channel),
                 &config.session_picks,
             );
+            if is_start_control(interaction) {
+                if let Err(content) = self.start_member_roles(member_id).await {
+                    return self.reply(interaction, content).await.map(|()| false);
+                }
+            }
             if outcome.record_routed {
                 let mut transaction = self.pool.begin().await.map_err(|_| RuntimeError::Store)?;
                 record_session_routed_in_transaction(
@@ -1117,6 +1112,11 @@ impl OnboardingRuntime {
                 .ok_or(RuntimeError::Member)?
                 .role_ids
         };
+        if is_start_control(interaction) {
+            if let Err(content) = self.start_member_roles(member_id).await {
+                return self.reply(interaction, content).await.map(|()| false);
+            }
+        }
         let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
         let Some(outcome) = adjudicate_game_select(
             config.gates.mode,

@@ -111,13 +111,8 @@ Discord or staging/production database test is needed to preview rendering.
 
 ## Reopen onboarding from #start-here
 
-After deployment, check the pins for **Open onboarding**. If absent, use the
-[command CLI bindings](command-publish.md) to run
-`two-bot commands onboarding-entry CHANNEL_ID --apply`. Add `--allow-live-guild`
-in TWO. Pin the reported message. To roll back, delete it.
-
-For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels)
-increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
+- After deployment, check pins and search channel history for an older unpinned **Open onboarding** post. If a post exists, pin it. Otherwise run `two-bot commands onboarding-entry CHANNEL_ID --apply` with the [command CLI bindings](command-publish.md). Add `--allow-live-guild` in TWO. Pin the reported message. To roll back, delete the post.
+- For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels) increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
 
 ## Prompt decisions
 
