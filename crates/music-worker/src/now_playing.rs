@@ -434,7 +434,7 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
         })
         .unwrap();
-        let status = if refused { 403 } else { 503 };
+        let status: u16 = if refused { 403 } else { 503 };
         let client = Client::new("https://api.nntune.com", "ntk_fixture")
             .unwrap()
             .with_fixture(move |_| {
