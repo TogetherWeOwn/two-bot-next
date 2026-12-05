@@ -18,7 +18,13 @@ type Worker = GuildRoomWorker<Store, Http>;
 
 impl Worker {
     fn live_owned_rooms(&self, member: Snowflake) -> Option<Vec<Snowflake>> {
-        self.live_myrooms(member).map(|answer| answer.rooms)
+        self.live_myrooms(member).map(|answer| {
+            answer
+                .rooms
+                .into_iter()
+                .map(|room| room.channel_id)
+                .collect()
+        })
     }
 }
 
@@ -1356,7 +1362,7 @@ async fn myroom_through_a_running_actor_never_lists_rooms_while_disconnected() {
     });
     let replies = myroom_replies(&runtime, Some(actor)).await;
     assert_eq!(replies, [WORKER_LOST_REPLY]);
-    assert_ne!(replies[0], myroom_render(&[ROOM], None));
+    assert!(!replies[0].contains(&format!("<#{ROOM}>")));
     assert_ne!(replies[0], myroom_render(&[], None));
     runtime.actors.lock().unwrap().clear();
     handle.abort();
