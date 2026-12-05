@@ -5943,6 +5943,7 @@ fn production_router_matches_composed_production_wiring() {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::EventTools,
             HandlerId::ScorecardAttendance,
             HandlerId::AutomationAdmin,
             HandlerId::AutomationCustom,
@@ -6025,6 +6026,7 @@ fn production_router_matches_composed_production_wiring() {
                         // Equal absence is not conformance: both constructors
                         // must register the dedicated handler while enabled.
                         for (name, router) in [("composed", &real), ("seam", &seam)] {
+                            assert!(router.handler_for(&HandlerId::EventTools).is_none());
                             assert_eq!(
                                 router.handler_for(&HandlerId::Giveaway).map(|h| h.id()),
                                 automations.then_some(HandlerId::Giveaway),
@@ -14284,7 +14286,11 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     crate::command_runtime::register_event_tools_for_test(&mut router);
     router.confirm_optional_command_publication(&router.publish_set(&[]).unwrap());
     let runtime = CommandRuntime::new(db.pool.clone(), rest.clone(), router, GUILD, false);
-    let save = command("save", vec![slot(), option("title", Text("Games".into()))]);
+    let save = command(
+        "save",
+        vec![slot(), option("title", Text("Games @everyone".into()))],
+    );
+    assert!(execute(GUILD + 1, &db.pool, &save).await.is_err());
     runtime.on_interaction_with_live(&save, None).await;
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
@@ -14292,7 +14298,10 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     assert_eq!(defer["type"], 5);
     assert_eq!(defer["data"]["flags"], 64);
     assert_eq!(requests[1].method, "PATCH");
-    assert_eq!(run("show", vec![slot()]).await.unwrap(), "Games");
+    assert_eq!(
+        run("show", vec![slot()]).await.unwrap(),
+        "Games @\u{200b}everyone"
+    );
     for (minutes, expected) in [(None, 15), (Some(45), 45), (None, 45)] {
         let options = minutes.map(|value| option("minutes", Integer(value)));
         let reply = run("reminder", options.into_iter().collect())

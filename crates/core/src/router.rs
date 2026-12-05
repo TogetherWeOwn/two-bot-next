@@ -681,7 +681,6 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
-            HandlerId::EventTools,
         ] {
             register(id);
         }
