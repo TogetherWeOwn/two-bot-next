@@ -35,7 +35,8 @@ const PENDING: u8 = 0;
 const ACTIVE: u8 = 1;
 const LOST: u8 = 2;
 
-/// Capture becomes active after its writer commits one batch. A lost row or
+/// Capture becomes active after its writer commits one batch (an empty startup
+/// probe counts, so a quiet guild still activates). A lost row or
 /// stopped writer invalidates it for the rest of this process.
 #[derive(Clone)]
 pub struct CaptureHealth(Arc<HealthState>);
@@ -102,6 +103,15 @@ impl CaptureHealth {
 
     pub fn healthy(&self) -> bool {
         self.0.state.load(Ordering::Relaxed) == ACTIVE
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.state.load(Ordering::Relaxed) == PENDING
+    }
+
+    /// A drained writer ended on purpose: inactive, but not a loss to report.
+    pub(crate) fn retire(&self) {
+        self.0.state.store(LOST, Ordering::Relaxed);
     }
 }
 
@@ -400,6 +410,7 @@ async fn write_loop(
     while receiver.recv_many(&mut batch, BATCH).await != 0 {
         flush(&pool, &guild, &mut batch, &dropped, &writer.0).await;
     }
+    writer.0.retire();
 }
 
 async fn flush(
@@ -424,6 +435,12 @@ async fn flush(
             }
         }
         batch.clear();
+    } else if health.pending() {
+        // Prove the write path with an empty committed batch, so a quiet
+        // guild is active at startup. A failed probe loses nothing: retry.
+        if let Ok(Ok(_)) = tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, &[])).await {
+            health.committed();
+        }
     }
     if lost != 0 {
         tracing::warn!(unconfirmed = lost, "voice/presence analytics capture gap");
@@ -644,7 +661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_flush_and_writer_exit_invalidate_capture() {
+    async fn failed_flush_and_aborted_writer_invalidate_capture() {
         let logs = tracing_capture::Capture::default();
         let _logs = tracing::subscriber::set_default(logs.subscriber());
         // Nothing listens on port 1, so the insert fails without a database.
@@ -661,13 +678,29 @@ mod tests {
         assert!(!capture.health().healthy());
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="write_failed""#));
 
+        // A failed startup probe loses nothing: still pending, nothing logged.
         let logs = tracing_capture::Capture::default();
         let _logs = tracing::subscriber::set_default(logs.subscriber());
+        let health = CaptureHealth::new("voice_presence");
+        flush(&pool, "1", &mut Vec::new(), &AtomicU64::new(0), &health).await;
+        assert!(health.pending());
+        assert!(!logs.text().contains("invalidated"));
+
+        // A drained writer ends quietly, but is no longer active.
         let (close, drained) = watch::channel(false);
-        let (capture, worker) = Capture::start(GUILD, pool, drained);
+        let (capture, worker) = Capture::start(GUILD, pool.clone(), drained);
         capture.health().committed();
         close.send_replace(true);
         worker.await.expect("writer stopped");
+        assert!(!capture.health().healthy());
+        assert!(!logs.text().contains("invalidated"));
+
+        // An aborted writer is a loss.
+        let (_close, drained) = watch::channel(false);
+        let (capture, worker) = Capture::start(GUILD, pool, drained);
+        capture.health().committed();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
         assert!(!capture.health().healthy());
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="writer_exited""#));
     }
@@ -779,6 +812,14 @@ mod tests {
             .expect("disable presence");
         let (close, drained) = watch::channel(false);
         let (capture, worker) = Capture::start(GUILD, db.pool().clone(), drained);
+        // A quiet writer activates from its empty startup commit alone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !capture.health().healthy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup commit");
         capture.gateway(&presence, &cursor);
         capture.gateway(&voice, &cursor);
         close.send_replace(true);

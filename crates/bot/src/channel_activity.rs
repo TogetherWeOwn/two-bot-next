@@ -18,6 +18,7 @@ type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
 const BATCH: usize = 128;
 const BATCH_LINGER: Duration = Duration::from_secs(1);
+const PROBE_RETRY: Duration = Duration::from_secs(5);
 const MAX_THREADS: usize = 1_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -252,6 +253,16 @@ async fn write_batches(
     writer: CaptureWriter,
 ) {
     let mut rows = Vec::with_capacity(BATCH);
+    // Prove the write path with an empty committed batch, so a quiet guild is
+    // active at startup. A failed probe loses nothing: retry until traffic.
+    while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
+        let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[])).await;
+        if matches!(probe, Ok(Ok(()))) {
+            writer.0.committed();
+        } else {
+            tokio::time::sleep(PROBE_RETRY).await;
+        }
+    }
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if matches!(result, Ok(Ok(()))) {
@@ -264,6 +275,7 @@ async fn write_batches(
         }
         rows.clear();
     }
+    writer.0.retire();
 }
 
 async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) -> bool {
@@ -545,7 +557,15 @@ mod tests {
                 _ => {}
             }
             let (capture, worker) = start();
-            assert!(!capture.health().healthy());
+            // A quiet writer activates from its empty startup commit alone.
+            let health = capture.health();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !health.healthy() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("startup commit");
             for (index, (kind, data)) in frames.iter().enumerate() {
                 let mut data = data.clone();
                 if *kind == Kind::MessageCreate && data.get("timestamp").is_none() {
@@ -562,15 +582,6 @@ mod tests {
                     assert!(partial == (kind == Kind::MessageUpdate));
                 }
             }
-            // Each fresh writer reports active only after its first commit.
-            let health = capture.health();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !health.healthy() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("first committed batch");
             drop(capture);
             worker.await.unwrap();
             assert!(!health.healthy());
