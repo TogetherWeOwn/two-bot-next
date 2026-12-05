@@ -58,7 +58,7 @@ JOB_INVENTORY = {
     "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
-    "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
+    "check.yml": {"check", "audio-receive", "parity-docs", "job-inputs", "container-inputs", "container",
                   "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
@@ -5435,7 +5435,7 @@ def workflow_policy_errors(workflows):
 # the policy's scope. The deployment schema gate has a separate trixie pin.
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                  "ignored-db-runtime", "moderation-db",
+                  "ignored-db-runtime",
                   "community-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
@@ -5936,7 +5936,7 @@ class WorkflowTests(unittest.TestCase):
         # check and its mutants: deleting scope must not delete its oracle.
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                          "ignored-db-runtime", "moderation-db",
+                          "ignored-db-runtime",
                           "community-db", "fuzz-compile"),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
@@ -8127,25 +8127,42 @@ class WorkflowTests(unittest.TestCase):
                     for step in job.get("steps", []):
                         self.assertNotRegex(step.get("run", ""), rf"--test[ =]+{target}\b")
 
-    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+    def test_audit_suppression_runs_in_the_ignored_sweep_and_clippy_in_check(self):
         jobs = self.workflows["check.yml"]["jobs"]
-        job = jobs["moderation-db"]
-        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
-        self.assertEqual(job["if"], rust_selected)
-        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
-        self.assertIn("agent-testdb", job["services"])
-        clippy, audit = job["steps"][-2:]
-        self.assertEqual(clippy["if"], rust_selected)
-        self.assertEqual(audit["if"], rust_selected)
-        self.assertEqual(clippy["run"],
-                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
-        self.assertEqual(audit["run"],
-                         "cargo test -p two-bot-core --features db --locked "
-                         "--test member_audit_suppression_db -- --ignored")
-        for job_id, other_job in jobs.items():
-            if job_id not in {"coverage-shard", "coverage-archive-shard"}:
-                for step in other_job.get("steps", []):
-                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
+        # The standalone job repeated `check`'s DB-feature Clippy and ran one
+        # test the ignored sweep already passes.
+        self.assertNotIn("moderation-db", jobs)
+        self.assertNotIn("moderation-db", jobs["ci-ok"]["needs"])
+        clippy = "cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings"
+        self.assertEqual(
+            [step["run"] for step in jobs["check"]["steps"] if step.get("run") == clippy],
+            [clippy],
+        )
+        self.assertEqual(jobs["check"]["steps"][
+            next(i for i, s in enumerate(jobs["check"]["steps"]) if s.get("run") == clippy)
+        ]["if"], "needs.job-inputs.outputs.rust != 'false'")
+        for job_id, job in jobs.items():
+            if job_id in {"coverage-shard", "coverage-archive-shard"}:
+                continue
+            for step in job.get("steps", []):
+                self.assertNotRegex(
+                    step.get("run", ""),
+                    r"--test\s+member_(?:audit_suppression|moderation)_db\b", job_id)
+        # The sweep must still reach the ignored test: no skip may block it, and
+        # it needs the disposable endpoint exported before the sweep runs.
+        names = ignored_test_names("member_audit_suppression_db")
+        self.assertEqual(names, ["postgres_completion_loss_suppresses_redundant_in_progress_audit"])
+        step = next(
+            step for step in jobs["coverage-shard"]["steps"]
+            if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"
+        )
+        lines = shell_logical_lines(step["run"])
+        sweep = lines.index("if selected sweep-ignored; then")
+        [command] = lines[sweep + 1:lines.index("fi", sweep)]
+        skips = re.findall(r"--skip (\S+)", command)
+        for name in names:
+            self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
+        self.assertLess(lines.index("export MEMBER_TESTDB=agent-testdb"), sweep)
 
     def test_ignored_feeds_store_has_one_ci_route(self):
         names = ignored_test_names("feeds_store")
@@ -8421,7 +8438,7 @@ class WorkflowTests(unittest.TestCase):
             "check.yml": (TRUSTED_CACHE_SCOPE, (
                 "check", "rust-tests", "coverage-shard", "ignored-db-stores",
                 "coverage-build", "coverage-archive-shard",
-                "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
+                "ignored-db-runtime", "community-db", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
                 "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
@@ -12671,7 +12688,7 @@ for (const optIn of ["false", "true"]) {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db",
+            "community-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():
