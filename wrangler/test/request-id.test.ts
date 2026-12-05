@@ -66,15 +66,18 @@ test("the Worker boundary stamps an immutable redirect without pulling or replac
     body: new ReadableStream({ pull() { pulls++; } }, { highWaterMark: 0 }),
   } as RequestInit);
   const id = "RAY0000000A64B7CD79D36947C";
+  const attributes: Array<[string, string]> = [];
+  const tracing = { getActiveSpan: () => ({ setAttribute: (key: string, value: string) => attributes.push([key, value]) }) } as unknown as Tracing;
   const response = await withRequestId(request, (incoming, requestId) => {
     assert.equal(incoming, request);
     assert.equal(requestId, id);
     return Response.redirect("https://worker.invalid/destination", 302);
-  });
+  }, { tracing });
   assert.equal(pulls, 0);
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), "https://worker.invalid/destination");
   assert.equal(response.headers.get(REQUEST_ID_HEADER), id);
+  assert.deepEqual(attributes, [["request_id", id]]);
   assert.ok(isRequestId(id));
 });
 
@@ -84,10 +87,23 @@ test("unexpected Worker failures expose the request id and keep exception detail
   const response = await withRequestId(request, () => { throw new TypeError("sensitive detail"); });
   assert.equal(response.status, 500);
   assert.equal(response.headers.get(REQUEST_ID_HEADER), FIXTURE);
-  assert.equal(await response.text(), "internal server error\n");
+  assert.equal(await response.text(), `internal server error\nRef: ${FIXTURE}\n`);
   assert.deepEqual(logs.mock.calls.map((call) => call.arguments), [
     [JSON.stringify({ event: "worker_request_failed", request_id: FIXTURE, error_class: "type_error" })],
   ]);
+  const head = await withRequestId(new Request(request, { method: "HEAD" }), () => { throw new Error(); });
+  assert.equal(head.status, 500);
+  assert.equal(head.headers.get(REQUEST_ID_HEADER), FIXTURE);
+  assert.equal(head.body, null);
+});
+
+test("trace annotation failure does not change the HTTP response", async () => {
+  const ctx = { get tracing(): Tracing { throw new Error("trace unavailable"); } };
+  const request = new Request("https://worker.invalid", { headers: { [REQUEST_ID_HEADER]: FIXTURE } });
+  const response = await withRequestId(request, () => new Response("handled"), ctx);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get(REQUEST_ID_HEADER), FIXTURE);
+  assert.equal(await response.text(), "handled");
 });
 
 test("contract matches the Rust core (drift guard)", () => {

@@ -21,6 +21,12 @@ are outside this implementation's scope.
   cutoff, and no deletion request. Privacy-suppressed members can also remove
   favorites saved before they opted out. `/music remove-favorite` and
   `/music clear-favorites` work outside voice and acknowledge privately.
+- Private playlists (`music_playlists`) hold guild, owner and playlist IDs,
+  a name (100 characters max) and timestamps. `music_playlist_items` holds
+  playlist IDs, positions and recording IDs. Access is guild- and owner-scoped,
+  names are redacted in diagnostics, and writes respect the member erasure cutoff.
+  `/privacy delete`, operator erasure and server departure clear both tables for
+  the member. Members who opt out can still delete their saved playlists.
 - Server play history (`music_play_history`) keeps the newest 200 plays per guild.
   Rows hold the guild ID, MusicBrainz recording ID, start time, source (queue,
   similar or radio) and, when permitted, the queue requester's Discord ID.
@@ -560,7 +566,7 @@ restored data to users. The erasure receipt deliberately does not retain a subje
 list. Backup destruction/rotation or a new retention policy is not authorized by
 this CLI.
 
-Logical bot archives exclude favorites, naming preferences and play history. A logical
+Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
 restore clears those tables and merges the music fences, keeping the latest
 cutoff for each guild/member digest. Before reopening a restored database to
 music, verify its cutoffs include erasures after the recovery point and retire

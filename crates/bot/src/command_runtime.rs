@@ -656,6 +656,9 @@ impl CommandRuntime {
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {
             router.enable_mod_preflight(application_id);
+            if let Ok(channel) = std::env::var("TWO_LFG_PILOT_CHANNEL_ID") {
+                router.enable_lfg_pilot(application_id, &channel);
+            }
         }
         let runtime = Self::build(
             pool,
