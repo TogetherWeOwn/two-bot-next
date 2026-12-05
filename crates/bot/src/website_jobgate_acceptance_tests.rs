@@ -58,6 +58,7 @@
 
 use super::*;
 use serde_json::json;
+use tokio::sync::Mutex;
 use two_bot_core::JobGate;
 
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
@@ -159,7 +160,7 @@ async fn overlapping_events_ticks_skip_the_second_without_fetch_error_or_queue()
     .await;
     let rest = executor(&mock);
     let pool = offline_pool();
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
     let gate = JobGate::default();
     let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
@@ -219,7 +220,7 @@ async fn sequential_events_ticks_each_fetch_after_release() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, events_snapshot())).await;
     let rest = executor(&mock);
     let pool = offline_pool();
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
     let gate = JobGate::default();
     let first =

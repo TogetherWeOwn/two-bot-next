@@ -22,6 +22,12 @@ pub struct PageReceipt {
     pub change: PageChange,
 }
 
+pub enum RecoveryOutcome {
+    ExactMatch,
+    UnchangedBaseline,
+    Investigate,
+}
+
 type Tx<'a> = Transaction<'a, Postgres>;
 
 async fn begin(pool: &PgPool, scope: HistoryChannel) -> Result<Tx<'_>, HistoryError> {
@@ -122,15 +128,9 @@ pub async fn restore(
     scope: HistoryChannel,
     receipt: &PageReceipt,
 ) -> Result<(), HistoryError> {
-    let mut source = copy.begin().await?;
-    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL TIME ZONE 'UTC'")
-        .execute(&mut *source)
-        .await?;
-    let image = baseline(&mut source, scope, receipt.at).await?;
-    if fingerprint(&mut source, &image).await? != receipt.baseline {
-        return Err(HistoryError::Invalid);
-    }
-    source.rollback().await?;
+    let image = verified_preimage(copy, scope, receipt)
+        .await?
+        .ok_or(HistoryError::Invalid)?;
     let mut tx = begin(live, scope).await?;
     let removed = undo(&mut tx, scope, &image, receipt.at).await?;
     if removed.raw > receipt.change.raw
@@ -140,6 +140,64 @@ pub async fn restore(
         return Err(HistoryError::Concurrent);
     }
     Ok(tx.commit().await?)
+}
+
+/// Check a pending receipt against the inspected database and its provider
+/// copy. Roll back the trial inverse before returning any verdict.
+pub async fn recovery_preflight(
+    live: &PgPool,
+    copy: &PgPool,
+    scope: HistoryChannel,
+    receipt: &PageReceipt,
+) -> Result<RecoveryOutcome, HistoryError> {
+    let Some(image) = verified_preimage(copy, scope, receipt).await? else {
+        return Ok(RecoveryOutcome::Investigate);
+    };
+    let mut tx = begin(live, scope).await?;
+    let outcome = inspect_pending(&mut tx, scope, receipt, &image).await;
+    tx.rollback().await?;
+    outcome
+}
+
+async fn inspect_pending(
+    tx: &mut Tx<'_>,
+    scope: HistoryChannel,
+    receipt: &PageReceipt,
+    image: &Json<Value>,
+) -> Result<RecoveryOutcome, HistoryError> {
+    let at = receipt.at;
+    if baseline(tx, scope, at).await? == *image {
+        // The preimage excludes raw rows. Check for remnants of the pending
+        // write using the same scoped row fences as the inverse.
+        let remnants = undo_rows(tx, scope, image, at).await?;
+        return Ok(if remnants.raw == 0 && remnants.days == 0 {
+            RecoveryOutcome::UnchangedBaseline
+        } else {
+            RecoveryOutcome::Investigate
+        });
+    }
+    match undo(tx, scope, image, at).await {
+        Ok(removed) if removed == receipt.change && baseline(tx, scope, at).await? == *image => {
+            Ok(RecoveryOutcome::ExactMatch)
+        }
+        Ok(_) | Err(HistoryError::Concurrent) => Ok(RecoveryOutcome::Investigate),
+        Err(error) => Err(error),
+    }
+}
+
+async fn verified_preimage(
+    copy: &PgPool,
+    scope: HistoryChannel,
+    receipt: &PageReceipt,
+) -> Result<Option<Json<Value>>, HistoryError> {
+    let mut source = copy.begin().await?;
+    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *source)
+        .await?;
+    let image = baseline(&mut source, scope, receipt.at).await?;
+    let matches = fingerprint(&mut source, &image).await? == receipt.baseline;
+    source.rollback().await?;
+    Ok(matches.then_some(image))
 }
 
 async fn undo(
@@ -171,6 +229,15 @@ async fn undo(
     if changed.rows_affected() != 1 {
         return Err(HistoryError::Concurrent);
     }
+    undo_rows(tx, scope, image, at).await
+}
+
+async fn undo_rows(
+    tx: &mut Tx<'_>,
+    scope: HistoryChannel,
+    image: &Json<Value>,
+    at: OffsetDateTime,
+) -> Result<PageChange, HistoryError> {
     let (raw, days) = sqlx::query_as(include_str!("backfill_metadata_restore.sql"))
         .bind(scope.guild.to_string())
         .bind(scope.channel.to_string())

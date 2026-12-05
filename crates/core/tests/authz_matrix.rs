@@ -150,7 +150,7 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 510, "51 routes for each of 10 roles");
+    assert_eq!(checked, 520, "52 routes for each of 10 roles");
 }
 
 #[test]

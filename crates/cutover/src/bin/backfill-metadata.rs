@@ -4,7 +4,7 @@ use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
     backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError, PAGE_SIZE},
-    backfill_metadata_restore::{self, PageChange, PageReceipt},
+    backfill_metadata_restore::{self, PageChange, PageReceipt, RecoveryOutcome},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
     RestClient,
@@ -35,6 +35,7 @@ async fn run() -> Result<(), String> {
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
+                   For a pending protected history receipt, see recovery-preflight in the backfill runbook.\n\
                    For a snapshot, use --snapshot RESOURCE [--cursor VALUE]. See the backfill runbook.");
         return Ok(());
     }
@@ -93,7 +94,7 @@ async fn run() -> Result<(), String> {
 }
 
 async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
-    if !matches!(mode, "dry-run" | "apply" | "restore")
+    if !matches!(mode, "dry-run" | "apply" | "restore" | "recovery-preflight")
         || args.has("snapshot")
         || (mode != "dry-run"
             && std::env::var("TWO_ANALYTICS_BACKFILL_ENABLED").as_deref() != Ok("1"))
@@ -114,9 +115,25 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .ok_or("Invalid channel ID.")?;
     let scope = HistoryChannel { guild, channel };
     let live = open_db(args, true).await;
-    if mode == "restore" {
+    if matches!(mode, "restore" | "recovery-preflight") {
         let receipt = parse_receipt(args.get("restore-receipt").unwrap_or_default())?;
         let copy = isolated_copy().await?;
+        if mode == "recovery-preflight" {
+            let outcome = backfill_metadata_restore::recovery_preflight(
+                live.pool(),
+                copy.pool(),
+                scope,
+                &receipt,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let verdict = match outcome {
+                RecoveryOutcome::ExactMatch => "exact-match",
+                RecoveryOutcome::UnchangedBaseline => "unchanged-baseline",
+                RecoveryOutcome::Investigate => return Err("investigate".into()),
+            };
+            return write_history_summary(format_args!("{verdict}"));
+        }
         backfill_metadata_restore::restore(live.pool(), copy.pool(), scope, &receipt)
             .await
             .map_err(|e| e.to_string())?;

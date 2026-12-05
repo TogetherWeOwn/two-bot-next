@@ -19,6 +19,10 @@
 //!
 //! Run: `cargo test -p two-bot-store --locked --test starboard_config_updated_at -- --ignored`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
+//!
+//! The dedicated CI replay runs the ignored tests serially with
+//! `starboard_store` and `starboard_api` on the ignored coverage sweep's
+//! base partition.
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 

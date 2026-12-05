@@ -14,6 +14,36 @@ live-guild fence below refuses the production guild without an
 owner-approved rollout flag. No command in this file was run against a
 live database or Discord to write it; see [Verification](#verification).
 
+## Prepare the protected Statbot history cutoff
+
+Use the approved capture-start UTC timestamp and the record ID from the
+restricted evidence packet. Run this command locally with Python 3.11 or newer.
+It reads only its arguments and prints a JSON receipt.
+
+```sh
+python3 scripts/statbot_capture_cutoff.py \
+  --capture-start-utc '2026-12-05T10:23:45.678Z' \
+  --source-evidence-ref 'capture-smoke/run-123' \
+  --checkpoint 'start'
+```
+
+The values above are synthetic. Supply an explicit `Z` or `+00:00` timestamp
+that falls on a millisecond boundary. Use an evidence record ID of 1–128 ASCII
+characters that begins with a letter or digit and can include `.`, `_`, `/` or
+`-`. Set `--checkpoint` to `start` only after confirming no checkpoint exists.
+Otherwise supply the exact stored snowflake, which must be strictly below the
+cutoff.
+
+Confirm `round_trip_utc` is the recorded instant and retain the receipt with the
+approved evidence. `before_snowflake` is a decimal string so every digit survives
+copying through JSON. The cutoff is the lowest snowflake in the capture-start
+millisecond, so an exclusive `before` excludes every message in that millisecond.
+The `preview` and `apply` fields give the `mode`, `before` and `cursor` inputs for
+the [protected workflow](https://github.com/TogetherWeOwn/two-bot-next/pull/3104).
+Pin the same `before` value in `STATBOT_BACKFILL_BEFORE`. Keep the cutoff and
+checkpoint identical from preview to apply. If the checkpoint changes, verify
+the new checkpoint and obtain a fresh preview before applying.
+
 ## 1. Rate limits: the 50/s budget and `Retry-After`
 
 Discord caps bots at 50 requests/second globally. Both REST paths below
@@ -373,6 +403,39 @@ Each invocation defaults to five pages of up to 100 messages, with `--max-pages`
 excludes staff, ticket, log, age-restricted and role-restricted channels and disabled guilds.
 Re-run with the same guild and channel to resume. Stop before restore or member erasure and
 confirm fresh authorization before restarting. [Retention and opt-outs](event-store.md#backfill-no-replay-rule)
+
+### Recover an interrupted protected apply
+
+If a protected apply stopped after recording a pending restore receipt in the
+job summary, confirm the apply has ended and pause other history or restore
+operations for that guild.
+Use the original guild, channel, row cap and provider backup copy. Pass the four
+space-separated fields from the pending receipt as one quoted argument.
+
+```sh
+backfill-metadata --protected-history=recovery-preflight \
+  --guild "$guild" --channel "$channel" --max-rows "$row_cap" \
+  --allow-live-guild --restore-receipt "$pending_receipt"
+```
+
+Set `TWO_ANALYTICS_BACKFILL_ENABLED=1`, point `TWO_DATABASE_URL` at the
+database to inspect and `STATBOT_COPY_DATABASE_URL` at the isolated provider
+copy. The command needs database permissions to exercise the inverse and rolls
+it back before printing a verdict. It makes no Discord requests.
+
+- `exact-match` means the cursor timestamp matched and the inverse recovered
+  the verified preimage with the exact receipt counts. Use the existing
+  protected restore procedure if recovery calls for undoing the page.
+- `unchanged-baseline` means the cursor and daily counts match the verified
+  preimage and no rows match the receipt's write fences. No restore is needed.
+- `investigate` exits nonzero. A mismatched backup, later write, or missing
+  receipt rows can yield this result. Stop and investigate before retrying or
+  restoring. A command error also leaves the apply unresolved.
+
+The verdict describes the database during the preflight transaction. The
+protected restore rechecks its fences when run.
+
+### Metadata snapshots
 
 Run `backfill-metadata --apply --guild ID --snapshot roles` or select `channels`.
 Set `TWO_DISCORD_SNAPSHOT_BACKFILL=1` and run both the CLI and retention worker with

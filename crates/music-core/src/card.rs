@@ -88,7 +88,7 @@ pub struct Card<'a> {
     pub loop_mode: LoopMode,
     pub resumable: bool,
     pub quality: &'a str,
-    pub placeholder: &'a Placeholder,
+    pub placeholder: Option<&'a Placeholder>,
     pub emoji: &'a dyn Fn(&str) -> Option<Emoji>,
 }
 
@@ -109,21 +109,26 @@ pub fn render(card: &Card) -> Rendered {
         None => parts.push(text(IDLE)),
         Some(track) => {
             let details = details(track, card.quality);
-            match track.art {
-                Art::Absent => parts.push(section(details, &card.placeholder.0)),
+            let placeholder = card.placeholder.map(|image| image.0.as_str());
+            let image = match track.art {
+                Art::Absent => placeholder,
                 Art::Returned(url) if https(url) => {
-                    parts.push(section(details, url));
-                    if card.accent == Accent::Cover && url != card.placeholder.0 {
+                    if card.accent == Accent::Cover && Some(url) != placeholder {
                         accent = track
                             .cover_dominant_color
                             .and_then(cover_accent)
                             .unwrap_or(accent);
                     }
+                    Some(url)
                 }
                 Art::Returned(_) => {
                     art_contract_failure = true;
-                    parts.extend(details);
+                    None
                 }
+            };
+            match image {
+                Some(url) => parts.push(section(details, url)),
+                None => parts.extend(details),
             }
         }
     }
