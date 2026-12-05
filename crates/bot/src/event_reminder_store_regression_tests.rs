@@ -503,3 +503,66 @@ async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
     peer2.close().await;
     db.close().await.expect("verified teardown");
 }
+
+#[tokio::test]
+async fn scheduler_uses_the_guild_rule_and_keeps_the_default_for_other_guilds() {
+    use two_bot_core::event_reminder_store::{configured_lead_minutes, set_lead_minutes};
+
+    let db = required_fixture().await;
+    let pool = db.pool();
+    let mut later = event(E1, "Guild games");
+    let start = T0 + 45 * 60_000;
+    later.starts_at = format_iso_ms(start);
+    for guild in [GUILD, OTHER_GUILD] {
+        seed_events(pool, guild, std::slice::from_ref(&later)).await;
+        rsvp(pool, guild, E1, U1, RsvpStatus::Going).await;
+    }
+
+    let mock = success_mock().await;
+    let rest = executor(&mock);
+    assert_eq!(configured_lead_minutes(pool, GUILD).await.unwrap(), 15);
+    successful_tick(pool, &rest, GUILD, T0).await;
+    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    successful_tick(pool, &rest, GUILD, T0 - 1).await;
+    successful_tick(pool, &rest, OTHER_GUILD, T0).await;
+    assert!(posts(&mock).is_empty());
+
+    let due = candidate(pool, GUILD).await;
+    set_lead_minutes(pool, GUILD, 15).await.unwrap();
+    assert!(!begin_event_reminder_delivery(pool, GUILD, &due, T0)
+        .await
+        .unwrap());
+    set_lead_minutes(pool, GUILD, 45).await.unwrap();
+    successful_tick(pool, &rest, GUILD, T0).await;
+    assert_eq!(posts(&mock).len(), 1);
+    let default_window = start - EVENT_REMINDER_LEAD_MS;
+    successful_tick(pool, &rest, GUILD, default_window).await;
+    assert_eq!(posts(&mock).len(), 1);
+    successful_tick(pool, &rest, OTHER_GUILD, default_window).await;
+    assert_eq!(posts(&mock).len(), 2);
+
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_template_slots_are_isolated() {
+    use two_bot_core::guild_event_tools::templates::{delete, load, save, Template};
+
+    let db = required_fixture().await;
+    let pool = db.pool();
+    for title in ["Original", "Updated"] {
+        let template = Template {
+            title: title.into(),
+            description: None,
+        };
+        save(pool, GUILD, 1, template).await.unwrap();
+    }
+    let updated = load(pool, GUILD, 1).await.unwrap().unwrap();
+    assert_eq!(updated.title, "Updated");
+    assert_eq!(load(pool, OTHER_GUILD, 1).await.unwrap(), None);
+    assert!(!delete(pool, OTHER_GUILD, 1).await.unwrap());
+    assert!(delete(pool, GUILD, 1).await.unwrap());
+    assert_eq!(load(pool, GUILD, 1).await.unwrap(), None);
+    db.close().await.unwrap();
+}

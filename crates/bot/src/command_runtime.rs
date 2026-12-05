@@ -648,10 +648,14 @@ impl CommandRuntime {
         );
         // No custom-command store exists on main yet: an empty slice is the
         // authoritative baseline (same as before LFG).
+        let mut router = router_with_commands(gates);
+        if let Some(application_id) = activation.application_id() {
+            router.enable_mod_preflight(application_id);
+        }
         let runtime = Self::build(
             pool,
             executor,
-            router_with_commands(gates),
+            router,
             self_roles,
             leveling,
             guild_id,
@@ -983,7 +987,10 @@ impl CommandRuntime {
                 Some(receipt),
             ) => match data.name.as_str() {
                 "automod-preview" => BusyCallback::AutomodPreview(receipt.callback_deadline()),
-                name if self.shared_defer_handler(name).is_some() => {
+                name if self
+                    .shared_defer_handler(name, interaction.application_id.get())
+                    .is_some() =>
+                {
                     BusyCallback::SharedDeferSlash(receipt.received_at)
                 }
                 _ => BusyCallback::Standard,
@@ -1259,6 +1266,7 @@ impl CommandRuntime {
                 if self.voice_owns_interaction(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
+                    || crate::onboarding::is_start_control(&interaction)
                     || matches!(
                         route_interaction(&self.interactions.router, &interaction, None),
                         RoutedInteraction::Slash {
@@ -1784,7 +1792,7 @@ impl CommandRuntime {
                 return;
             }
         };
-        let owner = self.shared_defer_handler(&name);
+        let owner = self.shared_defer_handler(&name, interaction.application_id.get());
         let callback_receipt = owner.map(|_| receipt.received_at);
         // V4 `kick` collision: this router is the only answerer. The guild
         // fence, the moderation gate and the Kick Members check run first, and
@@ -2112,13 +2120,21 @@ impl CommandRuntime {
                 )
                 .await;
             }
+            two_bot_core::router::MOD_PREFLIGHT_COMMAND => {
+                let reply = crate::member_runtime::mod_preflight_command::reply(
+                    &self.executor,
+                    interaction,
+                )
+                .await;
+                self.finish(interaction, reply).await;
+            }
             _ => {}
         }
     }
 
     /// The slash commands that use the shared defer. Admission uses this
     /// same map to give their busy replies the original receipt budget.
-    fn shared_defer_handler(&self, name: &str) -> Option<HandlerId> {
+    fn shared_defer_handler(&self, name: &str, application_id: u64) -> Option<HandlerId> {
         match name {
             "privacy" => Some(HandlerId::Privacy),
             "game-mix" => Some(HandlerId::GameMix),
@@ -2145,6 +2161,11 @@ impl CommandRuntime {
             }
             "warn" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Warn)),
             "moderation-recent" if self.member.is_some() => Some(HandlerId::ModerationRecent),
+            two_bot_core::router::MOD_PREFLIGHT_COMMAND
+                if self.interactions.router.mod_preflight_application() == Some(application_id) =>
+            {
+                Some(HandlerId::ModPreflight)
+            }
             name if self.interactions.router.game_price_owns_command(name) => {
                 Some(HandlerId::GamePrice)
             }

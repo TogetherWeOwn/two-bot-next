@@ -1431,8 +1431,8 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 
 | Action | What it does |
 |---|---|
-| `staging` | Uploads the SHA to `two-music-staging`, keeping its operator vars. |
-| `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
+| `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
+| `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
@@ -1464,7 +1464,7 @@ committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
 
 | Secret | Value |
 |---|---|
-| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. `deploy-music-staging.yml` overwrites the staging tokens: its armed upload sets them from the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN`, and its disarm upload sets both to `disarmed`. Put the real tokens back before a later staging phase. |
+| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. The staging qualification uses `MUSIC_STAGING_S1_TOKEN` for a one-room Worker and `MUSIC_STAGING_S2_TOKEN` on its listener. Saturation uploads all three tokens, including `MUSIC_STAGING_S3_TOKEN`, from the `staging` Environment. Disarm overwrites all three Worker tokens with `disarmed`. Restore the real tokens before a later staging phase. |
 | `LISTENBRAINZ_TOKEN` | Optional token for the community ListenBrainz account. Leave it unset to disable now-playing and public play history. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
@@ -1480,6 +1480,16 @@ and valid, otherwise none of them, so fixture playback never runs with a
 partial credential. NNTune's default plan allows three concurrent streams and
 no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
+For a staging playback proof, install the staging secrets first and use the
+same `MUSIC_CONTROL_HMAC` on `two-bot-next-staging`. Deploy the staging
+slash-command bot with its `MUSIC_CONTROL` service binding and run the
+protected music staging upload with `staging_interactions` checked. After
+the upload, set the S1 and S2 Discord Interactions Endpoint URLs to
+`/interactions/1` and `/interactions/2` on the staging Workers.dev hostname
+and confirm Discord accepts each URL. A fresh staging dispatch with
+`staging_interactions` unchecked drains the pool and removes public routing.
+Clear the Discord endpoint URLs when handing off the apps.
+
 **First rollout order** (each step through its own protected path):
 
 1. `production-migrate.yml` for the music migration, then reapply the role
@@ -1494,9 +1504,13 @@ no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
    `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
 4. Confirm the NNTune production prerequisites, the published privacy page and
    the production `MusicBot` container config (a reviewed change).
-5. Hand the apps over: staging `MUSIC_POOL_SIZE` 0, every staging music
-   container confirmed exited in Cloudflare (the check sees only the pool),
-   staging routing disabled.
+5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
+   disabled. The promotion guard matches Cloudflare instance readback to the
+   serving staging `MusicBot` namespace. Confirm stopped records after the
+   protected playback rehearsal while staging can still arm the players. If
+   Cloudflare has lost a player's record, repeat the protected rehearsal and
+   drain while staging can still arm. Keep production at pool 0 until every
+   known player has a stopped record.
 6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
    via `staging` then `production` with one SHA; point the Interactions
    Endpoint URLs at the production route (Discord PINGs each). Second,

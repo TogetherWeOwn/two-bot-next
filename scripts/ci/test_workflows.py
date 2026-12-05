@@ -120,6 +120,7 @@ JOB_INVENTORY = {
     PRE_REAPER: {"sweep"},
     # Manual read-only staging ownership status read; pinned shape below.
     "staging-ownership-status.yml": {"status", "inventory"},
+    "staging-ownership-reconcile.yml": {"reconcile"},
     "production-ownership-status.yml": {"guard", "status"},
     # Manual gradual-promote proof caller (passive until the synthetic
     # fixture lands); pinned shape below.
@@ -258,8 +259,8 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "4a6c35ef2af19ccd834f07630f0aa8f48a0d04bc6aba75b35fe8830f7fafbe77",
-    "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
+    "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
+    "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -5395,6 +5396,11 @@ def workflow_policy_errors(workflows):
             if workflow != json.loads(contract.read_text()):
                 errors.append(f"{name}: expected the reviewed protected GET-only job graph")
             continue
+        if name == "staging-ownership-reconcile.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "2e90e9e11533c985b239820e91ffb2cfab50f6ec5b4dd1bce0e45835575877f8":
+                errors.append(f"{name}: protected staging handoff graph changed")
+            continue
         for job_id, job in jobs.items():
             if name == "deploy-staging.yml" and job_id == "schema-gate":
                 continue  # pre-deploy drift gate: pinned by schema_gate_errors above;
@@ -9973,7 +9979,7 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
             deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
             self.assertEqual(len(deploys), 1)
-            self.assertIn("--config music.wrangler.toml", deploys[0])
+            self.assertIn('--config "$config"' if job_id == "staging" else "--config music.wrangler.toml", deploys[0])
             self.assertIn('--tag "$SHA"', deploys[0])
             relay = f'music-deploy.py deploy-followups --env {job_id} --sha "$SHA"'
             self.assertLess(deploys[0].index(relay), deploys[0].index("wrangler deploy"))
@@ -9996,8 +10002,27 @@ for (const optIn of ["false", "true"]) {
         del changed[name]["jobs"]["production"]["steps"][4]
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
 
+    def test_music_staging_interactions_require_an_explicit_staging_dispatch(self):
+        workflow = self.workflows["deploy-music-production.yml"]
+        jobs = workflow["jobs"]
+        option = workflow["on"]["workflow_dispatch"]["inputs"]["staging_interactions"]
+        self.assertEqual((option["type"], option["default"]), ("boolean", "false"))
+        guard = jobs["guard"]["steps"][0]["run"]
+        self.assertIn('if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":', guard)
+        self.assertNotIn("STAGING_INTERACTIONS", str(jobs["production"]))
+        steps = {step.get("name"): step["run"] for step in jobs["staging"]["steps"] if "run" in step}
+        deploy = steps["Deploy"]
+        self.assertIn("pool=0", deploy)
+        armed = deploy[deploy.index('if [ "$STAGING_INTERACTIONS" = true ]'):deploy.index("pool=2")]
+        self.assertIn("python3 scripts/music-deploy.py qualify", armed)
+        self.assertIn('Path("music.launch.toml").write_text', armed)
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0', deploy)
+        self.assertIn('--pool "$pool"', steps["Verify the served version"])
+        self.assertIn("Previous production music dispatch", steps["Recheck that the admitted CI attempt is still current and green"])
+
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
+        self.assertFalse([error for error in workflow_policy_errors(self.workflows) if name in error])
         workflow = self.workflows[name]
         job = workflow["jobs"]["qualify"]
         self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
@@ -10018,7 +10043,8 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('if [ "$JOINS" = 0 ]; then', deploys[1]["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
+        for identity in (1, 2, 3):
+            self.assertIn(f'MUSIC_BOT_TOKEN_{identity}: "disarmed"', deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
         self.assertLess(deploys[0]["run"].index("deploy-music-production.yml/runs"), deploys[0]["run"].index("wrangler deploy"))
         # The first join waits for the freshly enabled route to serve the armed Worker.
@@ -10026,12 +10052,16 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
         # Pool 1 arms only S1; S2 stays off Cloudflare as the DAVE listener, ready before the first join.
-        self.assertIn("--var MUSIC_POOL_SIZE:1 --var", deploys[0]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_2: "disarmed"', deploys[0]["run"])
+        self.assertIn('pool=1', deploys[0]["run"])
+        self.assertIn('pool=3', deploys[0]["run"])
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool"', deploys[0]["run"])
+        self.assertIn('player_2=disarmed', deploys[0]["run"])
+        self.assertIn('music_gate.py saturation "$status"', deploys[0]["run"])
+        self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["MUSIC_BOT_TOKEN_3"])
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]
-        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
+        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3"), armed.index("held=$(gh api"))
         join_loop = armed.split("for (( join = 1;", 1)[1]
         before_post = join_loop.split("do\n", 1)[1].split(': > "$scratch/receipt"', 1)[0]
         for running in ("true", "false"):
@@ -12658,6 +12688,7 @@ for (const optIn of ["false", "true"]) {
                 self.assert_runner_cases(expression, defaults, cases + main_cases)
 
         sbom = self.workflows["sbom.yml"]
+        self.assertEqual(sbom["jobs"]["verify"]["runs-on"], sbom["jobs"]["image"]["runs-on"])
         opt_in = sbom["on"]["workflow_call"]["inputs"]["allow_blacksmith"]
         self.assertEqual(opt_in["type"], "boolean")
         self.assertEqual(opt_in["default"], "false")
@@ -13290,8 +13321,9 @@ for (const optIn of ["false", "true"]) {
                     elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
                         # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}
-                    elif name == "production-ownership-status.yml" or (name, job_id) == (
-                        "staging-ownership-status.yml", "inventory"
+                    elif name == "production-ownership-status.yml" or (name, job_id) in (
+                        ("staging-ownership-status.yml", "inventory"),
+                        ("staging-ownership-reconcile.yml", "reconcile"),
                     ):
                         expected["actions"] = "read"
                     elif (name, job_id) == ("deploy-production.yml", "recheck"):
