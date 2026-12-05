@@ -6,7 +6,6 @@ const MAX_BODY_BYTES = 64 * 1024;
 // Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
 const MAX_PAGE_UNITS = 1_600;
 export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded response.
-export const LYRICS_CREDIT = "Lyrics from LRCLIB · lrclib.net";
 export const LYRICS_UNAVAILABLE = "Lyrics unavailable right now";
 export const NO_LYRICS = "No lyrics for this song";
 
