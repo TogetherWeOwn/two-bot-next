@@ -1464,7 +1464,7 @@ committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
 
 | Secret | Value |
 |---|---|
-| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. `deploy-music-staging.yml` overwrites the staging tokens: its armed upload sets them from the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN`, and its disarm upload sets both to `disarmed`. Put the real tokens back before a later staging phase. |
+| `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. The staging qualification uses `MUSIC_STAGING_S1_TOKEN` for a one-room Worker and `MUSIC_STAGING_S2_TOKEN` on its listener. Saturation uploads all three tokens, including `MUSIC_STAGING_S3_TOKEN`, from the `staging` Environment. Disarm overwrites all three Worker tokens with `disarmed`. Restore the real tokens before a later staging phase. |
 | `LISTENBRAINZ_TOKEN` | Optional token for the community ListenBrainz account. Leave it unset to disable now-playing and public play history. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |

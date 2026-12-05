@@ -232,6 +232,22 @@ tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;
 audibility, rekeys and sustained playback still need a person in the channel.
 
+## Phase 12 saturation rehearsal
+
+Dispatch the same workflow with `joins` set to `1`, the first fixture room in
+`channel_id`, and three more TWO Staging voice channel IDs, comma-separated,
+in `saturation_channels`. Seat a DAVE-capable listener in each fixture room.
+The fourth room plays only after reassignment. The armed upload uses the
+three staging Music app tokens and pool 3.
+
+The keyed smoke launches one player in each of the first three rooms before
+requesting their playback receipts together. It checks that the allocator
+refuses the fourth room and reports all three occupied rooms. After confirming
+the first player's exit, it checks that the fourth room can play with the same
+identity at a higher epoch. Every fixture must send Opus frames with zero 4017
+closes or player media ingress. The workflow overwrites all three tokens and
+verifies pool 0 after the attempt, including on failure.
+
 ## TWO Music control path (Phase 5a)
 
 `/music play` sends a signed recording MBID and the caller's guild, channel
