@@ -59,17 +59,21 @@ export async function cardUpdate(request: Request): Promise<CardUpdate | undefin
 /** Consult the guild's deletion ledger at delivery time. An unavailable check hides tags. */
 export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_ms: unknown, ids: string[], expires = Date.now() + 3_000) {
   const user_ids = [...new Set(ids)];
-  const empty = new Set<string>();
-  if (!user_ids.length || user_ids.length > 5 || user_ids.some((id) => !SNOWFLAKE.test(id))
-    || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return empty;
+  if (!user_ids.length) return new Set<string>();
+  const unavailable = () => {
+    console.warn("music_requester_visibility_unavailable");
+    return new Set<string>();
+  };
+  if (user_ids.length > 5 || user_ids.some((id) => !SNOWFLAKE.test(id))
+    || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return unavailable();
   try {
     const signal = AbortSignal.timeout(expires - Date.now());
     const request = await callbackRequest(env.MUSIC_CONTROL_HMAC, "requesters", { guild_id, opened_ms, user_ids }, signal);
-    if (!request) return empty;
+    if (!request) return unavailable();
     const response = await relayControl((forward) => env.TWO_BOT!.fetch(forward), request, signal);
     const allowed = response.ok ? await response.json<unknown>() : null;
-    return Array.isArray(allowed) ? new Set(user_ids.filter((id) => allowed.includes(id))) : empty;
-  } catch { return empty; }
+    return Array.isArray(allowed) ? new Set(user_ids.filter((id) => allowed.includes(id))) : unavailable();
+  } catch { return unavailable(); }
 }
 
 // The renderer escapes metadata and emits attribution only in top-level text displays.

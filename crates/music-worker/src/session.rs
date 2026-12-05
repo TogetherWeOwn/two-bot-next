@@ -267,11 +267,8 @@ impl Session {
             .ok_or(StatusCode::CONFLICT)?;
         self.accept_current();
         self.activity = Instant::now();
-        self.attribution = Some(
-            show_name
-                .then(|| pick.confirmation.user_id.parse().ok())
-                .flatten(),
-        );
+        let named = show_name.then_some(pick.confirmation.user_id);
+        self.attribution = Some(named.and_then(|id| id.parse().ok()));
         Ok(())
     }
 
