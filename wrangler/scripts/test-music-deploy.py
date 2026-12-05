@@ -24,8 +24,9 @@ APP = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 NS = "b" * 32
 S1, S2 = "1" * 64, "2" * 64
 APP_PATH = f"/containers/applications/{APP}"
-OBJECTS = f"/workers/durable_objects/namespaces/{NS}/objects"
-INSTANCES = f"{APP_PATH}/instances-v2"
+APPLICATIONS = "/containers/applications?per_page=100"
+OBJECTS = f"/workers/durable_objects/namespaces/{NS}/objects?limit=100"
+INSTANCES = f"{APP_PATH}/instances-v2?per_page=100"
 STOP = "2026-01-02T03:04:05Z"
 
 
@@ -64,7 +65,7 @@ def envelope(result, **info):
 
 
 def player_evidence():
-    return {"/containers/applications": envelope([
+    return {APPLICATIONS: envelope([
                 {"id": "production", "durable_objects": {"namespace_id": "c" * 32}},
                 {"id": APP, "durable_objects": {"namespace_id": NS}},
             ]),
@@ -127,8 +128,11 @@ class MusicDeployTest(unittest.TestCase):
 
     def test_promote_requires_the_protected_run_and_fresh_exits_for_all_staging_players(self):
         evidence = player_evidence()
+        unrelated, app = evidence[APPLICATIONS]["result"]
+        evidence[APPLICATIONS] = envelope([unrelated], next_page_token="app-2")
+        evidence[f"{APPLICATIONS}&page_token=app-2"] = envelope([app], page_token="app-2")
         evidence[INSTANCES] = envelope([player(S1)], next_page_token="next/+page")
-        evidence[f"{INSTANCES}?page_token=next%2F%2Bpage"] = envelope([player(S2)])
+        evidence[f"{INSTANCES}&page_token=next%2F%2Bpage"] = envelope([player(S2)], page_token="next/+page")
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
         root = f"https://api.cloudflare.com/client/v4/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}"
         fetched = []
@@ -164,11 +168,10 @@ class MusicDeployTest(unittest.TestCase):
     def test_production_refuses_missing_active_stale_or_wrong_staging_exit_evidence(self):
         candidate = staging()
         cases = [
-            ("/containers/applications", envelope([{"id": APP, "durable_objects": {"namespace_id": "c" * 32}}]),
+            (APPLICATIONS, envelope([{"id": APP, "durable_objects": {"namespace_id": "c" * 32}}]),
              "application is missing"),
             (OBJECTS, envelope([], cursor="repeated"), "incomplete"),
-            (INSTANCES, envelope([]), "missing exit evidence"),
-            (INSTANCES, envelope([player(S1)]), "missing exit evidence"),
+            (INSTANCES, envelope([], page_token="wrong-page"), "incomplete"),
             (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="inactive")]), "active"),
@@ -184,11 +187,28 @@ class MusicDeployTest(unittest.TestCase):
         for path, replacement, expected in cases:
             evidence = player_evidence() | {path: replacement}
             if path == OBJECTS:
-                evidence[f"{OBJECTS}?cursor=repeated"] = replacement
+                evidence[f"{OBJECTS}&cursor=repeated"] = replacement
             with self.subTest(path=path, expected=expected), \
                     mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
+
+    def test_persisted_player_missing_from_list_needs_a_direct_exit_record(self):
+        evidence = player_evidence() | {INSTANCES: envelope([player(S1)])}
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+            music.verify_player_exits(NS, APP)
+            evidence[f"{APP_PATH}/instances/{S2}"] = envelope(None)
+            with self.assertRaisesRegex(music.Refused, "current exit evidence"):
+                music.verify_player_exits(NS, APP)
+            evidence[INSTANCES], evidence[OBJECTS] = envelope([]), envelope([])
+            with self.assertRaisesRegex(music.Refused, "missing exit evidence"):
+                music.verify_player_exits(NS, APP)
+
+    def test_served_version_must_match_the_deployment(self):
+        deployment = {"versions": [{"version_id": VERSION, "percentage": 100}]}
+        with mock.patch.object(music, "wrangler", side_effect=[deployment, version()]):
+            with self.assertRaisesRegex(music.Refused, "different staging music Worker version"):
+                music.served("staging")
 
     def test_handoff_requires_the_same_serving_version_and_staging_namespace(self):
         candidate = staging()

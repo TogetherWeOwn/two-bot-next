@@ -153,7 +153,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(request: urllib.request.Request):
-    return urllib.request.build_opener(_NoRedirect).open(request, timeout=30)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
 
 
 def cloudflare_request(path: str) -> urllib.request.Request:
@@ -179,6 +179,9 @@ def cloudflare_evidence(path: str) -> dict:
             if response.status != 200 or len(body) > limit:
                 raise Refused(failure)
         evidence = json.loads(body)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise Refused(failure) from None
     except (OSError, ValueError, RecursionError, HTTPException):
         raise Refused(failure) from None
     if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") != []:
@@ -193,23 +196,27 @@ def evidence_rows(evidence: dict) -> list[dict]:
     return rows
 
 
-def inventory(path: str, next_key: str, query_key: str) -> list[dict]:
+def inventory(path: str, next_key: str, query_key: str, size_key: str = "per_page") -> list[dict]:
+    page_size = 100
     rows = []
-    cursor = None
+    query = {size_key: page_size}
     seen = set()
     for _ in range(8):
-        query = "?" + urllib.parse.urlencode({query_key: cursor}) if cursor else ""
-        evidence = cloudflare_evidence(path + query)
-        rows.extend(evidence_rows(evidence))
+        evidence = cloudflare_evidence(f"{path}?{urllib.parse.urlencode(query)}")
+        page = evidence_rows(evidence)
         info = evidence.get("result_info")
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or len(page) > page_size:
             break
+        if query_key == "page_token" and (info.get("page_token") or None) != query.get(query_key):
+            break
+        rows.extend(page)
         cursor = info.get(next_key)
         if cursor is None or cursor == "":
             return rows
         if not isinstance(cursor, str) or len(cursor) > 1024 or cursor in seen:
             break
         seen.add(cursor)
+        query[query_key] = cursor
     raise Refused("Cloudflare staging player inventory is incomplete")
 
 
@@ -227,7 +234,7 @@ def staging_player_namespace(version: dict) -> str:
 
 
 def staging_player_application(namespace: str) -> str:
-    apps = evidence_rows(cloudflare_evidence("/containers/applications"))
+    apps = inventory("/containers/applications", "next_page_token", "page_token")
     matches = [a for a in apps if isinstance(a.get("durable_objects"), dict)
                and a["durable_objects"].get("namespace_id") == namespace]
     if len(matches) == 1:
@@ -262,7 +269,7 @@ def terminal_time(row: object, actor: str, application: str) -> datetime:
 def verify_player_exits(namespace: str, application: str) -> None:
     # MusicBot persists a fence before launch and keeps it after exit. Its DO
     # inventory prevents a vanished container record from shrinking the roster.
-    objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor")
+    objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
     known = set()
     seen = set()
     for obj in objects:
@@ -281,12 +288,15 @@ def verify_player_exits(namespace: str, application: str) -> None:
         if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
             raise Refused("Cloudflare staging player instance inventory is malformed")
         listed[actor] = terminal_time(row, actor, application)
-    if not listed or not known <= listed.keys():
+    known.update(listed)
+    if not known:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
-    for actor, listed_stop in listed.items():
-        # A fresh per-actor read must corroborate the inventory observation.
+    for actor in sorted(known):
+        # A direct read covers actors missing from the list and corroborates
+        # the listed stop time when both observations are available.
         latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
-        if terminal_time(latest, actor, application) < listed_stop:
+        stopped = terminal_time(latest, actor, application)
+        if actor in listed and stopped < listed[actor]:
             raise Refused("Cloudflare returned stale staging player exit evidence")
 
 

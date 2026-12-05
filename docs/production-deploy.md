@@ -1506,8 +1506,11 @@ Clear the Discord endpoint URLs when handing off the apps.
    the production `MusicBot` container config (a reviewed change).
 5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
    disabled. The promotion guard matches Cloudflare instance readback to the
-   serving staging `MusicBot` namespace. Wait for every player to exit before
-   dispatching production. Missing exit records block promotion.
+   serving staging `MusicBot` namespace. Confirm stopped records after the
+   protected playback rehearsal while staging can still arm the players. If
+   Cloudflare has lost a player's record, repeat the protected rehearsal and
+   drain while staging can still arm. Keep production at pool 0 until every
+   known player has a stopped record.
 6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
    via `staging` then `production` with one SHA; point the Interactions
    Endpoint URLs at the production route (Discord PINGs each). Second,
