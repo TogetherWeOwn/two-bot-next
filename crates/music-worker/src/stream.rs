@@ -138,9 +138,11 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
             .unwrap()
     });
     let (send, receive) = tokio::sync::mpsc::channel(1);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let decoder = opened.clone();
     let done = tokio::task::spawn_blocking(move || {
         track(client, &fixture::track(), Duration::ZERO, send, |_| {
-            panic!("cancelled range opened the decoder");
+            decoder.fetch_add(1, Ordering::Relaxed);
         })
     });
     timeout(Duration::from_secs(3), started.notified())
@@ -155,6 +157,11 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
         .unwrap();
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     assert_eq!(ended.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        opened.load(Ordering::Relaxed),
+        0,
+        "cancelled range opened the decoder"
+    );
 }
 
 #[cfg(test)]
