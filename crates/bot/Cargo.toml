@@ -1,4 +1,21 @@
+# Keep separate targets for named commands and suites that need their own process or crate root.
+test = [
+    { name = "it", path = "tests/it/main.rs" },
+    { name = "alive", path = "tests/alive.rs" },
+    { name = "commands_cli", path = "tests/commands_cli.rs" },
+    { name = "commands_registry_removal_guard_acceptance", path = "tests/commands_registry_removal_guard_acceptance.rs" },
+    { name = "containment_worker_soak", path = "tests/containment_worker_soak.rs" },
+    { name = "eventsub_boot_receiver_classes", path = "tests/eventsub_boot_receiver_classes.rs" },
+    { name = "moderation_preflight_cli", path = "tests/moderation_preflight_cli.rs" },
+    { name = "preflight", path = "tests/preflight.rs" },
+    { name = "raid_join_error_class_acceptance", path = "tests/raid_join_error_class_acceptance.rs" },
+    { name = "schedule_preview_acceptance", path = "tests/schedule_preview_acceptance.rs" },
+    { name = "startup", path = "tests/startup.rs" },
+    { name = "voice_logging_option_shape_acceptance", path = "tests/voice_logging_option_shape_acceptance.rs" },
+]
+
 [package]
+autotests = false
 name = "two-bot"
 version = "0.4.0"
 edition.workspace = true

@@ -6,8 +6,7 @@
 
 #[path = "support/command_clone_registry.rs"]
 mod clone_registry;
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
