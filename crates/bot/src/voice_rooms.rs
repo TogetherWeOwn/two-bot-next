@@ -5892,6 +5892,25 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         (!patch.is_empty()).then_some(patch)
     }
 
+    /// Includes work that dispatch promotes into the queue and detached writes
+    /// whose results it collects. Backed-off work stays on the existing tick.
+    fn has_pending_dispatch(&self) -> bool {
+        if self.halted {
+            return !self.creations.is_empty() || !self.move_timings.is_empty();
+        }
+        self.queue.pending_counts(self.live.guild_id) != (0, 0)
+            || self.renames.pending_count() != 0
+            || !self.renames_in_flight.is_empty()
+            || !self.rename_retries.is_empty()
+            || !self.ownership_repairs.is_empty()
+            || self
+                .kick_ballots
+                .values()
+                .any(kick_ballots::KickBallot::pending)
+            || !self.pending_status.is_empty()
+            || !self.status_in_flight.is_empty()
+    }
+
     /// Executes at most one write, releasing the guild lane on every outcome.
     /// `now_ms` is a monotonic actor clock, not a wall-clock timestamp.
     pub async fn dispatch_one(&mut self, now_ms: u64) -> bool {
@@ -10583,7 +10602,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 // join/leave, owner handoff); the rename lane paces them.
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = true;
+                dispatch_ready = worker.has_pending_dispatch();
                 maintenance_ready = true;
                 consecutive_inbox_turns = 0;
             }

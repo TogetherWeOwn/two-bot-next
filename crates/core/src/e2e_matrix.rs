@@ -189,7 +189,7 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             PERM_MANAGE_GUILD,
             "ManageGuild",
             "WelcomePreview",
-            "Deferred private preview of the current welcome and picker for a fixed synthetic newcomer; no delivery, member lookup or state mutation. Disabled or invalid configuration returns private guidance.",
+            "Deferred private preview of the current welcome and picker for a fixed synthetic newcomer. Optional bot access check reports the postable destination, unavailable, or unknown. Disabled or invalid configuration returns private guidance. Zero welcome posts, member writes or pings.",
             &["Perm:ManageServerRequired"],
         ),
         row(

@@ -76,6 +76,11 @@ impl Playback {
         self.track.end.and_then(|end| u64::try_from(end).ok())
     }
 
+    /// Sample bit depth from the source FLAC stream.
+    pub fn source_bits_per_sample(&self) -> Option<u32> {
+        self.track.bits_per_sample
+    }
+
     /// Replace `output` with the next interleaved stereo chunk. Returns false
     /// at end of track, after all real samples have cleared the resampler.
     pub fn read(&mut self, output: &mut Vec<f32>) -> io::Result<bool> {

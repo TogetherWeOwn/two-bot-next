@@ -18185,6 +18185,87 @@ async fn watchdog_fires_while_a_backed_off_queue_makes_no_progress() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_actor_keeps_join_and_move_retry_timing() {
+    let (logs, _subscriber) = capture_join_logs();
+    let (live, store, mut http, trace) = fixture();
+    let tick = Duration::from_millis(125);
+    let retry_after_ms = 500;
+    http.move_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms,
+            global: true,
+        });
+    let (moves, mut attempts) = mpsc::unbounded_channel();
+    http.before_move = Some(Arc::new(move || {
+        moves.send(tokio::time::Instant::now()).unwrap();
+    }));
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let start = tokio::time::Instant::now();
+    let actor = tokio::spawn(async move {
+        let limits = ActorLimits {
+            // Log each dispatch turn for this actor so the assertion stays
+            // independent of process-wide counters shared by parallel tests.
+            dispatch_observe_after: Duration::ZERO,
+            ..ActorLimits::default()
+        };
+        let backpressure = ActorInboxBackpressure::default();
+        run_actor_with_limits(&mut worker, rx, tick, limits, &backpressure).await;
+    });
+
+    tokio::time::sleep_until(start + tick * 3 + Duration::from_millis(10)).await;
+    assert!(
+        !String::from_utf8_lossy(&logs.lock().unwrap())
+            .contains("voice dispatch turn exceeded observe bound"),
+        "maintenance ticks on an empty actor must not dispatch"
+    );
+    let received = tokio::time::Instant::now();
+    tx.send(ActorCommand::Join {
+        ticket: live
+            .voice_update(MEMBER, Some(CREATOR), Some(false))
+            .unwrap(),
+        display: "new room".to_owned(),
+        seed: 7,
+        created_at: NOW.to_owned(),
+        received,
+    })
+    .unwrap();
+    let first = tokio::time::timeout(tick, attempts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, received, "join must dispatch before the next tick");
+
+    let deadline = first + Duration::from_millis(retry_after_ms);
+    tokio::time::sleep_until(deadline).await;
+    assert!(matches!(
+        attempts.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let retried = tokio::time::timeout_at(deadline + tick, attempts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retried >= deadline);
+
+    drop(tx);
+    actor.await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&logs.lock().unwrap())
+            .contains("voice dispatch turn exceeded observe bound"),
+        "the log probe must observe the active dispatch turns"
+    );
+    assert_eq!(
+        *trace.lock().unwrap(),
+        ["create", "persist:500", "move:300:500", "move:300:500"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn global_429_requeues_and_resumes_without_losing_the_move() {
     let (live, store, http, trace) = fixture();
     http.move_errors

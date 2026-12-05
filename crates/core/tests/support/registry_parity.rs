@@ -314,7 +314,12 @@ pub fn expected_registry() -> Value {
             "welcome-preview",
             "Privately preview the current welcome for a synthetic newcomer. No delivery.",
         )
-        .permissions(32),
+        .permissions(32)
+        .options(vec![CommandOption::new(
+            "check-delivery",
+            "Check where the bot can post the welcome without sending it",
+            CommandOptionType::Boolean,
+        )]),
     )
     .expect("welcome preview serializes");
     commands.insert(5, welcome_preview);

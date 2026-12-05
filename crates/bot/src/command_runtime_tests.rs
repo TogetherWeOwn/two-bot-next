@@ -2795,6 +2795,9 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     let metrics = ACKS.render(None);
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
+    for sample in ACKS.interaction_ack_phases().samples {
+        assert_eq!(sample.count, if sample.kind == "slash" { 1 } else { 3 });
+    }
     for (outcome, count) in [("handled", 1), ("errored", 1), ("missed_3s_deadline", 1)] {
         assert!(metrics.contains(&format!(
             "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
@@ -3771,9 +3774,13 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         ],
     );
     let count = |n| {
-        assert!(ACKS.render(None).contains(&format!(
+        let metrics = ACKS.render(None);
+        assert!(metrics.contains(&format!(
             "two_bot_interaction_ack_seconds_count{{kind=\"slash\"}} {n}\n"
         )));
+        for sample in ACKS.interaction_ack_phases().samples {
+            assert_eq!(sample.count, if sample.kind == "slash" { n } else { 0 });
+        }
     };
     count(0);
     for member in [88, 89] {
