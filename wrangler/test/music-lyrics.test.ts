@@ -60,28 +60,44 @@ test("each display fetches fresh lyrics even when NNTune sends cache headers", a
   }
 });
 
-test("a timed preview throttles stale and no-cache revalidation and removes lyrics on takedown", async (t) => {
-  let now = Date.parse("2026-12-05T00:00:00Z");
+test("a synced view revalidates once per minute and stops editing when lyrics are removed", async (t) => {
+  const start = Date.parse("2026-12-05T00:00:00Z");
+  let now = start;
   t.mock.method(Date, "now", () => now);
-  const replies = [
-    Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "private, max-age=86400", age: "86398" } }),
-    new Response(null, { status: 304, headers: { "cache-control": "private, no-cache" } }),
-    Response.json({ error: "lyrics_removed" }, { status: 404 }),
+  const cases: { name: string; headers: HeadersInit; validator: string | null }[] = [
+    { name: "fresh", headers: { etag: '"fixture"', "cache-control": "private, max-age=86400" }, validator: '"fixture"' },
+    { name: "stale", headers: { etag: '"fixture"', "cache-control": "private, max-age=86400", age: "86400" }, validator: '"fixture"' },
+    { name: "missing", headers: {}, validator: null },
+    { name: "weak", headers: { etag: 'W/"fixture"' }, validator: null },
+    { name: "malformed", headers: { etag: '*' }, validator: null },
+    { name: "no-store", headers: { etag: '"fixture"', "cache-control": "no-store" }, validator: null },
+    { name: "vary wildcard", headers: { etag: '"fixture"', vary: "*" }, validator: null },
   ];
-  const calls: [number, string | null][] = [];
-  t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
-    calls.push([now, new Headers(init.headers).get("if-none-match")]);
-    return replies.shift()!;
-  });
-  const start = now;
-  const current = { track: ID, positionMs: 1_000 };
-  const edits: string[] = [];
-  await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => current, async (text) => {
-    edits.push(text);
-    return true;
-  }, start + 35_000, async (ms) => { now += ms; });
-  assert.deepEqual(calls, [[start, null], [start + 15_000, '"fixture"'], [start + 30_000, '"fixture"']]);
-  assert.deepEqual(edits, ["**Now** First line\n**Next** Second line", NO_LYRICS]);
+  for (const { name, headers, validator } of cases) {
+    now = start;
+    const replies = [Response.json(fixture, { headers }),
+      validator
+        ? new Response(null, { status: 304, headers: { "cache-control": "private, no-cache" } })
+        : Response.json(fixture, { headers }),
+      Response.json({ error: "lyrics_removed" }, { status: 404 }),
+    ];
+    const calls: [number, string | null, RequestCache | undefined][] = [];
+    const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+      calls.push([now - start, new Headers(init.headers).get("if-none-match"), init.cache]);
+      return replies.shift()!;
+    });
+    const current = { track: ID, positionMs: 1_000 };
+    const edits: [number, string, boolean][] = [];
+    await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => {
+      assert.ok(replies.length, "the takedown ends playback polling");
+      return { ...current, positionMs: now < start + 120_000 ? 1_000 : 3_400 };
+    }, async (text, initial) => (edits.push([now - start, text, initial]), true),
+    start + 180_000, async (ms) => { now += ms; });
+    assert.deepEqual(calls, [[0, null, "no-store"], [60_000, validator, "no-store"], [120_000, validator, "no-store"]], name);
+    assert.deepEqual(edits, [[0, "**Now** First line\n**Next** Second line", true], [120_000, NO_LYRICS, false]], name);
+    assert.equal(now - start, 120_000, name);
+    outbound.mock.restore();
+  }
 });
 
 test("a track change during a plain load or timed refresh never displays those lyrics", async () => {
@@ -99,17 +115,37 @@ test("a track change during a plain load or timed refresh never displays those l
   }
 });
 
-test("no-store and weak validators disable conditional refresh", async (t) => {
+test("a playback read that crosses the view deadline cannot start a refresh", async (t) => {
+  const start = Date.parse("2026-12-05T00:00:00Z");
+  const until = start + 60_000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const outbound = t.mock.method(globalThis, "fetch", async () =>
+    Response.json(fixture, { headers: { etag: '"fixture"' } }));
+  const current = { track: ID, positionMs: 1_000 };
+  const edits: string[] = [];
+  await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => {
+    if (edits.length) now = until;
+    return current;
+  }, async (text) => (edits.push(text), true), until, async (ms) => { now += ms; });
+  assert.equal(outbound.mock.callCount(), 1);
+  assert.deepEqual(edits, ["**Now** First line\n**Next** Second line"]);
+});
+
+test("a 304 can disable conditional refresh without losing the revalidated lyrics", async (t) => {
   const replies = [
-    Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "no-store" } }),
-    Response.json(fixture, { headers: { etag: 'W/"fixture"', "cache-control": "private, max-age=86400" } }),
+    Response.json(fixture, { headers: { etag: '"fixture"' } }),
+    new Response(null, { status: 304, headers: { "cache-control": "no-store" } }),
+    Response.json({ error: "lyrics_removed" }, { status: 404 }),
   ];
-  t.mock.method(globalThis, "fetch", async () => replies.shift()!);
-  for (let i = 0; i < 2; i++) {
-    const display = await fetchLyricsForDisplay(env, ID);
-    assert.equal(display.lyrics.kind, "found");
-    assert.equal(display.refresh, undefined);
-  }
+  const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) => replies.shift()!);
+  const initial = await fetchLyricsForDisplay(env, ID);
+  const confirmed = await initial.refresh!.read();
+  assert.equal(confirmed.lyrics.kind, "found");
+  assert.deepEqual(confirmed.lyrics, initial.lyrics);
+  assert.equal((await confirmed.refresh!.read()).lyrics.kind, "none");
+  assert.deepEqual(outbound.mock.calls.map(({ arguments: [, init] }) => new Headers(init.headers).get("if-none-match")),
+    [null, '"fixture"', null]);
 });
 
 test("429 delays further requests for the binding until Retry-After expires", async (t) => {
