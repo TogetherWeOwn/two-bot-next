@@ -755,35 +755,39 @@ impl InteractionRuntime {
     async fn handle_lfg_list(
         &self,
         interaction: &Interaction,
+        command: &str,
     ) -> Result<bool, crate::DiscordError> {
         use twilight_model::application::interaction::application_command::CommandOptionValue;
+        use two_bot_core::lfg_list::{INVALID_PAGE, UNAVAILABLE};
         let channel_id = crate::channel_moderation::invoking_channel_id(interaction);
         let (Some(guild), Some(channel_id), Some(InteractionData::ApplicationCommand(data))) =
             (interaction.guild_id, channel_id, interaction.data.as_ref())
         else {
             return Ok(false);
         };
-        let cursor = match data.options.iter().find(|option| option.name == "cursor") {
-            Some(option) => match &option.value {
+        let cursor = match data.options.as_slice() {
+            [] => Ok(None),
+            [option] if option.name == "cursor" => match &option.value {
                 CommandOptionValue::String(value) => Ok(Some(value.as_str())),
-                _ => Err(two_bot_core::lfg_list::INVALID_PAGE),
+                _ => Err(INVALID_PAGE),
             },
-            None => Ok(None),
+            _ => Err(INVALID_PAGE),
         };
-        let reply = match cursor {
+        let result = match cursor {
             Ok(cursor) => tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                crate::lfg_list::list(&self.pool, &guild.to_string(), &channel_id, cursor),
+                crate::lfg_list::list(&self.pool, &guild.to_string(), &channel_id, cursor, command),
             )
             .await
-            .unwrap_or_else(|_| two_bot_core::lfg_list::UNAVAILABLE.into()),
-            Err(reply) => reply.into(),
+            .unwrap_or(Err(UNAVAILABLE)),
+            Err(error) => Err(error),
         };
         // A read failure or timeout answers UNAVAILABLE: a member-visible
         // failure. An invalid cursor is a refusal and stays unmarked.
-        if reply == two_bot_core::lfg_list::UNAVAILABLE {
+        if result.as_ref().err() == Some(&UNAVAILABLE) {
             two_bot_core::interaction_scope::record_failure("lfg_list_unavailable");
         }
+        let reply = result.unwrap_or_else(|error| error.replace("lfg-list", command));
         self.executor
             .answer_interaction_with_blocked_retry(
                 interaction.id.get(),
@@ -806,18 +810,55 @@ impl InteractionRuntime {
         if application_id != 0 && interaction.application_id.get() != application_id {
             return Ok(false);
         }
-        use crate::lfg_interactions::{LfgError, LfgRequest};
+        use crate::lfg_interactions::{LfgError, LfgRequest, PilotPostScope};
         use twilight_model::application::interaction::application_command::CommandOptionValue;
         use twilight_model::channel::message::{component::ComponentType, AllowedMentions};
+        use two_bot_core::lfg_list::{PILOT_COMMAND, PILOT_REFUSAL};
         use two_bot_core::{ComponentHandler, HandlerId};
+        let member_list =
+            matches!(&routed, RoutedInteraction::Slash { name, .. } if name == PILOT_COMMAND);
+        let scoped_lfg = !self.router.gates().announcements
+            && matches!(
+                &routed,
+                RoutedInteraction::Slash {
+                    outcome: SlashOutcome::Handled { .. },
+                    ..
+                } | RoutedInteraction::Component { .. }
+            );
+        let pilot_channel = if member_list || scoped_lfg {
+            let channel = self
+                .router
+                .lfg_pilot_channel(
+                    interaction.guild_id.map(|id| id.get()),
+                    interaction.application_id.get(),
+                )
+                .and_then(|pilot| crate::lfg_list::pilot_channel(pilot, interaction));
+            if channel.is_none() {
+                self.executor
+                    .answer_interaction_with_blocked_retry(
+                        interaction.id.get(),
+                        &interaction.token,
+                        &text_response(InteractionReply::new(PILOT_REFUSAL, true)),
+                    )
+                    .await?;
+                return Ok(true);
+            }
+            channel
+        } else {
+            None
+        };
+        let source_message = interaction.message.as_ref().and_then(|message| {
+            let channel = pilot_channel.as_deref()?;
+            (message.channel_id.to_string() == channel).then(|| message.id.to_string())
+        });
         let request = match routed {
             RoutedInteraction::Slash {
+                name,
                 outcome:
                     SlashOutcome::Handled {
                         handler: HandlerId::LfgList,
                     },
-                ..
-            } => return self.handle_lfg_list(interaction).await,
+            } => return self.handle_lfg_list(interaction, &name).await,
             RoutedInteraction::Slash {
                 outcome: SlashOutcome::Refuse { refusal },
                 ..
@@ -899,7 +940,10 @@ impl InteractionRuntime {
                 else {
                     return Ok(false);
                 };
-                if data.component_type != ComponentType::TextSelectMenu || values.len() != 1 {
+                if scoped_lfg && source_message.is_none() {
+                    Err(LfgError::Invalid("This game post is unavailable.".into()))
+                } else if data.component_type != ComponentType::TextSelectMenu || values.len() != 1
+                {
                     Err(LfgError::Invalid("Choose one LFG role.".into()))
                 } else {
                     two_bot_core::lfg::parse_lfg_select(&custom_id, &values[0])
@@ -975,13 +1019,16 @@ impl InteractionRuntime {
                     0
                 };
                 self.lfg
-                    .execute(
+                    .execute_scoped(
                         &self.executor,
                         request,
-                        &guild.to_string(),
-                        &actor.to_string(),
+                        (&guild.to_string(), &actor.to_string()),
                         interaction.id.get(),
                         bot_user_id,
+                        pilot_channel.as_deref().map(|channel| PilotPostScope {
+                            channel,
+                            message: source_message.as_deref(),
+                        }),
                     )
                     .await
             }

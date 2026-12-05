@@ -30,8 +30,11 @@ test("invalid fallback or snapshot returns a sanitized 503 before serving", asyn
       assert.equal(res.status, 503);
       assert.equal(res.headers.get("location"), null);
       assert.equal(res.headers.get("retry-after"), "30");
-      assert.equal(await res.text(), "redirect service misconfigured\n");
-      assert.deepEqual(logs, [`invite_redirect_invalid_config ${JSON.stringify({ errorClass })}`]);
+      const request_id = res.headers.get("x-request-id");
+      assert.match(request_id ?? "", /^[0-9A-HJKMNP-TV-Z]{26}$/);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.equal(await res.text(), `redirect service misconfigured\nRef: ${request_id}\n`);
+      assert.deepEqual(logs, [JSON.stringify({ event: "invite_redirect_invalid_config", errorClass, request_id })]);
     }
   }
 });
@@ -89,7 +92,9 @@ test("non-string fallback and snapshot bindings fail closed with class-only diag
           assert.equal(res.status, 503, `${key}: ${method} ${path}`);
           assert.equal(res.headers.get("location"), null);
           assert.equal(res.headers.get("retry-after"), "30");
-          assert.deepEqual(logs, [`invite_redirect_invalid_config ${JSON.stringify({ errorClass })}`]);
+          const request_id = res.headers.get("x-request-id");
+          if (method === "HEAD") assert.equal(await res.text(), "");
+          assert.deepEqual(logs, [JSON.stringify({ event: "invite_redirect_invalid_config", errorClass, request_id })]);
         }
       }
     }
@@ -105,7 +110,15 @@ test("only absent or empty-string snapshots disable mappings; null fallback rema
     const fallback = await worker.fetch(new Request("https://fixture.invalid/"), configured, ctx);
     assert.equal(fallback.status, 302);
     assert.equal(fallback.headers.get("location"), "https://discord.gg/fallbackCode");
-    assert.equal((await worker.fetch(new Request("https://fixture.invalid/reddit"), configured, ctx)).status, 404);
+    const missing = await worker.fetch(new Request("https://fixture.invalid/reddit"), configured, ctx);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("cache-control"), "no-store");
+    assert.equal(await missing.text(), `not found\nRef: ${missing.headers.get("x-request-id")}\n`);
+    const post = await worker.fetch(new Request("https://fixture.invalid/reddit", { method: "POST" }), configured, ctx);
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get("allow"), "GET, HEAD");
+    assert.match(post.headers.get("x-request-id") ?? "", /^[0-9A-HJKMNP-TV-Z]{26}$/);
+    assert.equal(await post.text(), "");
   }
   for (const fallback of [undefined, null, ""]) {
     const configured = env();

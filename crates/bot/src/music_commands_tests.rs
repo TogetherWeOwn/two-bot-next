@@ -476,7 +476,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 async fn music_controls_sign_the_discord_options() {
     let position = |name, value| json!({"name":name,"type":4,"value":value});
     let text_option = |name, value| json!({"name":name,"type":3,"value":value});
-    for (name, options, expected) in [
+    for (name, options, mut expected) in [
         (
             "remove",
             vec![position("from", 6)],
@@ -520,9 +520,14 @@ async fn music_controls_sign_the_discord_options() {
         };
         let (music, served) = serve(status, body.to_owned()).await;
         let sub = json!({"name": name, "type": 1, "options": options});
-        let at = interaction(2, "10", "music", sub.clone());
-        let replies = answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let at = interaction(2, "10", "music", sub);
+        let commands = commands(Arc::new(music));
+        let job = commands.accept(&at, &cache(Some(20))).unwrap();
+        let requested_at_ms = (at.id.get() >> 22) + DISCORD_EPOCH_MS;
+        let MusicCommands { music, replies, .. } = commands;
+        MusicCommands::run(music, Arc::clone(&replies), at.clone(), job).await;
         if name == "lyrics" {
+            let replies = Arc::into_inner(replies).expect("sole owner");
             let sent = replies.0.into_inner().unwrap().remove(0);
             let embed = sent.data.unwrap().embeds.unwrap().remove(0);
             assert_eq!(*replies.1.lock().unwrap(), ["defer", "complete"]);
@@ -541,6 +546,7 @@ async fn music_controls_sign_the_discord_options() {
         let wire = served.await.unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
         let route = if name == "play-next" {
+            expected["requested_at_ms"] = requested_at_ms.into();
             "play"
         } else {
             "control"
@@ -646,6 +652,7 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
         channel_id: 20,
         member_id: 30,
         roles: vec![40],
+        requested_at_ms: None,
     };
     for (status, expected) in [
         ("204 No Content", Ok(Reply::Done)),
@@ -685,6 +692,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         channel_id: 2,
         member_id: 3,
         roles: Vec::new(),
+        requested_at_ms: None,
     };
     for (control, action, code, body, expected) in [
         (
