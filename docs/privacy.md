@@ -21,14 +21,12 @@ are outside this implementation's scope.
   cutoff, and no deletion request. Privacy-suppressed members can also remove
   favorites saved before they opted out. `/music remove-favorite` and
   `/music clear-favorites` work outside voice and acknowledge privately.
-- Server play history (`music_play_history`) keeps the newest 200 playback
-  starts per guild in two-bot Postgres. Rows hold the guild ID, MusicBrainz
-  recording ID, start time, playback source (queue, similar or radio) and,
-  when permitted, the queue requester's Discord ID. The retention job deletes
-  plays older than 90 days. History reads enforce the same age limit.
-  `/privacy delete`, operator erasure and leaving the server remove the
-  member's requested plays. Clear history or guild purge removes the guild's
-  entries. The live queue stays in memory. Production use requires privacy v15.
+- Server play history (`music_play_history`) keeps the newest 200 plays per guild.
+  Rows hold the guild ID, MusicBrainz recording ID, start time, source (queue,
+  similar or radio) and, when permitted, the queue requester's Discord ID.
+  Retention deletes plays older than 90 days, and reads enforce the same limit.
+  `/privacy delete`, operator erasure and leaving remove the member's plays.
+  Clear history and guild purge remove the guild's plays. The live queue stays in memory.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
