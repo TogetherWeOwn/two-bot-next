@@ -48,7 +48,6 @@ def pack(cov, archive):
     binding = identity()
     with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
         plan = Path(scratch, "plan.jsonl")
-        # Add Cargo's JSON message flag only to llvm-cov's cargo test invocation.
         cargo = Path(scratch, "cargo")
         cargo.write_text("""#!/bin/sh
 if [ "$1" = test ]; then
@@ -80,8 +79,7 @@ exec "$CARGO" "$@"
             if path.is_relative_to(target):
                 files.update(path.glob("*.so*"))
     with tarfile.open(archive, "w:gz", compresslevel=1, dereference=True) as tar:
-        # Cargo 1.100 puts harnesses in build-unit out/ directories. Without
-        # this marker llvm-cov mistakes them for build-script outputs.
+        # The fingerprint marker keeps llvm-cov from excluding Cargo 1.100's out/ harnesses.
         markers = {path.parent.parent / "fingerprint" for path in files if path.parent.name == "out"}
         for path in sorted(files | {marker for marker in markers if marker.is_dir()}):
             tar.add(path, path.relative_to(target), recursive=False)

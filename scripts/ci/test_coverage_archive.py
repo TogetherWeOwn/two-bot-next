@@ -34,8 +34,7 @@ class CoverageArchiveTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.target = self.root / archive.TARGET
         self.path = self.root / "build.tar.gz"
-        self.pkg = self.root / "package"
-        self.pkg.mkdir()
+        (self.root / "package").mkdir()
         self.commands = self.root / archive.COMMANDS
         self.commands.parent.mkdir(parents=True)
         self.commands.write_text("reference fixture")
@@ -44,6 +43,8 @@ class CoverageArchiveTests(unittest.TestCase):
                  "commit", "-qm", "fixture", "--allow-empty")
         self.env = os.environ | {"GITHUB_SHA": self.git("rev-parse", "HEAD").strip(),
                                  "GITHUB_RUN_ID": "42", "GITHUB_OUTPUT": str(self.root / "output")}
+        self.pack_fixture()
+        shutil.rmtree(self.target)
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.root, text=True)
@@ -69,16 +70,14 @@ class CoverageArchiveTests(unittest.TestCase):
             "#!/usr/bin/env python3\nimport os, shlex, subprocess\n"
             "runner = shlex.split(os.environ['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER'])\n"
             f"env = os.environ | {{'CARGO_PKG_NAME': 'package', 'LLVM_PROFILE_FILE': {str(self.root / 'profile')!r}}}\n"
-            f"subprocess.run(runner + [{str(harness)!r}], cwd={str(self.pkg)!r}, env=env, check=True)\n"
+            f"subprocess.run(runner + [{str(harness)!r}], cwd={str(self.root / 'package')!r}, env=env, check=True)\n"
             + "".join(f"print({json.dumps({'reason': 'compiler-artifact', 'executable': str(path), 'profile': {'test': test}, 'filenames': []})!r})\n"
                       for path, test in ((harness, True), (helper, False)))
         )
         cov.chmod(0o755)
-        return self.invoke("pack", str(cov), str(self.path))
+        self.invoke("pack", str(cov), str(self.path)).check_returncode()
 
     def test_same_run_archive_replays_original_filters_and_failure(self):
-        self.pack_fixture().check_returncode()
-        shutil.rmtree(self.target)
         self.commands.unlink()
         self.restore().check_returncode()
         self.assertEqual((self.target / "debug/helper").stat().st_mode & 0o7777, 0o755)
@@ -89,14 +88,17 @@ class CoverageArchiveTests(unittest.TestCase):
             self.assertEqual(result.returncode, status, result.stderr)
 
     def test_rejects_digest_run_tree_and_unsafe_members(self):
-        self.assertEqual(self.pack_fixture().returncode, 0)
         for expected, args in (
                 ("digest differs", {"digest": "0" * 64}),
                 ("same run, event tree", {"GITHUB_RUN_ID": "43"}),
                 ("checkout differs from the event SHA", {"GITHUB_SHA": "0" * 40})):
+            result = self.restore(**args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, result.stderr)
             shutil.rmtree(self.target, ignore_errors=True)
-            self.assertIn(expected, self.restore(**args).stderr)
-        shutil.rmtree(self.target)
         with tarfile.open(self.path, "w:gz") as tar:
             tar.addfile(tarfile.TarInfo("../outside"))
-        self.assertIn("invalid coverage archive member", self.restore().stderr)
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid coverage archive member", result.stderr)
+        self.assertFalse((self.target.parent / "outside").exists())
