@@ -134,7 +134,7 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     assert!(mutate(A, change()).await.unwrap().unwrap());
     let saved = playlists(pool, GUILD, A).await.unwrap();
     assert_eq!(saved[0].name.expose(), &name);
-    assert!(!format!("{saved:#?} {:?}", change()).contains(&name));
+    assert!(!format!("{saved:#?}").contains(&name));
     assert!(playlists(pool, GUILD, B).await.unwrap().is_empty());
     let id = saved[0].id;
     assert_eq!(

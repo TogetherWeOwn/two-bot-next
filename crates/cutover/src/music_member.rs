@@ -450,9 +450,9 @@ pub async fn playlist_tracks(
     .await
 }
 
-#[derive(Debug)]
 pub enum PlaylistWrite<'a> {
     /// Append ordered recording IDs to a named playlist, creating it if needed.
+    /// Callers must dispatch each interaction once. Positions may repeat recordings.
     Append(Secret<&'a str>, &'a [String]),
     Rename(i64, Secret<&'a str>),
     Delete(i64),
