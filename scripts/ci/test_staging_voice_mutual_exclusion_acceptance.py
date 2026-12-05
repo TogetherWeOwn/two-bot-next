@@ -115,6 +115,7 @@ AUTOMOD_GUARD = (
 # (workflow, job) that must hold the canonical group when run standalone,
 # and whether the hold must be job-level (to keep sibling prod probes free).
 STANDALONE_HOLDERS = {(VOICE, "synthetic"): False,
+                      ("staging-ownership-reconcile.yml", "reconcile"): False,
                       (HELP, "help-embed-smoke"): False,
                       (CONTAINER, "container-drill"): False,
                       (ROLLBACK, "drill"): True,
@@ -961,6 +962,7 @@ def target_fixture(group=FIXTURE_GROUP):
     wfs[USER_FLOW]["jobs"]["staging"]["concurrency"] = {"group": FIXTURE_OBSERVER,
                                                         "cancel-in-progress": "false"}
     wfs[CONTAINER]["concurrency"] = dict(lock)
+    wfs["staging-ownership-reconcile.yml"]["concurrency"] = dict(lock)
     wfs[ROLLBACK]["jobs"]["drill"]["concurrency"] = dict(lock)
     wfs[MCP]["concurrency"] = dict(lock)
     wfs[WEB_JOBS]["concurrency"] = dict(lock)

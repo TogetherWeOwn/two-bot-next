@@ -1,4 +1,11 @@
+# Keep separate targets for named commands and suites that need their own process or crate root.
+test = [
+    { name = "it", path = "tests/it/main.rs" },
+    { name = "pipeline_integrity", path = "tests/pipeline_integrity.rs" },
+]
+
 [package]
+autotests = false
 name = "two-bot-testsupport"
 version = "0.4.0"
 edition.workspace = true
