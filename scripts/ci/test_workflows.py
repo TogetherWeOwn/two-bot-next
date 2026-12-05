@@ -9176,6 +9176,24 @@ for (const optIn of ["false", "true"]) {
         checkout["sparse-checkout"] += f"/wrangler/scripts/{ERROR_RATE_GATE_SCRIPT}\n"
         self.assertIn(diagnostic, staging_error_rate_gate_errors(changed))
 
+    def test_production_watch_binds_the_cut_and_admitted_build(self):
+        jobs = self.workflows["deploy-production.yml"]["jobs"]
+        steps = jobs["production"]["steps"]
+        indices = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
+        protected_takeover = next(index for index, step in enumerate(steps)
+                                  if step.get("name") == "Take over only the Worker produced by this protected upload")
+        cut = steps[indices["watch_cut"]]
+        self.assertIn("cut_start=%s", cut["run"])
+        self.assertLess(indices["watch_cut"], min(indices["takeover"], protected_takeover))
+        self.assertLess(indices["promotion_recheck"], indices["watch"])
+        watch = steps[indices["watch"]]
+        self.assertEqual(watch["env"]["CUT_START"], "${{ steps.watch_cut.outputs.cut_start }}")
+        self.assertIn('["receipt"]["build"]["deploy_id"]', watch["run"])
+        self.assertIn('--deploy-id "$build_deploy_id"', watch["run"])
+        self.assertIn('--cut-start "$CUT_START"', watch["run"])
+        self.assertIn("steps.watch.outputs.verdict == 'breach'", steps[indices["watch_rollback"]]["if"])
+        self.assertIn("needs.production.result != 'success'", jobs["release-recover"]["if"])
+
     def test_production_fault_inputs_absent_and_recovery_chain_stays_red(self):
         text = (ROOT / ".github/workflows/deploy-production.yml").read_text()
         self.assertNotIn("inject_error_rate_spike", text.lower())

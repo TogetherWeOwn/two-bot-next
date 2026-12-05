@@ -957,15 +957,25 @@ for 30 minutes (`scripts/post_deploy_watch.py`):
   never is. A missing bearer records one `skip` window and starts no more:
   the token cannot appear mid-run, so respawning a window every poll only
   wastes processes;
-- every minute, and again right before reporting a breach: the promoted
-  Worker version still serves 100%. If not (an operator rollback, a manual
-  Cloudflare change, or a traffic split moved traffic), the watch stops
+- until success, each healthy poll and the closing sample check authenticated
+  `/ops/metrics` at `two-bot-next-production.5150.workers.dev`. A scrape must
+  carry the admitted deploy ID. A failure recorded before confirmation is a
+  breach. Counters reset on restart. Success requires a positive count and a
+  completion time after the ownership cut began, recorded in `watch.json`.
+  Intentional publication skips count as successful attempts. Clock skew may
+  delay confirmation. Missing or stale evidence fails at close, including when
+  there is no bearer. The SHA guard refuses staged takeovers without stamped metrics;
+- every minute, and again before closing the watch or reporting a breach:
+  the promoted Worker version still serves 100%. If an operator rollback, a manual
+  Cloudflare change, or a traffic split moved traffic, the watch stops
   without touching anything.
 
 On a breach the job restores the pre-deploy snapshot (Worker version AND
 container image, with takeover) through the same reviewed
 `worker_container_rollback.py` as the in-run auto-rollback, and the run fails
-red. If the watch cannot read Cloudflare it fails red without rolling back.
+red. An unreadable Cloudflare version or unverified mirror result produces a
+watch error. Protected releases use their existing recovery workflow when
+the production job fails.
 Because the watch runs inside the `production` job, the `deploy-production`
 lane stays held from the deploy to the end of the watch: no newer deploy
 lands mid-watch. An
