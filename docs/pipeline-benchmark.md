@@ -14,8 +14,8 @@ changes, including lockfile-only changes. Use `workflow_dispatch` for an
 on-demand baseline. The benchmark is outside required `check`.
 PR and scheduled runs use standard GitHub-hosted `ubuntu-latest` under the
 [public runner contract](ci-security.md#public-hosted-runner-contract), with an ephemeral Rust job container and
-job-private Postgres service DNS, without publishing host ports. The manual
-`blacksmith_probe` input selects the pilot runner on `main` when enabled.
+job-private Postgres service DNS, without publishing host ports; never staging/production.
+The manual `blacksmith_probe` input selects the pilot runner on `main`.
 The workflow uploads the JSON report and tested head SHA, including on failure.
 
 Pull-request and manual runs also upload `gateway-heartbeat-replay.json`. This

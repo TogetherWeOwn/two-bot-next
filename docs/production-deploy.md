@@ -268,11 +268,10 @@ inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
 The protected rollback restores the pinned Worker version and container image
 together, including their capture bindings.
 
-While Statbot capture is off, a green staging commit reaches production with
-nobody dispatching it. The workflow starts on every completed `deploy-staging`
-run on `main`, and once daily as a backstop for a missed trigger, expired hold
-or incident pause. Staging admits the tested CI image before deploying current
-source.
+While Statbot capture is off, a green staging commit reaches production
+unprompted. The workflow starts on every completed `deploy-staging` run on
+`main`, and daily as a backstop for a missed trigger, expired hold or incident
+pause. Staging admits the tested CI image before deploying current source.
 An automatic run is exactly the empty-`sha` manual dispatch — the commit of
 the latest successful staging deploy — with takeover on, so the owned probes
 can certify it. Every guard still applies to it, including the exact-SHA staging
