@@ -101,8 +101,6 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(step["if"], "github.event_name == 'pull_request'")
         self.assertEqual(jobs["job-inputs"]["outputs"]["pr-gate"], "${{ steps.pr_gate.outcome }}")
         self.assertIn("needs.job-inputs.outputs.pr-gate == 'success'", jobs["worker"]["if"])
-        self.assertEqual(jobs["container-inputs"]["needs"], "job-inputs")
-        self.assertIn("needs.job-inputs.result == 'success'", jobs["container-inputs"]["if"])
         env = {
             "GITHUB_REPOSITORY": "TogetherWeOwn/two-bot-next",
             "PR_HEAD": "a" * 40, "PR_NUMBER": "42", "PR_BASE_REF": "main",
@@ -600,7 +598,9 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     def test_container_inputs_is_an_always_run_gate_even_on_docs_only_changes(self):
         selector = self.workflows["check.yml"]["jobs"]["container-inputs"]
-        self.assertNotIn("if", selector)
+        self.assertEqual(selector["needs"], "job-inputs")
+        self.assertEqual(selector["if"], "${{ !cancelled() && "
+                         "(github.event_name != 'pull_request' || needs.job-inputs.result == 'success') }}")
         for selected in ("true", "false"):
             for result in ("failure", "cancelled", "skipped", "", "pending", "queued", "in_progress"):
                 with self.subTest(selected=selected, result=result):
