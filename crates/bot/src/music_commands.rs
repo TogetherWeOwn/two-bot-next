@@ -70,6 +70,7 @@ pub struct Invocation {
     pub channel_id: u64,
     pub member_id: u64,
     pub roles: Vec<u64>,
+    pub requested_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +404,9 @@ impl MusicControl for SignedMusic {
             match &control {
                 Control::Play(recording) | Control::PlayNext(recording) => {
                     body["recording_mbid"] = recording.to_ascii_lowercase().into();
+                    if let Some(requested_at_ms) = at.requested_at_ms {
+                        body["requested_at_ms"] = requested_at_ms.into();
+                    }
                     if matches!(control, Control::PlayNext(_)) {
                         body["play_next"] = true.into();
                     }
@@ -729,6 +733,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             channel_id: state.channel_id().get(),
             member_id: member_id.get(),
             roles: member.roles.iter().map(|role| role.get()).collect(),
+            requested_at_ms: Some((interaction.id.get() >> 22) + DISCORD_EPOCH_MS),
         });
         Some(Job::Run(at, control))
     }

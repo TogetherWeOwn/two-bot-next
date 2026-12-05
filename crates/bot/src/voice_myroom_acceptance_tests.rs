@@ -9,8 +9,7 @@ use super::*;
 const OTHER: u64 = 301;
 type Worker = GuildRoomWorker<Arc<Store>, Http>;
 
-/// The read result's channel references; the creation flag is pinned by the
-/// empty-reply cases.
+/// The read result's channel references.
 fn room_ids(reply: Option<MyRoomsReply>) -> Option<Vec<u64>> {
     reply.map(|reply| reply.rooms)
 }
@@ -189,6 +188,7 @@ async fn read_fixture() -> ReadFixture {
     );
     let live = LiveGuild::new(GUILD);
     let mut guild = command_snapshot();
+    guild.bot.roles[0].permissions = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
     guild
         .channels
         .extend([500, 501, 502, 598, 701].into_iter().map(|id| {
@@ -206,6 +206,7 @@ async fn read_fixture() -> ReadFixture {
         }));
     // Neither caller has to be in voice to discover what they own.
     live.publish(guild);
+    live.set_lobby_member_access(399, LobbyMemberAccess::default());
     let worker = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace.clone()))
         .await
         .unwrap();
@@ -412,11 +413,141 @@ async fn myroom_no_owned_live_room_is_truthful_and_points_to_joining_a_creator_l
         text.contains("creator") && text.contains("join"),
         "next action is join a creator lobby: {text}"
     );
+    assert_eq!(text.matches("<#").count(), 1);
+    assert!(text.contains(&format!("<#{CREATOR}>")));
     assert!(
         !text.contains("<#5"),
         "must not show someone else's or store-only rooms: {text}"
     );
     assert_read_only(fixture).await;
+}
+
+#[tokio::test]
+async fn myroom_lobby_requires_live_creator_and_both_permissions() {
+    let (live, store, http, _) = fixture();
+    let mut guild = command_snapshot();
+    guild.bot.roles[0].permissions = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    let second = CREATOR + 1;
+    guild.channels.extend([
+        channel(second, 2, Some(CATEGORY)),
+        channel(CREATOR - 1, 2, None),
+    ]);
+    store
+        .creators
+        .lock()
+        .unwrap()
+        .extend([second, CATEGORY].map(|id| CreatorChannel::new(GUILD, id)));
+    live.protect_creators([CREATOR - 1]);
+    live.publish(guild);
+    let worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
+    let lobby = || worker.live_myrooms(MEMBER).unwrap().creator_lobby;
+
+    assert_eq!(lobby(), None, "no current member evidence");
+    for access in [
+        LobbyMemberAccess {
+            roles: vec![Id::new(805)],
+            ..Default::default()
+        },
+        LobbyMemberAccess {
+            timeout_until: Some("2099-01-01T00:00:00+00:00".parse().unwrap()),
+            ..Default::default()
+        },
+        LobbyMemberAccess {
+            pending: true,
+            from_member_update: true,
+            ..Default::default()
+        },
+        // A later partial interaction cannot clear the pending flag.
+        LobbyMemberAccess::default(),
+    ] {
+        live.set_lobby_member_access(MEMBER, access);
+        assert_eq!(lobby(), None);
+    }
+    live.set_lobby_member_access(
+        MEMBER,
+        LobbyMemberAccess {
+            from_member_update: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(lobby(), Some(CREATOR));
+    let mut creator = channel(CREATOR, 2, Some(CATEGORY));
+    for (kind, id, deny) in [
+        (
+            PermissionOverwriteType::Role,
+            GUILD,
+            Permissions::VIEW_CHANNEL,
+        ),
+        (
+            PermissionOverwriteType::Member,
+            MEMBER,
+            Permissions::CONNECT,
+        ),
+    ] {
+        creator.permission_overwrites = Some(vec![PermissionOverwrite {
+            id: Id::new(id),
+            kind,
+            allow: Permissions::empty(),
+            deny,
+        }]);
+        live.upsert_channel(creator.clone());
+        assert_eq!(lobby(), Some(second));
+    }
+    creator.permission_overwrites = None;
+    live.upsert_channel(creator);
+    live.remove_channel(second);
+    assert_eq!(lobby(), None);
+}
+
+#[tokio::test]
+async fn myroom_gateway_uses_out_of_voice_member_and_observes_departure_before_dispatch() {
+    use twilight_model::gateway::payload::incoming::{InteractionCreate, MemberRemove};
+
+    let trace = Trace::default();
+    let store = Arc::new(Store::new(trace.clone()));
+    let live = LiveGuild::new(GUILD);
+    let mut guild = command_snapshot();
+    guild.bot.roles[0].permissions = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    live.publish(guild);
+    let mut worker = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace.clone()))
+        .await
+        .unwrap();
+    let (runtime, mut rx, backpressure) = controlled_read_runtime(live, store, trace.clone());
+    let replies = Arc::new(Replies::new(Trace::default()));
+    let responder = VoiceResponder::new(Arc::new(runtime), replies.clone());
+    let cache = DefaultInMemoryCache::new();
+
+    let event = Event::InteractionCreate(Box::new(InteractionCreate(request(MEMBER))));
+    cache.update(&event);
+    responder.handle(&event, &cache);
+    let command = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("responder queues a read")
+        .expect("actor command");
+    assert!(matches!(&command, ActorCommand::MyRooms { .. }));
+    assert_eq!(
+        worker.live_myrooms(MEMBER).unwrap().creator_lobby,
+        Some(CREATOR)
+    );
+    assert!(worker.live.read_state().member_roles.is_empty());
+    let event = Event::MemberRemove(MemberRemove {
+        guild_id: Id::new(GUILD),
+        user: test_user(MEMBER),
+    });
+    cache.update(&event);
+    responder.handle(&event, &cache);
+    assert!(rx.try_recv().is_err(), "departure queues no reconciliation");
+    backpressure.release_for(&command);
+    apply_command(&mut worker, command, 0, &backpressure);
+    wait_trace(&replies.trace, "complete").await;
+    let completed = replies.completed.lock().unwrap();
+    assert_eq!(
+        response_text(&completed[0]),
+        two_bot_core::voice_utilities::MYROOM_EMPTY
+    );
+    assert!(trace.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

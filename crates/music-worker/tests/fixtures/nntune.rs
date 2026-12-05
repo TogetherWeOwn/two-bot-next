@@ -1,4 +1,5 @@
 use std::{
+    io::{self, Read},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -11,9 +12,48 @@ use music_core::queue::Track;
 use music_nntune::{Client, Error};
 use serde_json::json;
 use tokio::sync::Notify;
+use two_bot_music_audio::RangeReader;
 
 const MBID: &str = "10000000-0000-4000-8000-000000000001";
 const FLAC: &[u8] = include_bytes!("../../../music-audio/tests/fixtures/tone-44100.flac");
+
+#[derive(Clone)]
+pub struct Audio(Arc<[u8]>);
+
+impl Audio {
+    pub fn new(tag: Option<&str>) -> Self {
+        let Some(tag) = tag else {
+            return Self(FLAC.into());
+        };
+        // The last metadata block in this fixture is a Vorbis comment after
+        // the seek table. Its replacement leaves the original audio intact.
+        assert_eq!(&FLAC[100..104], &[0x84, 0, 0, 40]);
+        let comment = format!("REPLAYGAIN_TRACK_GAIN={tag}");
+        let mut flac = FLAC[..100].to_vec();
+        let mut header = (12 + comment.len() as u32).to_be_bytes();
+        header[0] = 0x84;
+        flac.extend(header);
+        flac.extend(0_u32.to_le_bytes()); // Empty vendor string.
+        flac.extend(1_u32.to_le_bytes());
+        flac.extend((comment.len() as u32).to_le_bytes());
+        flac.extend(comment.as_bytes());
+        flac.extend(&FLAC[144..]);
+        Self(flac.into())
+    }
+}
+
+impl RangeReader for Audio {
+    fn byte_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .get(offset as usize..)
+            .unwrap_or_default()
+            .read(buffer)
+    }
+}
 
 pub fn track() -> Track {
     Track {
@@ -22,7 +62,7 @@ pub fn track() -> Track {
     }
 }
 
-pub fn playback() -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
+pub fn playback(audio: Audio) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
     let beat = Arc::new(Notify::new());
     let ended = Arc::new(AtomicUsize::new(0));
     let client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
@@ -45,8 +85,8 @@ pub fn playback() -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
                 Response::new(json!({"lease": "released", "lease_epoch": 1}).to_string().into_bytes())
             }
             path if path == format!("/play/{MBID}") => Response::builder().status(206)
-                .header("content-range", format!("bytes 0-{}/{}", FLAC.len() - 1, FLAC.len()))
-                .body(FLAC.to_vec()).unwrap(),
+                .header("content-range", format!("bytes 0-{}/{}", audio.0.len() - 1, audio.0.len()))
+                .body(audio.0.to_vec()).unwrap(),
             _ => return Err(Error::Contract),
         };
         Ok(reqwest::Response::from(response))

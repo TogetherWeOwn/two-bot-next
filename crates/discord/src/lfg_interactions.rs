@@ -38,6 +38,20 @@ pub enum LfgRequest {
     Select(LfgSelectAction),
 }
 
+pub(crate) struct PilotPostScope<'a> {
+    pub channel: &'a str,
+    pub message: Option<&'a str>,
+}
+
+impl PilotPostScope<'_> {
+    fn admits(&self, post: &LfgPost) -> bool {
+        post.channel_id == self.channel
+            && self
+                .message
+                .is_none_or(|id| post.message_id.as_deref() == Some(id))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LfgError {
     #[error("{0}")]
@@ -182,6 +196,26 @@ impl LfgInteractions {
         interaction_id: u64,
         bot_user_id: u64,
     ) -> Result<String, LfgError> {
+        self.execute_scoped(
+            executor,
+            request,
+            (guild_id, actor_id),
+            interaction_id,
+            bot_user_id,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_scoped(
+        &self,
+        executor: &ActionExecutor,
+        request: LfgRequest,
+        (guild_id, actor_id): (&str, &str),
+        interaction_id: u64,
+        bot_user_id: u64,
+        pilot: Option<PilotPostScope<'_>>,
+    ) -> Result<String, LfgError> {
         // Preview answers before identity derivation, queue admission, locks,
         // SQL, audit or channel effects: pure validation plus the creation
         // body renderer, with no store dependency at all.
@@ -247,6 +281,15 @@ impl LfgInteractions {
             .bind(format!("lfg-runtime:{guild_id}:{id}"))
             .execute(&mut *guard)
             .await?;
+        if let Some(scope) = &pilot {
+            if !matches!(&request, LfgRequest::Create { .. })
+                && !store::get_lfg(&self.pool, guild_id, &id)
+                    .await?
+                    .is_some_and(|post| scope.admits(&post))
+            {
+                return Err(LfgError::Invalid("This game post is unavailable.".into()));
+            }
+        }
         // Find the interaction before filtering its request fields; otherwise
         // divergence looks like a new request. Legacy rows without a binding
         // cannot prove identical redelivery and are conservatively refused.
@@ -312,6 +355,9 @@ impl LfgInteractions {
                     created_at: at.clone(),
                     closed_at: None,
                 });
+                if pilot.as_ref().is_some_and(|scope| !scope.admits(&post)) {
+                    return Err(LfgError::Invalid("This game post is unavailable.".into()));
+                }
                 // A closed row is a replay fence, never permission to resend.
                 // Still recover an accepted message so a closed post does not
                 // retain stale signup controls after an uncertain delivery.
