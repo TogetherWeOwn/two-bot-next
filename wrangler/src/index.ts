@@ -3247,15 +3247,22 @@ const worker = {
     // the 302 via waitUntil — the visitor never waits on the database, and a
     // failed write costs a click, never a member. Record failures are logged
     // with slug only (never visitor data — see redirect.ts privacy note).
+    const redirectResponse = (status: number, headers: Record<string, string>, message: string) => {
+      let body: string | null = message;
+      // Signed POSTs can fall through here when their feature is disabled.
+      // Keep those machine response bodies stable across requests.
+      if (status >= 400 && (request.method === "GET" || request.method === "HEAD")) {
+        headers["cache-control"] = "no-store";
+        body = request.method === "HEAD" ? null : requestErrorText(message, requestId);
+      }
+      return new Response(body, { status, headers });
+    };
     // Workers have no Node listen-port setting. Validate redirect configuration
     // before serving campaigns or the redirect probe, without logging values.
     const invalidConfig = (errorClass: string) => {
       console.error(JSON.stringify({ event: "invite_redirect_invalid_config", errorClass, request_id: requestId }));
-      const body = request.method === "HEAD" ? null : requestErrorText("redirect service misconfigured", requestId);
-      return new Response(body, {
-        status: 503,
-        headers: withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30", "cache-control": "no-store" }),
-      });
+      return redirectResponse(503, withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30" }),
+        "redirect service misconfigured\n");
     };
     if (!isValidFallback(env.REDIRECT_FALLBACK_CODE)) return invalidConfig("invalid_fallback");
     let store: RedirectStore;
@@ -3291,20 +3298,12 @@ const worker = {
         ),
       );
     }
-    let body: string | null = result.body;
-    if (result.status >= 400) {
-      result.headers["cache-control"] = "no-store";
-      body = request.method === "HEAD" ? null : requestErrorText(result.body || "request failed", requestId);
-    }
-    return new Response(body, {
-      status: result.status,
-      headers: result.headers,
-    });
+    return redirectResponse(result.status, result.headers, result.body);
   },
 };
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId), ctx.tracing);
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId), ctx);
   },
 };

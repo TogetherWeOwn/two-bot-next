@@ -72,7 +72,7 @@ test("the Worker boundary stamps an immutable redirect without pulling or replac
     assert.equal(incoming, request);
     assert.equal(requestId, id);
     return Response.redirect("https://worker.invalid/destination", 302);
-  }, tracing);
+  }, { tracing });
   assert.equal(pulls, 0);
   assert.equal(response.status, 302);
   assert.equal(response.headers.get("location"), "https://worker.invalid/destination");
@@ -98,9 +98,9 @@ test("unexpected Worker failures expose the request id and keep exception detail
 });
 
 test("trace annotation failure does not change the HTTP response", async () => {
-  const tracing = { getActiveSpan() { throw new Error("trace unavailable"); } } as unknown as Tracing;
+  const ctx = { get tracing(): Tracing { throw new Error("trace unavailable"); } };
   const request = new Request("https://worker.invalid", { headers: { [REQUEST_ID_HEADER]: FIXTURE } });
-  const response = await withRequestId(request, () => new Response("handled"), tracing);
+  const response = await withRequestId(request, () => new Response("handled"), ctx);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get(REQUEST_ID_HEADER), FIXTURE);
   assert.equal(await response.text(), "handled");

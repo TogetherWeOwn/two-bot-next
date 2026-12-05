@@ -114,6 +114,11 @@ test("only absent or empty-string snapshots disable mappings; null fallback rema
     assert.equal(missing.status, 404);
     assert.equal(missing.headers.get("cache-control"), "no-store");
     assert.equal(await missing.text(), `not found\nRef: ${missing.headers.get("x-request-id")}\n`);
+    const post = await worker.fetch(new Request("https://fixture.invalid/reddit", { method: "POST" }), configured, ctx);
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get("allow"), "GET, HEAD");
+    assert.match(post.headers.get("x-request-id") ?? "", /^[0-9A-HJKMNP-TV-Z]{26}$/);
+    assert.equal(await post.text(), "");
   }
   for (const fallback of [undefined, null, ""]) {
     const configured = env();

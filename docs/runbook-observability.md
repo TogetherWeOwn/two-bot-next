@@ -57,8 +57,8 @@ HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation
 logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
-carry the full `request_id` attribute. Invite redirect errors, unexpected HTTP
-exceptions and dashboard polling errors show `Ref:` with the response ID.
+carry the full `request_id` attribute. Browser GET errors on invite routes,
+unexpected HTTP exceptions and dashboard polling errors show `Ref:` with the response ID.
 Redirect failure logs and `worker_request_failed` include the full ID and a
 bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`

@@ -9,7 +9,7 @@ export function requestErrorText(message: string, requestId: string): string {
 export async function withRequestId(
   request: Request,
   handle: (request: Request, requestId: string) => Response | Promise<Response>,
-  tracing?: Tracing,
+  ctx?: Pick<ExecutionContext, "tracing">,
 ): Promise<Response> {
   const inbound = request.headers.get(REQUEST_ID_HEADER);
   const ray = /^([a-f0-9]{16})(?:-[A-Z]{3})?$/.exec(request.headers.get("cf-ray") ?? "")?.[1];
@@ -17,7 +17,7 @@ export async function withRequestId(
     ? inbound
     : ray ? `RAY0000000${ray.toUpperCase()}` : newRequestId();
   try {
-    tracing?.getActiveSpan()?.setAttribute("request_id", id);
+    ctx?.tracing?.getActiveSpan()?.setAttribute("request_id", id);
   } catch {
     // Trace annotation must never prevent an HTTP response.
   }
