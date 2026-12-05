@@ -3328,8 +3328,8 @@ jobs:
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          # Both event tips are parents of the exact candidate. Fetch their
-          # complete history without transferring historical file contents.
+          # Fetch the exact candidate's complete ancestry, including both
+          # parents, without transferring historical file contents.
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
           git -c protocol.version=2 fetch --unshallow --no-tags --no-recurse-submodules \
             --filter=blob:none origin "$GITHUB_SHA"

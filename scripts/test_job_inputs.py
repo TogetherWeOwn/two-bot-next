@@ -573,27 +573,36 @@ class GitCandidateSelectionTests(unittest.TestCase):
         advanced = self.git("commit-tree", tree, "-p", candidate_base, "-m", "newer main")
         octopus = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
                            "-p", event_base, "-m", "extra parent")
-        for case, ref, overrides, expected in (
-            ("exact event base", merge, {}, 0),
-            ("base advanced", merge, {"PR_BASE_SHA": event_base}, 0),
-            ("wrong checkout", alternate, {}, 1),
-            ("wrong head", merge, {"PR_HEAD_SHA": prior}, 1),
-            ("unrelated base", merge, {"PR_BASE_SHA": head}, 1),
-            ("rewound base", merge, {"PR_BASE_SHA": advanced}, 1),
-            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, 1),
-            ("non-merge candidate", head, {"GITHUB_SHA": head}, 1),
-            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, 1),
+        reversed_merge = self.git("commit-tree", tree, "-p", head, "-p", candidate_base,
+                                  "-m", "merge from the other side")
+        ambiguous = self.git("commit-tree", tree, "-p", merge, "-p", reversed_merge,
+                             "-m", "candidate with two merge bases")
+        wrong_candidate = "requires the exact two-parent candidate"
+        invalid_base = "requires the event base to be an ancestor"
+        for case, ref, overrides, failure in (
+            ("exact event base", merge, {}, None),
+            ("base advanced", merge, {"PR_BASE_SHA": event_base}, None),
+            ("wrong checkout", alternate, {}, wrong_candidate),
+            ("wrong head", merge, {"PR_HEAD_SHA": prior}, wrong_candidate),
+            ("unrelated base", merge, {"PR_BASE_SHA": head}, invalid_base),
+            ("rewound base", merge, {"PR_BASE_SHA": advanced}, invalid_base),
+            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, invalid_base),
+            ("non-merge candidate", head, {"GITHUB_SHA": head}, wrong_candidate),
+            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, wrong_candidate),
+            ("multiple merge bases", ambiguous, {"GITHUB_SHA": ambiguous, "PR_HEAD_SHA": reversed_merge},
+             "requires a unique merge base"),
         ):
             with self.subTest(case=case):
                 self.git("switch", "-q", "--detach", ref)
                 run = subprocess.run(["bash", "-c", script], cwd=self.root,
                                      env={**env, **overrides}, capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                if expected == 0:
-                    self.assertEqual(run.stdout.splitlines()[-1], prior)
-                    self.assertTrue(migration.is_file())
-                else:
+                self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                if failure:
+                    self.assertIn(failure, run.stderr)
                     self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.stdout, f"{prior}\n")
+                    self.assertTrue(migration.is_file())
 
 
 class DocsIndexWiringTests(unittest.TestCase):
