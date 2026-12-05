@@ -63,7 +63,8 @@ jobs:
     # dependency manifests, image inputs, `.github/**` or the selectors
     # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
     # and worker-UI-only PRs skip it. The base selector can also defer it for
-    # verified offline soak tooling drafts. `ci-ok` enforces the selection.
+    # verified offline soak tooling or integration-test source drafts.
+    # `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]

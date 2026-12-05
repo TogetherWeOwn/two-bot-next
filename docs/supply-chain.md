@@ -73,10 +73,17 @@ and the selectors or their regression suites themselves; any other
 unrecognised path fails closed to full jobs. The only `.github/` files that
 select nothing are `CODEOWNERS`, `dependabot.yml` and the PR template.
 Docs-only and worker-UI-only PRs skip it. A draft can defer the scan when
-GitHub confirms it is still a draft at the event head, the head and merge
-candidate diffs contain only allowlisted soak tooling and fixture files, and
-both Docker contexts exclude those files. The ready-for-review run scans the
-lockfile and images. The full policy lives in
+GitHub confirms it is still an open draft at the event head, both source
+trees contain only eligible changes, and both Docker contexts exclude those
+inputs. Eligible diffs are limited to allowlisted offline soak files or
+top-level Rust integration-test sources in the `bot`, `core`, `discord`,
+and `store` test trees. The command-reference generator input, nested
+helpers, fixtures, manifests, scanner changes, deletions, and uncertain
+changes keep regular selection. The immutable base verifies the reviewed
+scanner workflow, which inventories the isolated lockfile and the built
+images, before deferring for integration tests. `cargo-deny check all`
+continues to run, and the ready-for-review run scans the lockfile and images.
+The full policy lives in
 `scripts/job-inputs.py`, which is authoritative when this guide and the
 selector disagree.
 
