@@ -188,8 +188,7 @@ impl ScheduledEventMirror for HostEventMirror<'_> {
         observed_at: &str,
         event: &ScheduledEvent,
     ) -> Result<(), String> {
-        // The executor invokes this only after validating Discord's response.
-        // Preserve the receipt even if the mirror fails or retention has run.
+        // Keep Discord's validated receipt if mirroring fails or retention has run.
         let _ = self.accepted.set(event.id.clone());
         let mut tx = host_write(self.pool, guild, self.interaction).await?;
         two_bot_core::website_store::upsert_host_event(&mut tx, observed_at, event)
@@ -209,8 +208,8 @@ async fn schedule_event(
     input: EventInput,
 ) -> Result<String, &'static str> {
     let fingerprint = serde_json::json!([channel, input.starts_at, input.name, input.description]);
-    let digest = Sha256::digest(fingerprint.to_string());
-    let attempt = format!("event:host_schedule:{guild}:{digest:x}");
+    let digest = hex::encode(Sha256::digest(fingerprint.to_string()));
+    let attempt = format!("event:host_schedule:{guild}:{digest}");
     let scheduled =
         |event: &str| format!("Scheduled your event. https://discord.com/events/{guild}/{event}");
     let mut tx = host_write(pool, guild, interaction).await?;

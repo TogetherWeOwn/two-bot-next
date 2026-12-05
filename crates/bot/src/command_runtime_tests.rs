@@ -14456,7 +14456,7 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
         "save",
         vec![slot(), option("title", Text("Games @everyone".into()))],
     );
-    assert!(execute(GUILD + 1, &db.pool, &save).await.is_err());
+    assert!(execute(GUILD + 1, &db.pool, &rest, &save, 0).await.is_err());
     let expired = Instant::now()
         - Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
     let event = interaction_event(save.clone());
