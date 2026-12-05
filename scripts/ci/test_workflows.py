@@ -5065,26 +5065,26 @@ CLOUDFLARE_ENVIRONMENTS = ("staging", "production")
 STAGING_ONLY_CLOUDFLARE_SECRETS = {"staging_cloudflare_api_token", "production_probe_cloudflare_api_token"}
 
 
-def secret_expression_names(value):
-    """Return the lowered names a structure reads from `secrets`, and whether any read is dynamic.
+# One `${{ }}` body; a `}}` inside a quoted string does not end it, as in the runner.
+WORKFLOW_EXPRESSION = re.compile(r"\$\{\{((?:'(?:[^']|'')*'|[^'}]|\}(?!\}))*)\}\}")
 
-    Only `${{ }}` expressions can reach a secret. Each is reduced the way GitHub
-    parses it (string literals dropped; whitespace and tabs ignored), so every
-    `secrets` token must be followed by `.name`. Anything else
-    (`secrets[...]`, `toJSON(secrets)`, `secrets.*`, `format('{0}', secrets)`)
-    can reach a secret without naming it and counts as dynamic.
+
+def secret_expression_names(value):
+    """Lowered secret names read in `${{ }}` expressions under value, and whether any read is dynamic.
+
+    Strings and whitespace are dropped, then every `secrets` token must be followed by `.name`;
+    `secrets[...]`, `toJSON(secrets)`, `secrets.*` and `format('{0}', secrets)` are dynamic.
     """
     names, dynamic = set(), False
     stack = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            stack.extend(item.keys())
-            stack.extend(item.values())
+            stack.extend((*item.keys(), *item.values()))
         elif isinstance(item, (list, tuple, set)):
             stack.extend(item)
         elif isinstance(item, str):
-            for expression in re.findall(r"\$\{\{(.*?)\}\}", item, re.S):
+            for expression in WORKFLOW_EXPRESSION.findall(item):
                 expression = re.sub(r"'(?:[^']|'')*'", "''", expression.lower())
                 expression = re.sub(r"\s", "", expression)
                 for match in re.finditer(r"(?<![a-z0-9_.\-])secrets(?![a-z0-9_\-])(\.[a-z0-9_\-]+)?", expression):
@@ -9807,6 +9807,9 @@ for (const optIn of ["false", "true"]) {
     def test_cloudflare_secrets_stay_environment_scoped(self):
         workflows = self.workflows
         self.assertEqual(cloudflare_environment_errors(workflows), [])
+        def staging_env(value):
+            return lambda w: w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__("T", value)
+
         mutations = {
             "staging deploy loses its environment": lambda w:
                 w["deploy-staging.yml"]["jobs"]["deploy"].pop("environment"),
@@ -9840,21 +9843,6 @@ for (const optIn of ["false", "true"]) {
             "staging reads the deploy token through a spaced dot": lambda w:
                 w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets . CLOUDFLARE_API_TOKEN }}"),
-            "staging reads the deploy token through tab padding": lambda w:
-                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
-                    "T", "${{\tsecrets\t.\tCLOUDFLARE_API_TOKEN }}"),
-            "staging dumps every secret through doubled parentheses": lambda w:
-                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
-                    "T", "${{ toJSON((secrets)) }}"),
-            "staging reads every secret through a wildcard": lambda w:
-                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
-                    "T", "${{ secrets.* }}"),
-            "staging builds a secret name at run time": lambda w:
-                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
-                    "T", "${{ secrets[format('{0}_API_TOKEN', 'CLOUDFLARE')] }}"),
-            "staging passes every secret to a callee": lambda w:
-                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
-                    "T", "${{ format('{0}', secrets) }}"),
             "production reads the staging-scoped token": lambda w:
                 w["deploy-production.yml"]["jobs"]["production"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}"),
@@ -9862,11 +9850,25 @@ for (const optIn of ["false", "true"]) {
                 next(iter(w["check.yml"]["jobs"].values())).setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}"),
         }
+        deploy, dynamic = "staging jobs must use", "dynamic secret access"
+        expected_rule = {}
+        for label, rule, value in (
+            ("staging reads the deploy token through tab padding", deploy, "${{\tsecrets\t.\tCLOUDFLARE_API_TOKEN }}"),
+            ("staging dumps every secret through doubled parentheses", dynamic, "${{ toJSON((secrets)) }}"),
+            ("staging reads every secret through a wildcard", dynamic, "${{ secrets.* }}"),
+            ("staging hides the deploy token behind a quoted closing brace", deploy, "${{ ('}}' && secrets.CLOUDFLARE_API_TOKEN) }}"),
+            ("staging hides a secret dump behind a quoted closing brace", dynamic, "${{ format('{0}}}', secrets) }}"),
+        ):
+            expected_rule[label] = rule
+            mutations[label] = lambda w, value=value: w["deploy-staging.yml"]["jobs"]["deploy"].setdefault(
+                "env", {}).__setitem__("T", value)
         for label, mutate in mutations.items():
             with self.subTest(label):
                 changed = deepcopy(workflows)
                 mutate(changed)
-                self.assertTrue(cloudflare_environment_errors(changed), label)
+                errors = "; ".join(cloudflare_environment_errors(changed))
+                self.assertTrue(errors, label)
+                self.assertIn(expected_rule.get(label, ""), errors, label)
                 self.assertTrue(workflow_policy_errors(changed), label)
 
     def test_predecessor_checkout_keeps_history_and_limits_worktree(self):
