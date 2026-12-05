@@ -4486,8 +4486,10 @@ mod tests {
 
         /// A failed release logs `moderation_idempotency_release_failed`
         /// through the process-global capture, so arming one is only safe
-        /// while holding [`RELEASE_TEST_LOCK`]. Taking its guard makes an
-        /// unserialized arm a compile error instead of a parallel-test flake.
+        /// while holding [`RELEASE_TEST_LOCK`]. Demanding its guard makes
+        /// forgetting the lock a compile error. It proves a guard is in hand,
+        /// not that it stays held: bind it (`let _guard = ...lock().await;`)
+        /// for the whole test, never as a temporary in the call.
         fn arm_release(&self, _serialized: &tokio::sync::MutexGuard<'_, ()>) {
             self.fail_release_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
