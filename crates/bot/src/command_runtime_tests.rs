@@ -6155,7 +6155,7 @@ fn production_router_matches_composed_production_wiring() {
                         // Equal absence is not conformance: both constructors
                         // must register the dedicated handler while enabled.
                         for (name, router) in [("composed", &real), ("seam", &seam)] {
-                            assert!(router.handler_for(&HandlerId::EventTools).is_none());
+                            assert!(router.handler_for(&HandlerId::EventTools).is_some());
                             assert_eq!(
                                 router.handler_for(&HandlerId::Giveaway).map(|h| h.id()),
                                 automations.then_some(HandlerId::Giveaway),

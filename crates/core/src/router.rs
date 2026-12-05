@@ -748,6 +748,7 @@ impl InteractionRouter {
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
             HandlerId::HomeStats,
+            HandlerId::EventTools,
         ] {
             register(id);
         }
