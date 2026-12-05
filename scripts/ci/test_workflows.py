@@ -6816,7 +6816,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("coverage-plan", coverage["needs"])
         self.assertEqual(
             coverage["strategy"]["matrix"],
-            "${{ fromJSON(needs.coverage-plan.outputs.matrix) }}",
+            "${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix"
+            " || needs.coverage-plan.outputs.local-matrix) }}",
+        )
+        self.assertEqual(
+            jobs["coverage-archive-shard"]["strategy"]["matrix"],
+            "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}",
         )
         self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
         [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
@@ -8012,11 +8017,12 @@ class WorkflowTests(unittest.TestCase):
             for line in shell_logical_lines(str(step.get("run", "")))
             if re.search(r"-p two-bot-core\b.*\s+channel_moderation(?=\s|$)", line)
         ]
-        self.assertEqual(dedicated, [(
-            "coverage-shard",
+        command = (
             'cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked '
-            '-- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs',
-        )])
+            '-- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs'
+        )
+        # coverage-archive-shard replays the coverage-shard legs.
+        self.assertEqual(dedicated, [("coverage-shard", command), ("coverage-archive-shard", command)])
 
     def test_cutover_db_targets_have_no_duplicate_required_lane(self):
         jobs = self.workflows["check.yml"]["jobs"]
@@ -8085,7 +8091,8 @@ class WorkflowTests(unittest.TestCase):
                     for command in shell_logical_lines(step.get("run", ""))
                     if not command.startswith("#") and target_arg.search(command)
                 ]
-                self.assertEqual(routes, [("check.yml", "coverage-shard", "legs")])
+                self.assertEqual(routes, [("check.yml", "coverage-shard", "legs"),
+                                          ("check.yml", "coverage-archive-shard", "legs")])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
