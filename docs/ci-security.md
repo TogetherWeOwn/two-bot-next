@@ -759,8 +759,8 @@ GitHub merge-group events lack the source repositories of all member PRs.
 Verify queue trust before enabling the merge queue with Blacksmith routing.
 
 The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
-`pr-lint` and `gitleaks` in `supply-chain.yml`, and the required size gate in
-`pr-size.yml` use the same validated 2 vCPU variable on same-repository
+and `pr-lint`, `gitleaks` and the required size gate in `supply-chain.yml`
+use the same validated 2 vCPU variable on same-repository
 `pull_request` events. The size gate also uses it on same-repository
 `pull_request_review` events. These routes use `ubuntu-latest` for forks,
 missing or unapproved labels, and events outside those PR triggers.

@@ -60,7 +60,7 @@ def violations(text, workflow_name=None):
             # A reusable-workflow call has no runner; the called file is checked.
             if "runs-on" in keys:
                 problems.append(f"{job}: reusable call must not set runs-on")
-            if (workflow_name, job) == ("pr-size.yml", "pr-size-gate"):
+            if (workflow_name, job) == ("supply-chain.yml", "pr-size-gate"):
                 runner_keys += 1
                 folded = re.search(
                     r"(?m)^    with:\n      runs-on: >-\n((?:^        \S[^\n]*\n)+)",

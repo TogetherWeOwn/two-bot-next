@@ -126,7 +126,9 @@ jobs:
     # Failed, skipped or cancelled dependencies must not make check appear green.
     # A tree-identical main push skips lint: the source run linted this exact
     # tree, and `ci-ok` accepts the skip only with a verified reuse attestation.
-    if: ${{ always() && needs.job-inputs.outputs.reuse != 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true'
+      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
     # Same-repository PR gates can use the budgeted Blacksmith runner.
     # Fork PRs and non-PR events fall back to GitHub-hosted Ubuntu.
     runs-on: >-
@@ -3062,7 +3064,7 @@ jobs:
     name: job inputs changed
     permissions:
       contents: read
-      actions: read # main-push tree-reuse lookup reads the source PR's check.yml run and jobs
+      actions: read # Read cheap gates and the source run for tree reuse.
       pull-requests: read # tree reuse and live draft confirmation
     # Runner routing: see the note on the first job above.
     runs-on: >-
@@ -3071,8 +3073,9 @@ jobs:
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     # Leaves the selector its budget after a slow checkout and lookup.
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
+      pr-gate: ${{ steps.pr_gate.outcome }}
       rust: ${{ steps.select.outputs.rust }}
       worker: ${{ steps.select.outputs.worker }}
       parity: ${{ steps.select.outputs.parity }}
@@ -3092,6 +3095,65 @@ jobs:
       reuse-record: ${{ toJSON(steps.reuse.outputs) }}
       trusted-cache: ${{ steps.cache_scope.outputs.trusted-cache }}
     steps:
+      - name: Require cheap PR gates on this head
+        id: pr_gate
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, re, subprocess, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          head = os.environ["PR_HEAD"]
+          number = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[a-f0-9]{40}", head) or not re.fullmatch(r"[1-9][0-9]*", number):
+              raise SystemExit("Missing immutable PR head or PR number")
+
+          supply = ".github/workflows/supply-chain.yml"
+          standards = ".github/workflows/pr-standards-required.yml"
+          base_ref = os.environ["PR_BASE_REF"]
+          required = {supply}
+          if repo == "TogetherWeOwn/two-bot-next" and base_ref == "main":
+              required.add(standards)
+
+          # Use workflow runs so a similarly named check from another
+          # workflow cannot admit builds. The org pin is enforced separately.
+          def matches(run):
+              if (run["head_sha"] != head or run["head_branch"] != os.environ["PR_HEAD_REF"]
+                      or (run.get("head_repository") or {}).get("full_name") != os.environ["PR_HEAD_REPO"]):
+                  return False
+              if run["path"] == supply:
+                  return run["display_title"] == f"PR gate #{number} into {base_ref}"
+              associations = run.get("pull_requests") or []
+              return (run["event"] == "pull_request"
+                      and (not associations or any(pr["number"] == int(number) for pr in associations)))
+
+          endpoint = f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"
+          for _ in range(28):
+              response = subprocess.check_output(["gh", "api", endpoint], text=True, timeout=20)
+              latest = {}
+              for run in json.loads(response)["workflow_runs"]:
+                  path = run["path"]
+                  if path in required and matches(run) and run["id"] > latest.get(path, {}).get("id", 0):
+                      latest[path] = run
+              for path, run in latest.items():
+                  if run["status"] == "completed" and run["conclusion"] not in ("success", "cancelled"):
+                      raise SystemExit(f"{path} failed for this PR head. Fix the gate and rerun check.")
+              if all(latest.get(path, {}).get("conclusion") == "success" for path in required):
+                  for path, run in sorted(latest.items()):
+                      print(f"Cheap gate passed: {path} (run {run['id']})")
+                  break
+              time.sleep(30)
+          else:
+              raise SystemExit("Cheap gates did not pass within the wait budget. Rerun check after they pass.")
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
@@ -3355,6 +3417,8 @@ jobs:
   # writes stay on the merge ref), so no scope-string change is needed.
   container-inputs:
     name: container inputs changed
+    needs: job-inputs
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.job-inputs.result == 'success') }}
     permissions:
       contents: read
     # Runner routing: see the note on the first job above.
@@ -3899,11 +3963,13 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Required check: always runs so the merge gate never goes missing.
+    # Always report selector failures once the cheap PR gate has passed.
     # Docs/asset-only PRs fast-pass below (no `paths:` filter: that would
     # skip the whole workflow including this required check). A failed or
     # missing selector fails closed via the guard step, never a false green.
-    if: ${{ always() }}
+    if: >-
+      ${{ !cancelled()
+      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
     # Runner routing: see the note on the first job above.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
