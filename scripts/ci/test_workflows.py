@@ -6935,7 +6935,10 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         sweeps = ["sweep-nonignored", "sweep-ignored"]
-        required_db_legs = ["core-feeds_store", "core-stream_live_store", "core-member_moderation_db"]
+        required_db_legs = [
+            "core-feeds_store", "core-stream_live_store", "core-member_moderation_db",
+            "core-channel_moderation",
+        ]
         plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
@@ -7801,15 +7804,18 @@ class WorkflowTests(unittest.TestCase):
         end = run.index("if selected_any discord-internal_events")
         # Execute the real replay block and failure wrapper, but replace Cargo
         # with a fixture that records its arguments and effective target URL.
-        # The wrapper now carries the shard-selection helpers, so run it with
-        # a two-leg SHARD_LEGS: only the selected legs execute.
-        targets = ("stream_live_store", "mutation_429_proves_no_effect_channel")
-        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel"
+        # Only the selected legs execute.
+        targets = (
+            "--test stream_live_store",
+            "--test mutation_429_proves_no_effect_channel",
+            "-- channel_moderation",
+        )
+        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel core-channel_moderation"
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
             stub.write_text(
                 '#!/bin/bash\nprintf "%s %s\\n" "$TWO_TEST_DATABASE_URL" "$*"\n'
-                'if [ -n "$FAIL_TARGET" ] && [[ " $* " == *" --test $FAIL_TARGET "* ]]; '
+                'if [ -n "$FAIL_TARGET" ] && [[ " $* " == *" $FAIL_TARGET "* ]]; '
                 'then exit 23; fi\n'
             )
             stub.chmod(0o755)
@@ -7831,7 +7837,7 @@ class WorkflowTests(unittest.TestCase):
                         for target in targets:
                             matches = [
                                 line for line in invocations
-                                if f"--test {target} " in line
+                                if f" {target} " in line
                             ]
                             self.assertEqual(len(matches), 1, target)
                             self.assertTrue(matches[0].startswith(
@@ -7841,8 +7847,23 @@ class WorkflowTests(unittest.TestCase):
                             self.assertIn("--features db", matches[0])
                             self.assertIn("--locked", matches[0])
                             self.assertIn("--test-threads=1", matches[0])
-                            self.assertRegex(matches[0], r"-- --(?:include-)?ignored(?: |$)")
+                            self.assertRegex(matches[0], r"-- (?:channel_moderation )?--(?:include-)?ignored(?: |$)")
                             self.assertNotIn("--ignore-run-fail", matches[0])
+
+    def test_core_channel_moderation_has_one_dedicated_check_run(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        dedicated = [
+            (job_id, line)
+            for job_id, job in jobs.items()
+            for step in job.get("steps", [])
+            for line in shell_logical_lines(str(step.get("run", "")))
+            if re.search(r"-p two-bot-core\b.*\s+channel_moderation(?=\s|$)", line)
+        ]
+        self.assertEqual(dedicated, [(
+            "coverage-shard",
+            'cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked '
+            '-- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs',
+        )])
 
     def test_cutover_db_targets_have_no_duplicate_required_lane(self):
         jobs = self.workflows["check.yml"]["jobs"]
