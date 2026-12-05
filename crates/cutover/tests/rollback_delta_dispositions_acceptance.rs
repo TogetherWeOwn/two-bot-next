@@ -56,6 +56,8 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("music_member_settings", MANUAL_RECONCILE_REQUIRED),
     // History stays cleared to preserve member erasures and DJ clears.
     ("music_play_history", ACCEPT_WITH_REASON),
+    ("music_playlist_items", MANUAL_RECONCILE_REQUIRED),
+    ("music_playlists", MANUAL_RECONCILE_REQUIRED),
     // Seed reference data.
     ("rank_ladder", ACCEPT_WITH_REASON),
     // Written with its exchange lifecycle (self_role_exchanges.created_at).

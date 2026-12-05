@@ -15,9 +15,8 @@
 //!   URLs and other malformed input are refused, and refused input is never
 //!   echoed back (a stale code may be a rotated secret).
 //! - [`myroom_render`] turns the caller's owned live rooms into one channel
-//!   mention per room, or into [`MYROOM_EMPTY`] plus the join guidance when
-//!   room creation is actually open. The caller supplies the channel list
-//!   from live worker state; only the caller's own rooms may be passed in.
+//!   mention per room, or into [`MYROOM_EMPTY`] and a link to an eligible
+//!   creator lobby. The caller supplies both from live worker state.
 //!   Channel references only: no public/private label, ACL classification or
 //!   privacy-confidence claim is part of this reply.
 
@@ -94,34 +93,27 @@ pub fn invite_render(guild_invite_code: Option<&str>) -> String {
     }
 }
 
-/// Reply when the `/myroom` caller owns no live room: truthful, with no
-/// implied promise. [`MYROOM_CREATION_GUIDANCE`] is appended only when the
-/// caller reports room creation is actually open, so the empty reply never
-/// points at a creator lobby that does not exist or cannot be joined.
+/// Reply when the `/myroom` caller owns no live room.
 pub const MYROOM_EMPTY: &str = "You own no live voice room right now.";
-
-/// The next-action clause for [`MYROOM_EMPTY`], shown only when creation is
-/// available (the guild creation switch is on and a creator channel exists).
-pub const MYROOM_CREATION_GUIDANCE: &str = " Join a creator lobby to start one.";
 
 /// Owned-room listing for `/myroom`.
 ///
 /// `rooms` carries the caller's owned live channel references in channel
 /// order from live worker state. Each owned room renders one channel mention
-/// per line — no privacy word or ACL classification. An empty list renders
-/// [`MYROOM_EMPTY`], with [`MYROOM_CREATION_GUIDANCE`] appended only when
-/// `creation_available`. Long lists omit only whole rows and state the
-/// omitted count, staying below 2000 scalars before the completion adapter.
+/// per line. An empty list renders [`MYROOM_EMPTY`], with a channel mention
+/// when the worker supplied a `creator_lobby` the caller can join.
+/// Long lists omit whole rows and state the omitted count within 2000 scalars.
 /// The function performs no lookup of its own, so it can neither leak
 /// another member's rooms nor invent channels.
 #[must_use]
-pub fn myroom_render(rooms: &[Snowflake], creation_available: bool) -> String {
+pub fn myroom_render(rooms: &[Snowflake], creator_lobby: Option<Snowflake>) -> String {
     if rooms.is_empty() {
-        let mut text = MYROOM_EMPTY.to_owned();
-        if creation_available {
-            text.push_str(MYROOM_CREATION_GUIDANCE);
-        }
-        return text;
+        return match creator_lobby {
+            Some(lobby) => {
+                format!("{MYROOM_EMPTY} Join the creator lobby <#{lobby}> to start one.")
+            }
+            None => MYROOM_EMPTY.to_owned(),
+        };
     }
     let mut out = if rooms.len() == 1 {
         "You own 1 live voice room:\n".to_owned()

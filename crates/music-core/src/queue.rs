@@ -40,6 +40,7 @@ struct Entry {
     track: Arc<Track>,
     requester: Option<u64>,
     priority: bool,
+    requested_at_ms: Option<u64>,
 }
 
 /// Public views expose tracks without their requesters. Drop or stop on session teardown.
@@ -72,6 +73,16 @@ impl Queue {
 
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
+        self.add_requested(requester, track, play_next, None)
+    }
+
+    pub fn add_requested(
+        &mut self,
+        requester: u64,
+        track: Track,
+        play_next: bool,
+        requested_at_ms: Option<u64>,
+    ) -> Result<(), AddError> {
         self.check_length(&track)?;
         if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
@@ -80,6 +91,7 @@ impl Queue {
             track: Arc::new(track),
             requester: Some(requester),
             priority: play_next,
+            requested_at_ms,
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -145,6 +157,11 @@ impl Queue {
         self.current.as_ref().map(|entry| entry.track.as_ref())
     }
 
+    pub fn current_request(&self) -> Option<(u64, Option<u64>)> {
+        let entry = self.current.as_ref()?;
+        Some((entry.requester?, entry.requested_at_ms))
+    }
+
     /// Queue positions are zero-based, excluding the playing track.
     pub fn remove(&mut self, index: usize) -> Option<Track> {
         let entry = self.upcoming.remove(index)?;
@@ -185,6 +202,11 @@ impl Queue {
 
     pub fn shuffle_enabled(&self) -> bool {
         self.shuffle_enabled
+    }
+
+    pub fn reverse(&mut self) {
+        self.upcoming.make_contiguous().reverse();
+        self.bump();
     }
 
     pub fn clear(&mut self) {
@@ -298,6 +320,7 @@ impl Queue {
             priority: false,
             track: Arc::new(track),
             requester: None,
+            requested_at_ms: None,
         }))
     }
 

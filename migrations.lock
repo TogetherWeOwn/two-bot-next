@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0508_music_playlists.sql": {
+      "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
+      "justification": "Store private member playlists and their ordered recording IDs."
+    },
     "crates/cutover/migrations/0506_guild_event_tools.sql": {
       "sha256": "2d94804c519b4ab8282013a069932a1d9b81d991e64e0abe0d6e8d04feaed137",
       "justification": "Add bounded guild-owned event templates and reminder timing for the dormant Guild Plus pilot."
