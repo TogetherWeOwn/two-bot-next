@@ -1590,8 +1590,7 @@ jobs:
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
       - name: Generate command reference before coverage compilation
-        if: github.job != 'coverage-archive-shard'
-        run: python3 scripts/generate_command_reference.py
+        run: test "$GITHUB_JOB" = coverage-archive-shard || python3 scripts/generate_command_reference.py
 
       # Once per run, on the sweep-extras shard.
       - name: Generate command reference and verify isolated lifecycle
@@ -2084,8 +2083,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 cmake
           rustup component add llvm-tools-preview
-      - name: Start sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with: {disable_annotations: 'true'}
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
