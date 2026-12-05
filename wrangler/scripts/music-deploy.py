@@ -10,7 +10,8 @@ local claim:
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
-            zero (the three Discord apps are shared)
+            zero with positive exit evidence for every staging player (the
+            three Discord apps are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
@@ -31,7 +32,10 @@ import subprocess
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 
 CONFIG = "music.wrangler.toml"
@@ -39,6 +43,9 @@ FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
 WORKFLOW = ".github/workflows/deploy-music-production.yml"
 POOL = "MUSIC_POOL_SIZE"
 RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
+NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
+OBJECT_ID = re.compile(r"[0-9a-f]{64}")
+UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 class Refused(Exception):
@@ -51,7 +58,7 @@ def single_version(status: dict) -> str:
     if not isinstance(versions, list) or len(versions) != 1:
         raise Refused("the deployment must serve exactly one version")
     version = versions[0]
-    if version.get("percentage") != 100 or not isinstance(version.get("version_id"), str):
+    if not isinstance(version, dict) or version.get("percentage") != 100 or not isinstance(version.get("version_id"), str):
         raise Refused("the deployment must serve one version at 100%")
     return version["version_id"]
 
@@ -91,16 +98,22 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> Non
 
 def live_pool(version: dict) -> int | None:
     """The served pool size: absent is an empty pool; a secret or bad value is unknown."""
-    bindings = (version.get("resources") or {}).get("bindings")
-    if not isinstance(bindings, list):
+    bindings = version_bindings(version)
+    if bindings is None:
         return None
-    found = [b for b in bindings if isinstance(b, dict) and b.get("name") == POOL]
+    found = [b for b in bindings if b.get("name") == POOL]
     if not found:
         return 0
     text = found[0].get("text")
     if len(found) != 1 or found[0].get("type") != "plain_text" or not isinstance(text, str):
         return None
-    return int(text) if re.fullmatch(r"[0-3]", text) else 0
+    return int(text) if re.fullmatch(r"[0-3]", text) else None
+
+
+def version_bindings(version: dict) -> list[dict] | None:
+    resources = version.get("resources")
+    bindings = resources.get("bindings") if isinstance(resources, dict) else None
+    return bindings if isinstance(bindings, list) and all(isinstance(b, dict) for b in bindings) else None
 
 
 def committed_pool(config: dict, env: str) -> int:
@@ -113,6 +126,14 @@ def require_handoff(production_pool: int, staging_version: dict | None) -> None:
         return
     if staging_version is None or live_pool(staging_version) != 0:
         raise Refused("staging still holds the shared music apps; drain it to MUSIC_POOL_SIZE 0 first")
+    version_id = staging_version.get("id")
+    if not isinstance(version_id, str) or not UUID_ID.fullmatch(version_id):
+        raise Refused("the serving staging version ID is missing")
+    namespace = staging_player_namespace(staging_version)
+    application = staging_player_application(namespace)
+    verify_player_exits(namespace, application)
+    if served("staging").get("id") != version_id:
+        raise Refused("the serving staging version changed during player exit verification")
 
 
 def wrangler(env: str, *args: str, config: str = CONFIG) -> dict:
@@ -132,17 +153,152 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(request: urllib.request.Request):
-    return urllib.request.build_opener(_NoRedirect).open(request, timeout=30)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
 
 
-def settings_request(name: str) -> urllib.request.Request:
+def cloudflare_request(path: str) -> urllib.request.Request:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     # A malformed token could echo into a header error; only a plain token is used.
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
-        raise Refused("Cloudflare account and token are required to inspect script settings")
-    return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
-                                  headers={"Authorization": f"Bearer {token}"})
+        raise Refused("Cloudflare account and token are required for deployment readback")
+    return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}{path}",
+                                  headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"})
+
+
+def settings_request(name: str) -> urllib.request.Request:
+    return cloudflare_request(f"/workers/scripts/{name}/settings")
+
+
+def cloudflare_evidence(path: str) -> dict:
+    limit = 2 << 20
+    failure = "Cloudflare staging player readback is unavailable or malformed"
+    try:
+        with _open(cloudflare_request(path)) as response:
+            body = response.read(limit + 1)
+            if response.status != 200 or len(body) > limit:
+                raise Refused(failure)
+        evidence = json.loads(body)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise Refused(failure) from None
+    except (OSError, ValueError, RecursionError, HTTPException):
+        raise Refused(failure) from None
+    # The Durable Object roster can omit errors or return null on success.
+    if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") not in (None, []):
+        raise Refused(failure)
+    return evidence
+
+
+def evidence_rows(evidence: dict) -> list[dict]:
+    rows = evidence.get("result")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise Refused("Cloudflare staging player inventory is malformed")
+    return rows
+
+
+def inventory(path: str, next_key: str, query_key: str, size_key: str = "per_page") -> list[dict]:
+    page_size = 100
+    rows = []
+    query = {size_key: page_size}
+    seen = set()
+    for _ in range(8):
+        evidence = cloudflare_evidence(f"{path}?{urllib.parse.urlencode(query)}")
+        page = evidence_rows(evidence)
+        info = evidence.get("result_info")
+        if not isinstance(info, dict) or len(page) > page_size:
+            break
+        if query_key == "page_token" and (info.get("page_token") or None) != query.get(query_key):
+            break
+        rows.extend(page)
+        cursor = info.get(next_key)
+        if cursor is None or cursor == "":
+            return rows
+        if not isinstance(cursor, str) or len(cursor) > 1024 or cursor in seen:
+            break
+        seen.add(cursor)
+        query[query_key] = cursor
+    raise Refused("Cloudflare staging player inventory is incomplete")
+
+
+def staging_player_namespace(version: dict) -> str:
+    matches = [b for b in version_bindings(version) or [] if b.get("name") == "MUSIC_BOT"]
+    if len(matches) == 1:
+        binding = matches[0]
+        namespace = binding.get("namespace_id")
+        if (binding.get("type") == "durable_object_namespace" and binding.get("class_name") == "MusicBot"
+                and binding.get("script_name") in (None, "two-music-staging")
+                and binding.get("environment") in (None, "staging")
+                and isinstance(namespace, str) and NAMESPACE_ID.fullmatch(namespace)):
+            return namespace
+    raise Refused("the serving staging version has no unambiguous MusicBot namespace")
+
+
+def staging_player_application(namespace: str) -> str:
+    apps = inventory("/containers/applications", "next_page_token", "page_token")
+    matches = [a for a in apps if isinstance(a.get("durable_objects"), dict)
+               and a["durable_objects"].get("namespace_id") == namespace]
+    if len(matches) == 1:
+        application = matches[0].get("id")
+        if isinstance(application, str) and UUID_ID.fullmatch(application):
+            return application
+    raise Refused("the staging MusicBot container application is missing or ambiguous")
+
+
+def evidence_time(value: object) -> datetime:
+    if isinstance(value, str) and len(value) <= 40:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.utcoffset() == timedelta(0):
+                return parsed
+        except ValueError:
+            pass
+    raise Refused("Cloudflare staging player evidence has an invalid timestamp")
+
+
+def terminal_time(row: object, actor: str, application: str) -> datetime:
+    if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
+        status = row.get("status")
+        if isinstance(status, dict) and status.get("state") == "stopped":
+            stopped = evidence_time(status.get("updated_at"))
+            started = row.get("started_at")
+            if stopped <= datetime.now(timezone.utc) and (started is None or evidence_time(started) <= stopped):
+                return stopped
+    raise Refused("a staging music player is active or lacks current exit evidence")
+
+
+def verify_player_exits(namespace: str, application: str) -> None:
+    # MusicBot persists a fence before launch and keeps it after exit. Its DO
+    # inventory prevents a vanished container record from shrinking the roster.
+    objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
+    known = set()
+    seen = set()
+    for obj in objects:
+        actor = obj.get("id")
+        stored = obj.get("hasStoredData")
+        if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in seen or type(stored) is not bool:
+            raise Refused("Cloudflare staging MusicBot namespace inventory is malformed")
+        seen.add(actor)
+        if stored:
+            known.add(actor)
+
+    path = f"/containers/applications/{application}"
+    listed = {}
+    for row in inventory(f"{path}/instances-v2", "next_page_token", "page_token"):
+        actor = row.get("id")
+        if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
+            raise Refused("Cloudflare staging player instance inventory is malformed")
+        listed[actor] = terminal_time(row, actor, application)
+    known.update(listed)
+    if not known:
+        raise Refused("Cloudflare is missing exit evidence for staging music players")
+    for actor in sorted(known):
+        # A direct read covers actors missing from the list and corroborates
+        # the listed stop time when both observations are available.
+        latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
+        stopped = terminal_time(latest, actor, application)
+        if actor in listed and stopped < listed[actor]:
+            raise Refused("Cloudflare returned stale staging player exit evidence")
 
 
 def production_absent() -> bool:
@@ -170,7 +326,10 @@ def production_absent() -> bool:
 
 def served(env: str, config: str = CONFIG) -> dict:
     version_id = single_version(wrangler(env, "deployments", "status", config=config))
-    return wrangler(env, "versions", "view", version_id, config=config)
+    version = wrangler(env, "versions", "view", version_id, config=config)
+    if version.get("id") != version_id:
+        raise Refused(f"Cloudflare returned a different {env} music Worker version")
+    return version
 
 
 def require_private_telemetry(settings: object) -> None:
