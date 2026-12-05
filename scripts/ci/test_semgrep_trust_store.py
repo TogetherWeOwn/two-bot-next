@@ -115,8 +115,9 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertNotRegex(step["run"], r"\bdocker\b|docker\.sock")
         self.assertNotRegex(GATE.read_text(), r"\bdocker\b|docker\.sock")
         requirements = [line for line in LOCK.read_text().splitlines() if not line.startswith("#")]
-        self.assertEqual(sum(line.startswith("semgrep==1.187.0 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("semgrep==1.188.0 ") for line in requirements), 1)
         self.assertEqual(sum(line.startswith("certifi==2026.11.20 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("opentelemetry-api==1.45.3 ") for line in requirements), 1)
         for requirement in requirements:
             self.assertRegex(requirement, r"^[\w.-]+==[\w.]+ --hash=sha256:[a-f0-9]{64}$")
         self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")

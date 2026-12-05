@@ -192,18 +192,18 @@ HARD exit codes is one part of that evidence.
 ## Scanner dependency triage
 
 When the Rust selector enables the HARD Semgrep step, GitHub Actions and
-Boat install Semgrep 1.187.0 in a temporary Python 3.11 virtual environment.
+Boat install Semgrep 1.188.0 in a temporary Python 3.11 virtual environment.
 `scripts/ci/semgrep-requirements.txt` pins the scanner and its dependencies by
 wheel hash for the Debian Bookworm x86-64 check container. The step calls
 `scripts/ci/semgrep-gate.sh` with that environment on `PATH`.
-Semgrep depends on `mcp`, `opentelemetry-api`
-and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992),
-[#12018](https://github.com/semgrep/semgrep/issues/12018),
-[#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs
-`semgrep scan` with vendored rules and never starts an MCP client or server or
-an OpenTelemetry exporter. It does call `wcmatch` glob matching on checkout
-paths ([GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf));
-the worst case is a stalled scan that fails closed at the 600-second timeout.
+The OpenTelemetry API pin is 1.45.3, which includes the trace-header parsing
+fixes. The gate runs `semgrep scan` with vendored rules. MCP client and server
+commands are outside that path, and Semgrep still pins `mcp` to 1.29.0
+([upstream #11992](https://github.com/semgrep/semgrep/issues/11992)). The scan
+uses `wcmatch` to match checkout paths. Semgrep still requires `wcmatch` 8.x,
+and the runner fails the gate if the scan exceeds 600 seconds
+([upstream #12098](https://github.com/semgrep/semgrep/issues/12098),
+[GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf)).
 The scan uses the vendored rules with metrics and version checks disabled.
 The gate receives the diff refs through explicit environment variables.
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
