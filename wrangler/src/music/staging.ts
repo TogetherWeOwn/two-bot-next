@@ -1,4 +1,4 @@
-import { LEASE_MS, type MusicEnv, SNOWFLAKE } from "./guild.ts";
+import { LEASE_MS, type MusicEnv, poolSize, SNOWFLAKE } from "./guild.ts";
 
 export interface SmokeEnv extends MusicEnv {
   /** Set only by deploy-music-staging, fresh per run; absent everywhere else. */
@@ -37,33 +37,98 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
     return new Response(null, { status: 401 });
   }
   const guild = env.MUSIC_GUILD_ID ?? "";
-  const channel = env.MUSIC_SMOKE_CHANNEL_ID ?? "";
-  if (!SNOWFLAKE.test(guild) || !SNOWFLAKE.test(channel)) return new Response(null, { status: 503 });
+  const [channel = "", ...extra] = (env.MUSIC_SMOKE_CHANNEL_ID ?? "").split(",");
+  if (!SNOWFLAKE.test(guild) || ![channel, ...extra].every((id) => SNOWFLAKE.test(id))) {
+    return new Response(null, { status: 503 });
+  }
+  if (extra.length) {
+    const [second, third, fourth] = extra;
+    if (extra.length !== 3 || !second || !third || !fourth || new Set([channel, ...extra]).size !== 4 || poolSize(env) !== 3) {
+      return new Response(null, { status: 503 });
+    }
+    return saturation(env, guild, [channel, second, third], fourth);
+  }
+  const player = await start(env, guild, channel, true);
+  if ("busy" in player) return new Response(null, { status: 409 });
+  let receipt: Awaited<ReturnType<typeof player.receipt>> = null;
+  let stopped: boolean;
+  try {
+    receipt = await player.receipt();
+  } finally {
+    stopped = await player.stop();
+  }
+  // Keep the receipt raw so the gate can reject duplicate keys.
+  const status = !stopped && receipt?.status === 200 ? 502 : receipt?.status ?? 409;
+  return Response.json({ receipt: receipt?.body ?? "", stop_confirmed: stopped }, { status });
+}
+
+async function start(env: SmokeEnv, guild: string, channel: string, qualification: true | "saturation") {
   const leases = env.GUILD_MUSIC.getByName(guild);
   const grant = await leases.lease(guild, channel);
-  if ("busy" in grant) return new Response(null, { status: 409 });
-  const bot = env.MUSIC_BOT.getByName(`${guild}:${grant.identity}`);
-  const renewal = setInterval(() => void leases.renew(grant.identity, grant.epoch).catch(() => {}), RENEW_MS);
-  let body = "";
-  let [status, stopped] = [409, false];
+  if ("busy" in grant) return grant;
+  const { identity, epoch } = grant;
+  const bot = env.MUSIC_BOT.getByName(`${guild}:${identity}`);
+  const renewal = setInterval(() => void leases.renew(identity, epoch).catch(() => {}), RENEW_MS);
   try {
     // A failed launch retires itself; one refused because the epoch is already
     // launched belongs to another request, whose container this one must not stop.
-    await bot.launch({ guild, channel, ...grant, qualification: true });
+    await bot.launch({ guild, channel, identity, epoch, qualification });
   } catch (error) {
     clearInterval(renewal);
     throw error;
   }
-  try {
-    const receipt = await bot.receipt(grant.epoch);
-    if (receipt) [body, status] = [receipt.body, receipt.status];
-  } finally {
+  return { identity, epoch, receipt: () => bot.receipt(epoch), stop: async () => {
     clearInterval(renewal);
-    stopped = await bot.stopAndConfirm(grant.epoch);
-    if (stopped) await leases.release(grant.identity, grant.epoch);
-    else if (status === 200) status = 502;
+    const stopped = await bot.stopAndConfirm(epoch);
+    if (stopped) await leases.release(identity, epoch);
+    return stopped;
+  } };
+}
+
+type Player = Exclude<Awaited<ReturnType<typeof start>>, { busy: string[] }>;
+
+async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflow: string): Promise<Response> {
+  const live = new Set<Player>();
+  const refuse = (phase: string) => Response.json({ phase }, { status: 502 });
+  const seat = async (channel: string) => {
+    const player = await start(env, guild, channel, "saturation");
+    if ("busy" in player) throw Error("saturation launch refused");
+    live.add(player);
+    return player;
+  };
+  const stop = async (player: Player) => {
+    const confirmed = await player.stop();
+    if (confirmed) live.delete(player);
+    return confirmed;
+  };
+  try {
+    const initial = await Promise.allSettled(rooms.map(seat));
+    const players = initial.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    const [first] = players;
+    if (!first || new Set(players.map(({ identity }) => identity)).size !== 3) return refuse("launch");
+    const leases = env.GUILD_MUSIC.getByName(guild);
+    const [receipts, full] = await Promise.all([
+      Promise.all(players.map((player) => player.receipt())),
+      leases.lease(guild, overflow),
+    ]);
+    if (!("busy" in full) || full.busy.length !== 3 || !rooms.every((room) => full.busy.includes(room))) {
+      return refuse("capacity");
+    }
+    if (receipts.some((receipt) => receipt?.status !== 200)) return refuse("playback");
+    if (!await stop(first)) return refuse("exit");
+    const replacement = await seat(overflow);
+    if (replacement.identity !== first.identity || replacement.epoch <= first.epoch) return refuse("reassign");
+    const replay = await replacement.receipt();
+    if (replay?.status !== 200) return refuse("replacement playback");
+    const stopped = await Promise.allSettled([...live].map(stop));
+    if (!stopped.every((result) => result.status === "fulfilled" && result.value)) return refuse("cleanup");
+    const measured = [...receipts, replay];
+    return Response.json({ fourth_refused: true, exit_confirmed: true,
+      sessions: [...players, replacement].map(({ identity, epoch }, i) => ({
+        identity, epoch, receipt: measured[i]?.body,
+      })),
+    });
+  } finally {
+    await Promise.allSettled([...live].map(stop));
   }
-  // The container's receipt travels as its raw text: JSON.parse would collapse duplicate
-  // keys, so only the gate's strict decoder (scripts/ci/music_gate.py) reads it.
-  return Response.json({ receipt: body, stop_confirmed: stopped }, { status });
 }

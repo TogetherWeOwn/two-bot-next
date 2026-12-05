@@ -19,6 +19,7 @@ pub struct InteractionAck {
     interaction_id: u64,
     command_kind: InteractionCommandKind,
     received: Instant,
+    callback_started: Option<Instant>,
     metrics: &'static metrics::Metrics,
 }
 
@@ -44,6 +45,7 @@ impl InteractionAck {
             interaction_id: interaction.id.get(),
             command_kind,
             received,
+            callback_started: None,
             metrics,
         })
     }
@@ -62,17 +64,32 @@ impl InteractionAck {
         interaction_scope::record_unanswered(self.metrics, flow);
     }
 
+    pub(crate) fn callback_started(interaction_id: u64) {
+        let _ = INTERACTION_ACK.try_with(|slot| {
+            if let Some(mut ack) = slot.get().filter(|ack| {
+                ack.interaction_id == interaction_id && ack.callback_started.is_none()
+            }) {
+                ack.callback_started = Some(Instant::now());
+                slot.set(Some(ack));
+            }
+        });
+    }
+
     pub(crate) fn confirmed(interaction_id: u64) {
         let _ = INTERACTION_ACK.try_with(|slot| {
-            if let Some(ack) = slot
+            if let Some((ack, started)) = slot
                 .get()
                 .filter(|ack| ack.interaction_id == interaction_id)
+                .and_then(|ack| Some((ack, ack.callback_started?)))
             {
                 slot.set(None);
-                let elapsed = ack.received.elapsed();
-                ack.metrics
-                    .interaction_ack_latency(ack.command_kind, elapsed);
-                interaction_scope::confirm_ack(interaction_id, elapsed);
+                let confirmed = Instant::now();
+                ack.metrics.interaction_ack_latency(
+                    ack.command_kind,
+                    started - ack.received,
+                    confirmed - started,
+                );
+                interaction_scope::confirm_ack(interaction_id, confirmed - ack.received);
             }
         });
     }

@@ -83,6 +83,8 @@ test("without its key, or with a wrong one, the origin starts nothing", async ()
       assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_EXPIRES_AT: expiry })).status, 404);
     }
     assert.equal((await smoke(post(), { ...live.value, MUSIC_SMOKE_CHANNEL_ID: "0" })).status, 503);
+    const duplicateRooms = Array(4).fill(CHANNEL).join(",");
+    assert.equal((await smoke(post(), { ...live.value, MUSIC_POOL_SIZE: "3", MUSIC_SMOKE_CHANNEL_ID: duplicateRooms })).status, 503);
     assert.deepEqual(live.calls, []);
   } finally {
     Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
@@ -108,6 +110,57 @@ test("a slow cold start keeps its lease renewed until the stop", async () => {
     assert.equal(slow.calls.filter((call) => call.startsWith("renew")).length, 3);
   } finally {
     mock.timers.reset();
+    Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
+  }
+});
+
+test("three ready players refuse a fourth room until one exit is confirmed", async () => {
+  Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: timingSafeEqual });
+  try {
+    for (const confirmed of [false, true]) {
+      const rooms = Array.from({ length: 4 }, (_, i) => `20000000000000000${i + 1}`);
+      const live = env({});
+      const launched: number[] = [];
+      const firstRooms = rooms.slice(0, 3);
+      let released = false;
+      let overflow = 0;
+      let receiptsStarted = 0;
+      const lease = async (_guild: string, room: string) => {
+        if (room !== rooms[3]) return { identity: rooms.indexOf(room) + 1, epoch: 1 };
+        overflow++;
+        assert.deepEqual([...launched].slice(0, 3).sort(), [1, 2, 3]);
+        assert.equal(receiptsStarted, 3);
+        return released ? { identity: 1, epoch: 2 } : { busy: firstRooms };
+      };
+      const release = async (identity: number, epoch: number) => {
+        if (identity === 1 && epoch === 1) released = true;
+      };
+      Object.assign(live.value.GUILD_MUSIC, { getByName: () => ({ lease, release }) });
+      Object.assign(live.value.MUSIC_BOT, { getByName: () => ({
+        launch: async ({ identity, qualification }: { identity: number; qualification: string }) => {
+          assert.equal(qualification, "saturation");
+          launched.push(identity);
+        },
+        receipt: async () => {
+          assert.ok(launched.length >= 3);
+          receiptsStarted++;
+          return { status: 200, body: "fixture" };
+        },
+        stopAndConfirm: async () => confirmed,
+      }) });
+      Object.assign(live.value, { MUSIC_POOL_SIZE: "3", MUSIC_SMOKE_CHANNEL_ID: rooms.join(",") });
+      const verdict = await smoke(post(), live.value);
+      assert.equal(verdict.status, confirmed ? 200 : 502);
+      assert.equal(overflow, confirmed ? 2 : 1);
+      assert.deepEqual(launched, confirmed ? [1, 2, 3, 1] : [1, 2, 3]);
+      if (confirmed) {
+        const { sessions } = await verdict.json<{ sessions: { epoch: number }[] }>();
+        assert.deepEqual(sessions.map(({ epoch }) => epoch), [1, 1, 1, 2]);
+      } else {
+        assert.deepEqual(await verdict.json(), { phase: "exit" });
+      }
+    }
+  } finally {
     Reflect.deleteProperty(crypto.subtle, "timingSafeEqual");
   }
 });
