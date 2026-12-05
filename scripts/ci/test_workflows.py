@@ -4322,7 +4322,7 @@ def staging_callee_window_errors(name, workflow, consumer):
 def voice_synthetic_errors(workflow):
     """Live staging voice synthetic (docs/voice-synthetic.md).
 
-    Runs on workflow_call (deploy-staging), a 6-hourly schedule and dispatch,
+    Runs on workflow_call (including deploy-staging) and workflow_dispatch,
     only from main, through the `voice-synthetic` environment whose single
     secret is the dedicated test bot token, on the public-hosted runner for job
     `synthetic`, behind the pinned `staging-window` assert job (needs it) and
@@ -4338,8 +4338,8 @@ def voice_synthetic_errors(workflow):
     if "env" in workflow:
         errors.append(f"{name}: workflow-level env must stay absent")
     on = workflow.get("on") or {}
-    if set(on) != {"workflow_call", "schedule", "workflow_dispatch"}:
-        errors.append(f"{name}: triggers must be exactly workflow_call, schedule and workflow_dispatch")
+    if set(on) != {"workflow_call", "workflow_dispatch"}:
+        errors.append(f"{name}: triggers must be exactly workflow_call and workflow_dispatch")
     if workflow.get("permissions") != {}:
         errors.append(f"{name}: top-level permissions must stay empty")
     errors.extend(staging_callee_window_errors(name, workflow, "synthetic"))

@@ -1173,7 +1173,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 key = query["check_name"]
             elif path == f"repos/{REPO}/actions/workflows/check.yml/runs":
                 self.assertEqual(query["head_sha"], downstream)
-                # Release evidence is main's push run, never the daily schedule.
+                # Release evidence is main's push run, never a scheduled check run.
                 self.assertEqual(query["event"], "push")
                 self.assertNotIn("status", query)
                 self.assertNotIn("branch", query)
@@ -1794,7 +1794,7 @@ class GuardBehaviourTests(unittest.TestCase):
                      {"workflow_runs": [workflow_run()]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "head_sha": "f" * 40}]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "run_number": None}]},
-                     # A green daily schedule never stands in for a red main push.
+                     # A green scheduled check run never stands in for a red main push.
                      {"total_count": 2, "workflow_runs": [workflow_run(conclusion="failure"),
                                                           workflow_run(run_id=102, number=2, event="schedule")]}):
             with self.subTest(runs=runs):

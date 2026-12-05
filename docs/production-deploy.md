@@ -71,7 +71,7 @@ full verdict over lint, worker checks and every selected Rust/DB test lane;
 a green lint-only `check` job is not enough. On a `main` push, `ci-ok` may
 attest by [tree identity](../CONTRIBUTING.md#tree-identical-reuse-on-main).
 The guard enumerates the `check.yml` push runs for the exact SHA without a
-success filter (the daily scheduled run is never release evidence), selects
+success filter (a scheduled check run is never release evidence), selects
 the newest run number,
 and requires its **current attempt** to be completed/success. Both `ci-ok` and
 `worker check` must be completed/success jobs in that attempt, with check-run

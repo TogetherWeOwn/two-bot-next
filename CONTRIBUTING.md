@@ -248,7 +248,7 @@ test and coverage verdicts stay separate. Each sweep runs as eight libtest parti
 sweep shard builds the instrumented workspace once and runs one partition of each
 sweep. One `sweep-extras` shard runs the once-per-run steps (serial re-runs, doc tests,
 lifecycle check, metrics RSS), and the dedicated legs share two smaller shards. The uninstrumented
-`rust tests` and `rust nextest` lanes run in the daily scheduled run and on manual dispatch; `rust nextest`
+`rust tests` and `rust nextest` lanes run in the weekly scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
@@ -284,8 +284,8 @@ On a reuse, `check`, the test lanes and the SBOM dry-run skip. `job-inputs`,
 `container-inputs`, `ci-ok` and the advisory `container smoke` of the exact
 `main` build still run. `worker check` passes by its fast path, so its audit,
 typecheck and tests come from the source run. Secret scanning and the
-post-merge staging deploy and smoke are unchanged. A daily scheduled full run
-on `main` catches environment drift.
+post-merge staging deploy and smoke are unchanged. A scheduled full run on
+`main` every Sunday at 04:09 UTC catches environment drift.
 
 When an SBOM retry cannot find its own attempt's handoff, use the
 [producer-rooted retry plan](docs/ci-security.md#recover-a-missing-sbom-handoff-on-a-check-retry).
@@ -323,7 +323,7 @@ the toolchain and builder-image pins together.
 ### Nightly test partitions
 
 `nightly.yml` runs on Tuesdays at 03:17 UTC and on manual dispatch, with 180 minutes
-per heavy job. The daily `check.yml` run includes the workspace advisory scan.
+per heavy job. The Sunday `check.yml` run includes the workspace advisory scan.
 The benchmark also runs on its watched PR paths, including root `Cargo.lock`.
 
 - `sweep-plan`: generate the command reference, compile Cargo's default workspace

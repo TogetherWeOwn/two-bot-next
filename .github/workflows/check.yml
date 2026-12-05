@@ -15,13 +15,13 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
-  # Daily full run (CI standard rule 6, TOG-14881; tree reuse's drift check):
+  # Weekly full run (CI standard rule 6; tree reuse's drift check):
   # the SBOM/vulnerability scan runs on selected PRs, main pushes that do
   # not reuse, and here. Non-PR events fail closed to full jobs in the
   # selectors below, so this run covers the whole matrix. Off the hour to
   # avoid the busiest scheduled-run window (UTC).
   schedule:
-    - cron: '9 4 * * *'
+    - cron: '9 4 * * 0'
   # Manual runs (e.g. single-core flake validation). Releases no longer
   # dispatch it: there is no release PR (docs/releases.md).
   workflow_dispatch:
@@ -45,7 +45,7 @@ permissions: {}
 
 concurrency:
   # Supersede runs of the same PR across head updates. Isolate other events
-  # so a pending main push, daily suite or manual run cannot displace another.
+  # so a pending main push, weekly suite or manual run cannot displace another.
   group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -61,7 +61,7 @@ jobs:
     # Gated on the `supply` selector (CI standard rule 6, TOG-14881): the
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
-    # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
+    # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
     # and worker-UI-only PRs skip it. The base selector can also defer it for
     # verified offline soak tooling drafts. `ci-ok` enforces the selection.
     permissions:
@@ -1525,7 +1525,7 @@ jobs:
 
       # Sweep and sweep-extras shards build one whole-workspace instrumented
       # graph and share the existing `coverage-shard-0` entry; only non-ignored partition 0
-      # writes it. Dedicated-leg shards keep one entry per index. The daily
+      # writes it. Dedicated-leg shards keep one entry per index. The weekly
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
@@ -3071,7 +3071,7 @@ jobs:
   # the shell step defaults to rust/worker/parity/supply=true and docs=false.
   # An undecidable diff, missing SHAs, a classifier error or non-PR event selects full
   # jobs, and every gated step uses `!= 'false'` so missing outputs run
-  # rather than skip. Push to main, the daily schedule and dispatch always
+  # rather than skip. Push to main, the weekly schedule and dispatch always
   # select everything, so release-candidate and staging validation never
   # lose coverage.
   job-inputs:
