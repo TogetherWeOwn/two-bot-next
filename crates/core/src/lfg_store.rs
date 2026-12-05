@@ -387,13 +387,14 @@ pub async fn get_lfg(
 
 /// Read one current-channel keyset page, plus one lookahead, without loading
 /// signup/role/member data or taking any mutation/delivery locks. Today's LFG
-/// policy has no start-time expiry: past open confirmed posts remain eligible.
-/// Every visibility/identity predicate is applied in SQL before LIMIT.
+/// policy has no start-time expiry unless a cutoff is requested. Every
+/// visibility, identity and start-time predicate is applied in SQL before LIMIT.
 pub async fn list_lfg_channel(
     pool: &sqlx::PgPool,
     guild_id: &str,
     channel_id: &str,
     after: Option<&crate::lfg_list::ListCursor>,
+    starts_after: Option<time::OffsetDateTime>,
 ) -> Result<Vec<crate::lfg_list::ListPost>, sqlx::Error> {
     type ListRow = (String, String, String, Option<i64>, time::OffsetDateTime);
     let rows: Vec<ListRow> = sqlx::query_as(
@@ -406,6 +407,7 @@ pub async fn list_lfg_channel(
            AND message_id ~ '^[1-9][0-9]{0,19}$'
            AND (length(message_id) < 20 OR message_id COLLATE \"C\" <= $5)
            AND isfinite(created_at)
+           AND ($6::timestamptz IS NULL OR (isfinite(starts_at) AND starts_at > $6))
            AND ($3::timestamptz IS NULL OR (created_at, id) > ($3, $4))
          ORDER BY created_at ASC, id ASC LIMIT 6",
     )
@@ -414,6 +416,7 @@ pub async fn list_lfg_channel(
     .bind(after.map(|cursor| cursor.created_at))
     .bind(after.map(|cursor| cursor.id.as_str()))
     .bind(u64::MAX.to_string())
+    .bind(starts_after)
     .fetch_all(pool)
     .await?;
     Ok(rows
