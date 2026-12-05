@@ -377,11 +377,8 @@ environment-scoped with no repository-level fallback:
   staging account and is tracked in its own issue. The
   `qualify` check that proves `two-music-production` was never uploaded uses
   `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
-  Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
-  is the live negative test (production Workers must answer 403, staging 200;
-  it also reports the container read status as the residual; with the probe
-  token set it also probes every other Worker the account lists); run it
-  with the staging token after any re-scope. A new staging Worker script, including
+  Metadata Read-Only and nothing else. Run a read and a write probe of every production
+  Worker with the staging token after any re-scope and expect 403 each time. A new staging Worker script, including
   `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
   the token's policy lists it, and a Worker's first workers.dev deploy needs the
   account subdomain read the token lacks. The offline regression
