@@ -29,6 +29,9 @@ const COVERAGE_WINDOW = 10 * 60 * 1000;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
 const CURSOR = /^[\x21-\x7e]{1,2048}$/;
+const MAX_LABELS = 8; // per kind, per recording
+const MAX_LABEL_CHARS = 64;
+const LABEL_WINDOW = 8; // recordings read on each side of a random point in a label
 
 /** A failure that says nothing about the cursor, so the refresh resumes from it. */
 class Transient extends Error {}
@@ -119,14 +122,34 @@ function boundedText(value: unknown): string {
   return value;
 }
 
+/** Optional NNTune genre or tag names: normalized, bounded and deduplicated. Anything else is ignored. */
+function labels(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const found = new Set<string>();
+  for (const item of value.slice(0, 64)) {
+    const label = typeof item === "string" ? item.normalize("NFKC").trim().toLowerCase() : "";
+    if (label && label.length <= MAX_LABEL_CHARS && found.size < MAX_LABELS) found.add(label);
+  }
+  return [...found];
+}
+
+/**
+ * The search row, plus the optional `release_group_mbid`, `genres` and `tags` that autoplay uses when NNTune
+ * supplies them. A missing or malformed optional field is dropped; it never fails the page.
+ */
 function trackRow(value: Record<string, unknown>) {
   const ids = [value.mbid, value.release_mbid, value.artist_mbid ?? ""].map(boundedText);
   if (!MBID.test(ids[0]!) || !MBID.test(ids[1]!) || (ids[2] && !MBID.test(ids[2]))) throw Error("invalid catalogue ID");
   const credits = value.artist_credit ?? [];
   if (!Array.isArray(credits) || credits.length > 24) throw Error("invalid artist credits");
   const names = credits.map((credit) => boundedText(credit.name));
-  return [...ids.map((id) => id.toLowerCase()), boundedText(value.title), boundedText(value.artist ?? ""),
-    boundedText(value.release), names.join(" ")];
+  const group = value.release_group_mbid;
+  return {
+    columns: [...ids.map((id) => id.toLowerCase()), boundedText(value.title), boundedText(value.artist ?? ""),
+      boundedText(value.release), names.join(" ")],
+    group: typeof group === "string" && MBID.test(group) ? group.toLowerCase() : null,
+    labels: [...labels(value.genres).map((label) => ["g", label]), ...labels(value.tags).map((label) => ["t", label])],
+  };
 }
 
 async function page(env: Env, cursor: string | null) {
@@ -207,6 +230,20 @@ export class Catalogue extends DurableObject<Env> {
         UPDATE artist_state SET cursor = NULL,
           synced = CASE WHEN NEW.synced = OLD.synced AND NEW.published = OLD.published THEN synced END WHERE id = 1;
       END;
+      CREATE TABLE IF NOT EXISTS release_groups (
+        slot INTEGER, mbid TEXT, group_mbid TEXT NOT NULL, PRIMARY KEY (slot, mbid)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS release_groups_match ON release_groups (slot, group_mbid, mbid);
+      CREATE TABLE IF NOT EXISTS labels (
+        slot INTEGER, mbid TEXT, kind TEXT, label TEXT, PRIMARY KEY (slot, mbid, kind, label)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS labels_match ON labels (slot, kind, label, mbid);
+      CREATE TABLE IF NOT EXISTS similar_state (id INTEGER PRIMARY KEY, synced INTEGER, cursor TEXT);
+      INSERT OR IGNORE INTO similar_state VALUES (1, NULL, NULL);
+      CREATE TRIGGER IF NOT EXISTS invalidate_similar_checkpoint AFTER UPDATE OF cursor ON state BEGIN
+        UPDATE similar_state SET cursor = NULL,
+          synced = CASE WHEN NEW.synced = OLD.synced AND NEW.published = OLD.published THEN synced END WHERE id = 1;
+      END;
     `);
     if (!this.sql.exec("SELECT name FROM pragma_table_info('state') WHERE name = 'started'").toArray().length) {
       this.sql.exec("ALTER TABLE state ADD COLUMN started INTEGER NOT NULL DEFAULT 0");
@@ -225,18 +262,44 @@ export class Catalogue extends DurableObject<Env> {
     ).one();
   }
 
-  /** One indexed lookup against the same publication that serves search. */
-  sameArtist(seed: string) {
+  /**
+   * Indexed lookups against the same publication that serves search: the seed's primary artist,
+   * release group, genres and tags, and recordings that share each. A tier is served only while
+   * its own index is complete, and null means the seed has none of them.
+   */
+  similar(seed: string) {
     if (typeof seed !== "string" || !MBID.test(seed)) return null;
     const { published, synced } = this.#state();
-    const artist = this.sql.exec<{ artist_mbid: string }>(`
-      SELECT artist_mbid FROM artists WHERE slot = ? AND mbid = ?
-        AND (SELECT synced FROM artist_state WHERE id = 1) = ?`, published, seed.toLowerCase(), synced).toArray()[0];
-    if (!artist) return null;
-    const recordings = this.sql.exec<{ mbid: string }>(
-      "SELECT mbid FROM artists WHERE slot = ? AND artist_mbid = ? ORDER BY mbid LIMIT 100",
-      published, artist.artist_mbid).toArray().map(({ mbid }) => mbid);
-    return { artist_mbid: artist.artist_mbid, recordings };
+    const id = seed.toLowerCase();
+    const ready = this.sql.exec<{ artists: number; traits: number }>(
+      `SELECT (SELECT synced FROM artist_state WHERE id = 1) = ? AS artists,
+              (SELECT synced FROM similar_state WHERE id = 1) = ? AS traits`, synced, synced).one();
+    const column = (query: string, ...bindings: (string | number)[]) =>
+      this.sql.exec<{ v: string }>(query, ...bindings).toArray().map(({ v }) => v);
+    const [artist = null] = ready.artists
+      ? column("SELECT artist_mbid AS v FROM artists WHERE slot = ? AND mbid = ?", published, id) : [];
+    const [group = null] = ready.traits
+      ? column("SELECT group_mbid AS v FROM release_groups WHERE slot = ? AND mbid = ?", published, id) : [];
+    const own = ready.traits
+      ? this.sql.exec<{ kind: string; label: string }>("SELECT kind, label FROM labels WHERE slot = ? AND mbid = ?", published, id).toArray()
+      : [];
+    if (!artist && !group && !own.length) return null;
+    // A window around a random point keeps a large genre from replaying its lowest IDs.
+    const point = crypto.randomUUID();
+    const window = (kind: string, label: string) => column(`
+      SELECT v FROM (SELECT mbid AS v FROM labels WHERE slot = ? AND kind = ? AND label = ? AND mbid >= ? ORDER BY mbid LIMIT ?)
+      UNION SELECT v FROM (SELECT mbid AS v FROM labels WHERE slot = ? AND kind = ? AND label = ? AND mbid < ? ORDER BY mbid DESC LIMIT ?)`,
+      published, kind, label, point, LABEL_WINDOW, published, kind, label, point, LABEL_WINDOW);
+    return {
+      artist_mbid: artist,
+      recordings: artist ? column("SELECT mbid AS v FROM artists WHERE slot = ? AND artist_mbid = ? ORDER BY mbid LIMIT 100", published, artist) : [],
+      release_group_mbid: group,
+      release_group_recordings: group
+        ? column("SELECT mbid AS v FROM release_groups WHERE slot = ? AND group_mbid = ? ORDER BY mbid LIMIT 100", published, group) : [],
+      genres: own.filter(({ kind }) => kind === "g").map(({ label }) => label),
+      tags: own.filter(({ kind }) => kind === "t").map(({ label }) => label),
+      label_recordings: [...new Set(own.flatMap(({ kind, label }) => window(kind, label)))].sort(),
+    };
   }
 
   /** An instance field, not a method, so tests can wrap it and RPC cannot call it. */
@@ -322,9 +385,11 @@ export class Catalogue extends DurableObject<Env> {
   async #refresh() {
     const { cursor: pending, published, synced, alerted, started } = this.#state();
     // An older Worker can continue a refresh without populating the artist index.
-    const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
-    // Resume only a well-formed cursor that the last committed page recorded.
-    const cursor = pending !== null && pending === indexed.cursor && CURSOR.test(pending)
+    const indexed = this.sql.exec<{ artists: string | null; traits: string | null }>(
+      `SELECT (SELECT cursor FROM artist_state WHERE id = 1) AS artists,
+              (SELECT cursor FROM similar_state WHERE id = 1) AS traits`).one();
+    // Resume only a well-formed cursor that the last committed page recorded in every index.
+    const cursor = pending !== null && pending === indexed.artists && pending === indexed.traits && CURSOR.test(pending)
       && this.sql.exec("SELECT 1 FROM cursors WHERE cursor = ?", pending).toArray().length ? pending : null;
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
@@ -334,26 +399,30 @@ export class Catalogue extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => {
         if (cursor === null) {
           this.sql.exec(`DELETE FROM tracks${slot}; DELETE FROM ids${slot}; DELETE FROM cursors`);
-          this.sql.exec("DELETE FROM artists WHERE slot = ?", slot);
+          for (const table of ["artists", "release_groups", "labels"]) this.sql.exec(`DELETE FROM ${table} WHERE slot = ?`, slot);
         }
         if (next !== null) {
           const { rowid } = this.sql.exec<{ rowid: number }>("INSERT INTO cursors VALUES (?) RETURNING rowid", next).one();
           if (rowid >= MAX_CATALOGUE_PAGES) throw Error("catalogue page limit exceeded");
         }
-        for (const row of rows) {
+        for (const { columns: row, group, labels } of rows) {
           const fresh = this.sql.exec(`INSERT OR IGNORE INTO ids${slot} VALUES (?) RETURNING mbid`, row[0]!).toArray();
           if (fresh.length) {
             this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
             if (row[2]) this.sql.exec("INSERT INTO artists VALUES (?, ?, ?)", slot, row[0]!, row[2]);
+            if (group) this.sql.exec("INSERT INTO release_groups VALUES (?, ?, ?)", slot, row[0]!, group);
+            for (const [kind, label] of labels) this.sql.exec("INSERT INTO labels VALUES (?, ?, ?, ?)", slot, row[0]!, kind!, label!);
           }
         }
         if (next === null) {
           const now = Date.now();
           this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, now);
           this.sql.exec("UPDATE artist_state SET synced = ? WHERE id = 1", now);
+          this.sql.exec("UPDATE similar_state SET synced = ? WHERE id = 1", now);
         } else {
           this.sql.exec("UPDATE state SET cursor = ?", next);
           this.sql.exec("UPDATE artist_state SET cursor = ? WHERE id = 1", next);
+          this.sql.exec("UPDATE similar_state SET cursor = ? WHERE id = 1", next);
         }
       });
       await this.schedule(next === null ? 6 * HOUR : 1);
