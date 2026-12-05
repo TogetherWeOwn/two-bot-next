@@ -305,7 +305,7 @@ class SupplyChainTests(unittest.TestCase):
         # Dependabot's docker ecosystem scans Dockerfiles only, so a floating
         # tag in a workflow container/service would never be bumped or noticed.
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            for image in re.findall(r"^[ \t]+image:[ \t]+(\S+)", path.read_text(), re.MULTILINE):
+            for image in re.findall(r"^[ \t]+image:[ \t]+(?:&\S+[ \t]+)?(\S+)", path.read_text(), re.MULTILINE):
                 self.assertRegex(image, r"@sha256:[0-9a-f]{64}$", f"Unpinned image in {path}: {image}")
 
     def test_base_images_are_digest_pinned_and_dependabot_tracks_docker(self):
