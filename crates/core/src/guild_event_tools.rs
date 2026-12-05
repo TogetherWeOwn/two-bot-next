@@ -59,7 +59,9 @@ pub fn command() -> CommandDefinition {
 #[cfg(feature = "db")]
 pub mod templates {
     use serde::{Deserialize, Serialize};
-    use sqlx::{types::Json, PgExecutor, PgPool};
+    use sqlx::{types::Json, PgPool};
+
+    use crate::event_reminder_store::HostEventWrite;
 
     #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
     pub struct Template {
@@ -67,16 +69,16 @@ pub mod templates {
         pub description: Option<String>,
     }
 
-    pub async fn save<'e>(
-        executor: impl PgExecutor<'e>,
-        guild: &str,
+    pub async fn save(
+        write: &mut HostEventWrite<'_>,
         slot: i64,
         template: Template,
     ) -> Result<(), sqlx::Error> {
+        let (guild, tx) = write.parts();
         sqlx::query("INSERT INTO guild_event_tools (guild_id, templates)
                      VALUES ($1, jsonb_build_object($2::text, $3::jsonb))
                      ON CONFLICT (guild_id) DO UPDATE SET templates = guild_event_tools.templates || EXCLUDED.templates, updated_at = now()")
-            .bind(guild).bind(slot.to_string()).bind(Json(template)).execute(executor).await?;
+            .bind(guild).bind(slot.to_string()).bind(Json(template)).execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -95,18 +97,15 @@ pub mod templates {
         Ok(template.map(|Json(template)| template))
     }
 
-    pub async fn delete<'e>(
-        executor: impl PgExecutor<'e>,
-        guild: &str,
-        slot: i64,
-    ) -> Result<bool, sqlx::Error> {
+    pub async fn delete(write: &mut HostEventWrite<'_>, slot: i64) -> Result<bool, sqlx::Error> {
+        let (guild, tx) = write.parts();
         let result = sqlx::query(
             "UPDATE guild_event_tools SET templates = templates - $2::text, updated_at = now()
              WHERE guild_id = $1 AND templates ? $2::text",
         )
         .bind(guild)
         .bind(slot.to_string())
-        .execute(executor)
+        .execute(&mut **tx)
         .await?;
         Ok(result.rows_affected() != 0)
     }

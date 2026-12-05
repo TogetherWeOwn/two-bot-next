@@ -130,17 +130,41 @@ async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sq
     Ok(())
 }
 
+/// A guild-bound write admitted against the current membership and purge queue.
+pub struct HostEventWrite<'guild> {
+    guild: &'guild str,
+    tx: Transaction<'static, Postgres>,
+}
+
+impl HostEventWrite<'_> {
+    pub(crate) fn parts(&mut self) -> (&str, &mut Transaction<'static, Postgres>) {
+        (self.guild, &mut self.tx)
+    }
+
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}
+
 /// Serialize host writes with reminder admission and retention's table locks.
 /// The queue refuses pending purges. Once retention has deleted membership,
 /// a delayed interaction cannot recreate the settings.
-pub async fn begin_host_event_write(
+/// Supply the interaction's creation time and commit before any network I/O.
+pub async fn begin_host_event_write<'guild>(
     pool: &PgPool,
-    guild: &str,
+    guild: &'guild str,
     member: &str,
     interaction_ms: i64,
-) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
+) -> Result<Option<HostEventWrite<'guild>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::raw_sql(
+        "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';
+         SET LOCAL idle_in_transaction_session_timeout = '2s';",
+    )
+    .execute(&mut *tx)
+    .await?;
     lock_guild(&mut tx, guild).await?;
+    // Include the audit table for event scheduling claims.
     sqlx::query("LOCK TABLE automation_audit_log, guild_event_tools IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -160,18 +184,17 @@ pub async fn begin_host_event_write(
     .fetch_one(&mut *tx)
     .await?;
     if active {
-        return Ok(Some(tx));
+        return Ok(Some(HostEventWrite { guild, tx }));
     }
     tx.rollback().await?;
     Ok(None)
 }
 
 pub async fn set_lead_minutes(
-    tx: &mut Transaction<'_, Postgres>,
-    guild: &str,
+    write: &mut HostEventWrite<'_>,
     lead: i16,
 ) -> Result<(), sqlx::Error> {
-    lock_guild(tx, guild).await?;
+    let (guild, tx) = write.parts();
     sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
                  ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
         .bind(guild).bind(lead).execute(&mut **tx).await?;

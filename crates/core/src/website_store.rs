@@ -542,8 +542,17 @@ pub async fn upsert_event(
     tx.commit().await
 }
 
-/// Update the mirror within a caller's transaction and retention fence.
-pub async fn upsert_event_in(
+/// Update the mirror for the guild admitted by the host write fence.
+pub async fn upsert_host_event(
+    write: &mut crate::event_reminder_store::HostEventWrite<'_>,
+    observed_at: &str,
+    event: &ScheduledEvent,
+) -> Result<(), sqlx::Error> {
+    let (guild, tx) = write.parts();
+    upsert_event_in(tx, guild, observed_at, event).await
+}
+
+async fn upsert_event_in(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     guild_id: &str,
     observed_at: &str,
