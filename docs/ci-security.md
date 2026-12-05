@@ -227,28 +227,54 @@ The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
 scanner inputs change and on the weekly schedule. Maintainers can dispatch it
 on main to refresh the baseline. The `Analyze (rust)` and
 `Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
+Switching off default setup ends its Actions, Python, and C/C++ CodeQL coverage
+on main and pull requests.
 
-The protected `TogetherWeOwn/two-bot-codeql-control` repository scans ready
-PRs against main. Its scanner checks out the exact PR head and runs Rust
-build scripts and procedural macros in an isolated sandbox. A separate job
-verifies the scan artifact and uploads both CodeQL analyses. The publisher
-posts `Trusted CodeQL` on the same head through the
-`two-ops-codeql-publisher` GitHub App (App ID `6067693`). The repository
-ruleset uses that App ID as the required check's `integration_id`. Both the
-App check and the existing GitHub `CodeQL` check must pass.
+The dispatcher sends each ready PR head targeting main to `scan.yml` on the
+protected main branch of `TogetherWeOwn/two-bot-codeql-control`. Its scanner
+checks out the exact head and runs Rust build scripts and procedural macros in
+an isolated sandbox. Once enabled, a separate publisher job verifies the scan
+artifact, uploads both analyses, and posts `Trusted CodeQL` on that same head
+through the `two-ops-codeql-publisher` GitHub App (App ID `6067693`).
 
-To recover a failed PR scan, check the control workflow for the PR and full
-head SHA. Retrigger it for the current head after correcting the failure.
-Confirm the App's check and both GitHub code scanning results appear on that
-head. Resolve findings through security triage. The App check blocks on
-error-level and high-or-higher security results. It honors the reviewed Rust
-fixture dismissals only while the matching source blob is unchanged. GitHub
-code scanning receives every result.
+To recover a failed scan or cover an open PR whose current head has no run,
+dispatch `scan.yml` on the control repository's main branch with the PR number
+as `pr` and the full current SHA as `head_sha`. Resolve findings through security
+triage. The App check blocks on error-level and high-or-higher security results.
+It honors the reviewed Rust fixture dismissals only while the matching source
+blob is unchanged. GitHub code scanning receives every result.
 
-For rollback, record the UTC time and restore GitHub default setup. Verify
-GitHub reports `configured` and a current PR receives default CodeQL results.
-Then restore the prior ruleset configuration and disable the external
-publisher. Record the setting and ruleset readbacks in the cutover log.
+### Switch from default setup
+
+1. Before applying the change, save the live `protect-main` ruleset, default
+   setup settings, and control publisher state. Record the UTC start time and
+   choose a clean, ready PR with a fixed head and green ordinary required checks.
+2. Add the required `Trusted CodeQL` check to `protect-main`. Read back its
+   context and `integration_id: 6067693`. Verify that both native `CodeQL`
+   rules, their thresholds, and the other required rules remain in force.
+3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
+   rejects advanced CodeQL uploads while default setup is active. Set the
+   control repository variable `CODEQL_PUBLISHER_ENABLED` to `true` and read it
+   back. Dispatch missing runs for ready PRs, including the selected proof PR.
+4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
+   and lists the `/language:rust` and `/language:javascript-typescript`
+   analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check
+   on the same SHA from App `6067693` and that the PR is eligible to merge
+   under both native `CodeQL` rules. Record the full SHA and the control run,
+   analysis, and check links. Roll back if any proof fails or is incomplete
+   after 30 minutes from the start of the switch.
+
+### Restore default setup
+
+1. Disable the control publisher and verify the repository variable is off.
+2. Restore the prior `protect-main` ruleset using the snapshot taken immediately
+   before the switch. Check for unrelated ruleset changes before restoring and
+   preserve them. Read back the live ruleset and verify that the cutover
+   binding is removed and both native `CodeQL` rules still apply.
+3. Re-enable GitHub default setup with the saved settings. Verify it returns
+   `configured` and that a current PR receives and passes the default CodeQL
+   checks on its current head. Record the setting and ruleset readbacks,
+   publisher state, UTC time, and PR check links in the cutover log.
 
 ## Recover a failed default CodeQL upload during rollback
 
