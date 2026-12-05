@@ -623,21 +623,25 @@ merge or an unverified deployment is not `t0`.
 
 ## Provenance chain
 
-1. Before deployment, snapshot the existing application named
-   `two-bot-next-twobotcontainer-staging`, its Durable Object namespace, and rollout
-   IDs. An absent/ambiguous application or an in-flight prior rollout fails closed.
-2. Generate a temporary JSON Wrangler config from the checked-in TOML. Keep the
-   staging Container/DO wiring, use absolute source/build paths, and pass three
-   non-secret Docker build arguments as `image_vars`: `BOT_BUILD_REVISION` (the
-   validated serving `DEPLOY_SHA`, passed as `STAGING_SOURCE_SHA`), `BOT_BUILD_ID` (the unique
-   `GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT`), and `BOT_DEPLOY_ID` (the
-   `YYYY.MM.DD.N+sha7` deploy ID derived in-lane by the compute step). The Rust
-   `/readyz` response compiles these values into the binary as
-   `build_revision`/`build_id`/`deploy_id`; runtime environment
-   overrides cannot substitute them. The `org.opencontainers.image.revision`,
-   `com.togetherweown.build-id` and `com.togetherweown.deploy-id` OCI labels
-   repeat them for narrowly scoped image inspection. A redeploy of the same SHA
-   therefore still produces a new image identity. Prepare also requires the
+1. Admit the runtime archive published by `container smoke` on the exact
+   serving SHA's latest successful main push CI attempt. The deploy verifies
+   the GitHub Actions check and artifact identities, the archive SHA-256, and
+   the loaded image's config digest, revision and architecture. The archive is
+   retained for 30 days. For a current source, wait for the full check to
+   finish before dispatching. If a partial rerun omitted the producer, rerun
+   all jobs on that same push so the latest attempt publishes its own archive.
+   The deploy fails before any staging mutation if admission fails.
+2. Snapshot the existing application named `two-bot-next-twobotcontainer-staging`,
+   its Durable Object namespace and rollout IDs. An absent or ambiguous
+   application or an in-flight prior rollout fails closed. Generate a temporary
+   JSON Wrangler config from the checked-in TOML. The
+   staging build adds a root-owned, read-only identity file and OCI labels
+   to the admitted image. The binary reports its compiled revision and the
+   file's `build_id` (the staging run and attempt) and `deploy_id` (the
+   `YYYY.MM.DD.N+sha7` value derived in-lane). A redeploy of the same SHA
+   therefore still produces a new image identity. Pins to main commits that
+   predate the archive producer use that source's Dockerfile and compiled
+   identity. Prepare also requires the
    `CF_VERSION_METADATA` version-metadata binding in the staging config and sets
    `rollout_kind: full_auto`. After the gates judge, the record step stores the
    deploy as a GitHub Deployment with `environment` set to `staging` carrying
