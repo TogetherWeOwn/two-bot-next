@@ -251,6 +251,7 @@ impl CustomCommandRuntime {
             .publish_guild_commands(self.application_id, guild, &publish_commands(&defs))
             .await
             .map_err(|_| CustomCommandError::Publication)?;
+        self.router.confirm_music_publication(&defs);
         self.router.confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
