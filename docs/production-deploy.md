@@ -1432,7 +1432,7 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | Action | What it does |
 |---|---|
 | `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
-| `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
+| `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
 Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
@@ -1504,9 +1504,10 @@ Clear the Discord endpoint URLs when handing off the apps.
    `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
 4. Confirm the NNTune production prerequisites, the published privacy page and
    the production `MusicBot` container config (a reviewed change).
-5. Hand the apps over: staging `MUSIC_POOL_SIZE` 0, every staging music
-   container confirmed exited in Cloudflare (the check sees only the pool),
-   staging routing disabled.
+5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
+   disabled. The promotion guard matches Cloudflare instance readback to the
+   serving staging `MusicBot` namespace. Wait for every player to exit before
+   dispatching production. Missing exit records block promotion.
 6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
    via `staging` then `production` with one SHA; point the Interactions
    Endpoint URLs at the production route (Discord PINGs each). Second,
