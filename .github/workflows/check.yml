@@ -1852,7 +1852,8 @@ jobs:
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
           # The slow self-role fixture runs on the sweep-extras shard instead.
           # The three ignored feed store tests run on the required core-feeds_store leg.
-          # The six ignored audit database binaries run only here, through the loopback forward.
+          # The ignored audit, containment, join-risk and reconcile-bound database
+          # tests run only here, through the loopback forward.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
           TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
           export TWO_COV_SKIP_MEMBER_MODERATION_DB=1

@@ -209,7 +209,8 @@ the raw value is never logged.
   hygiene (agent-testdb/CI service plus a mirror double; runs in the
   unit/binary `cargo test` step).
 - The required coverage sweep in `.github/workflows/check.yml` runs the ignored
-  `audit_service` and `audit_store` tests against the ephemeral CI Postgres service.
+  `audit_service`, `audit_store`, `containment_store`, `join_risk_store` and
+  `reconcile_bound_acceptance` tests against the ephemeral CI Postgres service.
 
 On the persistent controller, set only the authorized disposable bootstrap
 from [Contributing](../CONTRIBUTING.md#database-tests), then use the bounded

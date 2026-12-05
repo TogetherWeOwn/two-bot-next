@@ -7531,8 +7531,8 @@ class WorkflowTests(unittest.TestCase):
         store_commands = "\n".join(
             step.get("run", "") for step in jobs["ignored-db-stores"]["steps"]
         )
-        target = re.compile(rf"--test[=\s]+(?:{'|'.join(suites)})\b")
-        self.assertNotRegex(store_commands, target)
+        # Neither a --test target nor a name filter may re-add the duplicate.
+        self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
 
         coverage = jobs["coverage-shard"]
         service = coverage["services"]["agent-testdb"]
@@ -7551,14 +7551,19 @@ class WorkflowTests(unittest.TestCase):
         sweep = lines.index("if selected sweep-ignored; then")
         [command] = lines[sweep + 1:lines.index("fi", sweep)]
         # test_run records a failure and fails the step after measurement.
-        self.assertTrue(command.startswith(
+        prefix = (
             'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
             '--features two-bot-core/db --locked --no-fail-fast --no-report '
             '-- --ignored --test-threads=1'
-        ), command)
-        self.assertNotIn("--exact", command)
-        self.assertNotIn("--ignore-run-fail", command)
-        skips = re.findall(r"--skip (\S+)", command)
+        )
+        self.assertTrue(command.startswith(prefix), command)
+        # Only bare `--skip NAME` pairs may follow: no filters or other forms.
+        tail = shlex.split(command[len(prefix):])
+        self.assertEqual(tail[::2], ["--skip"] * len(tail[1::2]))
+        self.assertEqual(len(tail) % 2, 0, tail)
+        skips = tail[1::2]
+        for skip in skips:
+            self.assertRegex(skip, r"\A[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*(?:::)?\Z")
         executed = 0
         for suite in suites:
             source = next(ROOT.glob(f"crates/*/tests/{suite}.rs")).read_text(encoding="utf-8")
@@ -7578,7 +7583,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(executed, 50)
 
     def test_coverage_shard_ignored_sweep_skips_tests_that_cannot_pass_there(self):
-        # The ignored sweep tolerates failures, but the flake ledger reads
+        # The ignored sweep gates through test_run, and the flake ledger reads
         # every FAILED line it prints as a flake. Skip exact-URL opt-ins and
         # explicitly quarantined red tests, not passing DB opt-ins in those
         # backfill suites. Names and quarantine markers come from the sources.
