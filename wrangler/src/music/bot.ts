@@ -21,6 +21,8 @@ const RECEIPT_MS = 125_000;
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true };
+type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
+type ContainerCommand = Enqueue | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -209,10 +211,11 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
-    return MusicBot.#sendCommand(bot, room, command, expires);
+    const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
+    return MusicBot.#sendCommand(bot, room, body, expires);
   }
 
-  static async #sendCommand(bot: MusicBot, room: Session, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
+  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
@@ -223,7 +226,7 @@ export class MusicBot extends Container<MusicEnv> {
     return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
-      body: JSON.stringify(command.action === "remove_mine" ? { ...command, requester: member } : command),
+      body: JSON.stringify(command),
     });
   }
 
