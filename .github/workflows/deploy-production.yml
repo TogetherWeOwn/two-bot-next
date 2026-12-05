@@ -2107,7 +2107,7 @@ jobs:
           # The guard proved this output is 40 hex; the message ties the
           # Worker version to its commit in `wrangler versions list`. The
           # rendered config carries the build identity the gate checks.
-          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
+          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }} ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
       - name: Remove the paired event-social upload file
         if: always() && env.ENABLE_EVENT_SOCIAL == 'true'
         shell: python3 {0}

@@ -1468,6 +1468,7 @@ committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 | `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. Staging uses S1 and S2. `deploy-music-staging.yml` overwrites the staging tokens: its armed upload sets them from the `staging` Environment secrets `MUSIC_STAGING_S1_TOKEN` and `MUSIC_STAGING_S2_TOKEN`, and its disarm upload sets both to `disarmed`. Put the real tokens back before a later staging phase. |
 | `LISTENBRAINZ_TOKEN` | Optional token for the community ListenBrainz account. Leave it unset to disable now-playing and public play history. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
+| `MUSIC_PLACEHOLDER_IMAGE_URL` | Approved HTTPS fallback artwork. The playback card requires this slot even when NNTune returns a track cover. |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
 | `NNTUNE_API_BASE` | `https://nntune.com` |
 | `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
@@ -1500,25 +1501,45 @@ Clear the Discord endpoint URLs when handing off the apps.
 3. Keep the two-bot Music flag off while provisioning the dormant production
    Music Worker. With staging disarmed, use `deploy-music-production.yml`
    `staging` then `production` at the same reviewed pool-zero SHA.
-4. Invite identity 1 to the production guild. Set the production Worker
-   secrets and public route, and verify the NNTune production prerequisites.
-   The production endpoint starts accepting Discord validation after the pool
-   is armed. Coordinate privacy publication in the same release window.
-5. Hand the apps over: staging `MUSIC_POOL_SIZE` 0, every staging music
-   container confirmed exited in Cloudflare (the check sees only the pool),
-   staging routing disabled.
+4. Confirm identity 1's guild install. Set the production Worker secrets and
+   public route, and verify the NNTune production prerequisites. Set the
+   Discord interaction endpoint after the production pool is armed.
+   Coordinate privacy publication in the same release window.
+5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
+   disabled. Clear the staging Discord interaction endpoints. The promotion
+   guard matches current stopped records to every known player in the serving
+   staging `MusicBot` namespace. Rehearse and drain while staging can still arm
+   the players. Keep production at pool 0 until the stopped records pass.
 6. Activate in two reviewed changes. First, deploy the production container and
    `MUSIC_POOL_SIZE = "1"` through `staging` then `production` using the same
    SHA. Point identity 1's Interactions Endpoint URL at the production route
-   and confirm the Discord validation PING. Then deploy the production
-   `MUSIC_CONTROL` binding and `TWO_MUSIC_ENABLED = "1"` through
-   `deploy-production.yml`. Verify that playback starts the container and
-   reaches the guild. Watch for at least 30 minutes and through the first runs
-   of scheduled work. Roll back on a regression.
+   and confirm the Discord validation PING. Verify that the preceding bot
+   release is serving with Music off and that both production Workers have
+   the matching Music signing key. Then merge the production `MUSIC_CONTROL`
+   binding and `TWO_MUSIC_ENABLED = "1"` and deploy through
+   `deploy-production.yml`. Find an admitted track and verify that playback
+   starts the container and reaches the guild. Watch for at least 30 minutes
+   and through the first runs of scheduled work. Roll back on a regression.
 
-**First-launch rollback:** roll two-bot back to its version with
-`TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit
-`MUSIC_POOL_SIZE = "0"`. The three app identities stay provisioned.
+When `catalogue-production` is available, retain the fingerprint comparison
+for the serving Music SHA. Verify catalogue search and playback of an
+admitted track during the launch smoke.
+
+**First-launch rollback:** restore the two-bot version with
+`TWO_MUSIC_ENABLED = "0"`, run `drain` on the live Music SHA, and confirm the
+player has exited. Keep forward promotions paused until `main` again declares
+`TWO_MUSIC_ENABLED = "0"` and `MUSIC_POOL_SIZE = "0"`. Identity 1 stays
+provisioned for a later rollout.
+
+**Lyrics activation.** The `staging` and `production` GitHub Environments
+each use `TWO_MUSIC_LYRICS_ENABLED` to configure the Music and two-bot Worker
+uploads. Only `1` enables the Lyrics button and `/music lyrics`. Once the
+NNTune production endpoint passes its smoke test, set the variable to `1` for
+the intended environment and deploy both Workers through their protected
+workflows, with the Music Worker first when enabling lyrics. The deployments
+can reuse the qualified source SHAs through explicit dispatches. Record the
+setting and both serving version IDs. If a redeploy fails, use the protected
+recovery path and verify both effective flags before closing out.
 
 ## 48-hour watch log (TOG-9699)
 

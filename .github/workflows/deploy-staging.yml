@@ -546,7 +546,7 @@ jobs:
           # annotation with the deployed commit, the SHA member of the
           # rollback provenance receipt the next snapshot records (as
           # production): the validated deploy SHA, never the workflow head.
-          command: deploy --config ${{ env.ROLLOUT_DIR }}/staging-deploy.json --env staging --message ${{ env.DEPLOY_SHA }} --no-bundle
+          command: deploy --config ${{ env.ROLLOUT_DIR }}/staging-deploy.json --env staging --message ${{ env.DEPLOY_SHA }} --no-bundle --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
       # Ordering (TOG-12939): ownership must not move to a deploy whose Wrangler
       # receipt is not valid, fresh and pinned, so that part of the gate runs
       # here, before the transfer. It reads only the local NDJSON (no network,
