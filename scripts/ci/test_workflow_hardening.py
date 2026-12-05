@@ -53,6 +53,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         for job_id in ("job-inputs", "container-inputs"):
             step = next(s for s in jobs[job_id]["steps"] if s.get("id") == "select")
             self.assertEqual(step["env"]["EVENT_NAME"], "${{ github.event_name }}")
+            if job_id == "job-inputs":
+                self.assertEqual(step["env"]["PR_DRAFT"], "${{ github.event.pull_request.draft }}")
             self.assertNotIn("${{", step["run"])
             # A ready candidate can narrow its plan only after the trusted
             # selector returns a valid Markdown result.
@@ -84,6 +86,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                         proc = subprocess.run(
                             ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
                             env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": full,
+                                 "PR_DRAFT": "false" if event == "pull_request" else "",
                                  "REUSE": "false", "BASE_SHA": "a" * 40,
                                  "HEAD_SHA": "b" * 40, "MERGE_SHA": "c" * 40,
                                  "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp, "GITHUB_OUTPUT": str(output)},
@@ -95,6 +98,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                                     if job_id == "job-inputs" else ("build",)):
                             self.assertEqual(values[key], str(selected).lower())
                         if job_id == "job-inputs":
+                            self.assertEqual(values["fuzz"], "true")
                             self.assertEqual(values["docs"], str(not selected).lower())
                             self.assertEqual(values["db-compat"],
                                              str(selected and event == "pull_request").lower())
@@ -104,7 +108,7 @@ class WorkflowHardeningTests(unittest.TestCase):
     def test_job_inputs_reuse_selects_no_lane_only_on_a_main_push(self):
         step = next(s for s in workflow("check.yml")["jobs"]["job-inputs"]["steps"] if s.get("id") == "select")
         lanes = ("rust", "worker", "parity", "supply", "docs", "voice", "db-compat", "migrations",
-                 "workflow-fixtures", "nextest")
+                 "workflow-fixtures", "nextest", "fuzz")
         # The selector must never be consulted on a reuse; a shim proves it.
         shim = "git() { exit 97; }\npython3() { exit 98; }\n"
         for event, reuse, attested in (("push", "true", True), ("push", "false", False),
@@ -127,6 +131,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                 else:
                     self.assertEqual(values["rust"], "true")
                     self.assertEqual(values["supply"], "true")
+                    self.assertEqual(values["fuzz"], "true")
 
     def test_supported_shell_transports_the_original_python_guards_unchanged(self):
         # Fingerprints cover the original reviewed programs, excluding trailing

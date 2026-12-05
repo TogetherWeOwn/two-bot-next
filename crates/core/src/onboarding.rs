@@ -30,6 +30,9 @@ pub const GAME_SELECT_ID: &str = "two:onboarding:games";
 pub const GAME_PREVIEW_SELECT_ID: &str = "two:onboarding:games:preview";
 /// Session picker select-menu custom id (legacy `SESSION_SELECT_ID`).
 pub const SESSION_SELECT_ID: &str = "two:onboarding:session";
+pub const START_BUTTON_ID: &str = "two:onboarding:start:open";
+pub const START_GAME_SELECT_ID: &str = "two:onboarding:start:games";
+pub const START_SESSION_SELECT_ID: &str = "two:onboarding:start:session";
 
 /// TWO production guild (legacy `GUILD_ID`). Deployment data, kept for parity;
 /// the adapter uses configured guild ids at runtime.

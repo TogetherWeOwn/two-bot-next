@@ -647,8 +647,8 @@ branch protection. The existing advisory ownership policy is unchanged.
 
 Both commit-parser consumers stage the reviewed manifest and lockfile from
 `scripts/fixtures/commit-parser/` into their own `RUNNER_TEMP` directories and run
-`npm ci --ignore-scripts --no-audit --no-fund`. The exact `release-please` version
-remains 17.6.0; transitive registry tarballs carry integrity hashes. The fixture
+`npm ci --ignore-scripts --no-audit --no-fund`. The fixture pins `release-please`
+17.9.0, and transitive registry tarballs carry integrity hashes. The fixture
 has no lifecycle scripts or application dependencies, and the PR-lint sparse
 checkout includes both fixture files. The existing fixture-only `adhoc-packages`
 suppressions and read-only job grants are unchanged. This installation is not a
@@ -678,7 +678,7 @@ Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
 reusable nextest. The runner policy fixtures pin the permitted Boat and
 Blacksmith routes.
 
-The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
+The `rust-tests` job (`rust tests`) runs only in the weekly scheduled run and on manual dispatch,
 so its Boat route (first attempt of a same-repository PR targeting `main`,
 public repository) is dormant.
 Both the original and triggering actors must
