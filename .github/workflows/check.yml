@@ -4314,14 +4314,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require evidence upstream to finish without cancellation
-        if: ${{ always() }}
-        env:
-          UPSTREAM_CANCELLED: ${{ cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true' }}
+        if: ${{ always() && (cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true') }}
         run: |
-          if [[ "$UPSTREAM_CANCELLED" == true ]]; then
-            echo '::error::ci-evidence upstream cancelled in this attempt.'
-            exit 1
-          fi
+          echo '::error::ci-evidence upstream cancelled in this attempt.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Publish needs only the script. Include Git's root metadata in the

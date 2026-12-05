@@ -566,21 +566,17 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(jobs["ci-ok"]["outputs"]["upstream-cancelled"],
                          "${{ steps.aggregate.outputs.upstream-cancelled }}")
         guard = evidence["steps"][0]
-        self.assertEqual(guard["if"], "${{ always() }}")
-        for condition in ("cancelled()", "needs.ci-ok.result == 'cancelled'",
+        for condition in ("always()", "cancelled()", "needs.ci-ok.result == 'cancelled'",
                           "needs.ci-ok.outputs.upstream-cancelled == 'true'"):
-            self.assertIn(condition, guard["env"]["UPSTREAM_CANCELLED"])
+            self.assertIn(condition, guard["if"])
         for result, cancelled in (("cancelled", "true"), ("failure", "false")):
             with self.subTest(result=result):
                 code, outputs, _ = self.aggregate("ci-ok", {"coverage-shard": result})
                 self.assertEqual(code, 1)
                 self.assertEqual(outputs["upstream-cancelled"], cancelled)
-                guard_result = subprocess.run(
-                    ["bash", "-c", guard["run"]], env={"UPSTREAM_CANCELLED": cancelled},
-                    capture_output=True, text=True, timeout=5,
-                )
-                self.assertEqual(guard_result.returncode, int(cancelled == "true"))
-                self.assertEqual("upstream cancelled" in guard_result.stdout, cancelled == "true")
+        guard_result = subprocess.run(["bash", "-c", guard["run"]], capture_output=True, text=True, timeout=5)
+        self.assertEqual(guard_result.returncode, 1)
+        self.assertIn("upstream cancelled", guard_result.stdout)
 
     def test_evidence_checks_publisher_inputs_before_running_it(self):
         steps = self.workflows["check.yml"]["jobs"]["ci-evidence"]["steps"]
