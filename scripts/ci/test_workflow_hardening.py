@@ -192,8 +192,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         scopes = {
             "check.yml": {"job-inputs": {"actions": "read", "pull-requests": "read"}},
             "deploy-staging.yml": {"certify-promotion": {"actions": "read"}},
-            "pr-size.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"},
-                            "pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
+            "supply-chain.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"}},
+            "pr-size.yml": {"pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
             "production-migrate.yml": {"apply": {"actions": "read"}},
             "staging-migrate.yml": {"apply": {"actions": "read"}},
             "release.yml": {"attach-sbom": {"contents": "write"}},

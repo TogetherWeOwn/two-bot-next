@@ -23,6 +23,7 @@ class SharedReferenceAnnotationTests(unittest.TestCase):
 
     def test_size_callers_keep_distinct_immutable_workflows(self):
         text = (WORKFLOWS / "pr-size.yml").read_text()
+        text += "\n" + (WORKFLOWS / "supply-chain.yml").read_text()
         calls = re.findall(
             r"^\s*uses:\s*TogetherWeOwn/\.github/\.github/workflows/"
             r"(pr-size(?:-gate|-weekly)?\.yml)@([^\s]+)",
