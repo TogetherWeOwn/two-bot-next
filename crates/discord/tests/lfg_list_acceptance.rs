@@ -811,10 +811,16 @@ async fn regular_member_finds_and_joins_the_original_pilot_post() {
             invoke_pilot(&runtime, pilot_slash(7510 + offset as u64, "lfg-find", channel, permissions)).await;
             let reply = body(&mock.requests()[offset + 2]);
             assert_eq!(reply["data"]["content"], PILOT_REFUSAL);
+            assert_eq!(reply["data"]["flags"], 64);
         }
         let mut close = pilot_slash(7504, "lfg-close", CHANNEL, PILOT_VIEW | Permissions::MANAGE_EVENTS);
         close["data"]["options"] = json!([{"type":3,"name":"id","value":"outside"}]);
         invoke_pilot(&runtime, close).await;
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(body(&requests[5])["data"]["flags"], 64);
+        assert!(requests[6].path.ends_with("/messages/@original"));
+        assert_eq!(body(&requests[6])["content"], "This game post is unavailable.");
         assert_eq!(before, snapshot(pool).await);
         let mut join = pilot_slash(7505, "lfg-find", CHANNEL, PILOT_VIEW);
         join["type"] = json!(3);
