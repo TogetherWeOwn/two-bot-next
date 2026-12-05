@@ -32,7 +32,9 @@ use twilight_model::guild::Permissions;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
-use two_bot_core::commands::{MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES, MUSIC_QUEUE_POSITIONS};
+use two_bot_core::commands::{
+    MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES, MUSIC_QUEUE_POSITIONS, MUSIC_SEEK_MAX_SECONDS,
+};
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
 use two_bot_cutover::music_member::{self, MusicWrite};
@@ -77,6 +79,8 @@ pub enum Control {
     Pause,
     Resume,
     Skip,
+    Seek(u16),
+    Previous,
     Stop,
     Remove(u8),
     Move { from: u8, to: u8 },
@@ -391,6 +395,11 @@ impl MusicControl for SignedMusic {
                 Control::Pause => body["action"] = "pause".into(),
                 Control::Resume => body["action"] = "resume".into(),
                 Control::Skip => body["action"] = "skip".into(),
+                Control::Seek(seconds) => {
+                    body["action"] = "seek".into();
+                    body["seconds"] = (*seconds).into();
+                }
+                Control::Previous => body["action"] = "previous".into(),
                 Control::Stop => body["action"] = "stop".into(),
                 Control::Remove(from) => {
                     body["action"] = "remove".into();
@@ -538,6 +547,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
         let known: &[&str] = match sub.name.as_str() {
             "play" | "play-next" | "remove-favorite" => &["song"],
             "queue" => &["page"],
+            "seek" => &["seconds"],
             "remove" => &["from"],
             "move" => &["from", "to"],
             "loop" => &["mode"],
@@ -624,6 +634,13 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             ("pause", ..) => Control::Pause,
             ("resume", ..) => Control::Resume,
             ("skip", ..) => Control::Skip,
+            ("seek", ..) => match value("seconds")? {
+                &Value::Integer(seconds) if (0..=MUSIC_SEEK_MAX_SECONDS).contains(&seconds) => {
+                    Control::Seek(u16::try_from(seconds).ok()?)
+                }
+                _ => return None,
+            },
+            ("previous", ..) => Control::Previous,
             ("stop", ..) => Control::Stop,
             ("remove", ..) => Control::Remove(position("from")?),
             ("move", ..) => Control::Move {
@@ -802,6 +819,8 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         Control::Pause => "Paused.",
         Control::Resume => "Resumed.",
         Control::Skip => "Skipped.",
+        Control::Seek(_) => "Seeking to the requested position.",
+        Control::Previous => "Returning to the previous song.",
         Control::Stop => "Stopping playback and leaving the channel.",
         Control::Remove(_) => "Removed from the queue.",
         Control::Move { .. } => "Moved in the queue.",
@@ -811,6 +830,9 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     };
     let failure = match control {
         Control::Skip => "Couldn't confirm the skip. Check what's playing before trying again.",
+        Control::Seek(_) | Control::Previous => {
+            "Couldn't confirm the playback change. Check what's playing before trying again."
+        }
         Control::PlayNext(_) | Control::Remove(_) | Control::Move { .. } | Control::Shuffle => {
             "Couldn't confirm the queue change. Check the queue before trying again."
         }

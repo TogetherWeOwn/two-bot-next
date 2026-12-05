@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
+const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
+const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
 // staging: deploy-staging.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
 
@@ -89,6 +91,28 @@ test("named envs deploy full Logs, sampled Traces and query redaction", () => {
     assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
     // observabilityErrors above bounds each env's trace sample rate.
     assert.equal(resolved?.traces?.enabled, true, env);
+  }
+});
+
+test("Music observes the control Worker and binds only the private unobserved follow-up service", () => {
+  const raw = experimental_readRawConfig({ config: MUSIC_CONFIG }).rawConfig as RawConfig;
+  assert.deepEqual(observabilityErrors(raw), []);
+  for (const env of REQUIRED_ENVS) {
+    const music = unstable_readConfig({ config: MUSIC_CONFIG, env });
+    const relay = unstable_readConfig({ config: FOLLOWUPS_CONFIG, env });
+    assert.deepEqual(music.observability, raw.env?.[env]?.observability);
+    assert.deepEqual(music.services.filter(({ binding }) => binding === "DISCORD_FOLLOWUPS").map((service) => ({ ...service })), [
+      { binding: "DISCORD_FOLLOWUPS", service: relay.name, entrypoint: "DiscordFollowups" },
+    ]);
+    assert.equal(relay.name, `two-music-followups-${env}`);
+    assert.equal(relay.workers_dev, false);
+    assert.equal(relay.preview_urls, false);
+    assert.ok(!relay.route && !relay.routes?.length);
+    assert.equal(relay.logpush, false);
+    assert.deepEqual({ enabled: relay.observability?.enabled, logs: { ...relay.observability?.logs }, traces: { ...relay.observability?.traces } }, {
+      enabled: false, logs: { enabled: false, invocation_logs: false }, traces: { enabled: false },
+    });
+    assert.ok(!relay.tail_consumers?.length && !relay.streaming_tail_consumers?.length);
   }
 });
 

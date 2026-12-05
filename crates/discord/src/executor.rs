@@ -42,6 +42,7 @@ pub use crate::executor_metrics::InteractionAck;
 pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
+use crate::help_navigation::DiscoveryCallbackKind;
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -185,6 +186,14 @@ pub enum DiscordError {
     /// Refused locally before any wire attempt; safe to release a claim.
     #[error(transparent)]
     Guard(#[from] GuardError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelReadError {
+    #[error("Discord returned Missing Access for the channel")]
+    MissingAccess,
+    #[error(transparent)]
+    Discord(#[from] DiscordError),
 }
 
 impl DiscordError {
@@ -2857,6 +2866,26 @@ impl ActionExecutor {
             .await
     }
 
+    /// Read one channel with a caller deadline and preserve Discord's
+    /// specific Missing Access response without returning its body.
+    pub async fn get_channel_json_until(
+        &self,
+        channel_id: Id<ChannelMarker>,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, ChannelReadError> {
+        self.get_json_strict_until_map(&format!("/channels/{channel_id}"), deadline, |response| {
+            if response.status == 403
+                && serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .is_ok_and(|body| body["code"].as_u64() == Some(50001))
+            {
+                ChannelReadError::MissingAccess
+            } else {
+                throw_for_status(response).into()
+            }
+        })
+        .await
+    }
+
     async fn get_json_strict_until_map<E: From<DiscordError>>(
         &self,
         path: &str,
@@ -4305,6 +4334,7 @@ impl ActionExecutor {
             response,
             Instant::now() + self.inner.moderation_timeout,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4318,6 +4348,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         let interaction_id =
             Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
@@ -4342,7 +4373,11 @@ impl ActionExecutor {
             204 => {}
             _ => return Err(throw_for_status(&res)),
         }
+        let discovery_ack = discovery.map(|(kind, received)| (kind, received.elapsed()));
         InteractionAck::confirmed(interaction_id.get());
+        if let Some((kind, elapsed)) = discovery_ack {
+            kind.record_accepted(&response, elapsed);
+        }
         res.complete().await;
         Ok(())
     }
@@ -4475,6 +4510,28 @@ impl ActionExecutor {
             response,
             received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
             CallbackAdmission::StopAtCutoff,
+            None,
+        )
+        .await
+    }
+
+    /// Send a Help callback on the gateway receipt budget. A discovery kind
+    /// marks a rendered page eligible for a receipt after Discord accepts it.
+    pub async fn answer_help_since_receipt(
+        &self,
+        interaction_id: u64,
+        interaction_token: &str,
+        response: &twilight_model::http::interaction::InteractionResponse,
+        received: Instant,
+        discovery: Option<DiscoveryCallbackKind>,
+    ) -> Result<(), DiscordError> {
+        self.answer_interaction_retry_until(
+            interaction_id,
+            interaction_token,
+            response,
+            received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
+            CallbackAdmission::StopAtCutoff,
+            discovery.map(|kind| (kind, received)),
         )
         .await
     }
@@ -4494,6 +4551,7 @@ impl ActionExecutor {
             response,
             deadline,
             CallbackAdmission::RecoverReady,
+            None,
         )
         .await
     }
@@ -4505,6 +4563,7 @@ impl ActionExecutor {
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
         callback_admission: CallbackAdmission,
+        discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         self.retry_admission_blocked_before(
             deadline,
@@ -4516,6 +4575,7 @@ impl ActionExecutor {
                     response,
                     deadline.min(Instant::now() + timeout),
                     callback_admission,
+                    discovery,
                 )
             },
         )
