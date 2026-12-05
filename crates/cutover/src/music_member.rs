@@ -13,6 +13,8 @@ pub(crate) const LOCK_TABLES: [&str; 3] = [
 ];
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const DELETE_HISTORY: &str =
+    "DELETE FROM public.music_play_history WHERE guild_id = $1 AND requester_user_id = $2";
 
 /// One member music write.
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +63,7 @@ pub(crate) async fn fence_erased_member(
 }
 
 /// `members` sorts first, matching the erasure paths that lock it too.
-async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
+pub(crate) async fn lock(tx: &mut PgConnection, members: bool) -> Result<(), sqlx::Error> {
     lock_music(tx, members, false).await
 }
 
@@ -209,12 +211,22 @@ async fn erase_departed_member_in(
     if !suppressed {
         fence_erased_member(tx, guild, member).await?;
     }
+    // The existing music locks serialize history writes. A rolling migration
+    // may still have the older music tables alone.
+    let mut savepoint = tx.begin().await?;
+    let result = sqlx::query(DELETE_HISTORY)
+        .bind(guild)
+        .bind(member)
+        .execute(&mut *savepoint)
+        .await
+        .map(|_| ());
+    skip_missing_table(savepoint, result).await?;
     Ok(())
 }
 
 pub(crate) enum DeparturePurge {
     Fenced,
-    DeleteOnly([bool; 2]),
+    DeleteOnly([bool; 3]),
 }
 
 impl DeparturePurge {
@@ -236,10 +248,11 @@ impl DeparturePurge {
         sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
-        let mut present = [false; 2];
+        let mut present = [false; 3];
         for (index, statement) in [
             "LOCK TABLE public.music_favorites IN SHARE ROW EXCLUSIVE MODE",
             "LOCK TABLE public.music_member_settings IN SHARE ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.music_play_history IN SHARE ROW EXCLUSIVE MODE",
         ]
         .into_iter()
         .enumerate()
@@ -266,6 +279,7 @@ impl DeparturePurge {
         for (present, statement) in present.into_iter().zip([
             "DELETE FROM public.music_favorites WHERE guild_id = $1 AND member_user_id = $2",
             "DELETE FROM public.music_member_settings WHERE guild_id = $1 AND member_user_id = $2",
+            DELETE_HISTORY,
         ]) {
             if present {
                 sqlx::query(statement)
