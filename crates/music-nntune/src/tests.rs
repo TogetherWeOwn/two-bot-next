@@ -390,10 +390,11 @@ async fn throttled_fixed_replacement_keeps_the_grant_and_retries_before_expiry()
 async fn fixed_replacement_fails_closed_once_it_cannot_retry_before_expiry() {
     let track = replay::load().canary_queue().start_next().unwrap().clone();
     let id = track.recording_mbid.clone();
-    let cases: [(u64, Reply, Error); 5] = [
+    let cases: [(u64, Reply, Error); 6] = [
         // Throttled after the lease expired, or too late to finish before it.
         (0, Ok((429, String::new())), Error::Busy),
         (TIMEOUT, Ok((429, String::new())), Error::Busy),
+        (TIMEOUT + 1, Ok((429, String::new())), Error::Busy),
         // Server errors and ambiguous transport failures are never retried.
         (
             40,
