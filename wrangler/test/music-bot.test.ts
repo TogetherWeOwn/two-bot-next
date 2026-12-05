@@ -78,6 +78,32 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
+test("occupancy reads are scoped to the live launch and return no roster", async () => {
+  const { instance, values } = bot(SESSION);
+  instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
+  instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+  }) }) as never;
+  let calls = 0;
+  instance.env.TWO_BOT = { fetch: async (request: Request) => {
+    calls++;
+    assert.equal(new URL(request.url).pathname, "/internal/music/humans-present");
+    assert.match(request.headers.get("x-music-signature") ?? "", /^[0-9a-f]{64}$/);
+    assert.deepEqual(await request.json(), { guild_id: GUILD, channel_id: A });
+    if (calls === 2) return Response.json({ presence: "unknown" });
+    if (calls === 3) values.set("session", { ...SESSION, epoch: 4 });
+    return Response.json({ presence: "empty", user_ids: [] });
+  } } as never;
+  assert.equal((await instance.occupancy(2, KEY)).status, 409);
+  assert.equal((await instance.occupancy(3, "cd".repeat(16))).status, 409);
+  assert.equal(calls, 0);
+  const body = { stay_247: true, pause_when_empty: true, presence: "empty" };
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), body);
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), { ...body, presence: "unverifiable" });
+  assert.equal((await instance.occupancy(3, KEY)).status, 409);
+  assert.equal(calls, 3);
+});
+
 test("concurrent enqueues share a launch and require the member to still be in voice", async (t) => {
   const { instance, runtime, calls, values } = bot(undefined, false);
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
@@ -126,6 +152,34 @@ test("player controls never start the container or cross a replacement epoch dur
   const cold = bot(undefined, false);
   assert.equal((await cold.instance.command(room, member, { action: "status" }, expires)).status, 409);
   assert.deepEqual(cold.calls, []);
+});
+
+test("remove mine forwards only the verified member to the current player", async (t) => {
+  const member = "500000000000000001";
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const live = bot(SESSION);
+  const forwarded: unknown[] = [];
+  Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
+    forwarded.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  } }) });
+  let channel = A;
+  let replace = false;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    if (replace) live.values.set("session", { ...SESSION, epoch: 4, key: "f".repeat(32) });
+    return Response.json({ user_id: member, channel_id: channel });
+  });
+  const invoked_at_ms = Date.now();
+  const remove = () => live.instance.command(room, member, { action: "remove_mine", invoked_at_ms }, invoked_at_ms + 5_000);
+  assert.equal((await remove()).status, 204);
+  channel = "200000000000000002";
+  assert.equal((await remove()).status, 403);
+  channel = A;
+  replace = true;
+  assert.equal((await remove()).status, 409);
+  assert.deepEqual(forwarded, [{ action: "remove_mine", requester: member, invoked_at_ms }]);
 });
 
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
