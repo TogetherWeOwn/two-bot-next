@@ -266,10 +266,14 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
         played,
         Some(Job::Playlist(10, 7, Ok(PlaylistCommand::Play(_, 103))))
     ));
+    let history = playlist_sub("add", "history", name);
+    assert!(
+        matches!(accept(None, history.clone()), Some(Job::Playlist(10, 7, Err(m))) if m == away)
+    );
     let Some(Job::Playlist(10, 7, Ok(history @ PlaylistCommand::AddHistory(_)))) =
-        accept(None, playlist_sub("add", "history", name))
+        accept(Some(20), history)
     else {
-        panic!("saving history needs no voice channel");
+        panic!("expected a history save from a listener");
     };
     assert!(!format!("{history:?}").contains("sentinel"));
 
@@ -296,6 +300,13 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
     let busy = Fake(Vec::new(), Some(Reply::PoolBusy), Mutex::default());
     let busy = queue_playlist(&busy, &at, vec![MBID.into()]).await;
     assert!(busy.starts_with("All music slots are busy"));
+    let partial = Script(Mutex::new(vec![Reply::Done; 3].into()));
+    let five = vec![MBID.to_owned(); 5];
+    let partial = queue_playlist(&partial, &at, five.clone()).await;
+    assert_eq!(partial, "Queued 3 of 5 songs from your playlist.");
+    let filled = Script(Mutex::new(vec![Reply::Done, Reply::PoolBusy].into()));
+    let filled = queue_playlist(&filled, &at, five).await;
+    assert_eq!(filled, "Queued 1 of 5 songs from your playlist.");
 
     let other = "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
     let page = |page, pages, ids: &[&str]| Reply::Queue {
@@ -419,7 +430,11 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     .execute(pool).await.unwrap();
     let history = playlist_sub("add", "history", json!([name("from history")]));
     assert_eq!(
-        run(history, None).await,
+        run(history.clone(), None).await,
+        "Join a voice channel first."
+    );
+    assert_eq!(
+        run(history, Some(20)).await,
         "Recent plays saved to your playlist."
     );
     let saved: Vec<String> = sqlx::query_scalar(

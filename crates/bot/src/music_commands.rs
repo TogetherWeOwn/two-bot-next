@@ -54,6 +54,8 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
 /// The music Worker's per-member request limit.
 const PLAYLIST_PLAY_MAX: usize = 10;
+const PLAYLIST_PLAY_BUDGET: Duration = Duration::from_secs(90);
+const QUEUE_READ_PAGES: u32 = 20;
 const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
@@ -198,7 +200,10 @@ impl PlaylistCommand {
             ("add", "queue", 1) => {
                 Some(name()?.and_then(|name| Ok(Self::AddQueue(in_voice()?, name))))
             }
-            ("add", "history", 1) => Some(name()?.map(Self::AddHistory)),
+            // The Worker shows history to listeners, so saving it needs voice too.
+            ("add", "history", 1) => {
+                Some(name()?.and_then(|name| in_voice().map(|_| Self::AddHistory(name))))
+            }
             _ => None,
         }
     }
@@ -1066,14 +1071,17 @@ async fn playlist_store<T>(
 async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<String>) -> String {
     let total = tracks.len();
     let mut queued = 0;
+    // One budget for the whole playlist, so it can't hold a job slot for ten plays.
+    let deadline = Instant::now() + PLAYLIST_PLAY_BUDGET;
     for track in tracks
         .into_iter()
         .filter(|track| is_mbid(track))
         .take(PLAYLIST_PLAY_MAX)
     {
-        match music.control(at.clone(), Control::Play(track)).await {
-            Ok(Reply::Done) => queued += 1,
-            Ok(Reply::PoolBusy) if queued == 0 => {
+        let play = music.control(at.clone(), Control::Play(track));
+        match tokio::time::timeout_at(deadline, play).await {
+            Ok(Ok(Reply::Done)) => queued += 1,
+            Ok(Ok(Reply::PoolBusy)) if queued == 0 => {
                 return "All music slots are busy. Try again in a moment.".into()
             }
             _ => break,
@@ -1105,6 +1113,10 @@ async fn queued_recordings(
                 songs.extend(rows);
                 if page >= pages {
                     break;
+                }
+                // The Worker holds at most 20 pages; refuse a longer answer.
+                if page >= QUEUE_READ_PAGES {
+                    return Err(ControlError::Unavailable);
                 }
             }
             _ => return Err(ControlError::Unavailable),
