@@ -20,6 +20,7 @@ const OTHER_GUILD: &str = "1545644954272137298";
 const A: &str = "123456789012345678";
 const B: &str = "123456789012345679";
 const SONG: &str = "5b11f4ce-a62d-471e-81fc-a69a8278c7da";
+const OTHER_SONG: &str = "63ba772e-2b9c-4216-8203-ac9f28f64dd6";
 const PLAYLIST: &str = "fixture-private-playlist";
 
 #[derive(Clone, Copy, Debug)]
@@ -108,10 +109,8 @@ async fn write_both(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRef
 
 async fn write_music(pool: &PgPool, member: &str, at: u64) -> Result<(), WriteRefusal> {
     let verdict = write_both(pool, member, at).await;
-    assert_eq!(
-        save_playlist(pool, member, at).await,
-        verdict.map(|()| true)
-    );
+    let playlist = save_playlist(pool, member, at).await;
+    assert_eq!(playlist, verdict.map(|()| true));
     verdict
 }
 
@@ -124,28 +123,19 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     let at = interaction(pool).await;
     let name = "é".repeat(100);
     let long = "é".repeat(101);
-    let tracks = [
-        SONG.into(),
-        "63ba772e-2b9c-4216-8203-ac9f28f64dd6".into(),
-        SONG.into(),
-    ];
-    let change = || PlaylistWrite::Append(name.as_str().into(), &tracks);
+    let tracks = [SONG, OTHER_SONG, SONG].map(str::to_owned);
+    let change = PlaylistWrite::Append(name.as_str().into(), &tracks);
     let mutate = async |owner, change| write_playlist(pool, GUILD, owner, at, change).await;
-    assert!(mutate(A, change()).await.unwrap().unwrap());
+    assert!(mutate(A, change).await.unwrap().unwrap());
     let saved = playlists(pool, GUILD, A).await.unwrap();
     assert_eq!(saved[0].name.expose(), &name);
     assert!(!format!("{saved:#?}").contains(&name));
     assert!(playlists(pool, GUILD, B).await.unwrap().is_empty());
     let id = saved[0].id;
-    assert_eq!(
-        playlist_tracks(pool, GUILD, A, id).await.unwrap(),
-        Some(tracks.to_vec())
-    );
-    assert_eq!(playlist_tracks(pool, GUILD, B, id).await.unwrap(), None);
-    assert_eq!(
-        playlist_tracks(pool, OTHER_GUILD, A, id).await.unwrap(),
-        None
-    );
+    let lookup = async |guild, owner| playlist_tracks(pool, guild, owner, id).await.unwrap();
+    assert_eq!(lookup(GUILD, A).await, Some(tracks.to_vec()));
+    assert_eq!(lookup(GUILD, B).await, None);
+    assert_eq!(lookup(OTHER_GUILD, A).await, None);
     let rename = || PlaylistWrite::Rename(id, PLAYLIST.into());
     assert!(!mutate(B, rename()).await.unwrap().unwrap());
     assert!(!mutate(B, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
@@ -160,10 +150,7 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     assert!(save_playlist(pool, A, at).await.unwrap());
     let mut expected = tracks.to_vec();
     expected.push(SONG.into());
-    assert_eq!(
-        playlist_tracks(pool, GUILD, A, id).await.unwrap(),
-        Some(expected)
-    );
+    assert_eq!(lookup(GUILD, A).await, Some(expected));
     assert!(mutate(A, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
     assert!(playlists(pool, GUILD, A).await.unwrap().is_empty());
 }
