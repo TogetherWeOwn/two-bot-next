@@ -137,9 +137,6 @@ jobs:
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-      # Use the runner's Docker client with the job container's existing socket.
-      volumes:
-        - /usr/bin/docker:/usr/local/bin/docker:ro
     env:
       CARGO_TERM_COLOR: always
       # Disk hygiene (same pins as the test lanes): smaller binaries, no incremental artifacts.
@@ -639,41 +636,24 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # A container action would pull at job setup even if this step was skipped.
+      # Install the scanner only when the Rust selector admits the gate.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
         shell: bash
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
-          CHECK_CONTAINER_ID: ${{ job.container.id }}
-          # Official Semgrep 1.187.0 image. See docs/quality-gates.md.
-          SEMGREP_IMAGE: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: safe.directory
-          GIT_CONFIG_VALUE_0: /github/workspace
         run: |
           set -euo pipefail
-          # Sibling containers need the runner-host path of the checkout.
-          runner_work=$(docker inspect --type container \
-            --format '{{range .Mounts}}{{if eq .Destination "/__w"}}{{.Source}}{{end}}{{end}}' \
-            "$CHECK_CONTAINER_ID")
-          : "${runner_work:?Actions workspace mount is missing}"
-          workspace="${GITHUB_WORKSPACE#/__w/}"
-          if [[ -z "$workspace" || "$workspace" == "$GITHUB_WORKSPACE" ]]; then
-            echo "::error::Checkout is outside the Actions workspace mount"
-            exit 1
-          fi
-          docker pull "$SEMGREP_IMAGE"
-          docker run --rm --pull=never --network=none \
-            --mount "type=bind,source=$runner_work/$workspace,target=/github/workspace,readonly" \
-            --workdir /github/workspace \
-            --env QUALITY_BASE --env QUALITY_HEAD \
-            --env SEMGREP_SEND_METRICS --env SEMGREP_ENABLE_VERSION_CHECK \
-            --env GIT_CONFIG_COUNT --env GIT_CONFIG_KEY_0 --env GIT_CONFIG_VALUE_0 \
-            --entrypoint /bin/sh "$SEMGREP_IMAGE" scripts/ci/semgrep-gate.sh
+          scanner=$(mktemp -d "$RUNNER_TEMP/semgrep.XXXXXX")
+          trap 'rm -r -- "$scanner"' EXIT
+          python3 -m venv --without-pip "$scanner"
+          PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
+            --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-requirements.txt
+          PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests
@@ -4162,6 +4142,8 @@ jobs:
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
+    outputs:
+      upstream-cancelled: ${{ steps.aggregate.outputs.upstream-cancelled }}
     steps:
       - name: Aggregate CI verdict
         id: aggregate
@@ -4212,6 +4194,12 @@ jobs:
           sha = re.compile(r"[0-9a-f]{40}")
           reuse = False
           full_attest = False
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              cancelled = any(key.endswith("_RESULT") and value == "cancelled"
+                              for key, value in os.environ.items())
+              with open(output, "a", encoding="utf-8") as out:
+                  out.write(f"upstream-cancelled={str(cancelled).lower()}\n")
 
           if os.environ.get("JOB_INPUTS_RESULT") != "success":
               failures.append(
@@ -4302,7 +4290,6 @@ jobs:
               if summary:
                   with open(summary, "a", encoding="utf-8") as out:
                       out.write("\n".join(lines) + "\n")
-          output = os.environ.get("GITHUB_OUTPUT")
           if output:
               with open(output, "a", encoding="utf-8") as out:
                   out.write(f"full-attest={str(full_attest).lower()}\n")
@@ -4319,11 +4306,22 @@ jobs:
   ci-evidence:
     # ci-ok: exempt Evidence publication depends on ci-ok and has its own verdict.
     needs: ci-ok
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    # This publisher links Actions jobs. The Boat overflow executor publishes
+    # its own SHA-bound check evidence and has no GitHub workflow_ref or jobs.
+    if: ${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}
     permissions: {contents: read, actions: read}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require evidence upstream to finish without cancellation
+        if: ${{ always() }}
+        env:
+          UPSTREAM_CANCELLED: ${{ cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true' }}
+        run: |
+          if [[ "$UPSTREAM_CANCELLED" == true ]]; then
+            echo '::error::ci-evidence upstream cancelled in this attempt.'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Publish needs only the script. Include Git's root metadata in the
@@ -4334,7 +4332,16 @@ jobs:
             /.github/scripts/pr_evidence.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - env:
+      - name: Publish Actions evidence
+        env:
           GH_TOKEN: ${{ github.token }}
           EVIDENCE_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I .github/scripts/pr_evidence.py publish
+        run: |
+          if [[ -z "$GH_TOKEN" || ! "$EVIDENCE_HEAD" =~ ^[0-9a-f]{40}$ \
+            || ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ \
+            || ! -f .github/scripts/pr_evidence.py || ! -w "$GITHUB_STEP_SUMMARY" ]] \
+            || ! command -v gh >/dev/null; then
+            echo '::error::ci-evidence requires the PR head, Actions run and attempt, read token, gh, publisher, and writable summary.'
+            exit 1
+          fi
+          python3 -I .github/scripts/pr_evidence.py publish
