@@ -861,16 +861,18 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // legacy voice_command_roles tables. Since 0469 the command gate reads
     // only voice_access_controls.command_roles, so restoring the legacy rows
     // as they are would silently leave those restrictions unenforced.
-    // Replay the 0469 translation over the restored rows, like the 0142
-    // backfill above: same recognised-command filter (the live
+    // Replay the 0469 translation from the archived legacy rows, like the
+    // 0142 backfill above: same recognised-command filter (the live
     // VOICE_COMMANDS the gate accepts, frozen identically in 0469) and same
     // merge rule (a command already restricted in voice_access_controls
     // keeps its enforced role list; a legacy-only command is added, an empty
     // member list landing as deny-every-non-admin). Unknown legacy command
     // names are dropped, as in 0469. The legacy tables are then emptied so
     // the move happens once: a dump of the restored database carries the
-    // restrictions only where the gate reads them. Targets predating either
-    // store fail the column guards and take no translation.
+    // restrictions only where the gate reads them. The translation reads the
+    // archive, not the restored target tables, so it survives the removal of
+    // those tables (#1934). Targets predating either store fail the column
+    // guards and take no translation.
     //
     // Only a source that had not applied 0469 holds authoritative
     // restrictions in the legacy tables. After 0469, /import mirrors its
@@ -903,35 +905,30 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             &["guild_id", "command_roles"],
         )
     {
-        let legacy_rows = count_of(&mut tx, "voice_command_roles").await?
-            + count_of(&mut tx, "voice_command_role_members").await?;
-        if legacy_rows > 0 {
+        let legacy_roles = contents
+            .buffers
+            .get("voice_command_roles")
+            .map_or(&[][..], Vec::as_slice);
+        let legacy_members = contents
+            .buffers
+            .get("voice_command_role_members")
+            .map_or(&[][..], Vec::as_slice);
+        if !legacy_roles.is_empty() || !legacy_members.is_empty() {
             let controls_before = count_of(&mut tx, "voice_access_controls").await?;
-            // VOICE_COMMANDS entries are compile-time constants; the quote
-            // escaping keeps the interpolation safe regardless.
-            let recognised = crate::voice_access::VOICE_COMMANDS
-                .iter()
-                .map(|name| format!("'{}'", name.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            sqlx::query(audited(format!(
-                "INSERT INTO voice_access_controls (guild_id, command_roles)
-                 SELECT c.guild_id,
-                        jsonb_object_agg(
-                          c.command,
-                          COALESCE(
-                            (SELECT jsonb_agg(m.role_id ORDER BY length(m.role_id), m.role_id)
-                               FROM voice_command_role_members m
-                              WHERE m.guild_id = c.guild_id AND m.command = c.command),
-                            '[]'::jsonb))
-                   FROM voice_command_roles c
-                  WHERE c.command IN ({recognised})
-                  GROUP BY c.guild_id
-                 ON CONFLICT (guild_id) DO UPDATE
-                   SET command_roles = EXCLUDED.command_roles || voice_access_controls.command_roles"
-            )))
-            .execute(&mut *tx)
-            .await?;
+            for (guild_id, command_roles) in
+                legacy_voice_command_roles(legacy_roles, legacy_members)?
+            {
+                sqlx::query(
+                    "INSERT INTO voice_access_controls (guild_id, command_roles)
+                     VALUES ($1, $2::jsonb)
+                     ON CONFLICT (guild_id) DO UPDATE
+                       SET command_roles = EXCLUDED.command_roles || voice_access_controls.command_roles",
+                )
+                .bind(guild_id)
+                .bind(command_roles.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
             voice_access_controls_added =
                 (count_of(&mut tx, "voice_access_controls").await? - controls_before) as u64;
             translated_voice_command_role_members =
@@ -1142,6 +1139,61 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     Ok(report)
 }
 
+/// The 0469 translation over archived legacy rows: per guild, a JSON object
+/// of recognised command -> role ids in canonical order (numeric: shorter id
+/// first, then bytewise). Driven by `voice_command_roles` like the migration:
+/// a member row without a matching command row moves nothing, a command with
+/// no member rows lands as an empty list, and names outside the gate's
+/// `VOICE_COMMANDS` vocabulary are dropped.
+fn legacy_voice_command_roles(
+    roles: &[Map<String, Value>],
+    members: &[Map<String, Value>],
+) -> Result<BTreeMap<String, Value>, DbDumpError> {
+    fn text<'a>(
+        row: &'a Map<String, Value>,
+        table: &str,
+        column: &str,
+    ) -> Result<&'a str, DbDumpError> {
+        row.get(column).and_then(Value::as_str).ok_or_else(|| {
+            DbDumpError::Refused(format!(
+                "{table}: legacy voice command row has no text {column}"
+            ))
+        })
+    }
+    let mut roles_by_command: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for row in roles {
+        let command = text(row, "voice_command_roles", "command")?;
+        if crate::voice_access::VOICE_COMMANDS.contains(&command) {
+            roles_by_command.insert(
+                (text(row, "voice_command_roles", "guild_id")?, command),
+                Vec::new(),
+            );
+        }
+    }
+    for row in members {
+        let key = (
+            text(row, "voice_command_role_members", "guild_id")?,
+            text(row, "voice_command_role_members", "command")?,
+        );
+        if let Some(role_ids) = roles_by_command.get_mut(&key) {
+            role_ids.push(text(row, "voice_command_role_members", "role_id")?);
+        }
+    }
+    let mut guilds: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for ((guild_id, command), mut role_ids) in roles_by_command {
+        role_ids.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        role_ids.dedup();
+        guilds
+            .entry(guild_id.to_owned())
+            .or_default()
+            .insert(command.to_owned(), serde_json::json!(role_ids));
+    }
+    Ok(guilds
+        .into_iter()
+        .map(|(guild_id, commands)| (guild_id, Value::Object(commands)))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,5 +1274,61 @@ mod tests {
         assert_eq!(report.expected_count("voice_command_role_members"), 0);
         assert_eq!(report.expected_count("voice_access_controls"), 3);
         assert_eq!(report.expected_count("members"), 3);
+    }
+
+    fn legacy_row(cells: &[(&str, &str)]) -> Map<String, Value> {
+        cells
+            .iter()
+            .map(|(column, value)| ((*column).to_owned(), Value::String((*value).to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn legacy_translation_matches_the_0469_merge_inputs() {
+        let roles = [
+            legacy_row(&[("guild_id", "1"), ("command", "kick")]),
+            legacy_row(&[("guild_id", "1"), ("command", "limit")]),
+            // Not a voice command: the gate refuses a row holding it.
+            legacy_row(&[("guild_id", "1"), ("command", "notavoicecommand")]),
+            legacy_row(&[("guild_id", "3"), ("command", "private")]),
+            // Dropped command only: no guild entry at all.
+            legacy_row(&[("guild_id", "9"), ("command", "retired")]),
+        ];
+        let members = [
+            // Numeric order: shorter id first, then bytewise.
+            legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "2010")]),
+            legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "201")]),
+            legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "201")]),
+            legacy_row(&[
+                ("guild_id", "1"),
+                ("command", "notavoicecommand"),
+                ("role_id", "7"),
+            ]),
+            legacy_row(&[("guild_id", "3"), ("command", "private"), ("role_id", "44")]),
+            // A member row without a command row moves nothing.
+            legacy_row(&[("guild_id", "5"), ("command", "kick"), ("role_id", "8")]),
+        ];
+        let translated = legacy_voice_command_roles(&roles, &members).unwrap();
+        assert_eq!(
+            translated,
+            BTreeMap::from([
+                (
+                    "1".to_owned(),
+                    serde_json::json!({"kick": ["201", "2010"], "limit": []}),
+                ),
+                ("3".to_owned(), serde_json::json!({"private": ["44"]})),
+            ])
+        );
+    }
+
+    #[test]
+    fn legacy_translation_refuses_rows_without_text_cells() {
+        let bad_role = [legacy_row(&[("guild_id", "1")])];
+        assert!(legacy_voice_command_roles(&bad_role, &[]).is_err());
+        let roles = [legacy_row(&[("guild_id", "1"), ("command", "kick")])];
+        let mut bad_member = legacy_row(&[("guild_id", "1"), ("command", "kick")]);
+        bad_member.insert("role_id".to_owned(), Value::Null);
+        assert!(legacy_voice_command_roles(&roles, &[bad_member]).is_err());
+        assert!(legacy_voice_command_roles(&[], &[]).unwrap().is_empty());
     }
 }
