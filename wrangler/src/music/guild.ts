@@ -1,16 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
-import { cardMessage, MARKER, sendCard, type CardResult, type CardUpdate } from "./card.ts";
+import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
-import { nntuneContainerEnv, type NntuneEnv } from "./nntune.ts";
+import { nntuneContainerEnv } from "./nntune.ts";
+import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnabled, readPosition, LYRICS_UNAVAILABLE, type Lyrics, type LyricsEnv } from "./lyrics.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 import { SNOWFLAKE } from "./discord-ids.ts";
+import type { DiscordFollowups } from "./discord-followups.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
-export interface MusicEnv extends NntuneEnv {
+export interface MusicEnv extends LyricsEnv {
+  DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
   LISTENBRAINZ_TOKEN?: string;
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_BOT: DurableObjectNamespace<MusicBot>;
@@ -164,6 +167,7 @@ export function retryDelay(failures: number, sinceEnd: number): number {
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
+  readonly #lyricViews = new Set<string>();
   readonly #scrobbler: Scrobbler;
   #switchWriters = 0;
 
@@ -375,6 +379,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       const live = () => !!lease() && (!!message || beforeCutoff());
       if (!live()) return { status: 409 };
+      if (lyricsEnabled(this.env)) {
+        addLyricsButton(body, marker);
+        if (fallback) addLyricsButton(fallback, marker);
+      }
       const response = await sendCard(token, channel, message, update, live);
       if (message || !response.ok) {
         await response.body?.cancel();
@@ -403,11 +411,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * clicker must be in that voice channel now. The container checks the card revision.
    */
   async press(press: Press): Promise<PressResult> {
-    this.#bind(press.guild);
     const now = Date.now();
-    this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
-    // A replayed or expired signed press does nothing; each claim lasts until its signature expires.
-    if (now >= press.until || !this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length) return null;
+    if (!this.#claimPress(press, now)) return null;
     const marker = control(press.customId)?.marker;
     if (!marker) return ENDED;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
@@ -437,6 +442,39 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!current) return ENDED;
     if (current.card_message !== press.message) return STALE;
     return this.#bot(press.identity).press(slot.epoch, press, Math.min(press.until, current.expires!));
+  }
+
+  #claimPress(press: Press, now = Date.now()): boolean {
+    this.#bind(press.guild);
+    this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
+    // Keep each claim until Discord's signature expires.
+    return now < press.until && this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length === 1;
+  }
+
+  /** Start an ephemeral view only for a live card and a member in its voice channel. */
+  async lyricView(press: Press, token: string): Promise<void> {
+    const { guild, identity, channel, user, message } = press;
+    const app = this.env[`MUSIC_BOT_APP_${identity}`];
+    if (!app || !lyricsEnabled(this.env) || !this.#claimPress(press)) return;
+    const edit = (text: string, initial = true) => this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, initial);
+    const marker = press.customId.split(":")[1] ?? "";
+    const [slot] = this.#rows<Slot>(`SELECT slots.* FROM slots JOIN cards USING (identity, epoch, channel)
+      WHERE identity = ? AND channel = ? AND marker = ? AND message = ? AND ended IS NULL
+      AND expires > ? AND stopping = 0 AND identity <= ?`, identity, channel, marker, message, Date.now(), poolSize(this.env));
+    if (!slot) { await edit(ENDED); return; }
+    const key = `${identity}:${user}`;
+    if (this.#lyricViews.has(key) || this.#lyricViews.size >= 8) { await edit(LYRICS_UNAVAILABLE); return; }
+    this.#lyricViews.add(key);
+    this.ctx.waitUntil((async () => {
+      const bot = this.#bot(identity);
+      const room = { guild, identity, channel, epoch: slot.epoch };
+      const response = await bot.command(room, user, { action: "status" }, Math.min(slot.expires!, Date.now() + 5_000));
+      await followLyrics(await readPosition(response), (track) => fetchLyricsForDisplay(this.env, track), async () => {
+        const [live] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
+          identity, room.epoch, Date.now(), poolSize(this.env));
+        return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
+      }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
+    })().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
   }
 
   async #play(body: Uint8Array): Promise<Response> {
@@ -469,27 +507,39 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async #command(body: Uint8Array): Promise<Response> {
     const headers = { "cache-control": "no-store" };
     const reject = (status: number) => new Response(null, { status, headers });
+    const show = (lyrics: Lyrics, requested: number) => {
+      const { kind, description, page, pages } = lyricPage(lyrics, requested);
+      return Response.json({ kind, description: pages > 1 ? `**Page ${page} of ${pages}**\n${description}` : description }, { headers });
+    };
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reject(400); }
     try {
       const { guild_id: guild, channel_id: channel, member_id: member, action, page, expires_at_ms: expires, ...extra } =
         data ?? {};
-      const read = action === "np" || action === "queue";
+      const lyrics = action === "lyrics";
+      const read = lyrics || action === "np" || action === "queue";
+      if (lyrics && !lyricsEnabled(this.env)) return reject(404);
       const command = read && !Object.keys(extra).length ? { action: "status" as const } : playerCommand(action, extra);
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
         || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
-        || (action === "queue" ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
+        || (action === "queue" || lyrics ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
         || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS
         || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
-      if (!slot) return read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
+      if (!slot) return lyrics ? show({ kind: "none" }, page)
+        : read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
       if (slot.expires! <= Date.now() || slot.stopping !== 0 || slot.identity > poolSize(this.env)) return reject(409);
       const { identity, epoch } = slot;
       const until = Math.min(expires, slot.expires!);
       const response = await this.#bot(identity).command({ guild, channel, epoch, identity }, member, command, until);
+      if (lyrics) {
+        const position = await readPosition(response);
+        const result = position ? await fetchLyrics(this.env, position.track) : { kind: "none" } as const;
+        return Date.now() < until ? show(result, page) : reject(408);
+      }
       if (read && response.status === 200) {
         const remaining = until - Date.now();
         const bytes = remaining > 0 ? await boundedBody(response, 8192, AbortSignal.timeout(remaining)) : undefined;

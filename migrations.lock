@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0506_guild_event_tools.sql": {
+      "sha256": "2d94804c519b4ab8282013a069932a1d9b81d991e64e0abe0d6e8d04feaed137",
+      "justification": "Add bounded guild-owned event templates and reminder timing for the dormant Guild Plus pilot."
+    },
     "crates/cutover/migrations/0505_music_member_privacy.sql": {
       "sha256": "75c9306719b2b7a61e934ea990bdd1428b8f6551ac1f9726a12432a24e0a5f54",
       "justification": "Add the minimal guild-scoped music favorites and naming schema with a retained member erasure cutoff."

@@ -71,7 +71,10 @@ use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
 };
 use super::moderation::{ModerationAction, ModerationGates};
-use super::onboarding::{GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID};
+use super::onboarding::{
+    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID, START_GAME_SELECT_ID,
+    START_SESSION_SELECT_ID,
+};
 use super::voice_rooms::voice_commands;
 
 /// Names of the voice command set, computed once: the router consults them on
@@ -475,7 +478,7 @@ pub struct InteractionRouter {
     staging_automod_preview: OnceLock<()>,
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
-    music: OnceLock<()>,
+    music: OnceLock<bool>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
     game_price: OnceLock<()>,
@@ -555,8 +558,8 @@ impl InteractionRouter {
     }
 
     /// Publish `/music` and yield it to the bot-crate music handler.
-    pub fn enable_music(&self) {
-        let _ = self.music.set(());
+    pub fn enable_music(&self, lyrics: bool) {
+        let _ = self.music.set(lyrics);
     }
 
     #[must_use]
@@ -1093,12 +1096,15 @@ impl InteractionRouter {
         if self.lobby_beacon.get().is_some() && custom_id.starts_with("two:beacon:") {
             return ComponentOutcome::Ignore;
         }
-        let handler = if custom_id == GAME_SELECT_ID || custom_id == GAME_PREVIEW_SELECT_ID {
+        let handler = if matches!(
+            custom_id,
+            GAME_SELECT_ID | GAME_PREVIEW_SELECT_ID | START_GAME_SELECT_ID
+        ) {
             if !self.gates.onboarding_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::GamePicker
-        } else if custom_id == SESSION_SELECT_ID {
+        } else if matches!(custom_id, SESSION_SELECT_ID | START_SESSION_SELECT_ID) {
             if !self.gates.session_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
@@ -1389,9 +1395,14 @@ impl InteractionRouter {
             merged.commands.push(automod_preview_definition());
         }
         // `/music` also takes only a spare slot, so it never evicts a custom row.
-        if self.music.get().is_some() && !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT
+        if let Some(&lyrics) = self
+            .music
+            .get()
+            .filter(|_| !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT)
         {
-            merged.commands.extend(crate::commands::music_commands());
+            merged
+                .commands
+                .extend(crate::commands::music_commands_with_lyrics(lyrics));
         }
         if self.game_price_enabled()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
@@ -2858,9 +2869,11 @@ mod tests {
         };
         assert!(music(&router).is_none());
         assert!(!router.music_owns_command("music"));
-        router.enable_music();
-        let play = &music(&router).expect("published").options[0];
+        router.enable_music(true);
+        let options = music(&router).expect("published").options;
+        let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
+        assert!(options.iter().any(|option| option.name == "lyrics"));
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),

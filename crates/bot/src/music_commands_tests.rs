@@ -53,6 +53,22 @@ impl InteractionReplies for Replies {
     }
 }
 
+impl MusicReplies for Replies {
+    async fn complete_lyrics(&self, interaction: &Interaction, embed: Embed) -> Done {
+        self.complete(
+            interaction,
+            Sent {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    embeds: Some(vec![embed]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    }
+}
+
 impl Replies {
     async fn send(&self, call: &'static str, sent: Sent) -> Done {
         self.1.lock().unwrap().push(call);
@@ -165,6 +181,7 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
         busy: Arc::default(),
         owns: music_only(),
+        lyrics: true,
     }
 }
 
@@ -457,7 +474,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 }
 
 #[tokio::test]
-async fn queue_controls_sign_the_discord_options() {
+async fn music_controls_sign_the_discord_options() {
     let position = |name, value| json!({"name":name,"type":4,"value":value});
     let text_option = |name, value| json!({"name":name,"type":3,"value":value});
     for (name, options, expected) in [
@@ -477,6 +494,11 @@ async fn queue_controls_sign_the_discord_options() {
             vec![text_option("mode", "queue")],
             json!({"action":"loop","mode":"queue"}),
         ),
+        (
+            "lyrics",
+            vec![position("page", 2)],
+            json!({"action":"lyrics","page":2}),
+        ),
         ("shuffle", vec![], json!({"action":"shuffle"})),
         (
             "seek",
@@ -490,10 +512,35 @@ async fn queue_controls_sign_the_discord_options() {
             json!({"recording_mbid":MBID,"play_next":true}),
         ),
     ] {
-        let (music, served) = serve("204 No Content", String::new()).await;
+        let (status, body) = if name == "lyrics" {
+            (
+                "200 OK",
+                r#"{"kind":"lyrics","description":"Fixture lyric"}"#,
+            )
+        } else {
+            ("204 No Content", "")
+        };
+        let (music, served) = serve(status, body.to_owned()).await;
         let sub = json!({"name": name, "type": 1, "options": options});
+        let at = interaction(2, "10", "music", sub.clone());
         let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let replies = answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        if name == "lyrics" {
+            let sent = replies.0.into_inner().unwrap().remove(0);
+            let embed = sent.data.unwrap().embeds.unwrap().remove(0);
+            assert_eq!(*replies.1.lock().unwrap(), ["defer", "complete"]);
+            let (discord, patched) = serve("204 No Content", String::new()).await;
+            let port = discord.origin.rsplit_once(':').unwrap().1.parse().unwrap();
+            let http = RoomHttp::for_loopback_test(port).unwrap();
+            http.complete_lyrics(&at, embed).await.unwrap();
+            let request = patched.await.unwrap();
+            assert!(request.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+            assert!(!request.to_ascii_lowercase().contains("lrclib"));
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let payload: Json = serde_json::from_str(body).unwrap();
+            assert_eq!(payload["embeds"][0]["description"], "Fixture lyric");
+            assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+        }
         let wire = served.await.unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
         let route = if name == "play-next" {

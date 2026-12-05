@@ -93,7 +93,35 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     return out
 
 
+def saturation(status: str, raw: str) -> dict:
+    answer = strict(raw) or {}
+    sessions = answer.get("sessions")
+    if not isinstance(sessions, list) or len(sessions) != 4 or not all(isinstance(s, dict) for s in sessions):
+        sessions = []
+    identities = [s.get("identity") for s in sessions]
+    epochs = [s.get("epoch") for s in sessions]
+    reused = (len(sessions) == 4 and all(count(i) for i in identities) and sorted(identities[:3]) == [1, 2, 3]
+              and identities[3] == identities[0] and all(count(e) and e > 0 for e in epochs) and epochs[3] > epochs[0])
+    receipts = [receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})})
+                for s in sessions]
+    played = sum(r is not None and r["self_deaf"] and r["opus_frames_sent"] > 0
+                 and r["close_4017"] == 0 and r["media_datagrams"] == 0 for r in receipts)
+    refused = answer.get("fourth_refused") is True
+    exited = answer.get("exit_confirmed") is True
+    return {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
+            "sessions_played": played, "pass": status == "200" and refused and exited and reused and played == 4}
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "saturation":
+        data = sys.stdin.buffer.read(8193)
+        try:
+            raw = data.decode("utf-8") if len(data) <= 8192 else ""
+        except UnicodeDecodeError:
+            raw = ""
+        report = saturation(sys.argv[2], raw)
+        print(json.dumps(report))
+        sys.exit(0 if report["pass"] else 1)
     joins = int(sys.argv[1]) if len(sys.argv) == 3 and sys.argv[1].isdigit() else 0
     if not 1 <= joins <= 50:
         sys.exit("joins must be 1 to 50")
