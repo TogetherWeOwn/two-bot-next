@@ -105,6 +105,7 @@ use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use twilight_model::application::command::CommandType;
 use twilight_model::application::interaction::application_command::{
     CommandData, CommandDataOption, CommandOptionValue,
@@ -3757,13 +3758,13 @@ async fn dispatch_spawns_interaction_work_off_the_shard_loop() {
 #[tokio::test]
 async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callbacks() {
     use preview_callback_acceptance::dispatch_worker;
-    use tokio::time::Instant;
 
     static ACKS: std::sync::LazyLock<two_bot_core::metrics::Metrics> =
         std::sync::LazyLock::new(two_bot_core::metrics::Metrics::default);
     let (mock, origin) = MockRest::start_script(vec![
         RestResponse {
             body: Some(String::new()),
+            delay: Duration::from_millis(50),
             ..RestResponse::status(204)
         },
         RestResponse::status(200),
@@ -3803,7 +3804,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
             assert!(runtime.dispatch_received(
                 &event,
                 true,
-                Instant::now() - Duration::from_secs(2),
+                Instant::now() - Duration::from_millis(1_250),
                 "2026-01-01T00:00:00Z",
             ));
         });
@@ -3816,6 +3817,8 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(callback_json(&requests[0])["type"], 5);
+    assert_eq!(callback_json(&requests[0])["data"]["flags"], 64);
+    assert_eq!(requests[1].method, "PATCH");
     assert!(requests[1].path.ends_with("/messages/@original"));
     assert_eq!(callback_json(&requests[2])["type"], 5);
     assert!(ACKS
@@ -3824,6 +3827,110 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
     assert!(ACKS.render(None).contains(
         "two_bot_interaction_outcomes_total{kind=\"slash\",command=\"sticky\",outcome=\"missed_3s_deadline\"} 1\n"
     ));
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_gateway_receipt_starts_no_shared_slash_callback_or_store_work() {
+    use leveling_ack_ordering_acceptance_tests::{pending_pool, runtime_with_pool, FakePg};
+    use two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS;
+
+    let pg = FakePg::start().await;
+    let (mock, origin) = MockRest::start(vec![400]).await;
+    let runtime = runtime_with_pool(pending_pool(&pg.url()), origin);
+    let status = option("status", CommandOptionValue::SubCommand(Vec::new()));
+    let event = interaction_event(slash("privacy", Some(CHANNEL), vec![status]));
+    let expired = Instant::now() - Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+    let worker = preview_callback_acceptance::dispatch_worker(|| {
+        assert!(runtime.dispatch_received(&event, true, expired, "2026-01-01T00:00:00Z"));
+    });
+    worker.await.expect("expired slash worker completed");
+
+    assert_eq!(runtime.executor().requests(), 0);
+    assert!(mock.requests().is_empty());
+    assert_eq!(pg.connects(), 0);
+    pg.shutdown().await;
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_gateway_shared_slash_defers_start_no_feature_work() {
+    use leveling_ack_ordering_acceptance_tests::{pending_pool, runtime_with_pool, FakePg};
+
+    for callback in [
+        RestResponse::status(400),
+        RestResponse {
+            delay: Duration::from_secs(30),
+            ..RestResponse::status(204)
+        },
+    ] {
+        let pg = FakePg::start().await;
+        let (mock, origin) = MockRest::start_script(vec![callback]).await;
+        let runtime = runtime_with_pool(pending_pool(&pg.url()), origin);
+        let status = option("status", CommandOptionValue::SubCommand(Vec::new()));
+        let event = interaction_event(slash("privacy", Some(CHANNEL), vec![status]));
+        // Less than a second remains from the original receipt. A fresh
+        // defer budget would outlast the watchdog when Discord stalls.
+        let received = Instant::now() - Duration::from_millis(1_750);
+        let worker = preview_callback_acceptance::dispatch_worker(|| {
+            assert!(runtime.dispatch_received(&event, false, received, "2026-01-01T00:00:00Z"));
+        });
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("failed defer resolved within the original receipt budget")
+            .expect("failed slash worker completed");
+
+        assert_eq!(runtime.executor().requests(), 1);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "no retry or completion");
+        assert_eq!(callback_json(&requests[0])["type"], 5);
+        assert_eq!(pg.connects(), 0, "store read after failed defer");
+        pg.shutdown().await;
+        mock.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn shared_defer_slash_busy_and_router_refusals_use_gateway_receipt() {
+    use crate::interaction_admission::{BUSY_REPLY, PER_USER_IN_FLIGHT};
+    use two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS;
+
+    let (mock, origin) = MockRest::start(vec![204, 204]).await;
+    let runtime = runtime_without_db(gates(false, false), false, origin);
+    let expired = Instant::now() - Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+    let dispatch = async |event: &Event, received, admitted| {
+        preview_callback_acceptance::dispatch_worker(|| {
+            assert_eq!(
+                runtime.dispatch_received(event, true, received, "2026-01-01T00:00:00Z"),
+                admitted
+            );
+        })
+        .await
+        .expect("busy or refusal worker completed");
+    };
+    let disabled = interaction_event(slash("sticky", Some(CHANNEL), Vec::new()));
+    dispatch(&disabled, expired, true).await;
+    let busy = interaction_event(slash("privacy", Some(CHANNEL), Vec::new()));
+    let slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+        .map(|_| runtime.acquire_user_slot_for_test(88).expect("member slot"))
+        .collect();
+    dispatch(&busy, expired, false).await;
+    assert_eq!(runtime.executor().requests(), 0);
+    assert!(mock.requests().is_empty());
+
+    dispatch(&busy, Instant::now(), false).await;
+    drop(slots);
+    dispatch(&disabled, Instant::now(), true).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let expected = [BUSY_REPLY, AUTOMATIONS_DISABLED_REPLY];
+    for (request, copy) in requests.iter().zip(expected) {
+        let reply = callback_json(request);
+        assert_eq!(reply["type"], 4);
+        assert_eq!(reply["data"]["flags"], 64);
+        let content = reply["data"]["content"].as_str().expect("reply text");
+        assert!(content.starts_with(copy));
+    }
     mock.shutdown().await;
 }
 
