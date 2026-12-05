@@ -229,6 +229,7 @@ pub const DUMP_TABLES: &[&str] = &[
     "member_leaderboard_opt_outs",
     "steam_member_erasure_fences",
     "music_member_erasure_fences",
+    "guild_event_tools",
 ];
 
 /// Tables first covered by v5. A v4 archive predates them and need not declare
@@ -351,6 +352,7 @@ pub const V18_ADDED_TABLES: &[&str] = &[
 
 pub const V19_ADDED_TABLES: &[&str] = &["steam_member_erasure_fences"];
 pub const V20_ADDED_TABLES: &[&str] = &["music_member_erasure_fences"];
+pub const V21_ADDED_TABLES: &[&str] = &["guild_event_tools"];
 
 /// Covered tables not created by the current cutover migration set, if any.
 /// Keep legacy data when such tables exist, but do not require nonexistent
@@ -453,8 +455,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v20 coverage and read historical v3–v19 archives.
-pub const DUMP_VERSION: u32 = 20;
+/// Write complete v21 coverage and read historical v3–v20 archives.
+pub const DUMP_VERSION: u32 = 21;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -1350,7 +1352,7 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
 }
 
 // Historical inventories are pinned by fixtures. Each old version waives
-// only tables first covered by a later version. New v20 archives require
+// only tables first covered by a later version. New archives require
 // the full inventory, including both guild counters (0441/0442/0446/0447),
 // the epoch-claim guard (0450/0451), the delete tombstones (0452/0453),
 // the token registry (0456/0457), the event voice pair (0455) and
@@ -1361,6 +1363,7 @@ fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
         .iter()
         .copied()
         .enumerate()
+        .filter(|(_, name)| !matches!(version, Some(3..=20)) || !V21_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=19)) || !V20_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=18)) || !V19_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=17)) || !V18_ADDED_TABLES.contains(name))
@@ -1745,6 +1748,7 @@ mod tests {
         (18, include!("../../tests/fixtures/backup_v18_tables.rs")),
         (19, &["steam_member_erasure_fences"]),
         (20, &["music_member_erasure_fences"]),
+        (21, &["guild_event_tools"]),
     ];
 
     fn fixture_tables_after(version: u64) -> impl Iterator<Item = &'static str> {
@@ -2413,6 +2417,7 @@ mod tests {
             (18, V18_ADDED_TABLES),
             (19, V19_ADDED_TABLES),
             (20, V20_ADDED_TABLES),
+            (21, V21_ADDED_TABLES),
         ] {
             for table in tables {
                 let mut objs = empty_dump();
@@ -2589,7 +2594,7 @@ mod tests {
         );
         // The same inventory at the current version refuses: new archives must
         // cover the event store.
-        assert_eq!(DUMP_VERSION, 20);
+        assert_eq!(DUMP_VERSION, 21);
         let mut current = v5;
         current["version"] = serde_json::json!(DUMP_VERSION);
         assert!(validate_manifest(&current)
@@ -3258,8 +3263,8 @@ mod tests {
         assert_eq!(released_without_voice, FROZEN_V12_TABLES);
         assert_eq!(
             DUMP_TABLES.len(),
-            119,
-            "released v18 inventory plus the Steam and music erasure fences"
+            120,
+            "released v20 inventory plus guild event settings"
         );
         assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
         assert_eq!(
@@ -3288,6 +3293,7 @@ mod tests {
             "event_voice_channels",
             "event_voice_presence",
             "admin_api_tokens",
+            "guild_event_tools",
         ] {
             let mut gap = current.clone();
             gap["tables"]

@@ -324,6 +324,74 @@ async fn due_event_reminds_going_and_interested_once() {
 }
 
 #[tokio::test]
+async fn event_start_after_admission_keeps_attempt_without_posting() {
+    let Some(db) = fixture().await else {
+        return;
+    };
+    let starts = T0 + EXPECTED_REMINDER_LEAD_MS;
+    seed_events(
+        db.pool(),
+        GUILD,
+        &[normalize(&raw_event(
+            E1,
+            "Games night",
+            starts,
+            Some(C1),
+            1,
+        ))],
+    )
+    .await;
+    rsvp_in(db.pool(), GUILD, E1, U_GOING, RsvpStatus::Going).await;
+    let mock = success_mock().await;
+    let rest = executor(&mock);
+    let reads = AtomicU64::new(0);
+    tick(db.pool(), &rest, GUILD, || {
+        // The schedule scan, reminder scan and reminder admission all see
+        // T0. The first read after the admission commit sees the exact start.
+        if reads.fetch_add(1, Ordering::Relaxed) < 3 {
+            T0
+        } else {
+            starts
+        }
+    })
+    .await
+    .expect("record the closed reminder window");
+    let audit: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action, outcome, reason FROM automation_audit_log
+         WHERE guild_id = $1 AND target_key = $2
+           AND action IN ('rsvp.reminder', 'rsvp.reminder_attempt')
+         ORDER BY action",
+    )
+    .bind(GUILD)
+    .bind(E1)
+    .fetch_all(db.pool())
+    .await
+    .expect("read reminder audits");
+    let requests = mock.requests();
+    mock.shutdown().await;
+    db.close().await.expect("verified fixture teardown");
+    assert!(
+        requests.is_empty(),
+        "a closed window sends no Discord request"
+    );
+    assert_eq!(
+        audit,
+        [
+            (
+                "rsvp.reminder".to_owned(),
+                "failed".to_owned(),
+                "reminder_window_closed".to_owned()
+            ),
+            (
+                "rsvp.reminder_attempt".to_owned(),
+                "unknown".to_owned(),
+                "delivery_pending".to_owned()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn cancelled_completed_and_past_events_get_nothing() {
     let Some(db) = fixture().await else {
         return;
