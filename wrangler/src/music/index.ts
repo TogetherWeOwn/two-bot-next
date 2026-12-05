@@ -28,6 +28,10 @@ const MAX_CATALOGUE_PAGES = 10_000;
 const COVERAGE_WINDOW = 10 * 60 * 1000;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
+const CURSOR = /^[\x21-\x7e]{1,2048}$/;
+
+/** A failure that says nothing about the cursor, so the refresh resumes from it. */
+class Transient extends Error {}
 
 function route({ url, method }: Request) {
   const target = new URL(url);
@@ -126,32 +130,43 @@ function trackRow(value: Record<string, unknown>) {
 }
 
 async function page(env: Env, cursor: string | null) {
-  const { base, headers } = nntuneApi(env);
-  const url = new URL("/v1/tracks", base);
-  // The unpaginated endpoint returns an array; limit opts into cursor pages.
-  url.searchParams.set("limit", String(CATALOGUE_PAGE_SIZE));
-  if (cursor !== null) url.searchParams.set("cursor", cursor);
-  const response = await fetch(url, {
-    headers,
-    redirect: "manual", signal: AbortSignal.timeout(10_000),
-  });
+  let response: Response;
+  try {
+    const { base, headers } = nntuneApi(env);
+    const url = new URL("/v1/tracks", base);
+    // The unpaginated endpoint returns an array; limit opts into cursor pages.
+    url.searchParams.set("limit", String(CATALOGUE_PAGE_SIZE));
+    if (cursor !== null) url.searchParams.set("cursor", cursor);
+    response = await fetch(url, {
+      headers,
+      redirect: "manual", signal: AbortSignal.timeout(10_000),
+    });
+  } catch (cause) {
+    throw new Transient("catalogue request failed", { cause });
+  }
+  // Rate limits and server errors are upstream outages; any other refusal
+  // (a redirect, or a 4xx for an expired cursor) restarts the scan.
+  if (response.status === 429 || response.status >= 500) throw new Transient("catalogue upstream unavailable");
   if (response.status !== 200 || !response.body) throw Error("catalogue response failed");
   const reader = response.body.getReader();
   const buffer = new Uint8Array(512 * 1024);
   let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch((cause: unknown) => {
+        throw new Transient("catalogue body failed", { cause });
+      });
       if (done) break;
       buffer.set(value, size);
       size += value.byteLength;
     }
   } finally {
-    await reader.cancel();
+    // A failed stream rejects cancel() with its own error, which would mask the Transient.
+    await reader.cancel().catch(() => {});
   }
   const { items, next_cursor: next } = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer.subarray(0, size)));
   if (!Array.isArray(items) || items.length > CATALOGUE_PAGE_SIZE || !(next === null
-    || (typeof next === "string" && /^[\x21-\x7e]{1,2048}$/.test(next)))) throw Error("invalid catalogue page");
+    || (typeof next === "string" && CURSOR.test(next)))) throw Error("invalid catalogue page");
   return { rows: items.map(trackRow), next: next as string | null };
 }
 
@@ -305,10 +320,12 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   async #refresh() {
-    const { cursor: pending, published, synced, alerted } = this.#state();
+    const { cursor: pending, published, synced, alerted, started } = this.#state();
     // An older Worker can continue a refresh without populating the artist index.
     const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
-    const cursor = pending === indexed.cursor ? pending : null;
+    // Resume only a well-formed cursor that the last committed page recorded.
+    const cursor = pending !== null && pending === indexed.cursor && CURSOR.test(pending)
+      && this.sql.exec("SELECT 1 FROM cursors WHERE cursor = ?", pending).toArray().length ? pending : null;
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
     try {
@@ -340,8 +357,10 @@ export class Catalogue extends DurableObject<Env> {
         }
       });
       await this.schedule(next === null ? 6 * HOUR : 1);
-    } catch {
-      this.sql.exec("UPDATE state SET cursor = NULL");
+    } catch (error) {
+      // The staged pages and their cursor survive an outage, but a scan stuck for
+      // a day starts over in case the cursor itself fails. The published slot is untouched either way.
+      if (!(error instanceof Transient) || Date.now() - started >= 24 * HOUR) this.sql.exec("UPDATE state SET cursor = NULL");
       const now = Date.now();
       if (now - synced >= 24 * HOUR && now - alerted >= 6 * HOUR) {
         this.sql.exec("UPDATE state SET alerted = ?", now);
