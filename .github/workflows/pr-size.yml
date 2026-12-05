@@ -1,64 +1,16 @@
-# Pull-request size gate and advisory tally (TogetherWeOwn standard).
-#
-# The required pr-size-gate / gate check measures the diff and enforces the
-# reviewability budget. It also refreshes the advisory size label on each PR
-# run, using the same runner. A failed label write emits a warning and the
-# gate still measures the diff.
-#
-# The weekly tally uses a separate read-only reusable workflow. GitHub
-# validates reusable workflow permissions even for nested jobs that skip.
-
 name: pr-size
 
 on:
-  pull_request:
-    # Drafts are sized on open and synchronize. A readiness change leaves
-    # the diff and size exception inputs unchanged.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  pull_request_review:
-    # Approval and dismissal can change the required size-exception verdict.
-    types: [submitted, dismissed]
   schedule:
     - cron: '17 7 * * 1'
   workflow_dispatch:
-    inputs:
-      pr_number:
-        description: "Optional PR number to label and gate now (blank runs the weekly tally)"
-        required: false
-        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  # A new head or label update supersedes an older PR run. Reviews and
-  # dispatches use separate groups so they cannot cancel a new head's gate.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  pr-size-gate:
-    name: pr-size-gate
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''
-    permissions:
-      contents: read
-      issues: write # Update size labels and ensure the size-exception label.
-      pull-requests: write # Maintain advisory and required gate comments.
-    uses: TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@649943c1ed8a1af8f8760e075f3923237dd72e50
-    with:
-      runs-on: >-
-        ${{ toJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
-        && github.event.pull_request.head.repo.full_name == github.repository
-        && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-        && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest') }}
-      pr-number: ${{ inputs.pr_number || '' }}
-      advisory-label: true
-      # The generated inventory is excluded. Hand-written migration SQL is counted.
-      exclude-extra: "migrations.lock"
-
   pr-size-weekly:
     name: pr-size-weekly
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')
     permissions:
       contents: read
       issues: read # Shared weekly tally reads size labels from merged PRs.

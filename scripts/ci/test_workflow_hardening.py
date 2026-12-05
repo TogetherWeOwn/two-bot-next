@@ -19,11 +19,10 @@ def workflow(name):
 
 
 class WorkflowHardeningTests(unittest.TestCase):
-    def test_pr_evidence_groups_only_main_pushes(self):
+    def test_pr_evidence_groups_prs_and_isolates_main_pushes(self):
         evidence = workflow("pr-evidence.yml")
         self.assertEqual(evidence["concurrency"], {
-            "group": "pr-evidence-${{ github.event_name == 'push' && 'main' || "
-                     "github.event.pull_request.number || github.sha }}",
+            "group": "pr-evidence-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
         })
         self.assertEqual(evidence["on"], {
@@ -187,8 +186,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         scopes = {
             "check.yml": {"job-inputs": {"actions": "read", "pull-requests": "read"}},
             "deploy-staging.yml": {"certify-promotion": {"actions": "read"}},
-            "pr-size.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"},
-                            "pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
+            "supply-chain.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"}},
+            "pr-size.yml": {"pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
             "production-migrate.yml": {"apply": {"actions": "read"}},
             "staging-migrate.yml": {"apply": {"actions": "read"}},
             "release.yml": {"attach-sbom": {"contents": "write"}},
