@@ -248,13 +248,16 @@ FULL_LEGS = [
 ]
 
 SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
-# Keep the guarded feeds, moderation, cutover and internal-event inventories
-# required even in focused plans, matching their former standalone runs.
+# Keep guarded DB inventories required in focused plans when their former
+# standalone runs covered every Rust candidate.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
     "core-channel_moderation",
     "core-feeds_store",
     "core-stream_live_store",
+    "discord-channel_moderation_runtime",
+    "discord-internal_channel_moderation",
+    "discord-mutation_429_proves_no_effect_channel",
     "cutover-legacy_verify_db",
     "cutover-legacy_tls_fence",
     "cutover-staging_migrate_db",

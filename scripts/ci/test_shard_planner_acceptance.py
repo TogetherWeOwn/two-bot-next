@@ -469,6 +469,9 @@ class ChangedCrateSelectionTests(unittest.TestCase):
             "core-feeds_store",
             "core-stream_live_store",
             "discord-internal_events",
+            "discord-channel_moderation_runtime",
+            "discord-internal_channel_moderation",
+            "discord-mutation_429_proves_no_effect_channel",
             "cutover-raid_list_db", "cutover-reengagement_list_db",
             "cutover-game_activity_report_db", "cutover-legacy_verify_db",
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",
@@ -640,7 +643,7 @@ class CheckoutDepthTests(unittest.TestCase):
             self.git(source, "branch", "topic")
             base = self.commit(source, "advance base", ["crates/core/src/base.rs"])
             self.git(source, "checkout", "--quiet", "topic")
-            self.commit(source, "topic change", ["crates/store/src/topic.rs"])
+            self.commit(source, "topic change", ["crates/discord/src/topic.rs"])
 
             for widened in (False, True):
                 with self.subTest(widened=widened):
@@ -671,7 +674,7 @@ class CheckoutDepthTests(unittest.TestCase):
                         self.assertEqual(expected["reason"],
                                          "workspace-wide change fails closed: rust-toolchain.toml")
                     else:
-                        self.assertIn("changed crates ['two-bot-store']", expected["reason"])
+                        self.assertIn("changed crates ['two-bot-discord']", expected["reason"])
                         self.assertLess(len(expected["legs"]), len(all_legs))
                     self.assertEqual(self.plan_at(shallow, f"{head}^1", head), expected)
 

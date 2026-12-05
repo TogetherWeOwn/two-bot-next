@@ -7092,6 +7092,8 @@ class WorkflowTests(unittest.TestCase):
         required_db_legs = [
             "core-feeds_store", "core-stream_live_store", "core-member_moderation_db",
             "core-channel_moderation", "discord-internal_events",
+            "discord-channel_moderation_runtime", "discord-internal_channel_moderation",
+            "discord-mutation_429_proves_no_effect_channel",
         ]
         plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
@@ -8115,6 +8117,34 @@ class WorkflowTests(unittest.TestCase):
                         step.get("run", ""), rf"--test\s+{target}\b",
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
+
+    def test_discord_channel_targets_are_gated_by_disposable_coverage_shards(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        coverage = jobs["coverage-shard"]
+        stores = jobs["ignored-db-stores"]
+        self.assertEqual(coverage["if"], stores["if"])
+        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
+        self.assertEqual(coverage["env"]["TWO_DATABASE_TLS"], "local-only")
+        service = coverage["services"]["agent-testdb"]
+        self.assertNotIn("ports", service)
+        self.assertEqual(
+            {key: service["env"].get(key) for key in
+             ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD")},
+            {"POSTGRES_USER": "agent_test", "POSTGRES_DB": "agent_test",
+             "POSTGRES_HOST_AUTH_METHOD": "trust"},
+        )
+        for target in (
+            "channel_moderation_runtime",
+            "internal_channel_moderation",
+            "mutation_429_proves_no_effect_channel",
+        ):
+            for job_id, job in jobs.items():
+                # coverage-archive-shard reuses the coverage-shard steps.
+                if job_id in ("coverage-shard", "coverage-archive-shard"):
+                    continue
+                with self.subTest(target=target, job=job_id):
+                    for step in job.get("steps", []):
+                        self.assertNotRegex(step.get("run", ""), rf"--test[ =]+{target}\b")
 
     def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
         jobs = self.workflows["check.yml"]["jobs"]

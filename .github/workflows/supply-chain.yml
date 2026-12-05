@@ -463,8 +463,8 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/release-parse/node_modules" node .github/scripts/commit-parse-guard.cjs pr
 
   # name pinned equal to the required-check context: `gitleaks` is required
-  # on main. Runs after pr-lint in the same workflow so the pair holds one
-  # runner slot at a time instead of two.
+  # on main. Runs alongside pr-lint in the same workflow so the exact-head
+  # cheap gate still waits for both jobs.
   #
   # Full-history gitleaks scan. Uses the gitleaks binary (the gitleaks-action
   # wrapper needs a paid licence for organizations), pinned by SHA-256. --redact
@@ -473,12 +473,9 @@ jobs:
   # with the base branch's allowlists, never its own (gitleaks-scan.sh).
   gitleaks:
     name: gitleaks
-    needs: pr-lint
-    # Never skipped: a skipped job passes a required check. An `edited` run
-    # shares the concurrency group above and can cancel the synchronize run's
-    # scan, so it must rescan the head itself; and a failed pr-lint (e.g. a
-    # bypassed squash title on main) must not leave a commit unscanned.
-    # Only a cancellation by a newer run in the group skips the scan.
+    # An `edited` run can cancel the synchronize run's scan, so every run
+    # must scan its head unless cancelled. A skipped job passes a required
+    # check, so the scan runs even when pr-lint fails.
     if: ${{ !cancelled() }}
     permissions:
       contents: read
