@@ -55,7 +55,7 @@ The `supply` output of `scripts/job-inputs.py` (the `job-inputs` job in
 `check.yml`) decides whether the `supply-chain` job runs on a draft, a
 behind pull request or a ready Markdown change eligible for affected checks.
 The full suite includes the scan for other ready, up-to-date PR heads,
-main pushes without verified tree reuse, the daily schedule, and manual
+main pushes without verified tree reuse, the Sunday schedule, and manual
 dispatch. An undecidable diff selects the scan.
 On PRs the scan is selected by Rust sources (`crates/`, `src/`), `sql/`,
 `.cargo/`, `tests/`, and `scripts/`. Each of those selects `rust`, except
