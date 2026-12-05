@@ -14306,7 +14306,9 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
 
     run("delete", vec![slot()]).await.unwrap();
     assert!(run("show", vec![slot()]).await.is_err());
-    two_bot_cutover::retention::handle_guild_delete(&db.pool, GUILD_S, None)
+    sqlx::query("INSERT INTO retention_guild_purge_queue (guild_id) VALUES ($1)")
+        .bind(GUILD_S)
+        .execute(&db.pool)
         .await
         .unwrap();
     assert!(run(
