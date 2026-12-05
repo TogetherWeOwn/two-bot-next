@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Some existing hook managers dispatch to this tracked hook themselves.
+[ "${TWO_BOT_PREPUSH_CHAINING:-}" != 1 ] || exit 0
+
 # The installed dispatcher is shared by linked worktrees. Older branches still
 # get their original hook until they incorporate the tracked gate.
 updates=$(mktemp)
@@ -11,5 +14,5 @@ if git cat-file -e HEAD:.githooks/pre-push 2>/dev/null ||
   scripts/prepush --push < "$updates"
 fi
 if [ -x "$0.previous" ]; then
-  "$0.previous" "$@" < "$updates"
+  TWO_BOT_PREPUSH_CHAINING=1 "$0.previous" "$@" < "$updates"
 fi

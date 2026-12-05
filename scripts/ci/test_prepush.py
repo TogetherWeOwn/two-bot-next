@@ -25,7 +25,9 @@ class PrepushTests(unittest.TestCase):
             previous = scratch / "old-hooks"
             previous.mkdir()
             legacy = previous / "pre-push"
-            legacy.write_text('#!/bin/sh\ncat > "$(git rev-parse --show-toplevel)/.git-hook-input"\n')
+            legacy.write_text(
+                '#!/bin/sh\ncat > .git-hook-input\n.githooks/pre-push "$@" < .git-hook-input\n'
+            )
             legacy.chmod(0o755)
             subprocess.run(["git", "init", "-q", "--bare", remote], check=True, timeout=10)
             subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True, timeout=10)
@@ -52,7 +54,8 @@ class PrepushTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn(b"refs/heads/candidate", (worktree / ".prepush-input").read_bytes())
             self.assertFalse((worktree / ".git-hook-input").exists())
-            entry.write_text('#!/bin/sh\ncat > .prepush-input\n')
+            entry.write_text('#!/bin/sh\ncat >> .prepush-input\n')
+            (worktree / ".prepush-input").unlink()
             git("commit", "-qam", "accept fixture", cwd=worktree)
             git("push", "origin", "candidate", cwd=worktree)
             self.assertEqual((worktree / ".git-hook-input").read_bytes(), (worktree / ".prepush-input").read_bytes())
