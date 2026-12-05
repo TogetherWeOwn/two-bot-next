@@ -1098,7 +1098,10 @@ async fn activation_boot_from_env_fixture() {
     let defs = runtime.router().publish_set(&[]).unwrap();
     let mut names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
     if expected == "narrowed" {
-        names.retain(|name| *name != two_bot_core::router::MOD_PREFLIGHT_COMMAND);
+        let preflight = two_bot_core::router::MOD_PREFLIGHT_COMMAND;
+        let paired = token == crate::activation::fixtures::LIVE_TOKEN;
+        assert_eq!(names.contains(&preflight), paired);
+        names.retain(|name| *name != preflight);
         assert_eq!(
             names,
             [

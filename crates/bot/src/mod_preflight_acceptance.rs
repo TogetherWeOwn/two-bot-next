@@ -1,6 +1,7 @@
 use super::*;
 use crate::activation::fixtures::LIVE_TOKEN;
 use serde_json::{json, Value};
+use twilight_model::channel::ChannelType;
 use two_bot_core::backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID as HOME};
 use two_bot_core::router::MOD_PREFLIGHT_COMMAND;
 
@@ -45,15 +46,7 @@ async fn invoke(
     event: &Interaction,
     docs: impl IntoIterator<Item = Value>,
 ) -> (String, Vec<RestRequest>) {
-    invoke_script(event, docs.into_iter().map(json_response)).await
-}
-
-fn json_response(doc: Value) -> RestResponse {
-    RestResponse {
-        status: 200,
-        body: Some(doc.to_string()),
-        delay: Duration::ZERO,
-    }
+    invoke_script(event, docs.into_iter().map(scripted_json)).await
 }
 
 async fn invoke_script(
@@ -111,8 +104,7 @@ async fn preflight_reports_only_the_four_effective_permissions_privately() {
         if admin {
             docs[0]["roles"][2]["permissions"] = json!("8");
             docs[4]["type"] = json!(5);
-            event.channel.as_mut().expect("channel").kind =
-                twilight_model::channel::ChannelType::GuildAnnouncement;
+            event.channel.as_mut().expect("channel").kind = ChannelType::GuildAnnouncement;
         }
         if timeout {
             docs[3]["communication_disabled_until"] = json!("2099-01-01T00:00:00Z");
@@ -159,7 +151,7 @@ async fn preflight_requires_corroboration_for_a_channel_discord_withholds() {
         if bot_admin {
             docs[0]["roles"][2]["permissions"] = json!("8");
         }
-        let reads = docs.into_iter().take(4).map(json_response);
+        let reads = docs.into_iter().take(4).map(scripted_json);
         let (reply, calls) = invoke_script(
             &event,
             reads.chain([RestResponse {
@@ -180,7 +172,7 @@ async fn preflight_requires_corroboration_for_a_channel_discord_withholds() {
 
 #[tokio::test]
 async fn preflight_withholds_evidence_when_the_read_budget_expires() {
-    let mut reads = evidence().map(json_response);
+    let mut reads = evidence().map(scripted_json);
     reads[4].delay = Duration::from_secs(8);
     let event = invocation();
     let (reply, calls) = tokio::time::timeout(Duration::from_secs(7), invoke_script(&event, reads))
@@ -222,13 +214,24 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
         assert!(!text.contains(" — "), "{text}");
         assert_eq!(calls.len(), 1);
     }
+    let mut wrong_app = event.clone();
+    wrong_app.application_id = Id::new(BOT);
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = activation_runtime(HOME.parse().expect("guild ID"), LIVE_TOKEN, origin);
+    runtime.on_interaction(&wrong_app).await;
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+    let mut thread = event.clone();
+    thread.channel.as_mut().expect("channel").kind = ChannelType::PublicThread;
     let mut options = event;
     if let Some(InteractionData::ApplicationCommand(command)) = &mut options.data {
         command
             .options
             .push(option("channel", CommandOptionValue::Integer(3456)));
     }
-    let (text, calls) = invoke(&options, []).await;
-    assert!(text.contains("no options"));
-    assert_eq!(calls.len(), 2);
+    for unsupported in [options, thread] {
+        let (text, calls) = invoke(&unsupported, []).await;
+        assert!(text.contains("no options"));
+        assert_eq!(calls.len(), 2);
+    }
 }

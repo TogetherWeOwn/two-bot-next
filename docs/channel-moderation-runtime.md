@@ -55,6 +55,8 @@ Overlapping READY/RESUMED syncs coalesce while publication is in progress. A sco
 when the shard exits or its supervisor cancels it. Interrupted channel work
 retains durable uncertainty; cancellation never releases an ambiguous effect.
 
+## Private inspection before acting
+
 `/mod-preflight` privately reports the bot's View Channel, Read Message History,
 Manage Messages, and Manage Channels permissions in the invoking text or
 announcement channel. The paired TWO home and staging bots use fresh Discord
