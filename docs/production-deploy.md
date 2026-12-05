@@ -1528,21 +1528,25 @@ When `catalogue-production` is available, retain the fingerprint comparison
 for the serving Music SHA. Verify catalogue search and playback of an
 admitted track during the launch smoke.
 
-**First-launch rollback:** restore the two-bot version with
-`TWO_MUSIC_ENABLED = "0"`, run `drain` on the live Music SHA, and confirm the
-player has exited. Keep forward promotions paused until `main` again declares
+**First-launch rollback:** verify `PRODUCTION_AUTO_PROMOTE_DISABLED=true`
+before dispatching the rollback and set it to `true` if needed. Restore the
+two-bot version with `TWO_MUSIC_ENABLED = "0"`, run `drain` on the live Music
+SHA, and confirm the player has exited. Keep automatic promotion disabled and
+hold explicit forward deploys until `main` again declares
 `TWO_MUSIC_ENABLED = "0"` and `MUSIC_POOL_SIZE = "0"`. Identity 1 stays
 provisioned for a later rollout.
 
-**Lyrics activation.** The `staging` and `production` GitHub Environments
-each use `TWO_MUSIC_LYRICS_ENABLED` to configure the Music and two-bot Worker
-uploads. Only `1` enables the Lyrics button and `/music lyrics`. Once the
-NNTune production endpoint passes its smoke test, set the variable to `1` for
-the intended environment and deploy both Workers through their protected
-workflows, with the Music Worker first when enabling lyrics. The deployments
-can reuse the qualified source SHAs through explicit dispatches. Record the
-setting and both serving version IDs. If a redeploy fails, use the protected
-recovery path and verify both effective flags before closing out.
+**Lyrics activation.** Set `TWO_MUSIC_LYRICS_ENABLED` only at the GitHub
+Environment level for `staging` or `production`. The protected Music and
+two-bot uploads pass `0` unless that setting is `1`. The Lyrics button and
+`/music lyrics` also require a build that includes the lyrics views and
+forwards the setting to the bot container. After qualifying that build and
+verifying the NNTune production lyrics endpoint, set the variable to `1` for
+the intended Environment and deploy both Workers through their protected
+workflows, with the Music Worker first. Explicit dispatches can reuse qualified
+source SHAs when the protected workflows admit them. Record the setting and
+both serving version IDs. If a redeploy fails, use the protected recovery path
+and verify both effective flags before closing out.
 
 ## 48-hour watch log (TOG-9699)
 
