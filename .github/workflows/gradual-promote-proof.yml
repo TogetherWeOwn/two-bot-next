@@ -126,7 +126,7 @@ jobs:
           worker-name: two-bot-next-gradual-proof
           version-tag: ${{ inputs.candidate_tag }}
           domain: ${{ inputs.domain }}
-          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          api-token: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           allow-indexable: "false"
           error-rate-gate: "true"
