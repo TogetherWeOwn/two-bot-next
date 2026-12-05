@@ -444,6 +444,7 @@ interface KeepalivePayload {
 }
 
 interface ReadinessState {
+  lastTaskId?: string;
   failures: number;
   firstFailureAt: number | null;
   alerted: boolean;
@@ -942,6 +943,7 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
 
 export class TwoBotContainer extends BotContainerRuntime<Env> {
   override defaultPort = containerPort(this.env.BOT_PORT);
+  // Class defaults feed every startup path; explicit envVars replace them.
   override envVars = containerEnvVars(this.env, this.defaultPort);
 
   private readonly ownership = new OwnershipFence(this.ctx.storage);
@@ -1312,7 +1314,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async scheduleStagingExpiry(expiresAt: number, mode: true | typeof AUTOMOD_STAGING_PURPOSE | null = null): Promise<void> {
     const [pending] = await this.listSchedules<typeof mode>("stagingExpiry");
-    // Persisted schedule times are in whole seconds. Ceil, never
+    // The pinned SDK persists schedule times in whole seconds. Ceil, never
     // floor an expiry: an early callback must not discard the only deadline.
     const when = Math.ceil(expiresAt / 1000);
     if (pending?.time === when && pending.payload === mode) return;
@@ -1368,7 +1370,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         await this.destroyInactive();
         return;
       }
-      await this.retainRunningContainer();
+      await this.retainAttachedContainer();
       await this.armKeepalive();
     });
   }
@@ -2349,7 +2351,6 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   /** Stale epochs drain without renewing, probing, notifying or rearming. */
   public async keepalive(payload: KeepalivePayload, schedule?: { taskId: string }): Promise<void> {
-    // Require a persisted task for the alarm callback.
     if (!schedule || this.keepaliveRunning) return;
     this.keepaliveRunning = true;
     try {
@@ -2394,8 +2395,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             }
             // Cap the keepalive /readyz read like the metrics scrape: a
             // compromised container controls this body, so an oversized answer
-            // is a failed probe, never a buffered parse. Drain small bodies
-            // fully so no upstream work remains after the alarm.
+            // is a failed probe, never a buffered parse. Small bodies still
+            // drain fully so no upstream work remains after the alarm.
             const body = await readBoundedText(res, MAX_PROBE_BODY_BYTES, probeSignal);
             if (probeSignal.aborted) {
               // A probe that only completed past its deadline is no evidence
@@ -2454,10 +2455,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             failedStep: probe.failure?.failedStep,
             errorCode: probe.failure?.errorCode,
           };
-          await this.recordReadiness(status, notifications, context);
+          await this.recordReadiness(schedule.taskId, status, notifications, context);
           await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
         } finally {
-          // Collapse duplicate chains, preserving unrelated schedules.
+          // Collapse duplicate chains, preserving unrelated SDK schedules.
           // No takeover can interleave with this owned callback's I/O.
           let successor = false;
           if (admitted) {
@@ -2492,7 +2493,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     return Math.max(1, Math.ceil(DEFAULT_UNREADY_SECONDS / this.keepaliveSeconds()));
   }
 
-  private async recordReadiness(status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
+  private async recordReadiness(taskId: string, status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
     const now = Date.now();
     const ready = status !== null && status >= 200 && status < 300;
     const threshold = this.unreadyAlertFailures();
@@ -2501,6 +2502,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     // protect this transition from interleaving read/modify/write calls.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#access-storage
     const previous = await this.ctx.storage.get<ReadinessState>(READINESS_KEY);
+    if (previous?.lastTaskId === taskId) return;
     const failures = ready ? 0 : (previous?.failures ?? 0) + 1;
     let event: ReadinessEvent | undefined;
     if (ready && previous?.alerted) {
@@ -2509,6 +2511,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       event = "container_unready_alert";
     }
     const state: ReadinessState = {
+      lastTaskId: taskId,
       failures,
       firstFailureAt: ready ? null : previous?.firstFailureAt ?? now,
       alerted: !ready && (previous?.alerted === true || event === "container_unready_alert"),
@@ -2885,7 +2888,6 @@ export function musicOutbound(request: Request, env: Env): Promise<Response> | R
   return forwardControl(request, env.MUSIC_CONTROL, "https://two-music.internal");
 }
 
-/** Loopback binding for the container's native HTTP intercept. */
 export class MusicOutbound extends WorkerEntrypoint<Env> {
   override fetch(request: Request): Promise<Response> | Response {
     return musicOutbound(request, this.env);

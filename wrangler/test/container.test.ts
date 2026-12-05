@@ -4144,7 +4144,7 @@ test("native runtime collapses old duplicate chains and ignores snapshotted stal
 
 for (const warm of [false, true]) {
   for (const status of [200, 503]) {
-    test(`native runtime ${warm ? "warm" : "cold"} alarm survives callback-name lookup failure (${status}) and eviction`, async (t) => {
+    test(`native runtime ${warm ? "warm" : "cold"} alarm deduplicates readiness after a successor lookup failure (${status}) and eviction`, async (t) => {
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
       t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
       const env = { ...WORKER_ENV, UNREADY_ALERT_FAILURES: "1" };
@@ -4158,30 +4158,32 @@ for (const warm of [false, true]) {
       }
       const exec = h.ctx.storage.sql.exec;
       t.mock.method(h.ctx.storage.sql, "exec", (query: string, ...bindings: (string | number | null)[]) => {
-        if (/SELECT \* FROM container_schedules WHERE callback =/.test(query)) {
+        if (query.startsWith("SELECT MIN(time)") && h.values.has("two-bot:readiness")) {
           throw new Error(`synthetic lookup failure ${LEGACY_WEBHOOK_URL}`);
         }
         return exec(query, ...bindings);
       });
       t.mock.timers.tick(60_000);
-      await fireContainerAlarm(t, h.bot);
+      await assert.rejects(h.bot.alarm(), /container alarm task failed/);
       assert.equal(h.values.get("two-bot:readiness")?.lastStatus, status);
       assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, 1);
-      assert.equal(h.pending().length, 1, "SDK must not delete the last monitoring task on lookup failure");
+      assert.equal(h.pending().length, 1, "keep the retryable task after lookup failure");
       assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
 
       // Resume using only the persisted task: no inbound request or onStart to
       // repair a lost chain, and no in-memory guard survives this eviction.
       const resumed = await harness(t, env, h.values, h.database);
+      resumed.setProbeStatus(status);
+      await fireContainerAlarm(t, resumed.bot);
+      assert.equal(resumed.values.get("two-bot:readiness")?.failures, status === 503 ? 1 : 0);
       resumed.setProbeStatus(200);
       await fireContainerAlarm(t, resumed.bot);
-      assert.equal(resumed.requests.filter((r) => r.pathname === "/readyz").length, 1);
+      assert.equal(resumed.requests.filter((r) => r.pathname === "/readyz").length, 2);
       assert.equal(resumed.values.get("two-bot:readiness")?.failures, 0);
       assert.equal(resumed.pending().length, 1);
       const events = [...h.logs, ...resumed.logs].filter((line) => line.startsWith("{"))
         .map((line) => JSON.parse(line))
-        .filter((event) => event.event !== "container_readyz_unhealthy"
-          && event.event !== "container_keepalive_probe_failed")
+        .filter(({ event }) => event === "container_unready_alert" || event === "container_unready_recovery")
         .map((event) => event.event);
       assert.deepEqual(events, status === 503
         ? ["container_unready_alert", "container_unready_recovery"] : []);
@@ -4265,10 +4267,18 @@ for (const status of [200, 503]) {
   test(`native runtime drains nonempty /readyz JSON (${status}) before the alarm ends`, async (t) => {
     const h = await harness(t, { KEEPALIVE_SECONDS: "60", UNREADY_ALERT_FAILURES: "1" });
     h.setProbeStatus(status);
-    const ready = Response.json({ ready: status === 200 }, { status });
+    const chunks = ['{"ready":', `${status === 200}}`];
+    let drained = false;
+    const ready = new Response(new ReadableStream({
+      pull(controller) {
+        const chunk = chunks.shift();
+        if (chunk !== undefined) controller.enqueue(new TextEncoder().encode(chunk));
+        else { drained = true; controller.close(); }
+      },
+    }, { highWaterMark: 0 }), { status, headers: { "content-type": "application/json" } });
     h.setProbeResponse((code, path) => path === "/readyz" ? ready : new Response(null, { status: code }));
     await tickKeepalive(h.bot);
-    assert.equal(ready.bodyUsed, true, "the native upstream body must be drained");
+    assert.equal(drained, true, "the native upstream body must be read through EOF");
     assert.equal(h.values.get("two-bot:readiness")?.lastStatus, status);
     assert.equal(h.values.get("two-bot:readiness")?.failures, status === 200 ? 0 : 1);
     assert.ok(!h.logs.some((line) => line.includes("probe_failed")));
