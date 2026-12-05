@@ -4,6 +4,7 @@ import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 const MAX_BODY_BYTES = 64 * 1024;
+const REVALIDATE_MS = 60_000;
 // Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
 const MAX_PAGE_UNITS = 1_600;
 export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded response.
@@ -14,7 +15,7 @@ type Cue = { t_ms: number; text: string };
 type Found = { kind: "found"; synced: Cue[]; plain: string };
 export type Lyrics = Found | { kind: "none" } | { kind: "unavailable" };
 type DisplayLyrics = { lyrics: Lyrics; refresh?: { after: number; read: () => Promise<DisplayLyrics> } };
-type CachedLyrics = { lyrics: Lyrics; policy: string; tag: string };
+type ValidatedLyrics = { lyrics: Found; tag: string };
 export type LyricsEnv = NntuneEnv & { TWO_MUSIC_LYRICS_ENABLED?: string };
 export type PlaybackPosition = { track: string; positionMs: number };
 const NONE = { kind: "none" } as const;
@@ -59,33 +60,25 @@ function cooldown(env: LyricsEnv, header: string | null) {
   if (Number.isSafeInteger(until)) retryUntil.set(env, Math.max(retryUntil.get(env) ?? 0, until));
 }
 
-function cachePolicy(headers: Headers, previous?: CachedLyrics) {
-  const policy = headers.get("cache-control") ?? previous?.policy ?? "";
-  const tag = headers.get("etag") ?? previous?.tag ?? "";
-  const directives = new Map(policy.toLowerCase().split(",").map((part) => {
-    const [name, value] = part.trim().split("=", 2);
-    return [name?.trim(), value?.trim()] as const;
-  }));
-  if (directives.has("no-store") || headers.get("vary")?.split(",").some((v) => v.trim() === "*")
-    || !/^"[\x21\x23-\x7e]{0,256}"$/.test(tag)) return;
-  const maxAge = /^(?:"(\d+)"|(\d+))$/.exec(directives.get("max-age") ?? "");
-  const seconds = Number(maxAge?.[1] ?? maxAge?.[2] ?? "0");
-  const now = Date.now();
-  const age = Math.max(0, Number(headers.get("age")) || 0, (now - Date.parse(headers.get("date") ?? "")) / 1_000 || 0);
-  const freshness = directives.has("no-cache") ? 0 : Math.min(seconds, 86_400) - age;
-  const after = now + Math.max(15, freshness) * 1_000;
-  return { policy, tag, after };
+function reusableTag(headers: Headers, previousTag?: string): string | undefined {
+  const tag = headers.get("etag") ?? previousTag;
+  if (!tag || !/^"[\x21\x23-\x7e]{0,256}"$/.test(tag) || (previousTag && tag !== previousTag)) return;
+  const directives = headers.get("cache-control")?.toLowerCase().split(",");
+  if (directives?.some((part) => part.split("=", 1)[0]?.trim() === "no-store")
+    || headers.get("vary")?.split(",").some((part) => part.trim() === "*")) return;
+  return tag;
 }
 
 /** Revalidate only within the display that owns the response. */
 export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<DisplayLyrics> {
   const id = track.toLowerCase();
-  const read = async (previous?: CachedLyrics): Promise<DisplayLyrics> => {
+  const read = async (previous?: ValidatedLyrics): Promise<DisplayLyrics> => {
     if (!lyricsEnabled(env) || !TRACK_ID.test(id) || Date.now() < (retryUntil.get(env) ?? 0)) return { lyrics: UNAVAILABLE };
     try {
       const { base, headers } = nntuneApi(env);
       if (previous) headers["if-none-match"] = previous.tag;
       const signal = AbortSignal.timeout(4_000);
+      const after = Date.now() + REVALIDATE_MS;
       const response = await fetch(new URL(`/v1/tracks/${id}/lyrics`, base), {
         headers, redirect: "manual", cache: "no-store", signal,
       });
@@ -96,7 +89,7 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         else console.warn("music_lyrics_http_error", response.status);
         return { lyrics: UNAVAILABLE };
       }
-      let lyrics = validated?.lyrics;
+      let lyrics: Lyrics | undefined = validated?.lyrics;
       if (!lyrics) {
         const bytes = await boundedBody(response, MAX_BODY_BYTES, signal);
         if (!bytes) {
@@ -110,10 +103,10 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         }
         lyrics = decode(data, id);
       }
-      const cache = cachePolicy(response.headers, validated);
-      return cache
-        ? { lyrics, refresh: { after: cache.after, read: () => read({ lyrics, ...cache }) } }
-        : { lyrics };
+      if (lyrics.kind !== "found" || !lyrics.synced.length) return { lyrics };
+      // Recheck the takedown decision on the same schedule regardless of HTTP freshness.
+      const tag = reusableTag(response.headers, validated?.tag);
+      return { lyrics, refresh: { after, read: () => read(tag ? { lyrics, tag } : undefined) } };
     } catch {
       console.warn("music_lyrics_response_unavailable");
       return { lyrics: UNAVAILABLE };
@@ -196,9 +189,10 @@ export async function followLyrics(
   let shown: string | undefined;
   while (Date.now() < until) {
     let current = await read();
+    if (Date.now() >= until) return;
     if (current?.track === initial.track && shown !== undefined && display.refresh && Date.now() >= display.refresh.after) {
       display = await display.refresh.read();
-      current = await read();
+      if (display.lyrics.kind === "found") current = await read();
     }
     if (Date.now() >= until) return;
     const positionMs = current?.track === initial.track ? current.positionMs : undefined;

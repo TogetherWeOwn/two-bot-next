@@ -292,10 +292,9 @@ pub fn expected_registry() -> Value {
     let reopen = serde_json::to_value(
         CommandDefinition::new("reopen", REOPEN_DESCRIPTION).options(vec![CommandOption::new(
             "kind",
-            "Which picker to reopen.",
+            "Which picker to reopen. Omit to use the current onboarding mode.",
             CommandOptionType::String,
         )
-        .required()
         .choices(vec![
             CommandChoice {
                 name: "Games".to_owned(),

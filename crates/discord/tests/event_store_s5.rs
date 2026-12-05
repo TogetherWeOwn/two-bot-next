@@ -22,10 +22,9 @@
 //!   new free-form column fails the suite; the insert helpers bind ids only,
 //!   and a sentinel row-scan pins that binding.
 //!
-//! Routing: these tests run in the `ignored db (stores)` CI lane and are
-//! skipped in the nightly broad sweep to avoid a double run. DB tests run
-//! only against the disposable test database (`TestDatabase` refuses
-//! anything but agent-testdb), never staging or production.
+//! The non-ignored coverage sweep runs these tests. The database fixtures
+//! require the disposable agent-testdb service. The nightly broad sweep
+//! skips these tests to avoid a second run.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};
@@ -321,8 +320,6 @@ async fn stored_row(pool: &PgPool, key: &str) -> Vec<String> {
 /// S5 AC 1a: a MESSAGE_UPDATE fixture persists message, channel, guild and
 /// author ids plus timestamps only — with NO message body, NO embeds and NO
 /// attachments.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_message_update_persists_ids_without_body() {
     let db = TestDb::new().await;
@@ -373,8 +370,6 @@ async fn event_store_s5_message_update_persists_ids_without_body() {
 /// S5 AC 1b: a MESSAGE_DELETE fixture persists message, channel and guild ids
 /// plus timestamps — the delete dispatch names ids only, so the capture holds
 /// no body by construction.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_message_delete_persists_ids_only() {
     let db = TestDb::new().await;
@@ -419,8 +414,6 @@ async fn event_store_s5_message_delete_persists_ids_only() {
 /// S5 AC 1c: MESSAGE_REACTION_ADD / REMOVE fixtures persist message, channel,
 /// guild and user ids plus the emoji id/name reference only — with NO message
 /// body.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_reaction_add_remove_persist_emoji_refs_only() {
     let db = TestDb::new().await;
@@ -485,8 +478,6 @@ async fn event_store_s5_reaction_add_remove_persist_emoji_refs_only() {
 /// S5 AC 2: a MESSAGE_DELETE_BULK dispatch fans out to one row per deleted id
 /// under a shared dedup prefix, and redelivery of the same bulk inserts
 /// nothing (`ON CONFLICT DO NOTHING` per id).
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_bulk_delete_fans_out_one_row_per_id() {
     let db = TestDb::new().await;
@@ -546,8 +537,6 @@ async fn event_store_s5_bulk_delete_fans_out_one_row_per_id() {
 /// S5 AC 3: a unicode (non-custom) reaction stores its emoji as an enum/id
 /// reference only — NULL custom id plus the codepoint reference — never raw
 /// message text.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_unicode_reaction_stores_enum_ref_only() {
     let db = TestDb::new().await;
@@ -601,8 +590,6 @@ async fn event_store_s5_unicode_reaction_stores_enum_ref_only() {
 /// S5 AC 4 (privacy fence): the table holds only reviewed slice columns, and a
 /// fixture carrying message-body, embed and attachment payload persists its
 /// ids only.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s5_privacy_tripwire_rejects_message_bodies() {
     let db = TestDb::new().await;

@@ -100,7 +100,7 @@ class CoverageMetadataCompletenessTests(unittest.TestCase):
             if affected.intersection(leg["crates"])
         }
         self.assertCountEqual(result["legs"], expected)
-        self.assertLess(expected, {leg["id"] for leg in PLANNER.FULL_LEGS})
+        # Dependency selection can reach the full inventory without widening.
         self.assertEqual(len(result["shards"]), 4)
         self.assertCountEqual(
             [leg for shard in result["shards"] for leg in shard], expected,
@@ -164,22 +164,28 @@ class CoverageMetadataCompletenessTests(unittest.TestCase):
 
     def transitive_only_metadata(self, with_ids):
         metadata = complete_metadata(with_ids)
-        # Route store <- discord <- cutover <- bot. Dedicated cutover legs
-        # now require transitive traversal; there is no direct cutover/store
-        # edge that could let a one-hop-only implementation pass.
+        # Route store <- cutover <- discord. The optional Discord legs
+        # require transitive traversal because the cutover legs always run.
+        replaced = {package_id("two-bot-store"), package_id("two-bot-discord")}
+        dependencies = {
+            package_id("two-bot-discord"): "two-bot-cutover",
+            package_id("two-bot-cutover"): "two-bot-store",
+        }
         for node in metadata["resolve"]["nodes"]:
             node["deps"] = [dep for dep in node["deps"]
-                            if dep["pkg"] != package_id("two-bot-store")]
-            if node["id"] == package_id("two-bot-discord"):
+                            if dep["pkg"] not in replaced]
+            if dependency := dependencies.get(node["id"]):
                 node["deps"].append({
-                    "name": "two-bot-store", "pkg": package_id("two-bot-store"),
+                    "name": dependency, "pkg": package_id(dependency),
                     "dep_kinds": [{"kind": None, "target": None}],
                 })
         return metadata
 
     def test_complete_transitive_graph_api_keeps_direct_edges(self):
         expected = copy.deepcopy(EXPECTED_REVERSE)
-        expected["two-bot-store"] = {"two-bot-discord"}
+        expected["two-bot-store"] = {"two-bot-cutover"}
+        expected["two-bot-cutover"] = {"two-bot-discord", "two-bot"}
+        expected["two-bot-discord"] = set()
         for with_ids in (False, True):
             with self.subTest(with_ids=with_ids):
                 self.assertEqual(

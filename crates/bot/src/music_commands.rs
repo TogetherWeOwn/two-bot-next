@@ -26,7 +26,9 @@ use twilight_gateway::Event;
 use twilight_model::application::command::{
     CommandOptionChoice, CommandOptionChoiceValue, CommandOptionType,
 };
-use twilight_model::application::interaction::application_command::CommandOptionValue as Value;
+use twilight_model::application::interaction::application_command::{
+    CommandDataOption, CommandOptionValue as Value,
+};
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::message::Embed;
 use twilight_model::guild::Permissions;
@@ -34,11 +36,12 @@ use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
 use two_bot_core::commands::{
-    MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES, MUSIC_QUEUE_POSITIONS, MUSIC_SEEK_MAX_SECONDS,
+    MUSIC_PLAYLIST_PAGES, MUSIC_QUERY_MAX, MUSIC_QUEUE_PAGES, MUSIC_QUEUE_POSITIONS,
+    MUSIC_SEEK_MAX_SECONDS,
 };
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
-use two_bot_cutover::music_member::{self, MusicWrite};
+use two_bot_cutover::music_member::{self, MusicWrite, PlaylistWrite};
 use two_bot_discord::brand::{ephemeral_reply_embed, EmbedKind};
 use two_bot_discord::voice_rooms::{RoomHttp, RoomHttpError};
 
@@ -50,6 +53,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
 const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
+const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -96,6 +100,7 @@ pub enum Control {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Done,
+    PoolBusy,
     NowPlaying(Option<Song>),
     Queue {
         page: u32,
@@ -123,6 +128,69 @@ pub enum AutoplayMode {
 pub enum FavoriteRemoval {
     One(String),
     All,
+}
+
+#[derive(Debug)]
+pub enum PlaylistCommand {
+    List(usize),
+    Rename(i64, Secret<String>),
+    Delete(i64),
+    AddSong(Invocation, Secret<String>),
+}
+
+impl PlaylistCommand {
+    fn parse(
+        group: &str,
+        sub: &CommandDataOption,
+        invocation: impl FnOnce() -> Option<Invocation>,
+    ) -> Option<Result<Self, &'static str>> {
+        let Value::SubCommand(options) = &sub.value else {
+            return None;
+        };
+        let value = |name| {
+            options
+                .iter()
+                .find_map(|opt| (opt.name == name).then_some(&opt.value))
+        };
+        let name = || {
+            let Value::String(name) = value("name")? else {
+                return None;
+            };
+            Some(
+                music_member::playlist_name(&Secret::new(name.as_str()))
+                    .map(|name| Secret::new(name.to_owned()))
+                    .map_err(|_| "Use a visible playlist name of up to 100 characters."),
+            )
+        };
+        let id = || {
+            let Value::String(id) = value("id")? else {
+                return None;
+            };
+            let parsed = (id.len() <= 19 && id.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| id.parse::<i64>().ok().filter(|id| *id > 0))
+                .flatten();
+            Some(parsed.ok_or("Use an ID from /music playlist list."))
+        };
+        match (group, sub.name.as_str(), options.len()) {
+            ("playlist", "list", 0) => Some(Ok(Self::List(1))),
+            ("playlist", "list", 1) => match value("page")? {
+                Value::Integer(page) if (1..=MUSIC_PLAYLIST_PAGES).contains(page) => {
+                    Some(Ok(Self::List(usize::try_from(*page).ok()?)))
+                }
+                _ => None,
+            },
+            ("playlist", "rename", 2) => {
+                let name = name()?;
+                Some(id()?.and_then(|id| name.map(|name| Self::Rename(id, name))))
+            }
+            ("playlist", "delete", 1) => Some(id()?.map(Self::Delete)),
+            ("add", "song", 1) => Some(name()?.and_then(|name| {
+                let at = invocation().ok_or("Join a voice channel first.")?;
+                Ok(Self::AddSong(at, name))
+            })),
+            _ => None,
+        }
+    }
 }
 
 /// The guild's music settings as the music Worker holds them after a change.
@@ -159,6 +227,15 @@ pub trait MusicControl: Send + Sync {
         _interaction: u64,
         _removal: FavoriteRemoval,
     ) -> Pending<'_, ()> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+    fn playlist(
+        &self,
+        _guild: u64,
+        _member: u64,
+        _interaction: u64,
+        _command: PlaylistCommand,
+    ) -> Pending<'_, String> {
         Box::pin(async { Err(ControlError::Unavailable) })
     }
 }
@@ -299,6 +376,56 @@ enum SessionReadback {
 }
 
 impl MusicControl for SignedMusic {
+    fn playlist(
+        &self,
+        guild: u64,
+        member: u64,
+        interaction: u64,
+        command: PlaylistCommand,
+    ) -> Pending<'_, String> {
+        Box::pin(async move {
+            let pool = self
+                .member_store
+                .as_ref()
+                .ok_or(ControlError::Unavailable)?;
+            let guild = guild.to_string();
+            let member = member.to_string();
+            let recording;
+            let (write, saved, refused) = match &command {
+                PlaylistCommand::List(page) => {
+                    let list = music_member::playlists(pool, &guild, &member, interaction);
+                    let rows = playlist_store("list", list).await?;
+                    return Ok(playlist_page(&rows, *page));
+                }
+                PlaylistCommand::Rename(id, name) => (
+                    PlaylistWrite::Rename(*id, Secret::new(name.expose().as_str())),
+                    "Playlist renamed.",
+                    "Playlist unavailable or the new name is already in use.",
+                ),
+                PlaylistCommand::Delete(id) => (
+                    PlaylistWrite::Delete(*id),
+                    "Playlist deleted.",
+                    "Playlist unavailable.",
+                ),
+                PlaylistCommand::AddSong(at, name) => {
+                    recording = match self.control(at.clone(), Control::NowPlaying).await? {
+                        Reply::NowPlaying(Some(song)) if is_mbid(&song.mbid) => [song.mbid],
+                        Reply::NowPlaying(None) => return Ok("Nothing is playing.".into()),
+                        _ => return Err(ControlError::Unavailable),
+                    };
+                    (
+                        PlaylistWrite::Append(Secret::new(name.expose().as_str()), &recording),
+                        "Song saved to your playlist.",
+                        "Your playlist or collection is full.",
+                    )
+                }
+            };
+            let write = music_member::write_playlist(pool, &guild, &member, interaction, write);
+            let result = playlist_store("write", write).await?;
+            Ok(if result { saved } else { refused }.into())
+        })
+    }
+
     fn remove_favorites(
         &self,
         guild: u64,
@@ -386,7 +513,8 @@ impl MusicControl for SignedMusic {
 
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
         Box::pin(async move {
-            let (path, budget) = if matches!(control, Control::Play(_) | Control::PlayNext(_)) {
+            let play = matches!(control, Control::Play(_) | Control::PlayNext(_));
+            let (path, budget) = if play {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
                 ("/internal/session/control", SESSION_TIMEOUT)
@@ -491,9 +619,20 @@ impl MusicControl for SignedMusic {
                     .send(path, body)
                     .await
                     .ok_or(ControlError::Unavailable)?;
-                (response.status() == hyper::StatusCode::NO_CONTENT)
-                    .then_some(Reply::Done)
-                    .ok_or(ControlError::Unavailable)
+                match response.status() {
+                    hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
+                    hyper::StatusCode::OK if play => {
+                        let body = Limited::new(response.into_body(), PLAY_POOL_BUSY.len())
+                            .collect()
+                            .await
+                            .map_err(|_| ControlError::Unavailable)?
+                            .to_bytes();
+                        (body.as_ref() == PLAY_POOL_BUSY)
+                            .then_some(Reply::PoolBusy)
+                            .ok_or(ControlError::Unavailable)
+                    }
+                    _ => Err(ControlError::Unavailable),
+                }
             })
             .await
             .unwrap_or(Err(ControlError::Unavailable))
@@ -507,6 +646,7 @@ enum Job {
     /// A staff change, or `None` when the member lacks Manage Server.
     Configure(Option<Setting>),
     RemoveFavorites(u64, u64, FavoriteRemoval),
+    Playlist(u64, u64, Result<PlaylistCommand, &'static str>),
 }
 
 /// Owns `/music` and its autocomplete for the configured guild.
@@ -572,7 +712,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         let jobs = Arc::clone(&self.jobs);
         // Autocomplete takes two slots at once and keeps one, so a command can still answer.
         let permit = match job {
-            Job::Run(..) | Job::Configure(_) | Job::RemoveFavorites(..) => {
+            Job::Run(..) | Job::Configure(_) | Job::RemoveFavorites(..) | Job::Playlist(..) => {
                 jobs.try_acquire_owned().ok()
             }
             Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
@@ -605,6 +745,27 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         let sub = data.options.first().filter(|_| one)?;
         if sub.name == "lyrics" && !self.lyrics {
             return None;
+        }
+        let invocation = || {
+            let member = interaction.member.as_ref()?;
+            let member_id = member.user.as_ref()?.id;
+            cache.voice_state(member_id, guild).map(|state| Invocation {
+                guild_id: guild.get(),
+                channel_id: state.channel_id().get(),
+                member_id: member_id.get(),
+                roles: member.roles.iter().map(|role| role.get()).collect(),
+                requested_at_ms: Some((interaction.id.get() >> 22) + DISCORD_EPOCH_MS),
+            })
+        };
+        if let Value::SubCommandGroup(options) = &sub.value {
+            let (InteractionType::ApplicationCommand, [action]) =
+                (interaction.kind, options.as_slice())
+            else {
+                return None;
+            };
+            let member = interaction.member.as_ref()?.user.as_ref()?;
+            let command = PlaylistCommand::parse(&sub.name, action, invocation)?;
+            return Some(Job::Playlist(guild.get(), member.id.get(), command));
         }
         let Value::SubCommand(options) = &sub.value else {
             return None;
@@ -734,16 +895,8 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             }),
             _ => return None,
         };
-        let member = interaction.member.as_ref()?;
-        let member_id = member.user.as_ref()?.id;
-        let at = cache.voice_state(member_id, guild).map(|state| Invocation {
-            guild_id: guild.get(),
-            channel_id: state.channel_id().get(),
-            member_id: member_id.get(),
-            roles: member.roles.iter().map(|role| role.get()).collect(),
-            requested_at_ms: Some((interaction.id.get() >> 22) + DISCORD_EPOCH_MS),
-        });
-        Some(Job::Run(at, control))
+        interaction.member.as_ref()?.user.as_ref()?;
+        Some(Job::Run(invocation(), control))
     }
 
     async fn run(
@@ -814,6 +967,12 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                     .await
                     .to_owned()
             }
+            Job::Playlist(_, _, Err(message)) => message.into(),
+            Job::Playlist(guild, member, Ok(command)) => {
+                music.playlist(guild, member, interaction.id.get(), command)
+                    .await
+                    .unwrap_or_else(|_| "Couldn't confirm the playlist request. Check your playlists before trying again.".into())
+            }
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
@@ -833,6 +992,35 @@ fn lyrics_embed(result: Option<Result<Reply, ControlError>>) -> Embed {
         _ => "Lyrics unavailable right now",
     };
     ephemeral_reply_embed(EmbedKind::Default, "Music", text.to_owned())
+}
+
+fn playlist_page(rows: &[music_member::Playlist], requested: usize) -> String {
+    use std::fmt::Write as _;
+    // Eight 100-character names fit even after escaping or UTF-16 expansion.
+    const PER_PAGE: usize = 8;
+    if rows.is_empty() {
+        return "You have no playlists in this server.".into();
+    }
+    let pages = rows.len().div_ceil(PER_PAGE);
+    let page = requested.clamp(1, pages);
+    let mut text = format!("Your playlists · page {page} of {pages}");
+    for row in rows.iter().skip((page - 1) * PER_PAGE).take(PER_PAGE) {
+        let _ = write!(text, "\n`{}` · {}", row.id, escape(row.name.expose()));
+    }
+    text
+}
+
+async fn playlist_store<T>(
+    operation: &'static str,
+    query: impl Future<Output = Result<Result<T, music_member::WriteRefusal>, sqlx::Error>>,
+) -> Result<T, ControlError> {
+    let failure = match tokio::time::timeout(TIMEOUT, query).await {
+        Ok(Ok(result)) => return result.map_err(|_| ControlError::Unavailable),
+        Ok(Err(_)) => "database error",
+        Err(_) => "timeout",
+    };
+    tracing::warn!(operation, failure, "private playlist store request failed");
+    Err(ControlError::Unavailable)
 }
 
 fn choice(song: Song) -> Option<CommandOptionChoice> {
@@ -946,6 +1134,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
+        Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),

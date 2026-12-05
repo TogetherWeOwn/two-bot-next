@@ -12,7 +12,7 @@
 //! discoverable self-service command:
 //!
 //! - name `reopen`, open to every member (no permission gate, like `/privacy`);
-//! - one required string option `kind` with exactly the choices `games` and
+//! - one optional string option `kind` with exactly the choices `games` and
 //!   `session` (no other-member target, no other options);
 //! - guild-only, always published (routing never refuses for enablement; the
 //!   handler gives no-effect guidance for disabled/unavailable kinds after
@@ -91,7 +91,7 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
 }
 
 // RED at baseline: no definition named `reopen` publishes, so there is no
-// option shape to check. The shape is the invocation contract: one required
+// option shape to check. The shape is the invocation contract: one optional
 // `kind` choice (games/session), nothing else — in particular no
 // other-member target and no role-management surface.
 #[test]
@@ -128,7 +128,11 @@ fn reopen_publishes_with_a_kind_option_and_no_target() {
         CommandOptionType::String.as_u8(),
         "kind is a string choice, not a user/channel/role picker"
     );
-    assert_eq!(kind.required, Some(true), "kind is required");
+    let wire = serde_json::to_value(def).expect("reopen serializes for publication");
+    assert!(
+        wire["options"][0].get("required").is_none(),
+        "kind is optional in the published command"
+    );
     let values: HashSet<_> = kind.choices.iter().map(|c| c.value.as_str()).collect();
     assert_eq!(
         values,

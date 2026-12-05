@@ -29,7 +29,7 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || !["/heartbeat", "/occupancy", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates"].includes(pathname)
+  if (request.method !== "POST" || search || !["/heartbeat", "/occupancy", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates", "/autoplay/similar"].includes(pathname)
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
@@ -101,10 +101,10 @@ export class MusicBot extends Container<MusicEnv> {
   static async #launch(bot: MusicBot, session: Session): Promise<void> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
-    const accent = !session.qualification && bot.env.MUSIC_PLACEHOLDER_IMAGE_URL
+    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
+    const accent = card
       ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
       : "state";
-    const card = session.qualification ? undefined : cardEnv(bot.env, session.identity, accent);
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -130,7 +130,7 @@ export class MusicBot extends Container<MusicEnv> {
         abort: AbortSignal.timeout(QUALIFICATION_START_MS),
       } } : {}),
       startOptions: { envVars: {
-        ...card,
+        ...(card ? { ...card, MUSIC_CARD_ACCENT: accent } : {}),
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
@@ -404,15 +404,25 @@ export class MusicBot extends Container<MusicEnv> {
     if (path === "/autoplay/revision") return privateJson(await revision());
     const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     const callback = this.env.TWO_BOT;
-    if (!token || !callback) return refused();
-    const input = { room: session, token, callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" };
+    const input = token && callback ? { room: session, token, callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" } : undefined;
+    const similarEnabled = this.env.MUSIC_SIMILAR_AUTOPLAY === "1";
     try {
+      if (path === "/autoplay/similar" && similarEnabled) return await MusicBot.#commitSimilar(this, session, request);
       if (path === "/autoplay/candidates") {
         const enabled = await revision();
-        if (enabled === null) return refused();
-        return await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled);
+        if (enabled !== null) {
+          return input ? await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled) : refused();
+        }
+        const seed = request.headers.get("x-music-seed");
+        if (!similarEnabled || !seed) return refused();
+        const similarRevision = () => guild.autoplayRevision(session.identity, epoch, "similar");
+        const switch_revision = await similarRevision();
+        if (switch_revision === null) return refused();
+        const similar = await this.env.CATALOGUE.getByName("nntune").sameArtist(seed);
+        return similar && this.stopped < epoch && await similarRevision() === switch_revision
+          ? privateJson({ switch_revision, similar }) : refused();
       }
-      if (path !== "/autoplay") return refused();
+      if (path !== "/autoplay" || !input) return refused();
       const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
       const { confirmation, switch_revision } = JSON.parse(new TextDecoder().decode(body));
       if (confirmation.guild_id !== session.guild || typeof confirmation.user_id !== "string"
@@ -441,6 +451,34 @@ export class MusicBot extends Container<MusicEnv> {
       return privateJson({ attempt_id, show_name, display_name });
     } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
     return refused();
+  }
+
+  static async #commitSimilar(bot: MusicBot, session: Stored, request: Request): Promise<Response> {
+    const { guild, identity, epoch } = session;
+    const refused = () => new Response(null, { status: 409 });
+    const body = await boundedBody(request, 512, AbortSignal.timeout(AUTOPLAY_TURN_MS));
+    if (!body) return refused();
+    const { switch_revision, queue_revision, recording_mbid, duration_ms } = JSON.parse(new TextDecoder().decode(body));
+    if (!Number.isSafeInteger(queue_revision) || queue_revision < 0 || !Number.isSafeInteger(duration_ms)
+      || typeof recording_mbid !== "string") return refused();
+    const owner = bot.env.GUILD_MUSIC.getByName(guild);
+    const attempt = crypto.randomUUID().replaceAll("-", "");
+    const expires = await owner.admitAutoplay(guild, identity, epoch, switch_revision, attempt, "similar");
+    const live = await MusicBot.#session(bot);
+    const container = bot.ctx.container;
+    const remaining = (expires ?? 0) - Date.now();
+    if (remaining <= 0 || live?.epoch !== epoch || live.key !== session.key || live.phase !== "running"
+      || bot.stopped >= epoch || !container?.running) return refused();
+    // Keep the guild turn through the actor's queue commit, or through its deadline on an uncertain reply.
+    const response = await container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
+      method: "POST", signal: AbortSignal.timeout(remaining),
+      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
+      body: JSON.stringify({ action: "commit_similar", queue_revision, recording_mbid, duration_ms }),
+    });
+    await response.body?.cancel();
+    if (response.status !== 204) return refused();
+    await owner.settleAutoplay(identity, epoch, attempt);
+    return new Response(null, { status: 204 });
   }
 
   async reserveAutoplay(epoch: number, body: string, expires: number): Promise<boolean> {

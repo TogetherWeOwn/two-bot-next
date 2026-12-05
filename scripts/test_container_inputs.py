@@ -25,6 +25,8 @@ SPEC.loader.exec_module(inputs)
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_YML = ROOT / ".github/workflows/check.yml"
+FUZZ_TARGET = "fuzz/fuzz_targets/custom_command_template.rs"
+FUZZ_SEED = "fuzz/corpus/custom_command_template/seed-fixture"
 
 
 def local_package_id(crate):
@@ -81,6 +83,7 @@ class SelectionTests(unittest.TestCase):
     def test_image_sources_always_build(self):
         build = [
             "Dockerfile", ".dockerignore", "Cargo.toml", "Cargo.lock",
+            "fuzz/Cargo.toml", "fuzz/Cargo.lock",
             "rust-toolchain.toml", "deny.toml", "migrations.lock",
             "wrangler/wrangler.toml",
             "crates/core/src/lib.rs", "crates/bot/src/main.rs",
@@ -208,6 +211,34 @@ class SelectionTests(unittest.TestCase):
                 bot["dependencies"] = [dependency]
                 with self.assertRaisesRegex(ValueError, "Cargo.lock dependency"):
                     reachable_locked_packages(packages, ("bot", "1.0.0", None))
+
+    def test_root_docker_context_excludes_fuzz_targets_and_corpus(self):
+        root_ignore = ROOT / ".dockerignore"
+        _, rules, following = root_ignore.read_bytes().rpartition(b"\nfuzz/fuzz_targets\nfuzz/corpus\n")
+        self.assertTrue(rules)
+        self.assertEqual([line for line in following.splitlines() if line.strip().startswith(b"!")],
+                         [b"!crates/core/tests/reference_docs.rs"])
+        self.assertFalse((ROOT / "Dockerfile.dockerignore").exists())
+        self.assertFalse((ROOT / "Dockerfile.dockerignore").is_symlink())
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        self.assertIn("fuzz", workspace["exclude"])
+        self.assertNotIn("fuzz", workspace["members"])
+        self.assertFalse(any(source.startswith("fuzz/")
+                             for source in inputs.dockerfile_dependency_sources()))
+
+    def test_only_canonical_fuzz_targets_and_seed_paths_qualify(self):
+        for path in (FUZZ_TARGET, FUZZ_SEED, "fuzz/corpus/another_target/subdir/seed.bin"):
+            with self.subTest(path=path):
+                self.assertTrue(inputs.is_fuzz_source_or_seed(path))
+        for path in (
+            "fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/build.rs", "fuzz/src/main.rs",
+            "fuzz/fuzz_targets/build.toml", "fuzz/fuzz_targets-old/target.rs",
+            "fuzz/corpus/seed-at-corpus-root", "fuzz/corpus-backup/target/seed-one",
+            f"./{FUZZ_TARGET}", f" {FUZZ_TARGET}", f"{FUZZ_SEED}\ncopy",
+            f"{FUZZ_SEED}é", "fuzz/corpus/../other/seed-one",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(inputs.is_fuzz_source_or_seed(path))
 
     def test_empty_diff_skips(self):
         self.assertFalse(inputs.needs_image_build([]))
@@ -339,6 +370,84 @@ class ChangedFilesTests(unittest.TestCase):
         changed = inputs.changed_files("HEAD~1", "HEAD", root=self.root)
         self.assertCountEqual(changed, [shared, player])
         self.assertTrue(inputs.needs_image_build(changed))
+
+    def set_up_fuzz_comparison(self):
+        self.commit_files({
+            ".dockerignore": (ROOT / ".dockerignore").read_text(),
+            "scripts/container-inputs.py": (ROOT / "scripts/container-inputs.py").read_text(),
+            FUZZ_TARGET: "// base\n",
+            FUZZ_SEED: "a seed\n",
+        })
+
+    def select_build(self, base="HEAD~1", head="HEAD"):
+        result = subprocess.run(
+            [sys.executable, str(self.root / "scripts/container-inputs.py"),
+             "--base-ref", base, "--head-ref", head],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        return result.stdout.strip()
+
+    def test_fuzz_target_corpus_and_combined_diffs_skip_image_build(self):
+        self.set_up_fuzz_comparison()
+        self.commit_files({FUZZ_TARGET: "// revise the target\n"})
+        self.assertEqual(self.select_build(), "false")
+        self.commit_files({FUZZ_SEED: "a different seed\n"})
+        self.assertEqual(self.select_build(), "false")
+        self.assertEqual(self.select_build(base="HEAD~2"), "false")
+        (self.root / FUZZ_SEED).unlink()
+        self.commit_files({})
+        self.assertEqual(self.select_build(), "false")
+
+    def test_fuzz_inputs_mixed_with_other_paths_select_image_build(self):
+        self.set_up_fuzz_comparison()
+        for other in ("fuzz/Cargo.toml", "fuzz/Cargo.lock", "fuzz/README.md",
+                      "fuzz/build.rs", "src/lib.rs", "docs/guide.md",
+                      "crates/music-worker/src/lib.rs", "unclassified.file"):
+            with self.subTest(other=other):
+                self.commit_files({FUZZ_TARGET: f"// changed with {other}\n", other: "mixed\n"})
+                self.assertEqual(self.select_build(), "true")
+
+    def test_fuzz_diff_confirms_the_tested_merge_tree(self):
+        self.set_up_fuzz_comparison()
+        self.commit_files({FUZZ_TARGET: "// revise the target\n"})
+        self.commit_files({"src/lib.rs": "// present only on the tested checkout\n"})
+        self.assertEqual(self.select_build(base="HEAD~2", head="HEAD~1"), "true")
+
+    def test_fuzz_context_override_or_reinclusion_selects_build(self):
+        self.set_up_fuzz_comparison()
+        self.commit_files({FUZZ_TARGET: "// revise the target\n"})
+        ignore = self.root / ".dockerignore"
+        for negation in (f"!{FUZZ_TARGET}", "!**/*.rs"):
+            with self.subTest(negation=negation):
+                with ignore.open("a") as rules:
+                    rules.write(f"{negation}\n")
+                self.assertEqual(self.select_build(), "true")
+                self.git(self.root, "restore", "--", ".dockerignore")
+        (self.root / "Dockerfile.dockerignore").write_text(".git\n")
+        self.assertEqual(self.select_build(), "true")
+        ignore.unlink()
+        (self.root / "Dockerfile.dockerignore").unlink()
+        self.assertEqual(self.select_build(), "true")
+
+    def test_ambiguous_fuzz_changes_select_build(self):
+        self.set_up_fuzz_comparison()
+        path = self.root / FUZZ_TARGET
+        path.chmod(0o755)
+        self.commit_files({})
+        self.assertEqual(self.select_build(), "true")
+        path.unlink()
+        path.symlink_to("other.rs")
+        self.commit_files({})
+        self.assertEqual(self.select_build(), "true")
+        self.commit_files({f"{FUZZ_SEED}\nambiguous": "seed\n"})
+        self.assertEqual(self.select_build(), "true")
+
+    def test_runtime_to_fuzz_rename_selects_build(self):
+        self.set_up_fuzz_comparison()
+        self.commit_files({"src/real.rs": "pub struct Shared;\n"})
+        self.git(self.root, "mv", "src/real.rs", "fuzz/fuzz_targets/real.rs")
+        self.commit_files({})
+        self.assertEqual(self.select_build(), "true")
 
     def test_missing_base_ref_exits_without_a_skip(self):
         self.commit_files({"crates/music-worker/src/lib.rs": "// fixture\n"})

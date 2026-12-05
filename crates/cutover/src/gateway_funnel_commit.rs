@@ -14,6 +14,8 @@ pub struct FunnelDispatch {
 }
 
 impl FunnelDispatch {
+    pub const MAX_GROUP_SIZE: usize = 4;
+
     pub fn compatible(batch: &FunnelBatch) -> bool {
         batch.bots.is_empty() && batch.snapshots.is_empty() && batch.invite_snapshots.is_empty()
     }
@@ -55,7 +57,7 @@ struct CheckpointReply {
 }
 
 impl GatewaySessionStore {
-    /// Atomically apply one or two consecutive funnel dispatches with a
+    /// Atomically apply up to four consecutive funnel dispatches with a
     /// shared checkpoint. Receipts are available only after commit.
     pub async fn commit_funnel_group(
         &self,
@@ -65,7 +67,7 @@ impl GatewaySessionStore {
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
-        if writes.len() > 2
+        if writes.len() > FunnelDispatch::MAX_GROUP_SIZE
             || writes
                 .iter()
                 .any(|write| !FunnelDispatch::compatible(&write.batch))

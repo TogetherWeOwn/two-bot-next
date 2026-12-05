@@ -425,8 +425,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          recovery=()
+          # A prior source reaches this step only after the pin and any
+          # reviewed-source authorization have passed.
+          if [ "$DEPLOY_SHA" != "$GITHUB_SHA" ]; then
+            recovery=(--recovery)
+          fi
           python3 ../tooling/scripts/deploy_runtime_image.py --sha "$DEPLOY_SHA" \
-            --context "$ROLLOUT_DIR/runtime-image"
+            --context "$ROLLOUT_DIR/runtime-image" "${recovery[@]}"
       - name: Snapshot staging identity and generate per-deploy image provenance
         id: prepare
         env:

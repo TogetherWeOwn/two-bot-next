@@ -1,5 +1,5 @@
 import { boundedBody } from "./control.ts";
-import { SNOWFLAKE, type MusicEnv, type MusicSettings } from "./guild.ts";
+import { SNOWFLAKE, type MusicEnv } from "./guild.ts";
 
 export const MARKER = /^[a-z0-9]{20}$/;
 const COMPONENTS_V2 = 1 << 15;
@@ -24,12 +24,11 @@ export function addLyricsButton(body: CardBody, marker: string) {
   }
 }
 
-export function cardEnv(env: MusicEnv, identity: number, accent: MusicSettings["accent"]) {
-  const placeholder = env.MUSIC_PLACEHOLDER_IMAGE_URL;
+export function cardEnv(env: MusicEnv, identity: number) {
   const app = env[`MUSIC_BOT_APP_${identity}`];
-  if (!placeholder || placeholder.length > 2048 || !app || !SNOWFLAKE.test(app)) return;
-  const url = URL.parse(placeholder);
-  if (url?.protocol !== "https:" || url.username || url.password) return;
+  if (!app || !SNOWFLAKE.test(app)) return;
+  const placeholder = env.MUSIC_PLACEHOLDER_IMAGE_URL;
+  const url = placeholder && placeholder.length <= 2048 ? URL.parse(placeholder) : null;
   const marker = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => b.toString(16).padStart(2, "0")).join("");
   const mapping = env.MUSIC_APPLICATION_EMOJIS ?? "";
   let emojis = "{}";
@@ -39,8 +38,8 @@ export function cardEnv(env: MusicEnv, identity: number, accent: MusicSettings["
       if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) emojis = JSON.stringify(inventory);
     } catch { /* use labels */ }
   }
-  return { MUSIC_CARD_MARKER: marker, MUSIC_CARD_EMOJIS: emojis, MUSIC_CARD_ACCENT: accent,
-    MUSIC_PLACEHOLDER_IMAGE_URL: placeholder };
+  return { MUSIC_CARD_MARKER: marker, MUSIC_CARD_EMOJIS: emojis,
+    ...(placeholder && url?.protocol === "https:" && !url.username && !url.password ? { MUSIC_PLACEHOLDER_IMAGE_URL: placeholder } : {}) };
 }
 
 export async function cardUpdate(request: Request): Promise<CardUpdate | undefined> {

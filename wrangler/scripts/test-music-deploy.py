@@ -2,6 +2,7 @@
 """Offline tests for music-deploy.py and the committed production music config."""
 
 import contextlib
+import hashlib
 import hmac
 import importlib.util
 import io
@@ -232,6 +233,29 @@ class MusicDeployTest(unittest.TestCase):
                     mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
+
+    def test_reviewed_inactive_exit_requires_the_same_live_record_in_both_reads(self):
+        approved = hashlib.sha256(f"{NS}:{APP}:{S2}:2026-01-02T03:04:05+00:00".encode()).hexdigest()
+        inactive = player(S2, state="inactive")
+        direct = f"{APP_PATH}/instances/{S2}"
+        evidence = player_evidence() | {INSTANCES: envelope([player(S1), inactive]), direct: envelope(inactive)}
+        with mock.patch.object(music, "FIRST_LAUNCH_INACTIVE_EXIT", approved, create=True), \
+                mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+            music.verify_player_exits(NS, APP)
+            rejected = (
+                {direct: envelope(player(S2, state="inactive", stopped="2026-01-02T03:04:06Z"))},
+                {direct: envelope(player(S2, state="running"))},
+                {direct: envelope(player(S2, state="stopped"))},
+                {direct: envelope(player(S2, state="inactive", started_at=STOP))},
+                {direct: envelope(player(S2, state="inactive", location="ENAM"))},
+                {INSTANCES: envelope([player(S1, state="inactive"), inactive])},
+                {INSTANCES: envelope([player(S1)])},
+            )
+            for overrides in rejected:
+                with self.subTest(overrides=overrides), \
+                        mock.patch.object(music, "cloudflare_evidence", side_effect=(evidence | overrides).__getitem__), \
+                        self.assertRaises(music.Refused):
+                    music.verify_player_exits(NS, APP)
 
     def test_persisted_player_missing_from_list_needs_a_direct_exit_record(self):
         evidence = player_evidence() | {INSTANCES: envelope([player(S1)])}

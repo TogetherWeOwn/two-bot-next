@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chacha20poly1305::aead::rand_core::{OsRng, RngCore};
 use music_core::autoplay::{candidates, Favorite};
+use music_core::similar::{self, CatalogueIndex, Match, Similarity};
 use serde::de::DeserializeOwned;
 
 use super::*;
@@ -25,7 +26,52 @@ struct Candidate {
 #[derive(Deserialize)]
 struct Lookup {
     switch_revision: u64,
-    favorites: Vec<Candidate>,
+    favorites: Option<Vec<Candidate>>,
+    similar: Option<SameArtist>,
+}
+
+#[derive(Deserialize)]
+struct SameArtist {
+    artist_mbid: String,
+    recordings: Vec<String>,
+}
+
+struct ArtistIndex<'a> {
+    artist: [&'a str; 1],
+    recordings: &'a [String],
+}
+
+impl CatalogueIndex for ArtistIndex<'_> {
+    fn similarity(&self, _: &str) -> Option<Similarity<'_>> {
+        Some(Similarity {
+            artist_mbids: &self.artist,
+            release_group_mbid: None,
+            genres: &[],
+            tags: &[],
+        })
+    }
+
+    fn matching_recordings(&self, query: Match<'_>) -> Vec<&str> {
+        match query {
+            Match::Artist(ids) if ids == self.artist.as_slice() => {
+                self.recordings.iter().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+async fn playable_track(client: &Client, recording_mbid: &str) -> Option<Track> {
+    let mut track = Track {
+        recording_mbid: recording_mbid.to_owned(),
+        duration: Duration::ZERO,
+    };
+    let metadata = client.track(&track).await.ok()?;
+    track.duration = Duration::from_millis(metadata["duration_ms"].as_u64()?);
+    (metadata["mbid"].as_str() == Some(recording_mbid)
+        && !track.duration.is_zero()
+        && track.duration <= MAX_TRACK_LENGTH)
+        .then_some(track)
 }
 
 #[derive(Deserialize)]
@@ -80,8 +126,15 @@ impl Shared {
     }
 
     async fn pick(&self, revision: u64, client: &Client) -> Option<()> {
+        let seed = self
+            .lock()
+            .ok()?
+            .queue
+            .last_played_mbid()
+            .map(str::to_owned);
         let response = self
             .autoplay_request("/candidates")
+            .header("x-music-seed", seed.as_deref().unwrap_or_default())
             .timeout(Duration::from_secs(9))
             .send()
             .await
@@ -89,8 +142,36 @@ impl Shared {
             .error_for_status()
             .ok()?;
         let lookup: Lookup = decode(response, 1024 * 1024).await?;
+        if let Some(same_artist) = lookup.similar {
+            let index = ArtistIndex {
+                artist: [&same_artist.artist_mbid],
+                recordings: &same_artist.recordings,
+            };
+            let recording = {
+                let session = self.lock().ok()?;
+                if session.autoplay_revision() != Some(revision) {
+                    return None;
+                }
+                similar::pick(&index, seed.as_deref()?, &session.queue, &mut rand::rng())?
+            };
+            let track = playable_track(client, recording).await?;
+            self.autoplay_request("/similar")
+                .timeout(Duration::from_secs(6))
+                .json(&json!({
+                    "switch_revision": lookup.switch_revision,
+                    "queue_revision": revision,
+                    "recording_mbid": recording,
+                    "duration_ms": track.duration.as_millis(),
+                }))
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            return Some(());
+        }
         let mut lists = HashMap::<_, Vec<_>>::new();
-        for row in &lookup.favorites {
+        for row in lookup.favorites.as_ref()? {
             let member = row.user_id.parse::<NonZeroU64>().ok()?.get();
             lists.entry(member).or_default().push(Favorite {
                 member,
@@ -115,24 +196,9 @@ impl Shared {
             if self.lock().ok()?.autoplay_revision() != Some(revision) {
                 break;
             }
-            let mut track = Track {
-                recording_mbid: favorite.recording_mbid.to_owned(),
-                duration: Duration::ZERO,
-            };
-            let Ok(metadata) = client.track(&track).await else {
+            let Some(track) = playable_track(client, favorite.recording_mbid).await else {
                 continue;
             };
-            let Some(duration) = metadata["duration_ms"]
-                .as_u64()
-                .map(Duration::from_millis)
-                .filter(|duration| !duration.is_zero() && *duration <= MAX_TRACK_LENGTH)
-            else {
-                continue;
-            };
-            if metadata["mbid"].as_str() != Some(favorite.recording_mbid) {
-                continue;
-            }
-            track.duration = duration;
             if self
                 .commit_pick(revision, lookup.switch_revision, favorite, track)
                 .await
