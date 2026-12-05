@@ -193,18 +193,44 @@ class NightlyRoutingTests(unittest.TestCase):
         self.assertEqual(bare - free, set(), "method links must be Self:: qualified")
 
 
-    def test_check_runs_exactly_one_full_leveling_runtime(self):
+    def test_check_runs_leveling_db_suites_only_in_the_ignored_coverage_sweep(self):
         workflow = CHECK.read_text()
-        invocations = re.findall(r"--test leveling_runtime\b", workflow)
-        self.assertEqual(len(invocations), 1, "exactly one leveling_runtime invocation must remain")
-        self.assertIn("--test leveling_runtime -- --ignored", workflow)
-        full = workflow.split("- name: leveling gateway and interaction integration", 1)[1]
-        full = full.split("\n      - name: ", 1)[0]
+        targets = (
+            "leveling_runtime",
+            "leveling_seasonal_leaderboard_acceptance",
+            "leveling_seasonal_leaderboard_boundary_acceptance",
+        )
+        # The instrumented ignored sweep is the one full run; a named rerun
+        # elsewhere would execute the same database suites twice.
+        self.assertEqual(
+            re.findall(r"--test[=\s]+leveling_(?:runtime|seasonal_leaderboard\w*)\b", workflow),
+            [],
+            "leveling database suites run only in the ignored coverage sweep",
+        )
+        legs = workflow.split("        id: legs\n", 1)[1].split("\n      - name: ", 1)[0]
         self.assertIn(
             "TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
-            full,
+            legs.split("        run: ", 1)[0],
         )
-        self.assertIn("-- --ignored --test-threads=1", full)
+        self.assertEqual(workflow.count("if selected sweep-ignored; then"), 1)
+        sweep = legs.split("if selected sweep-ignored; then", 1)[1].split("\n          fi\n", 1)[0]
+        command = " ".join(line.strip().rstrip("\\").strip() for line in sweep.splitlines())
+        self.assertIn(
+            'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
+            "--features two-bot-core/db --locked --no-fail-fast --no-report "
+            "-- --ignored --test-threads=1 ",
+            command,
+        )
+        # libtest --skip is a substring filter, so no skip may match a leveling test.
+        skips = re.findall(r"--skip (\S+)", command)
+        for target in targets:
+            source = (ROOT / f"crates/discord/tests/{target}.rs").read_text()
+            self.assertTrue(source.startswith('#![cfg(feature = "db")]'), target)
+            names = re.findall(r"#\[ignore[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*async fn (\w+)", source)
+            names += re.findall(r"#\[ignore[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*fn (\w+)", source)
+            self.assertTrue(names, target)
+            for name in names:
+                self.assertFalse([skip for skip in skips if skip in name], name)
 
     def test_check_has_no_duplicate_filtered_leveling_invocations(self):
         workflow = CHECK.read_text()
