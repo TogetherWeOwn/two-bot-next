@@ -254,6 +254,21 @@ REST clients are not silently claimed as covered.
   saturates EventSub, AutoMod preview, pool, REST guard and interaction
   samples, with 1 KiB headroom under the 96 KiB metrics body cap.
 
+### Game price funnel
+
+These label-free counters start at zero on each process start. The private
+`/game-price` command must be active before it can increment them.
+
+| Counter | Counts |
+| --- | --- |
+| `two_bot_game_price_lookups_total` | Completed lookups with a valid title, including local rate-limit refusals and upstream errors. |
+| `two_bot_game_price_cache_hits_total` | Lookups answered from the cache, including cached no-match replies. |
+| `two_bot_game_price_link_renders_total` | Successful replies that include the quickstart link, including cached price replies. |
+
+The optloop bot CX readout and weekly report show these process totals from
+`/ops/metrics`. A link render measures reply construction before Discord
+delivery. The counters contain no click or per-member data.
+
 ## Label allowlists (stable)
 
 Renaming a metric, label, or allowlisted value breaks scrapers; new values

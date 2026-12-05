@@ -810,6 +810,9 @@ struct Values {
     resumes: u64,
     disconnects: u64,
     missed_events: u64,
+    game_price_lookups: u64,
+    game_price_cache_hits: u64,
+    game_price_link_renders: u64,
     rsvp_refused: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
@@ -983,6 +986,21 @@ fn voice_actor_entry(
 }
 
 impl Metrics {
+    /// Record one completed, valid price lookup, including locally limited lookups.
+    pub fn record_game_price_lookup(&self, cache_hit: bool, link_rendered: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.game_price_lookups = values.game_price_lookups.saturating_add(1);
+        values.game_price_cache_hits = values
+            .game_price_cache_hits
+            .saturating_add(u64::from(cache_hit));
+        values.game_price_link_renders = values
+            .game_price_link_renders
+            .saturating_add(u64::from(link_rendered));
+    }
+
     pub fn mark_process_started(&self) {
         let mut values = self
             .0
@@ -2052,6 +2070,22 @@ impl Metrics {
         ];
         for (name, count) in names.into_iter().zip(values.onboarding_start) {
             scalar(&mut out, name, "counter", count);
+        }
+        for (name, value) in [
+            (
+                "two_bot_game_price_lookups_total",
+                values.game_price_lookups,
+            ),
+            (
+                "two_bot_game_price_cache_hits_total",
+                values.game_price_cache_hits,
+            ),
+            (
+                "two_bot_game_price_link_renders_total",
+                values.game_price_link_renders,
+            ),
+        ] {
+            scalar(&mut out, name, "counter", value);
         }
         // Process-lifetime identity, independent of image, clock and PID reuse.
         // Fixed numeric limbs avoid both unbounded labels and f64 precision loss.

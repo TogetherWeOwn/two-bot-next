@@ -1817,7 +1817,8 @@ impl CommandRuntime {
                     .defer(interaction, two_bot_core::commands::GAME_PRICE_COMMAND)
                     .await
                 {
-                    self.finish(interaction, lookup.reply(title).await).await;
+                    let reply = lookup.reply(title, two_bot_core::metrics::global()).await;
+                    self.finish(interaction, reply).await;
                 }
             }
             return;
