@@ -141,3 +141,154 @@ async fn fixed_grants_are_replaced_on_the_same_session_without_heartbeat_or_end(
     next.stop().await.unwrap();
     assert_eq!(issues.load(Ordering::Relaxed), 3);
 }
+
+async fn range_playback(replies: Vec<Result<Response, Error>>) -> (Playback, Arc<AtomicU64>) {
+    let tape = replay::load();
+    let track = tape.canary_queue().start_next().unwrap().clone();
+    let grant = Mutex::new(Some(tape.requests[0].clone()));
+    let replies = Mutex::new(replies.into_iter());
+    let attempts = Arc::new(AtomicU64::new(0));
+    let count = attempts.clone();
+    let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only")
+        .and_then(|client| client.with_stream("https://stream.nntune.com", None))
+        .unwrap();
+    let stream = format!("https://stream.nntune.com/play/{}", tape.track);
+    client.capture = Some(Box::new(move |request| {
+        if request.url().path() == "/v1/plays" {
+            return Ok(grant.lock().unwrap().take().unwrap().response().unwrap());
+        }
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().as_str(), stream);
+        assert_eq!(request.headers()[header::RANGE], "bytes=3-4194306");
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            "Bearer fixture_grant"
+        );
+        assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+        count.fetch_add(1, Ordering::Relaxed);
+        replies
+            .lock()
+            .unwrap()
+            .next()
+            .expect("unexpected range GET")
+    }));
+    let mut play = Playback::new(Arc::new(client));
+    play.advance(&track).await.unwrap();
+    (play, attempts)
+}
+
+fn range_reply(status: u16, headers: &[(&str, &str)], body: &'static str) -> Response {
+    let mut response = http::Response::builder().status(status);
+    for (name, value) in headers {
+        response = response.header(*name, *value);
+    }
+    response.body(body).unwrap().into()
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_failures_retry_the_same_range_and_honor_retry_after() {
+    let (mut play, attempts) = range_playback(vec![
+        Err(Error::Transport),
+        Ok(range_reply(503, &[("retry-after", "2")], "")),
+        Ok(range_reply(429, &[("retry-after", "invalid")], "")),
+        Ok(range_reply(
+            206,
+            &[("content-range", "bytes 3-6/7")],
+            "FLAC",
+        )),
+    ])
+    .await;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, Ok((b"FLAC".to_vec(), 7)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    assert!((2500..2520).contains(&start.elapsed().as_millis()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_ranges_and_permanent_errors_are_not_retried() {
+    for (status, range, body) in [
+        (206, "bytes 2-6/7", "FLACC"),
+        (206, "bytes 3-5/7", "FLA"),
+        (206, "bytes 3-6/7", "FLA"),
+        (206, "bytes 3-6/7", "FLACC"),
+        (206, "bytes 3-6/*", "FLAC"),
+        (206, "bytes 3-6/+7", "FLAC"),
+        (416, "bytes */7", ""),
+        (200, "bytes 3-6/7", "FLAC"),
+        (401, "", ""),
+        (403, "", ""),
+        (404, "", ""),
+        (501, "", ""),
+    ] {
+        let response = range_reply(
+            status,
+            &[("content-range", range), ("retry-after", "0")],
+            body,
+        );
+        let (mut play, attempts) = range_playback(vec![Ok(response)]).await;
+        assert_eq!(play.read(3).await, Err(Error::Contract), "{status} {range}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+    let duplicate = range_reply(
+        206,
+        &[
+            ("content-range", "bytes 3-6/7"),
+            ("content-range", "bytes 0-6/7"),
+        ],
+        "FLAC",
+    );
+    let (mut play, _) = range_playback(vec![Ok(duplicate)]).await;
+    assert_eq!(play.read(3).await, Err(Error::Contract));
+
+    let eof = range_reply(416, &[("content-range", "bytes */3")], "");
+    let (mut play, attempts) = range_playback(vec![Ok(eof)]).await;
+    assert_eq!(play.read(3).await, Ok((Vec::new(), 3)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_transport_failures_stop_after_three_retries() {
+    let (mut play, attempts) =
+        range_playback((0..4).map(|_| Err(Error::Transport)).collect()).await;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, Err(Error::Transport));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    assert!((700..720).contains(&start.elapsed().as_millis()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_must_fit_the_remaining_range_and_play_budgets() {
+    let (mut play, attempts) = range_playback(vec![
+        Ok(range_reply(503, &[("retry-after", "14")], "")),
+        Ok(range_reply(503, &[("retry-after", "2")], "")),
+    ])
+    .await;
+    let start = TokioInstant::now();
+    let unavailable = Err(Error::Status(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!((14_000..14_020).contains(&start.elapsed().as_millis()));
+
+    let (mut play, attempts) =
+        range_playback(vec![Ok(range_reply(503, &[("retry-after", "6")], ""))]).await;
+    play.play.as_mut().unwrap().lease_expires_at = now() + 5;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+    );
+    assert_eq!(retry_after(&headers), Some(Duration::ZERO));
+    headers.insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static("18446744073709551616"),
+    );
+    assert_eq!(retry_after(&headers), Some(Duration::from_secs(u64::MAX)));
+}
