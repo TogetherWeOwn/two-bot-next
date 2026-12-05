@@ -629,6 +629,18 @@ class NightlyPartitionWorkflow(unittest.TestCase):
                     self.assertIn("@agent-testdb:5432/", value)
                     self.assertTrue(value.startswith("postgres"), value)
 
+    def test_partition_and_docs_reuse_the_routing_check_from_the_plan(self):
+        routing = "test_nightly_routing.py"
+        self.assertIn(routing, self.all_runs("sweep-plan"))
+        self.assertIn(routing, self.all_runs("sweep-guarded"))
+        for job_id in ("sweep-partition", "sweep-docs"):
+            with self.subTest(job=job_id):
+                job = self.job(job_id)
+                self.assertIn("sweep-plan", job["needs"])
+                download = next(step for step in job["steps"] if step.get("id") == "plan")
+                self.assertEqual(download["with"]["name"], "nightly-plan")
+                self.assertNotIn(routing, self.all_runs(job_id))
+
     def test_guarded_backup_prerequisites(self):
         job = self.job("sweep-guarded")
         text = self.all_runs("sweep-guarded")

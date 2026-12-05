@@ -81,6 +81,7 @@ mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
+mod home_stats_command;
 #[cfg(test)]
 mod hotpath_settings_test_support;
 mod interaction_admission;

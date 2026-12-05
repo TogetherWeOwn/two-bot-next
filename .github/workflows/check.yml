@@ -33,6 +33,11 @@ on:
 
 permissions: {}
 
+# Fuzz and coverage can read main's compiler cache from trusted PRs. Only
+# runs on main write new objects.
+env:
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+
 # Service and job-container images are pinned by digest, like the Dockerfile
 # bases, so a moved tag cannot change what a required check runs against.
 # Dependabot's `docker` ecosystem reads Dockerfiles only, so it never bumps
@@ -63,7 +68,8 @@ jobs:
     # dependency manifests, image inputs, `.github/**` or the selectors
     # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
     # and worker-UI-only PRs skip it. The base selector can also defer it for
-    # verified offline soak tooling drafts. `ci-ok` enforces the selection.
+    # verified offline soak tooling or integration-test source drafts.
+    # `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]
@@ -661,6 +667,12 @@ jobs:
           python3 -m venv --without-pip "$scanner"
           PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
             --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-installer-requirements.txt
+          # Semgrep still caps wcmatch at 8.x. Override only that constraint,
+          # keeping the patched wheel's version and hash in the scanner lock.
+          sed -n '/^wcmatch==/p' scripts/ci/semgrep-requirements.txt > "$scanner/overrides.txt"
+          "$scanner/bin/uv" --no-config pip install --python "$scanner/bin/python" \
+            --only-binary=:all: --require-hashes --overrides "$scanner/overrides.txt" \
             -r scripts/ci/semgrep-requirements.txt
           PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
@@ -1297,9 +1309,8 @@ jobs:
       # sccache wraps every rustc call, including the llvm-cov instrumented
       # build (proc-macro, bin, dylib and cdylib crates stay uncached: a
       # sccache limitation, visible in the stats step below). The GitHub cache
-      # backend is ref-scoped by the platform: pushes to main warm the entries
-      # PR shards restore, and PR writes stay on the merge ref, so a PR can
-      # never poison main's cache.
+      # backend is ref-scoped by the platform. Main warms the entries and PR
+      # shards read them in the workflow's read-only mode.
       # Cache-restore policy (every Rust lane): restore compiled artifacts
       # only when the cache scope chain is main's, i.e. a PR into main or a
       # run on main. A stacked PR or an off-main dispatch could read entries
@@ -1493,6 +1504,7 @@ jobs:
       - name: Start sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
+          version: v0.18.0 # Supports SCCACHE_GHA_RW_MODE.
           # The action installs the binary, but its post step starts the server
           # again to collect stats. Use the guarded advisory stats below instead.
           disable_annotations: 'true'
@@ -3404,9 +3416,7 @@ jobs:
   # starts immediately and never blocks on the test jobs. Fail-closed end
   # to end: the shell step defaults to build=true, so an undecidable diff,
   # missing SHAs, a classifier error or any non-PR event selects a full
-  # build. Skipped PR runs deliberately write no image cache: the GHA
-  # cache is PR-safe by platform ref-scoping (PR restores base/main, PR
-  # writes stay on the merge ref), so no scope-string change is needed.
+  # build. PRs into main can restore the image cache. Main alone exports it.
   container-inputs:
     name: container inputs changed
     needs: job-inputs
@@ -3550,7 +3560,7 @@ jobs:
           tags: ${{ env.IMAGE }}
           build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
-          cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
+          cache-to: ${{ github.event_name != 'pull_request' && steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,mode=max,scope=two-bot-runtime-amd64' || '' }}
       - name: Runtime contract and size budgets
         if: needs.container-inputs.outputs.build == 'true'
         env:
@@ -3920,16 +3930,29 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-          cache: ${{ needs.job-inputs.outputs.worker-drift-only == 'false' && 'npm' || '' }}
-          cache-dependency-path: wrangler/package-lock.json
       - name: Check Rust-to-Worker environment allowlist drift
         if: needs.job-inputs.outputs.worker-drift-only == 'true'
         run: node --test test/container-env-drift.test.ts
+      - name: Restore npm download cache
+        id: npm-cache
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-worker-npm-${{ hashFiles('wrangler/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-worker-npm-
       - name: Audit Worker dependencies (high/critical gate)
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: npm audit --audit-level=high --include=dev --json
       - run: npm ci
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
+      - name: Save npm download cache on main
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-primary-key != '' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       - run: npm test

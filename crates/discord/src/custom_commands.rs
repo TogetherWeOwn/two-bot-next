@@ -299,6 +299,7 @@ impl CustomCommandRuntime {
         let builtin = builtin_command_names().contains(&data.name);
         // This reserved builtin is router-owned even while unpublished.
         if data.name == "automod-preview"
+            || (data.name == "stats" && self.router.home_stats_enabled())
             || self.router.game_price_owns_command(&data.name)
             || self.router.event_tools_owns_command(&data.name)
             || (builtin && !management)
