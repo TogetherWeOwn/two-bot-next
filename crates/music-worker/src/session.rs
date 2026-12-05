@@ -155,6 +155,8 @@ struct Session {
     job: Option<Job>,
     play: u64,
     seeks: u64,
+    /// The open page of the in-place queue view, or the player.
+    queue_page: Option<usize>,
     published_card: Option<(u64, u64)>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
@@ -176,8 +178,20 @@ impl Session {
         }
     }
 
+    fn queue_pages(&self) -> usize {
+        self.queue
+            .upcoming()
+            .len()
+            .div_ceil(music_core::card::QUEUE_PAGE)
+            .max(1)
+    }
+
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
+        let page = self
+            .queue_page
+            .filter(|_| track.is_some())
+            .map(|page| page.min(self.queue_pages()));
         let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
             (false, true) => Status::Paused,
@@ -192,10 +206,12 @@ impl Session {
             seeks: self.seeks,
             queued: self.queue.upcoming().len(),
             favorites: self.attribution.clone(),
+            queue_page: page.map(|page| (page, self.queue_pages())),
             upcoming: self
                 .queue
                 .upcoming()
-                .take(music_core::card::UP_NEXT)
+                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
+                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
                 .cloned()
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
@@ -226,6 +242,7 @@ impl Session {
             job: None,
             play: 0,
             seeks: 0,
+            queue_page: None,
             published_card: None,
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -449,7 +466,7 @@ impl Session {
                 let target = if button == Action::SeekBack {
                     at.saturating_sub(SEEK_BACK)
                 } else {
-                    at + SEEK_FORWARD
+                    at.saturating_add(SEEK_FORWARD)
                 };
                 match u16::try_from(target.as_secs()) {
                     Ok(seconds) if target < track.duration => Control::Seek { seconds },
@@ -463,14 +480,19 @@ impl Session {
                     .ok_or(StatusCode::PRECONDITION_FAILED)?;
                 return Ok(Json(json!({"recording_mbid": track.recording_mbid})).into_response());
             }
-            Action::Queue => {
-                let queue = self.queue.upcoming();
-                let count = queue.len();
-                let upcoming = queue
-                    .take(5)
-                    .map(|track| &track.recording_mbid)
-                    .collect::<Vec<_>>();
-                return Ok(Json(json!({"count": count, "upcoming": upcoming})).into_response());
+            Action::Queue if playing => {
+                self.queue_page = self.queue_page.map_or(Some(1), |_| None);
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            Action::QueuePrev | Action::QueueNext | Action::QueueLast if playing => {
+                let page = self.queue_page.ok_or(StatusCode::PRECONDITION_FAILED)?;
+                let pages = self.queue_pages();
+                self.queue_page = Some(match button {
+                    Action::QueuePrev => page.saturating_sub(1).max(1),
+                    Action::QueueNext => (page + 1).min(pages),
+                    _ => pages,
+                });
+                return Ok(StatusCode::NO_CONTENT.into_response());
             }
             _ => return Err(StatusCode::PRECONDITION_FAILED),
         };

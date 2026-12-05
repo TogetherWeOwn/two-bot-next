@@ -110,6 +110,7 @@ export const ENDED = "This player has ended.";
 export const STALE = "This card is out of date. Use the newest one.";
 export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
+export const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
@@ -140,7 +141,7 @@ function snowflakeAt(time: number): string {
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
-const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|browse|settings)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|browse|settings)$/;
 const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
@@ -454,8 +455,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const now = Date.now();
     if (!this.#claimPress(press, now)) return null;
     const button = control(press.customId);
-    const queue = queueControl(press.customId) ?? (button?.action === "queue" && this.env.MUSIC_HISTORY === "1"
-      ? { marker: button.marker, card: press.message, action: "q1" } : undefined);
+    const queue = queueControl(press.customId);
     const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
     if (!marker || (queue && this.env.MUSIC_HISTORY !== "1")) return ENDED;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
@@ -506,7 +506,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
     if (action !== "clear_history" && action !== "clear_queue" && action !== "reverse_queue") return UNAVAILABLE;
     const mutate = async () => {
-      if (!await canManageQueue(this.env, press, signal)) return "Only a DJ, server manager, or sole listener can manage the queue.";
+      if (!await canManageQueue(this.env, press, signal)) return DJ_ONLY;
       if (signal.aborted || !isLiveCard(epoch)) return ENDED;
       const cutoff = Date.now() * 1_000;
       const response = action === "clear_history" ? await historyRequest(this.env, guild, { action: "clear" }, signal)

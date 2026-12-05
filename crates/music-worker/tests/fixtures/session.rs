@@ -145,10 +145,9 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         post(&router, KEY, &enqueue_body()).await.unwrap().status(),
         204
     );
-    assert_eq!(
-        read(send("queue").await.unwrap()).await,
-        json!({"count": 1, "upcoming": [RECORDING]})
-    );
+    assert_eq!(send("queue").await.unwrap().status(), 204);
+    assert_eq!(shared.lock().unwrap().card_view().queue_page, Some((1, 1)));
+    assert_eq!(send("queue").await.unwrap().status(), 204);
     assert!(!shared.lock().unwrap().card_view().shuffle);
     for enabled in [true, false] {
         assert_eq!(send("shuffle").await.unwrap().status(), 204);
@@ -1271,4 +1270,34 @@ async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
         shared.lock().unwrap().queue.position().unwrap().as_secs(),
         0
     );
+}
+
+#[tokio::test]
+async fn card_queue_view_pages_in_place_and_closes() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for _ in 0..8 {
+        post(&router, KEY, &enqueue_body()).await.unwrap();
+    }
+    shared.lock().unwrap().published_card = Some((9, 1));
+    let press = |button| {
+        let body = json!({"action": "card", "button": button, "revision": "9"}).to_string();
+        post(&router, KEY, &body)
+    };
+    let page = || shared.lock().unwrap().card_view().queue_page;
+    assert_eq!(page(), None);
+    assert_eq!(press("queue_next").await.unwrap().status(), 412);
+    assert_eq!(press("queue").await.unwrap().status(), 204);
+    assert_eq!(page(), Some((1, 2)));
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 5);
+    assert_eq!(press("queue_next").await.unwrap().status(), 204);
+    assert_eq!(page(), Some((2, 2)));
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 2);
+    press("queue_next").await.unwrap();
+    assert_eq!(page(), Some((2, 2)));
+    press("queue_prev").await.unwrap();
+    press("queue_last").await.unwrap();
+    assert_eq!(page(), Some((2, 2)));
+    press("queue").await.unwrap();
+    assert_eq!(page(), None);
 }

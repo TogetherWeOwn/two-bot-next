@@ -12,7 +12,7 @@ use std::{
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
-    card::{render, Accent, Art, Card, Emoji, Placeholder, Source, Status, Track},
+    card::{render, Accent, Art, Card, Emoji, Placeholder, QueuePage, Source, Status, Track},
     card_message::retry_create,
     queue::{LoopMode, Track as Queued},
 };
@@ -89,6 +89,8 @@ pub struct View {
     pub play: u64,
     pub seeks: u64,
     pub upcoming: Vec<Queued>,
+    /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
+    pub queue_page: Option<(usize, usize)>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
     pub queued: usize,
     pub shuffle: bool,
@@ -100,6 +102,7 @@ impl View {
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.seeks == other.seeks
+            && self.queue_page == other.queue_page
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites
@@ -152,10 +155,15 @@ fn payload(
         .map(|track| {
             let row = lookup(track);
             let field = |name| row.and_then(|row| row[name].as_str());
-            match field("artist").filter(|artist| !artist.is_empty()) {
+            let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
                 Some(artist) => format!("{} — {artist}", field("title").unwrap_or("Unknown track")),
                 None => field("title").unwrap_or("Unknown track").to_owned(),
+            };
+            if view.queue_page.is_some() {
+                let seconds = track.duration.as_secs();
+                line += &format!(" · {}:{:02}", seconds / 60, seconds % 60);
             }
+            line
         })
         .collect();
     let upcoming: Vec<_> = upcoming.iter().map(String::as_str).collect();
@@ -181,6 +189,9 @@ fn payload(
         song: view.play,
         more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
+        queue: view
+            .queue_page
+            .map(|(page, pages)| QueuePage { page, pages }),
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
@@ -505,6 +516,7 @@ async fn playback_edits(
                 play: 1,
                 seeks: 0,
                 queued: usize::from(updated),
+                queue_page: None,
                 track: (!terminal).then(|| Queued {
                     recording_mbid: MBID.into(),
                     duration: Duration::from_secs(60),
@@ -661,6 +673,7 @@ mod edit_budget_tests {
             play: 1,
             seeks: 0,
             queued: usize::from(upcoming.is_some()),
+            queue_page: None,
             upcoming: upcoming.into_iter().map(track).collect(),
             shuffle: false,
             loop_mode: LoopMode::Off,

@@ -1,16 +1,25 @@
 import { boundedBody } from "./control.ts";
-import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { errorCard, ERROR_FLAGS } from "./error-card.ts";
+import { DJ_ONLY, ENDED, type MusicEnv, NOT_LISTENING, poolSize, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
+// Built on use: guild.ts and this module import each other.
+const title = (text: string) => new Map([
+  [ENDED, "Player ended"], [STALE, "Old card"], [NOT_LISTENING, "Not in voice"],
+  [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"],
+]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+// The queue view's Manage queue menu and History button ride the queue pages' private DJ-checked path.
+const MANAGE = /^twm:([a-z0-9]{20}):[0-9]+:manage$/;
+const MANAGE_VALUES = new Set(["reverse_queue", "clear_queue", "clear_history"]);
 const U64_MAX = 2n ** 64n - 1n;
 // Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
@@ -81,8 +90,13 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
   const selected = option && Array.isArray(data.values) && data.values.length === 1 && OPTION_VALUES.has(data.values[0])
     ? `${option[1]}${data.values[0]}` : undefined;
-  const customId = data?.component_type === 2 && control(data.custom_id)
-    ? data.custom_id : selected ?? queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
+  const card = typeof message?.id === "string" && SNOWFLAKE.test(message.id) ? message.id : undefined;
+  const manage = card && data?.component_type === 3 && typeof data.custom_id === "string" ? MANAGE.exec(data.custom_id) : null;
+  const managed = manage && Array.isArray(data.values) && data.values.length === 1 && MANAGE_VALUES.has(data.values[0])
+    ? `twmq:${manage[1]}:${card}:${data.values[0]}` : undefined;
+  const pressed = data?.component_type === 2 && control(data.custom_id);
+  const customId = pressed && pressed.action === "history" && card ? `twmq:${pressed.marker}:${card}:h1`
+    : pressed ? data.custom_id : managed ?? selected ?? queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
   if (payload.type !== 3 || !customId) return;
   if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(String(channel)) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
@@ -117,11 +131,11 @@ export async function interaction(
   const token: unknown = payload.token;
   if (!validInteractionToken(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
-  const refusalContent = (content: string) => {
+  const refusal = (text: string) => {
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId }));
-    return `${content}\n-# Ref: ${requestId}`;
+    return errorCard(title(text), text, requestId);
   };
-  if (!pressed) return Response.json({ type: 4, data: { content: refusalContent(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  if (!pressed) return Response.json({ type: 4, data: { flags: ERROR_FLAGS, components: refusal(ENDED), allowed_mentions: { parse: [] } } });
   if (control(pressed.customId)?.action === "lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
       embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
@@ -148,7 +162,7 @@ export async function interaction(
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const { message, components } = typeof result === "string" ? { message: refusalContent(result) } : result;
+    const { message, components } = typeof result === "string" ? { message: "", components: refusal(result) } : result;
     const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
     recordFollowup(ctx, requestId, "card_reply", outcome);
   })());

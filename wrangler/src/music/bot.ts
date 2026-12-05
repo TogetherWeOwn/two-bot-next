@@ -7,7 +7,7 @@ import { lyricsEnabled } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
-import { listenMetadata, playbackReport } from "./listen.ts";
+import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
@@ -374,7 +374,7 @@ export class MusicBot extends Container<MusicEnv> {
         headers: { "content-type": "application/json", "x-music-session": session.key, "x-music-command-expires": String(deadline) },
         body: JSON.stringify({ action: "card", revision: button.revision, button: button.action }),
       });
-      const read = button.action === "favorite" || button.action === "queue";
+      const read = button.action === "favorite";
       if (response.status !== 200 || !read) {
         void response.body?.cancel().catch(() => {});
         if (response.status === 412) return STALE;
@@ -385,7 +385,6 @@ export class MusicBot extends Container<MusicEnv> {
       const body = await boundedBody(response, 1024, signal);
       if (!body) return UNAVAILABLE;
       const result = JSON.parse(new TextDecoder().decode(body));
-      if (button.action === "queue") return await MusicBot.#queueReply(this.env, result, signal);
       const recording = result?.recording_mbid;
       const callback = this.env.TWO_BOT;
       if (typeof recording !== "string" || !RECORDING.test(recording) || !callback || signal.aborted) return UNAVAILABLE;
@@ -397,20 +396,6 @@ export class MusicBot extends Container<MusicEnv> {
     } catch {
       return UNAVAILABLE;
     }
-  }
-
-  static async #queueReply(env: MusicEnv, result: { count: number; upcoming: unknown }, signal: AbortSignal): Promise<PressResult> {
-    const { count, upcoming } = result;
-    if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(upcoming)
-      || upcoming.length !== Math.min(count, 5) || upcoming.some((id) => typeof id !== "string" || !RECORDING.test(id))) return UNAVAILABLE;
-    if (!count) return { message: "The queue is empty." };
-    const tracks = await Promise.all(upcoming.map(async (id: string, index) => {
-      const track = await listenMetadata(env, id, signal).catch(() => undefined);
-      const title = track?.track.track_name.replace(/\s+/gu, " ").trim().slice(0, 100) || "Unknown track";
-      return `${index + 1}. ${title.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&")}`;
-    }));
-    return signal.aborted ? UNAVAILABLE
-      : { message: [`${count} queued`, ...tracks, ...(count > tracks.length ? ["Use /music queue to see the rest."] : [])].join("\n") };
   }
 
   /** The container supplies a selected candidate bound to its launch. */
