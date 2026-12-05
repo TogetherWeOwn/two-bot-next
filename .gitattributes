@@ -5,3 +5,4 @@
 # leaves behind, and the checker still fails closed on every outcome union
 # cannot settle: duplicate targets, deleted targets and malformed rows.
 docs/README.md merge=union
+crates/music-worker/native/*.patch -whitespace
