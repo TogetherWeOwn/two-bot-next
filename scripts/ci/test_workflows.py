@@ -7929,9 +7929,11 @@ class WorkflowTests(unittest.TestCase):
         build = self.workflows["check.yml"]["jobs"]["coverage-build"]
         replay = self.workflows["check.yml"]["jobs"]["coverage-archive-shard"]
         self.assertEqual((build["container"], build["runs-on"]), (job["container"], job["runs-on"]))
-        self.assertTrue(all(replay[key] == job[key] for key in ("container", "runs-on", "env", "steps")))
-        self.assertNotIn("coverage-build", job["needs"])
-        self.assertIn("coverage-build", replay["needs"])
+        self.assertEqual(replay["container"], job["container"] | {"env": job["env"]})
+        self.assertEqual((replay["runs-on"], replay["steps"], replay["needs"]), (job["runs-on"], job["steps"], [*job["needs"], "coverage-build"]))
+        download = next(step for step in replay["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual((download["if"], download["with"]["name"]), ("github.job == 'coverage-archive-shard'", "${{ env.COVERAGE_BUILD_NAME }}"))
+        self.assertEqual(build["steps"][-1]["with"]["name"], build["outputs"]["archive-name"])
         self.assertEqual(job.get("name"), "coverage shard")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))

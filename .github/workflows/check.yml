@@ -1288,8 +1288,7 @@ jobs:
     # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
     container:
-      &coverage_container
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      image: &coverage_image rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
       &coverage_environment
       CARGO_TERM_COLOR: always
@@ -1628,10 +1627,9 @@ jobs:
         if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') || contains(format(' {0} ', matrix.legs), ' sweep-extras ') }}
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
 
-      - name: Download same-run instrumented build
-        if: github.job == 'coverage-archive-shard' && join(needs.*.outputs.archive-artifact-id, '') != ''
+      - if: github.job == 'coverage-archive-shard'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {artifact-ids: "${{ join(needs.*.outputs.archive-artifact-id, '') }}", path: "${{ runner.temp }}/coverage-build"}
+        with: {name: "${{ env.COVERAGE_BUILD_NAME }}", path: "${{ runner.temp }}/coverage-build"}
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
       # `patch-coverage` merge. The `always()` gate still collects coverage
@@ -1648,7 +1646,6 @@ jobs:
           SHARD_LEGS: ${{ matrix.legs }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           PLANNED_LEGS: ${{ needs.coverage-plan.outputs.legs }}
-          ARCHIVE_SHA256: ${{ join(needs.*.outputs.archive-sha256, '') }}
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
@@ -2094,9 +2091,9 @@ jobs:
     if: needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
-    container: *coverage_container
+    container: {image: *coverage_image}
     env: *coverage_environment
-    outputs: {archive-artifact-id: "${{ steps.upload.outputs.artifact-id }}", archive-sha256: "${{ steps.build.outputs.sha256 }}"}
+    outputs: {archive-name: &coverage_build_name "coverage-build-${{ github.run_attempt }}", archive-sha256: "${{ steps.build.outputs.sha256 }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -2127,20 +2124,19 @@ jobs:
           echo "b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a  $archive" | sha256sum --check -
           tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-llvm-cov
           python3 scripts/ci/coverage_archive.py pack "$RUNNER_TEMP/cargo-llvm-cov" "$RUNNER_TEMP/coverage-build.tar.gz"
-      - name: Upload immutable instrumented build
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: {name: "coverage-build-${{ github.run_attempt }}", path: "${{ runner.temp }}/coverage-build.tar.gz",
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: *coverage_build_name, path: "${{ runner.temp }}/coverage-build.tar.gz",
                if-no-files-found: error, compression-level: 0, retention-days: 7}
   coverage-archive-shard:
     name: coverage shard
     permissions: {contents: read}
     needs: [job-inputs, coverage-plan, coverage-build]
+    if: needs.coverage-build.outputs.archive-name != '' && needs.coverage-build.outputs.archive-sha256 != ''
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
-    container: *coverage_container
-    env: *coverage_environment
+    container: {image: *coverage_image, env: *coverage_environment}
+    env: {COVERAGE_BUILD_NAME: "${{ needs.coverage-build.outputs.archive-name }}", ARCHIVE_SHA256: "${{ needs.coverage-build.outputs.archive-sha256 }}"}
     services: *coverage_services
     steps: *coverage_steps
 
