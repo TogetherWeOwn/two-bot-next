@@ -468,6 +468,7 @@ class ChangedCrateSelectionTests(unittest.TestCase):
             "core-channel_moderation",
             "core-feeds_store",
             "core-stream_live_store",
+            "discord-internal_events",
             "cutover-raid_list_db", "cutover-reengagement_list_db",
             "cutover-game_activity_report_db", "cutover-legacy_verify_db",
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",

@@ -248,8 +248,8 @@ FULL_LEGS = [
 ]
 
 SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
-# Keep the guarded feeds, moderation and cutover inventories required even
-# in focused plans, matching their former standalone runs.
+# Keep the guarded feeds, moderation, cutover and internal-event inventories
+# required even in focused plans, matching their former standalone runs.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
     "core-channel_moderation",
@@ -258,6 +258,7 @@ ALWAYS_ON_LEGS = [
     "cutover-legacy_verify_db",
     "cutover-legacy_tls_fence",
     "cutover-staging_migrate_db",
+    "discord-internal_events",
     "cutover-raid_list_db",
     "cutover-reengagement_list_db",
     "cutover-game_activity_report_db",
