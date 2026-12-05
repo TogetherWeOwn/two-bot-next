@@ -106,7 +106,10 @@ impl GatewaySessionStore {
              SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
-                resume_url = EXCLUDED.resume_url, updated_at = EXCLUDED.updated_at
+                resume_url = EXCLUDED.resume_url,
+                updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
+                                  THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
+                                  ELSE EXCLUDED.updated_at END
              RETURNING coalesce(
                 CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
                      THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
