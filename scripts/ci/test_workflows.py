@@ -7522,6 +7522,61 @@ class WorkflowTests(unittest.TestCase):
                         ):
                             ignored_test_names("discovery")
 
+    def test_audit_db_regressions_route_through_the_ignored_coverage_sweep(self):
+        suites = (
+            "audit_store", "audit_service", "reconcile_bound_acceptance",
+            "reconcile_bound_guard", "containment_store", "join_risk_store",
+        )
+        jobs = self.workflows["check.yml"]["jobs"]
+        store_commands = "\n".join(
+            step.get("run", "") for step in jobs["ignored-db-stores"]["steps"]
+        )
+        target = re.compile(rf"--test[=\s]+(?:{'|'.join(suites)})\b")
+        self.assertNotRegex(store_commands, target)
+
+        coverage = jobs["coverage-shard"]
+        service = coverage["services"]["agent-testdb"]
+        self.assertEqual(service["env"]["POSTGRES_USER"], "agent_test")
+        self.assertEqual(service["env"]["POSTGRES_HOST_AUTH_METHOD"], "trust")
+        self.assertFalse(service.get("ports"))
+        steps = coverage["steps"]
+        forward = next(
+            index for index, step in enumerate(steps)
+            if "TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:agent-testdb:5432"
+            in step.get("run", "")
+        )
+        legs = next(index for index, step in enumerate(steps) if step.get("id") == "legs")
+        self.assertLess(forward, legs)
+        lines = shell_logical_lines(steps[legs]["run"])
+        sweep = lines.index("if selected sweep-ignored; then")
+        [command] = lines[sweep + 1:lines.index("fi", sweep)]
+        # test_run records a failure and fails the step after measurement.
+        self.assertTrue(command.startswith(
+            'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
+            '--features two-bot-core/db --locked --no-fail-fast --no-report '
+            '-- --ignored --test-threads=1'
+        ), command)
+        self.assertNotIn("--exact", command)
+        self.assertNotIn("--ignore-run-fail", command)
+        skips = re.findall(r"--skip (\S+)", command)
+        executed = 0
+        for suite in suites:
+            source = next(ROOT.glob(f"crates/*/tests/{suite}.rs")).read_text(encoding="utf-8")
+            names = ignored_test_names(suite)
+            if names:
+                # Fixed disposable endpoint: the job-private forward on Actions.
+                for pin in (
+                    'std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")',
+                    '"127.0.0.1"', '.username("agent_test")', '.password("")',
+                    "PgSslMode::Disable",
+                ):
+                    self.assertIn(pin, source, suite)
+            for name in names:
+                with self.subTest(suite=suite, test=name):
+                    self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
+            executed += len(names)
+        self.assertGreaterEqual(executed, 50)
+
     def test_coverage_shard_ignored_sweep_skips_tests_that_cannot_pass_there(self):
         # The ignored sweep tolerates failures, but the flake ledger reads
         # every FAILED line it prints as a flake. Skip exact-URL opt-ins and

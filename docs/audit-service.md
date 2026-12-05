@@ -208,8 +208,8 @@ the raw value is never logged.
   cap, one loopback-REST pass through `ActionExecutor`, job metrics and log
   hygiene (agent-testdb/CI service plus a mirror double; runs in the
   unit/binary `cargo test` step).
-- `.github/workflows/check.yml` explicitly runs the ignored `audit_service`
-  and `audit_store` tests against the ephemeral CI Postgres service.
+- The required coverage sweep in `.github/workflows/check.yml` runs the ignored
+  `audit_service` and `audit_store` tests against the ephemeral CI Postgres service.
 
 On the persistent controller, set only the authorized disposable bootstrap
 from [Contributing](../CONTRIBUTING.md#database-tests), then use the bounded
