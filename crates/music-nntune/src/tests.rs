@@ -319,7 +319,8 @@ async fn play_start_refusal_is_distinct_from_busy_and_server_errors() {
             let response = http::Response::builder().status(status).body(Vec::new());
             Ok(Response::from(response.unwrap()))
         }));
-        let mut play = Playback::new(Arc::new(client));
+        let client = Arc::new(client);
+        let mut play = Playback::new(client.clone());
         let track = Track {
             recording_mbid: "10000000-0000-4000-8000-000000000001".into(),
             duration: Duration::from_secs(1),
@@ -329,6 +330,7 @@ async fn play_start_refusal_is_distinct_from_busy_and_server_errors() {
         let definite = !matches!(expected, Error::Status(_));
         assert_eq!(play.stop().await.is_ok(), definite, "{status}");
         assert_eq!(calls.load(Ordering::Relaxed), 1, "{status}");
+        assert_eq!(client.refused(), matches!(expected, Error::Refused(_)));
     }
 }
 

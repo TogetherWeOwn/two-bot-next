@@ -86,7 +86,6 @@ pub struct View {
     pub track: Option<Queued>,
     pub position: Duration,
     pub terminal: bool,
-    pub refused: bool,
     pub play: u64,
     pub seeks: u64,
     pub upcoming: Vec<Queued>,
@@ -107,7 +106,6 @@ impl View {
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
             && self.quality == other.quality
-            && self.refused == other.refused
     }
 }
 
@@ -118,7 +116,7 @@ fn payload(
     year: Option<u16>,
     accent: Accent,
     rev: u64,
-    create: bool,
+    refused: bool,
 ) -> Value {
     let lookup = |track: &Queued| {
         metadata
@@ -187,7 +185,7 @@ fn payload(
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
         quality: &quality,
-        refused: view.refused,
+        refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
     };
@@ -200,8 +198,7 @@ fn payload(
         ..card
     })
     .body;
-    let create = create && (!view.terminal || view.refused);
-    json!({ "marker": config.marker, "create": create,
+    json!({ "marker": config.marker,
         "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
 }
 
@@ -304,7 +301,8 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
         // A refusal before the first card still posts its notice.
-        if first.is_none() && current.track.is_none() && !current.refused {
+        let refused = current.terminal && client.refused();
+        if first.is_none() && current.track.is_none() && !refused {
             if current.terminal {
                 return;
             }
@@ -381,9 +379,11 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 revision += 1;
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
-                let update = payload(
-                    &config, &current, &metadata, release.1, accent, revision, create,
+                let mut update = payload(
+                    &config, &current, &metadata, release.1, accent, revision, refused,
                 );
+                // Only the refusal notice creates a card for a terminal view.
+                update["create"] = json!(create && (!current.terminal || refused));
                 let delivery = send(update, revision, current.play).await;
                 if current.terminal {
                     return;
@@ -434,7 +434,22 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
         })
         .unwrap();
-        let client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
+        let status = if refused { 403 } else { 503 };
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |_| {
+                let response = axum::http::Response::builder().status(status);
+                Ok(reqwest::Response::from(response.body(Vec::new()).unwrap()))
+            });
+        let client = Arc::new(client);
+        let track = Queued {
+            recording_mbid: "10000000-0000-4000-8000-000000000001".into(),
+            duration: Duration::from_secs(1),
+        };
+        let start = music_nntune::Playback::new(client.clone())
+            .advance(&track)
+            .await;
+        assert!(start.is_err());
         let sent = std::cell::RefCell::new(Vec::new());
         let view = || View {
             favorites: None,
@@ -442,7 +457,6 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             track: None,
             position: Duration::ZERO,
             terminal: true,
-            refused,
             play: 0,
             upcoming: Vec::new(),
             shuffle: false,
@@ -451,7 +465,7 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
         };
         publish(
             config,
-            Arc::new(client),
+            client,
             || Some(view()),
             |body, _, _| {
                 sent.borrow_mut().push(body);
@@ -548,7 +562,6 @@ async fn playback_edits(
                 favorites: None,
                 status,
                 terminal,
-                refused: false,
                 position: Duration::ZERO,
                 play: 1,
                 seeks: 0,
