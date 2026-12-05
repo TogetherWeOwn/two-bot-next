@@ -722,8 +722,6 @@ async fn gateway_refuses_an_invalid_target_before_connecting() {
 
 #[tokio::test]
 async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
-    use std::time::{Duration, Instant};
-
     use gateway_server::{After, Gateway, CHANNEL, GUILD};
     use voice_server::{Step::*, VoiceServer, MODE};
 
@@ -753,7 +751,6 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
         _ => Some("token".into()),
     };
-    let accepted = Instant::now();
     let played =
         playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
             let config = gateway::config(token).proxy_url(url).build();
@@ -761,14 +758,17 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         })
         .await;
     assert!(matches!(played.0, Ok(55)), "{played:?}");
-    assert_eq!(voice.await.unwrap().frames, 60);
+    let seen = voice.await.unwrap();
+    assert_eq!(seen.frames, 60);
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
     let first_audio = stats.first_audio_sent_at.unwrap();
-    assert!(first_audio >= accepted);
+    // Both tasks run on one test thread. The welcome permits the first send,
+    // and the relay observes that packet after the sender records the time.
+    let first_send = seen.last_binary_sent_at.unwrap()..=seen.first_rtp_received_at.unwrap();
     assert!(
-        first_audio.elapsed() >= Duration::from_secs(1),
-        "time the first of 55 frames"
+        first_send.contains(&first_audio),
+        "{first_audio:?} outside {first_send:?}"
     );
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
 }

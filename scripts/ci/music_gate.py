@@ -13,6 +13,7 @@ from script_intake import decode_json
 COUNTERS = ("opus_frames_sent", "close_4017", "media_datagrams")
 STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
 LISTENER_LIMIT = 1024
+MAX_LATENCY_MS = (1 << 64) - 1
 
 
 def count(value) -> bool:
@@ -48,7 +49,8 @@ def receipt(line: dict) -> dict | None:
         return None
     latency = body.get("start_to_audio_ms")
     if "start_to_audio_ms" not in body or (
-        not count(latency) if body["opus_frames_sent"] > 0 else latency is not None
+        not (count(latency) and latency <= MAX_LATENCY_MS)
+        if body["opus_frames_sent"] > 0 else latency is not None
     ):
         return None
     return body

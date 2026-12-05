@@ -1,5 +1,9 @@
 use std::{
     net::IpAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -94,15 +98,32 @@ pub enum Frame {
 }
 
 /// One accepted live play. The first frame carries its timer into the send.
-pub struct StartToAudio(Option<Instant>);
+pub struct StartToAudio {
+    accepted: Option<Instant>,
+    play: u64,
+    pending_play: Arc<AtomicU64>,
+}
 
 impl StartToAudio {
-    pub fn accepted(at: Instant) -> Self {
-        Self(Some(at))
+    pub fn accepted(at: Instant, play: u64, pending_play: Arc<AtomicU64>) -> Self {
+        Self {
+            accepted: Some(at),
+            play,
+            pending_play,
+        }
     }
 
     fn sent(mut self, at: Instant) {
-        if let Some(accepted) = self.0.take() {
+        // A control may end this play while voice is awaiting the first send.
+        // Claim the still-pending play without clearing a replacement play.
+        if self
+            .pending_play
+            .compare_exchange(self.play, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(accepted) = self.accepted.take() {
             tracing::info!(
                 event = "music_start_to_audio",
                 outcome = "sent",
@@ -114,7 +135,7 @@ impl StartToAudio {
 
 impl Drop for StartToAudio {
     fn drop(&mut self) {
-        if self.0.is_some() {
+        if self.accepted.is_some() {
             tracing::info!(event = "music_start_to_audio", outcome = "failed");
         }
     }
@@ -147,8 +168,20 @@ fn live_start_emits_one_bounded_event_per_accepted_play() {
         .finish();
     tracing::subscriber::with_default(subscriber, || {
         let accepted = Instant::now();
-        StartToAudio::accepted(accepted).sent(accepted + Duration::from_millis(42));
-        drop(StartToAudio::accepted(accepted));
+        let pending_play = Arc::new(AtomicU64::new(1));
+        let stale = StartToAudio::accepted(accepted, 1, pending_play.clone());
+        pending_play.store(2, Ordering::Relaxed);
+        stale.sent(accepted + Duration::from_millis(21));
+        StartToAudio::accepted(accepted, 2, pending_play.clone())
+            .sent(accepted + Duration::from_millis(42));
+
+        pending_play.store(3, Ordering::Relaxed);
+        let cancelled = StartToAudio::accepted(accepted, 3, pending_play.clone());
+        pending_play.store(0, Ordering::Relaxed);
+        cancelled.sent(accepted + Duration::from_millis(50));
+
+        pending_play.store(4, Ordering::Relaxed);
+        drop(StartToAudio::accepted(accepted, 4, pending_play));
     });
     let output = output.lock().unwrap();
     let events: Vec<_> = String::from_utf8_lossy(&output)
@@ -158,7 +191,9 @@ fn live_start_emits_one_bounded_event_per_accepted_play() {
     assert_eq!(
         events,
         [
+            json!({"event": "music_start_to_audio", "outcome": "failed"}),
             json!({"event": "music_start_to_audio", "outcome": "sent", "start_to_audio_ms": 42}),
+            json!({"event": "music_start_to_audio", "outcome": "failed"}),
             json!({"event": "music_start_to_audio", "outcome": "failed"}),
         ]
     );

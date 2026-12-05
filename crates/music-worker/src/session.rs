@@ -1,6 +1,9 @@
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -118,6 +121,8 @@ struct Session {
     play: u64,
     published_card: Option<(u64, u64)>,
     start_to_audio: Option<StartToAudio>,
+    // Zero means no play is waiting for its first successful send.
+    pending_start_play: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -167,15 +172,20 @@ impl Session {
             play: 0,
             published_card: None,
             start_to_audio: None,
+            pending_start_play: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn accept_current(&mut self) {
         self.play += 1;
-        self.start_to_audio = self
-            .queue
-            .current()
-            .map(|_| StartToAudio::accepted(Instant::now()));
+        let start = self.queue.current().map(|_| {
+            StartToAudio::accepted(Instant::now(), self.play, self.pending_start_play.clone())
+        });
+        self.pending_start_play.store(
+            if start.is_some() { self.play } else { 0 },
+            Ordering::Relaxed,
+        );
+        self.start_to_audio = start;
     }
 
     fn reserve(&mut self, confirmation: &Confirmation) -> Result<(), StatusCode> {
@@ -347,6 +357,7 @@ impl Session {
         self.stopped = true;
         self.pick = None;
         self.attribution = None;
+        self.pending_start_play.store(0, Ordering::Relaxed);
         self.start_to_audio = None;
         self.queue.stop();
         self.discard_frames();

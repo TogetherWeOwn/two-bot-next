@@ -73,9 +73,13 @@ class MusicGateTests(unittest.TestCase):
         no_audio = summary_for(lines([FAILED]), joins=1, listener=listener_result([]))
         self.assertEqual(no_audio["start_to_audio"], {"samples": 0, "failures": 1, "p50_ms": None, "p95_ms": None})
 
+        largest = summary_for(lines([{**DELIVERED, "start_to_audio_ms": (1 << 64) - 1}], {1: "200"}), joins=1)
+        self.assertTrue(largest["pass"])
+        self.assertEqual(largest["start_to_audio"]["p95_ms"], (1 << 64) - 1)
+
         missing = {key: value for key, value in DELIVERED.items() if key != "start_to_audio_ms"}
         invalid = [missing, {**FAILED, "start_to_audio_ms": 50}]
-        invalid.extend({**DELIVERED, "start_to_audio_ms": value} for value in (None, -1, True, "30", 1.5))
+        invalid.extend({**DELIVERED, "start_to_audio_ms": value} for value in (None, -1, True, "30", 1.5, 1 << 64))
         for body in invalid:
             with self.subTest(body=body):
                 verdict = summary_for(lines([body], {1: "200"}), joins=1)

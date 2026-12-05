@@ -2,7 +2,7 @@
 //! listener for the voice WebSocket and one UDP socket for media. It never
 //! decrypts anything; it only counts the RTP datagrams the worker sends.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -72,10 +72,22 @@ pub struct VoiceServer {
 pub struct Seen {
     pub ops: Vec<u8>,
     pub frames: usize,
+    pub last_binary_sent_at: Option<Instant>,
+    pub first_rtp_received_at: Option<Instant>,
     /// The `seq_ack` of the worker's last resume (op 7).
     pub resume_ack: Option<i64>,
     /// The voice token of each identify (op 0).
     pub tokens: Vec<String>,
+}
+
+impl Seen {
+    fn observe_udp(&mut self, received: usize) {
+        // Keepalives are the 4-byte SSRC; RTP carries a 12-byte header.
+        if received > 12 {
+            self.first_rtp_received_at.get_or_insert_with(Instant::now);
+            self.frames += 1;
+        }
+    }
 }
 
 impl VoiceServer {
@@ -117,6 +129,7 @@ impl VoiceServer {
                 }
                 Step::Binary(bytes) => {
                     let ws = ws.as_mut().unwrap();
+                    seen.last_binary_sent_at = Some(Instant::now());
                     ws.send(Message::binary(bytes)).await.unwrap();
                 }
                 Step::Expect(op) => while read(ws.as_mut().unwrap(), &mut seen).await != op {},
@@ -149,8 +162,7 @@ impl VoiceServer {
                     while seen.frames < total {
                         tokio::select! {
                             received = self.udp.recv(&mut datagram) => {
-                                // Keepalives are the 4-byte SSRC; RTP carries a 12-byte header.
-                                seen.frames += usize::from(received.unwrap() > 12);
+                                seen.observe_udp(received.unwrap());
                             }
                             _ = read(ws.as_mut().unwrap(), &mut seen) => {}
                         }
@@ -159,7 +171,7 @@ impl VoiceServer {
                 Step::Quiet(ms) => {
                     // Count RTP that was already queued before this step began.
                     while let Ok(received) = self.udp.try_recv(&mut datagram) {
-                        seen.frames += usize::from(received > 12);
+                        seen.observe_udp(received);
                     }
                     let quiet = tokio::time::sleep(std::time::Duration::from_millis(ms));
                     tokio::pin!(quiet);
@@ -191,7 +203,7 @@ impl VoiceServer {
                 Step::Until => loop {
                     tokio::select! {
                         received = self.udp.recv(&mut datagram) => {
-                            seen.frames += usize::from(received.unwrap() > 12);
+                            seen.observe_udp(received.unwrap());
                         }
                         op = read_some(ws.as_mut().unwrap(), &mut seen) => if op.is_none() { break },
                     }
