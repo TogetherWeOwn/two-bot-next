@@ -128,6 +128,33 @@ test("player controls never start the container or cross a replacement epoch dur
   assert.deepEqual(cold.calls, []);
 });
 
+test("remove mine forwards only the verified member to the current player", async (t) => {
+  const member = "500000000000000001";
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const live = bot(SESSION);
+  const forwarded: unknown[] = [];
+  Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
+    forwarded.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  } }) });
+  let channel = A;
+  let replace = false;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    if (replace) live.values.set("session", { ...SESSION, epoch: 4, key: "f".repeat(32) });
+    return Response.json({ user_id: member, channel_id: channel });
+  });
+  const remove = () => live.instance.command(room, member, { action: "remove_mine" }, Date.now() + 5_000);
+  assert.equal((await remove()).status, 204);
+  channel = "200000000000000002";
+  assert.equal((await remove()).status, 403);
+  channel = A;
+  replace = true;
+  assert.equal((await remove()).status, 409);
+  assert.deepEqual(forwarded, [{ action: "remove_mine", requester: member }]);
+});
+
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
   const { instance } = bot(SESSION);
   const users = Array.from({ length: 7 }, (_, index) => `50000000000000000${index}`);

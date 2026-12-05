@@ -141,6 +141,16 @@ impl Queue {
         Some(Arc::unwrap_or_clone(entry.track))
     }
 
+    /// Remove only this requester's pending entries, keeping the remaining order.
+    pub fn remove_requester(&mut self, requester: u64) {
+        let before = self.upcoming.len();
+        self.upcoming
+            .retain(|entry| entry.requester != Some(requester));
+        if self.upcoming.len() != before {
+            self.bump();
+        }
+    }
+
     pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
         if to >= self.upcoming.len() {
             return None;

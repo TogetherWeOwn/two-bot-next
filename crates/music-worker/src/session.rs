@@ -85,6 +85,9 @@ enum Control {
     Remove {
         from: u8,
     },
+    RemoveMine {
+        requester: String,
+    },
     Move {
         from: u8,
         to: u8,
@@ -249,6 +252,12 @@ impl Session {
                 self.queue
                     .remove(index(from)?)
                     .ok_or(StatusCode::CONFLICT)?;
+            }
+            Control::RemoveMine { requester } => {
+                let requester = requester
+                    .parse::<NonZeroU64>()
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                self.queue.remove_requester(requester.get());
             }
             Control::Move { from, to } => {
                 self.queue
