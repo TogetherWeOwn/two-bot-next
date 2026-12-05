@@ -21,6 +21,10 @@ preview_urls = false
 
 [env.staging.observability]
 enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+logs = { enabled = true, head_sampling_rate = 1, invocation_logs = true }
+traces = { enabled = true, head_sampling_rate = 1 }
 
 [[env.staging.durable_objects.bindings]]
 name = "CATALOGUE"
@@ -52,6 +56,11 @@ binding = "TWO_BOT"
 service = "two-bot-next-staging"
 entrypoint = "MusicCallback"
 
+[[env.staging.services]]
+binding = "DISCORD_FOLLOWUPS"
+service = "two-music-followups-staging"
+entrypoint = "DiscordFollowups"
+
 # Production ships dormant: no identity is active until a reviewed change
 # raises MUSIC_POOL_SIZE, after staging hands the shared apps over.
 [env.production]
@@ -61,6 +70,13 @@ preview_urls = false
 
 [env.production.vars]
 MUSIC_POOL_SIZE = "0"
+
+[env.production.observability]
+enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+logs = { enabled = true, head_sampling_rate = 1, invocation_logs = true }
+traces = { enabled = true, head_sampling_rate = 0.1 }
 
 [[env.production.durable_objects.bindings]]
 name = "CATALOGUE"
@@ -82,3 +98,8 @@ new_sqlite_classes = ["Catalogue", "GuildMusic", "MusicBot"]
 binding = "TWO_BOT"
 service = "two-bot-next-production"
 entrypoint = "MusicCallback"
+
+[[env.production.services]]
+binding = "DISCORD_FOLLOWUPS"
+service = "two-music-followups-production"
+entrypoint = "DiscordFollowups"
