@@ -433,7 +433,7 @@ class ChangedCrateSelectionTests(unittest.TestCase):
                 hits = [lid for lid, cmd in cmds.items()
                         if matches_dedicated(cmd, epkg, target, flag)]
                 self.assertEqual(len(hits), 1)
-                if expect_selected:
+                if expect_selected or hits[0] in planner.ALWAYS_ON_LEGS:
                     self.assertIn(hits[0], selected)
                 else:
                     self.assertNotIn(hits[0], selected)
@@ -470,10 +470,12 @@ class ChangedCrateSelectionTests(unittest.TestCase):
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",
         ]
         self.assertFalse(result["widened"])
-        self.assertEqual(set(result["legs"]), {"sweep-nonignored", "sweep-ignored", *required})
+        self.assertEqual(set(result["legs"]), {
+            "sweep-nonignored", "sweep-ignored", "core-member_moderation_db", *required,
+        })
         dedicated = [leg for shard in planner.execution_shards(result) for leg in shard
                      if not leg.startswith("sweep-")]
-        self.assertCountEqual(dedicated, required)
+        self.assertCountEqual(dedicated, [*required, "core-member_moderation_db"])
 
     def test_docs_only_change_selects_exactly_the_always_on_set(self):
         planner = load_planner(self)

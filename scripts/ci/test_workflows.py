@@ -22,7 +22,8 @@ import yaml
 from runner_policy import (
     BENCHMARK_RUNNER, CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
     IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
-    RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
+    RELEASE_READ_JOBS, RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES,
+    expected_runner, with_boat_main,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -55,6 +56,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
@@ -125,7 +127,7 @@ JOB_INVENTORY = {
     # Manual gradual-promote proof caller (passive until the synthetic
     # fixture lands); pinned shape below.
     "gradual-promote-proof.yml": {"proof"},
-    "supply-chain.yml": {"pr-lint", "gitleaks"},
+    "supply-chain.yml": {"pr-lint", "gitleaks", "pr-size-gate"},
     "pr-evidence.yml": {"pr-evidence"},
     # TOG-10893: read-only SBOM inventory/gates shared by the PR dry-run and releases.
     # `image` builds/scans the untrusted ref with pinned actions only; `verify`
@@ -165,7 +167,7 @@ JOB_INVENTORY = {
     "reusable-rust-nextest.yml": {"nextest"},
     # The required gate measures and labels in one job. The weekly tally
     # remains a separate read-only reusable call.
-    "pr-size.yml": {"pr-size-gate", "pr-size-weekly"},
+    "pr-size.yml": {"pr-size-weekly"},
     # Weekly DORA delivery metrics (docs/dora-metrics.md): the read-only
     # compute job reads 30 days of production Deployments; the main-only
     # publish job commits one JSON file plus a markdown summary to
@@ -195,14 +197,12 @@ REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pi
                    # the central move).
                    ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml",
                    # Both PR-size reusables use the same reviewed org squash.
-                   ("pr-size.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
+                   ("supply-chain.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
                    ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"}
 # The combined job runs on PR events and numbered manual dispatches. The
 # weekly tally runs on schedule and blank dispatches.
-PR_SIZE_JOB_IF = "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''"
-PR_SIZE_WEEKLY_IF = "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"
-PR_SIZE_IF_CONDITIONS = {("pr-size.yml", "pr-size-gate"): PR_SIZE_JOB_IF,
-                         ("pr-size.yml", "pr-size-weekly"): PR_SIZE_WEEKLY_IF}
+PR_SIZE_JOB_IF = "github.event.pull_request.number || github.event_name == 'workflow_dispatch'"
+PR_SIZE_IF_CONDITIONS = {("supply-chain.yml", "pr-size-gate"): PR_SIZE_JOB_IF}
 PR_SIZE_GATE_INPUTS = {
     "runs-on": PR_SIZE_GATE_RUNNER_INPUT,
     "pr-number": "${{ inputs.pr_number || '' }}",
@@ -3188,8 +3188,8 @@ def release_errors(workflow):
         errors.append(f"{name}:verdict: must run with if: always() so failures still judge")
     if verdict.get("permissions") != {"contents": "read"}:
         errors.append(f"{name}:verdict: must keep contents:read only")
-    if not runner_allowed("verdict", verdict.get("runs-on")):
-        errors.append(f"{name}:verdict: must use the explicit ubuntu-latest runner for job 'verdict'")
+    if verdict.get("runs-on") != expected_runner(name, "verdict"):
+        errors.append(f"{name}:verdict: must use the pinned release runner")
     if verdict.get("timeout-minutes") != "5":
         errors.append(f"{name}:verdict: timeout must stay 5 minutes")
     for key in ("uses", "environment", "services", "container",
@@ -5155,11 +5155,6 @@ DISJOINT_PRE_REAPER_EXPRESSIONS.update({
 })
 
 
-PR_SIZE_CONCURRENCY_GROUP = ("${{ github.workflow }}-"
-                             "${{ github.event_name }}-"
-                             "${{ github.event.pull_request.number || inputs.pr_number || github.event_name }}")
-
-
 def staging_pre_reaper_errors(workflows):
     errors = dormant_pre_reaper_errors(workflows)
     for file, workflow in workflows.items():
@@ -5175,12 +5170,6 @@ def staging_pre_reaper_errors(workflows):
                 may_collide = prefix == PRE_REAPER_QUEUE
             elif not PRE_REAPER_QUEUE.startswith(prefix):
                 may_collide = False
-            elif (file, job) == ("pr-size.yml", None):
-                # This expression's first term is the top-level workflow name.
-                may_collide = not (
-                    workflow.get("name") == "pr-size" and "workflow_call" not in workflow.get("on", {})
-                    and group == PR_SIZE_CONCURRENCY_GROUP
-                )
             else:
                 may_collide = DISJOINT_PRE_REAPER_EXPRESSIONS.get((file, job)) != group
             if may_collide:
@@ -5222,11 +5211,11 @@ def workflow_policy_errors(workflows):
         elif job.get("if") != expected_if:
             errors.append(f"{name}:{job_id}: PR-size activation condition changed")
     pr_size_jobs = workflows.get("pr-size.yml", {}).get("jobs", {})
-    gate = pr_size_jobs.get("pr-size-gate", {})
+    gate = workflows.get("supply-chain.yml", {}).get("jobs", {}).get("pr-size-gate", {})
     if gate.get("name") != "pr-size-gate" or gate.get("with") != PR_SIZE_GATE_INPUTS:
-        errors.append("pr-size.yml:pr-size-gate: required job name or caller inputs changed")
+        errors.append("supply-chain.yml:pr-size-gate: required job name or caller inputs changed")
     if {"needs", "continue-on-error"} & gate.keys():
-        errors.append("pr-size.yml:pr-size-gate: required verdict must stay independent")
+        errors.append("supply-chain.yml:pr-size-gate: required verdict must stay independent")
     if "with" in pr_size_jobs.get("pr-size-weekly", {}):
         errors.append("pr-size.yml:pr-size-weekly: weekly tally must use the reusable defaults")
     for name, workflow in workflows.items():
@@ -5899,6 +5888,21 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflows = load_workflows()
 
+    def test_codeql_uploads_both_languages_from_main(self):
+        workflow = self.workflows["codeql.yml"]
+        self.assertEqual(set(workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
+                        .issubset(workflow["on"]["push"]["paths"]))
+        job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
+        self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
+        analysis = job["steps"][-1]
+        self.assertTrue(analysis["uses"].startswith("github/codeql-action/analyze@"))
+        self.assertNotIn("if", analysis)
+        self.assertEqual(analysis["with"], {"category": "/language:${{ matrix.language }}"})
+
     def test_release_sbom_readers_checkout_only_their_python_files(self):
         jobs = self.workflows["release.yml"]["jobs"]
         for job_id in ("sbom-target", "verify-sbom"):
@@ -6043,9 +6047,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(checkout["with"]["fetch-depth"], "0")
         self.assertEqual(checkout["with"]["persist-credentials"], "false")
         scan = next(s for s in steps if s.get("name") == "Scan the full history")
-        self.assertEqual(scan["env"]["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertEqual(scan["env"]["EVENT_NAME"],
+                         "${{ github.event.pull_request.number && 'pull_request' || github.event_name }}")
         self.assertEqual(scan["env"]["BASE_REF"],
-                         "${{ github.base_ref || github.event.merge_group.base_ref || "
+                         "${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref || "
                          "(github.event_name == 'workflow_dispatch' && 'refs/heads/main') }}")
         self.assertEqual(scan["run"], "bash .github/scripts/gitleaks-scan.sh")
         selftest = next(s for s in steps if s.get("name") == "Self-test the PR scan policy")
@@ -6060,7 +6065,7 @@ class WorkflowTests(unittest.TestCase):
         steps = self.workflows["supply-chain.yml"]["jobs"]["pr-lint"]["steps"]
         listed = next(s for s in steps if s.get("name") == "List changed files")
         self.assertEqual(listed["if"],
-                         "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'")
+                         "github.event.pull_request.number || github.event_name == 'workflow_dispatch'")
         self.assertIn("pulls/", listed["run"])
         self.assertIn("previous_filename", listed["run"])
         self.assertEqual(listed["shell"], "python3 -I {0}")
@@ -6098,7 +6103,7 @@ class WorkflowTests(unittest.TestCase):
         steps = self.workflows["supply-chain.yml"]["jobs"]["pr-lint"]["steps"]
         base = next(s for s in steps if s.get("name") == "Check out base-branch gate")
         self.assertEqual(base["if"],
-                         "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'")
+                         "github.event.pull_request.number || github.event_name == 'workflow_dispatch'")
         self.assertTrue(str(base.get("uses", "")).startswith("actions/checkout@"))
         self.assertEqual(base["with"]["ref"],
                          "${{ github.event.pull_request.base.sha || 'main' }}")
@@ -6224,7 +6229,11 @@ class WorkflowTests(unittest.TestCase):
             if save_if != "false":
                 writers.append((job_id, shared_key))
                 # A push-only writer must itself run on pushes.
-                self.assertNotIn("github.event_name", jobs[job_id].get("if", ""), job_id)
+                condition = jobs[job_id].get("if", "")
+                if job_id == "check":
+                    condition = condition.replace(
+                        "(github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success')", "")
+                self.assertNotIn("github.event_name", condition, job_id)
                 self.assertIn("github.event_name == 'pull_request'", jobs[job_id]["runs-on"], job_id)
         seen = set()
         for job_id, shared_key in writers:
@@ -6926,30 +6935,41 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        moderation = "core-member_moderation_db"
+        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        plan_legs = other_legs + [moderation]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
-        for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
-                             (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
-                             (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
-                              + [["core-feeds_store"]], 1),
-                             (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["core-feeds_store"]], 1),
-                             (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
-                             (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
-                             ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
-                               ["core-feeds_store"]], 1),
-                             # Each invalid sweep layout keeps a valid extras
-                             # shard, so only its own defect can fail it.
-                             ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
-                               ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
-                               ["sweep-extras"]], 1)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
+        sweep_cases = (
+            (paired + [["core-feeds_store"]], 0),
+            (paired, 1),
+            (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
+            (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
+             + [["core-feeds_store"]], 1),
+            (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["core-feeds_store"]], 1),
+            (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
+            (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
+            ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"], ["core-feeds_store"]], 1),
+            # Keep the extras shard valid so each malformed sweep fails on its own defect.
+            ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
+              ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
+              ["sweep-extras"]], 1),
+        )
+        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
+        # Keep the plan and matrix in agreement so only the moderation count can fail.
+        cases.extend([
+            (other_legs, paired + [["core-feeds_store"]], 1),
+            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
+        ])
+        for expected_legs, shards, code in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
+                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
+                     "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
@@ -7097,8 +7117,7 @@ class WorkflowTests(unittest.TestCase):
             step["run"],
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
-        # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the gating ignored sweep.
+        # Audit suppression needs MEMBER_TESTDB in the ignored sweep too.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7218,10 +7237,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             logical_lines.index(parity_reruns[0]), logical_lines.index(later_export)
         )
-        # One MEMBER_TESTDB export serves both the ignored sweep and the
-        # fail-closed member_moderation_db re-run. Pin its count and logical
-        # command order so a redundant later export cannot mask a deleted or
-        # moved sweep export.
+        # One MEMBER_TESTDB export serves audit suppression in the ignored
+        # sweep and the dedicated member_moderation_db leg.
         member_exports = [
             index for index, line in enumerate(logical_lines)
             if line == "export MEMBER_TESTDB=agent-testdb"
@@ -7841,6 +7858,26 @@ class WorkflowTests(unittest.TestCase):
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
 
+    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        job = jobs["moderation-db"]
+        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
+        self.assertEqual(job["if"], rust_selected)
+        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
+        self.assertIn("agent-testdb", job["services"])
+        clippy, audit = job["steps"][-2:]
+        self.assertEqual(clippy["if"], rust_selected)
+        self.assertEqual(audit["if"], rust_selected)
+        self.assertEqual(clippy["run"],
+                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
+        self.assertEqual(audit["run"],
+                         "cargo test -p two-bot-core --features db --locked "
+                         "--test member_audit_suppression_db -- --ignored")
+        for job_id, other_job in jobs.items():
+            if job_id != "coverage-shard":
+                for step in other_job.get("steps", []):
+                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
@@ -7897,7 +7934,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
-        self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "coverage-plan"))
         checkout = job["steps"][0]["with"]
         self.assertEqual(checkout.get("persist-credentials"), "false")
         self.assertEqual(checkout.get("fetch-depth"),
@@ -7947,7 +7984,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs.coverage-plan.outputs.matrix", strategy.get("matrix", ""))
         self.assertIn("needs.coverage-plan.outputs.local-matrix", strategy.get("matrix", ""))
         self.assertIn("needs.coverage-plan.outputs.archive-matrix", replay["strategy"]["matrix"])
-        self.assertEqual(job.get("runs-on"), PR_GATE_RUNNER)
+        self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "coverage-shard"))
         upload = next(
             step for step in job["steps"]
             if step.get("name") == "Upload shard coverage report"
@@ -8079,7 +8116,9 @@ class WorkflowTests(unittest.TestCase):
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
         restores = 0
         expected = {"check.yml": TRUSTED_CACHE_SCOPE,
-                    "reusable-rust-nextest.yml": "inputs.trusted-cache == 'true'"}
+                    "reusable-rust-nextest.yml": (
+                        "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
+                        "|| github.event_name == 'workflow_dispatch')) && inputs.trusted-cache == 'true'")}
         for name, guard in expected.items():
             for job_id, job in self.workflows[name]["jobs"].items():
                 for step in job.get("steps", []):
@@ -10173,7 +10212,7 @@ for (const optIn of ["false", "true"]) {
                                           ("test-guard.yml", "test-guard"): "TogetherWeOwn/.github/.github/workflows/test-guard.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
                                           ("review-rules.yml", "review-rules"): "TogetherWeOwn/.github/.github/workflows/review-rules.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
                                           ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml",
-                                          ("pr-size.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
+                                          ("supply-chain.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
                                           ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"})
         for (name, job_id), expected_uses in REUSABLE_CALLS.items():
             with self.subTest(workflow=name, job=job_id):
@@ -10191,28 +10230,18 @@ for (const optIn of ["false", "true"]) {
                                                    "steps": [{"run": "echo stub"}]}
                 self.assertTrue(workflow_policy_errors(workflows))
         workflows = deepcopy(self.workflows)
-        del workflows["pr-size.yml"]["jobs"]["pr-size-gate"]
+        del workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]
         self.assertTrue(workflow_policy_errors(workflows))
 
     def test_pr_size_activation_conditions_are_pinned(self):
-        jobs = self.workflows["pr-size.yml"]["jobs"]
-        expected = {"pr-size-gate": "github.event_name == 'pull_request' || github.event_name == 'pull_request_review' || inputs.pr_number != ''",
-                    "pr-size-weekly": "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')"}
-        for job_id, condition in expected.items():
-            with self.subTest(job=job_id):
-                self.assertEqual(jobs[job_id]["if"], condition)
-        for job_id in expected:
-            with self.subTest(job=job_id, mutation="neutered"):
-                workflows = deepcopy(self.workflows)
-                workflows["pr-size.yml"]["jobs"][job_id]["if"] = "${{ false }}"
-                self.assertTrue(workflow_policy_errors(workflows))
+        jobs = self.workflows["supply-chain.yml"]["jobs"]
+        self.assertEqual(jobs["pr-size-gate"]["if"], PR_SIZE_JOB_IF)
         workflows = deepcopy(self.workflows)
-        workflows["pr-size.yml"]["jobs"]["pr-size-gate"]["if"] = expected["pr-size-weekly"]
+        workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]["if"] = "${{ false }}"
         self.assertTrue(workflow_policy_errors(workflows))
 
     def test_pr_size_one_runner_keeps_labeling_and_required_verdict(self):
-        jobs = self.workflows["pr-size.yml"]["jobs"]
-        self.assertEqual(set(jobs), {"pr-size-gate", "pr-size-weekly"})
+        jobs = self.workflows["supply-chain.yml"]["jobs"]
         self.assertEqual(jobs["pr-size-gate"]["name"], "pr-size-gate")
         self.assertEqual(jobs["pr-size-gate"]["with"], {
             "runs-on": PR_SIZE_GATE_RUNNER_INPUT,
@@ -10222,7 +10251,7 @@ for (const optIn of ["false", "true"]) {
         })
         # The reusable declares a boolean. BaseLoader reads quoted strings
         # and YAML booleans alike as strings.
-        source = (ROOT / ".github/workflows/pr-size.yml").read_text()
+        source = (ROOT / ".github/workflows/supply-chain.yml").read_text()
         gate_inputs = yaml.safe_load(source)["jobs"]["pr-size-gate"]["with"]
         self.assertIs(gate_inputs["advisory-label"], True)
         for updates, error in (
@@ -10234,8 +10263,8 @@ for (const optIn of ["false", "true"]) {
         ):
             with self.subTest(updates=updates):
                 workflows = deepcopy(self.workflows)
-                workflows["pr-size.yml"]["jobs"]["pr-size-gate"].update(updates)
-                self.assertIn(f"pr-size.yml:pr-size-gate: {error}", workflow_policy_errors(workflows))
+                workflows["supply-chain.yml"]["jobs"]["pr-size-gate"].update(updates)
+                self.assertIn(f"supply-chain.yml:pr-size-gate: {error}", workflow_policy_errors(workflows))
 
     def test_pr_size_weekly_keeps_read_only_tally(self):
         workflow = self.workflows["pr-size.yml"]
@@ -10251,7 +10280,7 @@ for (const optIn of ["false", "true"]) {
                       workflow_policy_errors(workflows))
 
     def test_pr_size_gate_uses_distinct_groups_for_pull_requests_and_reviews(self):
-        workflow = self.workflows["pr-size.yml"]
+        workflow = self.workflows["supply-chain.yml"]
         template = workflow["concurrency"]["group"]
         groups = {}
         for event in ("pull_request", "pull_request_review"):
@@ -10268,21 +10297,22 @@ for (const optIn of ["false", "true"]) {
             )
         self.assertNotEqual(groups["pull_request"].casefold(), groups["pull_request_review"].casefold())
 
-    def test_pr_size_gate_cancels_only_in_progress_pull_request_runs(self):
-        workflow = self.workflows["pr-size.yml"]
-        self.assertEqual(workflow["concurrency"], {
-            "group": PR_SIZE_CONCURRENCY_GROUP,
-            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-        })
-        self.assertNotIn("queue", workflow["concurrency"])
-        self.assertEqual(workflow["jobs"]["pr-size-gate"]["name"], "pr-size-gate")
+    def test_pr_gate_cancels_only_in_progress_pull_request_runs(self):
+        # pr-evidence keeps its main-push supersede group, pinned in test_pr_evidence_merge_attempt.
+        for name in ("supply-chain", "review-rules"):
+            with self.subTest(workflow=name):
+                self.assertEqual(self.workflows[f"{name}.yml"]["concurrency"], {
+                    "group": name + "-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+                    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+                })
 
     def test_pr_size_gate_rechecks_on_grants_and_revocations(self):
-        triggers = self.workflows["pr-size.yml"]["on"]
+        triggers = self.workflows["supply-chain.yml"]["on"]
         self.assertCountEqual(triggers["pull_request"]["types"], [
-            "opened", "synchronize", "reopened", "labeled", "unlabeled",
+            "opened", "edited", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled",
         ])
         self.assertCountEqual(triggers["pull_request_review"]["types"], ["submitted", "dismissed"])
+        self.assertNotIn("pull_request", self.workflows["pr-size.yml"]["on"])
 
     def test_production_dispatch_safety_rules_are_pinned(self):
         # 10-20 incidents: a manual deploy without takeover left production
@@ -11515,7 +11545,8 @@ for (const optIn of ["false", "true"]) {
 
     def test_staging_privacy_verify_suite_is_required_in_worker(self):
         jobs = self.workflows["check.yml"]["jobs"]
-        self.assertEqual(jobs["worker"]["if"], "${{ always() }}")
+        self.assertEqual(jobs["worker"]["if"], "${{ !cancelled() "
+                         "&& (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}")
         command = "PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_privacy_verify_read.py -v"
         steps = [step for step in jobs["worker"]["steps"] if step.get("run") == command]
         self.assertEqual(len(steps), 1, "worker must run the collector suite exactly once")
@@ -12532,7 +12563,7 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        job_id = "audio-receive"
+        job_id = "ci-evidence"
         self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
         for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
@@ -12580,12 +12611,14 @@ for (const optIn of ["false", "true"]) {
             "vars.CI_HEAVY_RUNNER": "boat",
         }
         app = {"github.actor": "togetherweown[bot]", "github.triggering_actor": "togetherweown[bot]"}
+        project_app = {"github.actor": "two-ops-two-bot-next[bot]",
+                       "github.triggering_actor": "two-ops-two-bot-next[bot]"}
         push = {"github.event_name": "push", "github.ref": "refs/heads/main", "github.ref_protected": True}
         cases = (
             ("eligible maintainer", {}, "boat"),
             ("eligible app", app, "boat"),
-            # The main push writes a shared cache consumed by credentialed nextest.
-            ("protected main push", {**app, **push}, PUBLIC_RUNNER),
+            ("eligible project app", project_app, "boat"),
+            ("protected main push", {**app, **push}, "boat"),
             ("unprotected main push", {**push, "github.ref_protected": False}, PUBLIC_RUNNER),
             ("branch push", {**push, "github.ref": "refs/heads/other"}, PUBLIC_RUNNER),
             ("fork PR", {"github.event.pull_request.head.repo.full_name": "contributor/two-bot-next"}, PUBLIC_RUNNER),
@@ -12606,8 +12639,10 @@ for (const optIn of ["false", "true"]) {
             ("reserve closed", {"vars.CI_HEAVY_RUNNER": PUBLIC_RUNNER}, PUBLIC_RUNNER),
             ("approved label in uppercase", {"vars.CI_HEAVY_RUNNER": "BOAT"}, "BOAT"),
             ("other runner label", {"vars.CI_HEAVY_RUNNER": "blacksmith-2vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
+            *((event, {**push, "github.event_name": event}, "boat")
+              for event in ("schedule", "workflow_dispatch")),
             *((event, {**push, "github.event_name": event}, PUBLIC_RUNNER)
-              for event in ("merge_group", "schedule", "workflow_dispatch", "pull_request_target", "")),
+              for event in ("merge_group", "pull_request_target", "")),
         )
         expression = self.workflows["check.yml"]["jobs"]["rust-tests"]["runs-on"]
         self.assertEqual(expression, RUST_TESTS_RUNNER)
@@ -12635,8 +12670,52 @@ for (const optIn of ["false", "true"]) {
               for event in ("merge_group", "push", "schedule", "workflow_dispatch")),
         )
         expression = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]["runs-on"]
-        self.assertEqual(expression, IGNORED_DB_RUNTIME_RUNNER)
+        self.assertEqual(expression, with_boat_main(IGNORED_DB_RUNTIME_RUNNER))
         self.assert_runner_cases(expression, defaults, cases)
+
+    def test_release_path_boat_requires_a_trusted_first_attempt_on_protected_main(self):
+        defaults = {
+            "github.repository": "TogetherWeOwn/two-bot-next",
+            "github.event_name": "push",
+            "github.event.pull_request.head.repo.full_name": "",
+            "github.base_ref": "",
+            "vars.CI_HEAVY_RUNNER": "boat",
+            "vars.CI_BLACKSMITH_2VCPU": "",
+            "vars.CI_BLACKSMITH_HEAVY": "",
+            "inputs.allow_blacksmith": False,
+        }
+        cases = (
+            ("main push", {}, "boat"),
+            ("main schedule", {"github.event_name": "schedule"}, "boat"),
+            ("main dispatch", {"github.event_name": "workflow_dispatch"}, "boat"),
+            ("unprotected main", {"github.ref_protected": False}, PUBLIC_RUNNER),
+            ("dispatch off main", {"github.event_name": "workflow_dispatch",
+                                   "github.ref": "refs/heads/topic"}, PUBLIC_RUNNER),
+            ("queue with unknown PR origins", {"github.event_name": "merge_group"}, PUBLIC_RUNNER),
+            ("fork PR", {"github.event_name": "pull_request",
+                         "github.event.pull_request.head.repo.full_name": "contributor/two-bot-next"}, PUBLIC_RUNNER),
+            ("PR target", {"github.event_name": "pull_request_target"}, PUBLIC_RUNNER),
+            ("rerun", {"github.run_attempt": "2"}, PUBLIC_RUNNER),
+            ("unknown actor", {"github.actor": "contributor"}, PUBLIC_RUNNER),
+            ("unknown triggering actor", {"github.triggering_actor": "contributor"}, PUBLIC_RUNNER),
+            ("private repository", {"github.event.repository.private": True}, PUBLIC_RUNNER),
+            ("missing visibility", {"github.event.repository.private": None}, PUBLIC_RUNNER),
+            ("another repository", {"github.repository": "TogetherWeOwn/other"}, PUBLIC_RUNNER),
+            ("unset variable", {"vars.CI_HEAVY_RUNNER": ""}, PUBLIC_RUNNER),
+            ("overflow off", {"vars.CI_HEAVY_RUNNER": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("unapproved runner", {"vars.CI_HEAVY_RUNNER": "boat-large"}, PUBLIC_RUNNER),
+            *((actor, {"github.actor": actor, "github.triggering_actor": actor}, "boat")
+              for actor in ("togetherweown[bot]", "two-ops-two-bot-next[bot]")),
+        )
+        for workflow, jobs in (
+            ("check.yml", CHECK_PR_GATES | {"audio-receive", "fuzz-compile", "ignored-db-runtime"}),
+            ("release.yml", RELEASE_READ_JOBS),
+            ("sbom.yml", {"image", "verify"}),
+        ):
+            for job in sorted(jobs):
+                with self.subTest(workflow=workflow, job=job):
+                    expression = self.workflows[workflow]["jobs"][job]["runs-on"]
+                    self.assert_runner_cases(expression, defaults, cases)
 
     def test_blacksmith_pr_gate_routes_by_event_repository_and_variable(self):
         label = "blacksmith-2vcpu-ubuntu-2404"
@@ -12662,12 +12741,11 @@ for (const optIn of ["false", "true"]) {
             for job in sorted(jobs):
                 with self.subTest(workflow=workflow, job=job):
                     expression = self.workflows[workflow]["jobs"][job]["runs-on"]
-                    self.assertEqual(expression, PR_GATE_RUNNER)
+                    self.assertEqual(expression, expected_runner(workflow, job))
                     self.assert_runner_cases(expression, defaults, (*cases,
                         ("review", {"github.event_name": "pull_request_review"}, PUBLIC_RUNNER)))
 
-        size_jobs = self.workflows["pr-size.yml"]["jobs"]
-        size_input = size_jobs["pr-size-gate"]["with"]["runs-on"]
+        size_input = self.workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]["with"]["runs-on"]
         self.assertEqual(size_input, PR_SIZE_GATE_RUNNER_INPUT)
         expression = size_input.removeprefix("${{ toJSON(").removesuffix(") }}")
         self.assert_runner_cases(expression, defaults, (*cases,
@@ -12675,7 +12753,7 @@ for (const optIn of ["false", "true"]) {
             ("fork review", {"github.event_name": "pull_request_review",
                              "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
         ))
-        self.assertNotIn("runs-on", size_jobs["pr-size-weekly"].get("with", {}))
+        self.assertNotIn("runs-on", self.workflows["pr-size.yml"]["jobs"]["pr-size-weekly"].get("with", {}))
 
     def test_heavy_blacksmith_routes_by_scope_and_budget(self):
         label = "blacksmith-2vcpu-ubuntu-2404"
@@ -12713,7 +12791,8 @@ for (const optIn of ["false", "true"]) {
                 expression = self.workflows[workflow]["jobs"][job]["runs-on"]
                 pr_only = job == "container"
                 expected = {"container": IMAGE_SMOKE_RUNNER, "image": SBOM_IMAGE_RUNNER}
-                self.assertEqual(expression, expected.get(job, HEAVY_BLACKSMITH_RUNNER))
+                fallback = expected.get(job, HEAVY_BLACKSMITH_RUNNER)
+                self.assertEqual(expression, fallback if pr_only else with_boat_main(fallback))
                 main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
                                     PUBLIC_RUNNER if pr_only else label)
                                    for event in ("push", "schedule", "workflow_dispatch"))
@@ -12757,7 +12836,17 @@ for (const optIn of ["false", "true"]) {
         expression = expression.removeprefix("${{").removesuffix("}}").strip()
         for name, overrides, expected in cases:
             with self.subTest(case=name):
-                context = {**defaults, **overrides}
+                context = {
+                    "github.repository": "TogetherWeOwn/two-bot-next",
+                    "github.event.repository.private": False,
+                    "github.run_attempt": "1",
+                    "github.actor": "Rick7C2",
+                    "github.triggering_actor": "Rick7C2",
+                    "github.ref": "refs/heads/main",
+                    "github.ref_protected": True,
+                    "vars.CI_HEAVY_RUNNER": "",
+                    **defaults, **overrides,
+                }
                 # Apply GitHub's case-insensitive comparisons without changing
                 # the spelling of the label returned from the variable.
                 text = re.sub(r"toJSON\((github\.[\w.]+)\)",
@@ -13295,6 +13384,8 @@ for (const optIn of ["false", "true"]) {
                         # Read workflow/job history to debounce alerts and detect
                         # recovery; open, comment on and close the incident issue.
                         expected = {"contents": "read", "actions": "read", "issues": "write"}
+                    elif (name, job_id) == ("codeql.yml", "analyze"):
+                        expected["security-events"] = "write"
                     elif (name, job_id) == ("supply-chain.yml", "pr-lint"):
                         expected["pull-requests"] = "read"
                     elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):
@@ -13396,7 +13487,7 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("release.yml", "attach-sbom"):
                         # TOG-10893: uploads verified SBOMs to the published tag.
                         expected = {"contents": "write"}
-                    elif (name, job_id) == ("pr-size.yml", "pr-size-gate"):
+                    elif (name, job_id) == ("supply-chain.yml", "pr-size-gate"):
                         # One job updates size labels, ensures the exception
                         # label and maintains advisory and required comments.
                         expected = {"contents": "read", "issues": "write",

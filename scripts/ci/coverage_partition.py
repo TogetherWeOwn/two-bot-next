@@ -18,6 +18,8 @@ unchanged. When it is ``k/n``, the runner:
 Partitions 0..n-1 are disjoint and cover the whole sweep when every shard lists
 the same tests; the merge checks every k has a shard and that a sweep's shards
 recorded one inventory. ``TWO_COV_INNER_RUNNER`` keeps an existing runner.
+The ignored sweep sets ``TWO_COV_SKIP_MEMBER_MODERATION_DB=1`` to leave that
+test binary to its dedicated coverage leg.
 """
 
 import hashlib
@@ -122,11 +124,19 @@ def main(argv=None):
     if not argv:
         print("::error::coverage_partition.py needs a test binary", file=sys.stderr)
         return 1
+    label = os.path.basename(argv[0])
+    # Under the pinned Cargo build-dir layout, the path identifies the owning
+    # package even when another crate gives its integration test the same name.
+    if (os.environ.get("TWO_COV_SKIP_MEMBER_MODERATION_DB") == "1"
+            and "--ignored" in argv[1:]
+            and re.search(r"(?:^|/)build/two-bot-core/[0-9a-f]{16}/out/"
+                          r"member_moderation_db-[0-9a-f]{16}\Z", argv[0])):
+        print(f"{label}: reserved for a dedicated coverage leg", flush=True)
+        return 0
     command = shlex.split(os.environ.get(INNER_RUNNER_ENV, "")) + list(argv)
     raw = os.environ.get(PARTITION_ENV, "")
     if not raw:
         os.execvp(command[0], command)
-    label = os.path.basename(argv[0])
     try:
         index, count = parse_partition(raw)
         inventory = os.environ.get(INVENTORY_ENV, "")

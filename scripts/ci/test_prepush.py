@@ -23,6 +23,12 @@ class PrepushTests(unittest.TestCase):
                 with self.subTest(lines=lines, head=head), self.assertRaises(ValueError):
                     enforce(policy, lines, head)
 
+    def test_size_gate_reads_the_required_gate_pin(self):
+        source = (ROOT / "scripts/prepush").read_text()
+        self.assertIn('Path(".github/workflows/supply-chain.yml")', source)
+        self.assertRegex((ROOT / ".github/workflows/supply-chain.yml").read_text(),
+                         r"TogetherWeOwn/\.github/\.github/workflows/pr-size-gate\.yml@[0-9a-f]{40}")
+
     def test_tracked_executable_entry_points(self):
         for name in (".githooks/pre-push", "scripts/prepush"):
             with self.subTest(name=name):

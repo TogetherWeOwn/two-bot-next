@@ -7,7 +7,7 @@
  * Explicit names only — never a prefix wildcard. A name joins
  * FORWARDED_FLAGS when it is a non-secret runtime flag the bot reads from
  * its process environment. Everything else the Rust crates mention goes in
- * NOT_FORWARDED with a reason; test/container-env.test.ts fails when a
+ * NOT_FORWARDED with a reason; test/container-env-drift.test.ts fails when a
  * `TWO_*` name in crates/ is in neither list. Classification reference:
  * `crates/core/src/settings.rs` (`SETTING_CLASSES`, `is_env_only_key`,
  * `is_declared_env_only`) — env-only there means "never from the database",
