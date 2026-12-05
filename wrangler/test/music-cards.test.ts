@@ -401,10 +401,16 @@ test("the exhausted cleanup alert reaches ops once, after the retry is recorded,
   const [recorded] = rows[0] as { failures: number; alerted: number; due: number }[];
   assert.deepEqual([recorded!.failures, recorded!.alerted], [10, 1]);
   assert.ok(recorded!.due > time.now, JSON.stringify([recorded, time.now]));
+  // The refused alert is not lost: the card is reported again on its next daily retry.
+  assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[10, 0]]);
+  outcome = () => new Response(null, { status: 204 });
   time.now = state.alarm!;
   await fire();
-  assert.equal(seen.length, 1);
+  assert.equal(seen.length, 2);
   assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[11, 1]]);
+  time.now = state.alarm!;
+  await fire();
+  assert.equal(seen.length, 2);
 });
 
 test("an identity without a token keeps its card record and retries", async (t) => {

@@ -450,7 +450,7 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   ambiguous, leave the record unresolved.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
   After 24 h one `music_card_cleanup_exhausted` error is logged and reported
-  to ops. A catalogue with no refresh for 24 h reports `music_catalogue_stale`
+  to ops (an undelivered report repeats on the card's next daily retry). A catalogue with no refresh for 24 h reports `music_catalogue_stale`
   the same way (retried every 6 h). two-music sends a signed
   `/internal/music/ops-alert` callback over its `TWO_BOT` binding carrying only
   the event and guild ID. two-bot posts one fixed message per event and guild

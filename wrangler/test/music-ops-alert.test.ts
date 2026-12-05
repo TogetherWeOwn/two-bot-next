@@ -120,21 +120,21 @@ test("music sends only the event name and guild ID, and never throws on a refuse
   t.mock.method(console, "warn", (line: unknown) => warnings.push(String(line)));
   const target = (respond: () => Promise<Response>) => ({ fetch: async (request: Request) => { seen.push(request); return respond(); } }) as unknown as Fetcher;
   const env = (TWO_BOT?: Fetcher, MUSIC_GUILD_ID = GUILD) => ({ TWO_BOT, MUSIC_CONTROL_HMAC: HMAC, MUSIC_GUILD_ID });
-  await notifyOps(env(target(async () => new Response(null, { status: 204 }))), "music_catalogue_stale");
+  assert.equal(await notifyOps(env(target(async () => new Response(null, { status: 204 }))), "music_catalogue_stale"), true);
   assert.equal(seen[0]!.url, "https://two-bot.internal/internal/music/ops-alert");
   assert.deepEqual(await seen[0]!.json(), { event: "music_catalogue_stale", guild: GUILD });
   assert.deepEqual(warnings, []);
   for (const refused of [
     target(async () => new Response(null, { status: 503 })), target(async () => new Response(null, { status: 404 })),
     target(async () => { throw Error("member 889902336000000077 token xyz"); }),
-  ]) await notifyOps(env(refused), "music_card_cleanup_exhausted");
+  ]) assert.equal(await notifyOps(env(refused), "music_card_cleanup_exhausted"), false);
   await notifyOps({ MUSIC_CONTROL_HMAC: "not-a-key", MUSIC_GUILD_ID: GUILD, TWO_BOT: target(async () => new Response(null, { status: 204 })) }, "music_catalogue_stale");
   assert.equal(warnings.length, 4);
   for (const line of warnings) assert.match(line, /^\{"event":"music_ops_alert_undelivered","alert":"music_[a-z_]+"\}$/);
   // No binding or no valid guild: nothing is sent and nothing is logged.
   const calls = seen.length;
-  await notifyOps(env(undefined), "music_catalogue_stale");
-  await notifyOps(env(target(async () => new Response(null, { status: 204 })), ""), "music_catalogue_stale");
+  assert.equal(await notifyOps(env(undefined), "music_catalogue_stale"), true);
+  assert.equal(await notifyOps(env(target(async () => new Response(null, { status: 204 })), ""), "music_catalogue_stale"), true);
   assert.equal(seen.length, calls);
   assert.equal(warnings.length, 4);
 });

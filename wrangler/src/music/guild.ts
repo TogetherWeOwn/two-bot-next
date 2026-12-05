@@ -937,8 +937,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const limit = wait === undefined ? undefined : Date.now() + wait;
       this.sql.exec("UPDATE cards SET failures = ?, alerted = ?, due = ? WHERE marker = ?",
         failures, Number(exhausted || card.alerted === 1), Math.max(now + retryDelay(failures, now - card.ended), limit ?? 0), card.marker);
-      // After the retry is recorded: a refused alert never holds up cleanup.
-      if (exhausted && !card.alerted) await notifyOps(this.env, "music_card_cleanup_exhausted");
+      // After the retry is recorded: a refused alert never holds up cleanup. An undelivered one is reported again on the next daily retry.
+      if (exhausted && !card.alerted && !await notifyOps(this.env, "music_card_cleanup_exhausted")) {
+        this.sql.exec("UPDATE cards SET alerted = 0 WHERE marker = ?", card.marker);
+      }
       return limit;
     }
   }

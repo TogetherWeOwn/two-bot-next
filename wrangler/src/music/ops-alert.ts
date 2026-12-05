@@ -8,7 +8,8 @@ import { SNOWFLAKE } from "./discord-ids.ts";
 
 export const OPS_ALERT_ROUTE = "/internal/music/ops-alert";
 const HOUR = 60 * 60 * 1000;
-const SEND_TIMEOUT_MS = 5_000;
+// Longer than two-bot's own 6 s Discord bound, so a slow post is not reported as undelivered.
+const SEND_TIMEOUT_MS = 8_000;
 
 /** Each reportable event and how long two-bot posts it at most once per guild. */
 export const OPS_ALERT_WINDOWS = {
@@ -23,22 +24,25 @@ export function opsAlertContent({ event, guild }: OpsAlert): string {
 }
 
 /**
- * Best-effort, bounded and never throwing: call it after the state it reports
- * is written, so a refused or hung alert cannot hold up the work it describes.
+ * Bounded and never throwing: call it after the state it reports is written, so
+ * a refused or hung alert cannot hold up the work it describes. False only when
+ * an alert was attempted and not delivered; with nothing configured it is true.
  */
 export async function notifyOps(
   env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string; MUSIC_GUILD_ID?: string }, event: OpsAlertEvent,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const guild = env.MUSIC_GUILD_ID ?? "";
     const target = env.TWO_BOT;
-    if (!target || !SNOWFLAKE.test(guild)) return;
+    if (!target || !SNOWFLAKE.test(guild)) return true;
     const signal = AbortSignal.timeout(SEND_TIMEOUT_MS);
     const signed = await callbackRequest(env.MUSIC_CONTROL_HMAC ?? "", "ops-alert", { event, guild }, signal);
     if (!signed) throw Error("unsigned");
     if (!(await relayControl((forward) => target.fetch(forward), signed, signal)).ok) throw Error("refused");
+    return true;
   } catch {
     console.warn(JSON.stringify({ event: "music_ops_alert_undelivered", alert: event }));
+    return false;
   }
 }
 
