@@ -1237,6 +1237,8 @@ jobs:
           for leg in (
               "core-channel_moderation", "core-feeds_store", "core-stream_live_store",
               "core-member_moderation_db",
+              "discord-channel_moderation_runtime", "discord-internal_channel_moderation",
+              "discord-mutation_429_proves_no_effect_channel",
           ):
               assert legs.count(leg) == 1, f"{leg} must be planned exactly once"
           for sweep in ("sweep-nonignored", "sweep-ignored"):
@@ -2588,23 +2590,6 @@ jobs:
 
       - name: sticky live store regressions (CI service container only)
         run: cargo test -p two-bot-core --features db --locked --test sticky_store_live -- --ignored
-
-      - name: channel moderation shared-router REST acceptance (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: >-
-          env -u PGPASSWORD -u PGPASSFILE -u PGOPTIONS cargo test -p two-bot-discord
-          --features db --locked --test channel_moderation_runtime -- --include-ignored
-
-      - name: Internal channel moderation executor (mock REST and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-discord --features db --locked --test internal_channel_moderation -- --include-ignored --test-threads=1
-
-      - name: Mutation-429 channel acceptance (mock REST and CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-discord --features db --locked --test mutation_429_proves_no_effect_channel -- --include-ignored
 
       - name: Internal-member durable store regressions (CI service only)
         env:
