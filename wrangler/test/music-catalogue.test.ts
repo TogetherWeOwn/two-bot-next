@@ -107,7 +107,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   let gateEnteredAt = 0; // when the Durable Object last reached a held gate
   const [seed] = fixtures.first.items;
   const related = { ...seed, mbid: "10000000-0000-4000-8000-000000000003", title: "Another Song", artist: "Alias", artist_credit: [] };
-  let pages = [fixtures.first, { ...fixtures.last, items: [...fixtures.last.items, related] }];
+  const firstPublication = [fixtures.first, { ...fixtures.last, items: [...fixtures.last.items, related] }];
+  let pages = [fixtures.first];
   const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
   let access: Record<string, string> = pair;
   const options = (suffix = "") => convertV4MiniflareOptions({
@@ -153,6 +154,13 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const ask = (body: string) => signed(route, "POST", undefined, body);
   const live = (q: string) => JSON.stringify({ q, expires_at_ms: Date.now() + 5_000 });
   const search = (q: string) => mf.dispatchFetch(`https://worker${route}`, ask(live(q)));
+  const firstPage = `${origin}/v1/tracks?limit=100`;
+  const nextPage = `${firstPage}&cursor=${fixtures.first.next_cursor}`;
+  const assertWarming = async (response: Response) => {
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(await response.text(), "");
+  };
   assert.equal((await mf.dispatchFetch(`https://public${route}`, ask('{"q":"rain"}'))).status, 404);
   // Search text never rides in a URL: GET and query strings are not routes.
   const query = `${route}?q=rain`;
@@ -161,9 +169,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${query}`, signed(query, "POST", undefined, '{"q":"rain"}'))).status, 404);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, { method: "POST", body: '{"q":"rain"}' })).status, 401);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, signed(route, "POST", 0, '{"q":"rain"}'))).status, 401);
+  await assertWarming(await search("rain"));
   const replay = ask(live("rain"));
   const race = await Promise.all([0, 1].map(() => mf.dispatchFetch(`https://worker${route}`, replay)));
-  assert.deepEqual(race.map((response) => response.status).sort(), [200, 401]);
+  assert.deepEqual(race.map((response) => response.status).sort(), [401, 503]);
+  assert.deepEqual(calls, []);
   assert.equal((await mf.dispatchFetch(`https://worker${route}`, { ...ask(live("rain")), body: live("changed") })).status, 401);
   // Every search names its expiry: a bare query is refused before ranking.
   for (const body of ["", "rain", '{"q":"rain"}', '{"q":1}', '{"q":"rain","x":1}', '["rain"]', "null"]) {
@@ -176,13 +186,25 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal((await mf.dispatchFetch(`https://worker${sync}`, signed(sync, "POST"))).status, 202);
   assert.equal(await step(), 1);
   assert.equal(await similar(seed.mbid), null);
-  assert.deepEqual(await (await search("rain")).json(), []);
+  await assertWarming(await search("rain"));
+  assert.equal(await step(), 60_000); // The first refresh fails after staging one page.
+  await assertWarming(await search("rain"));
+  assert.equal(await fixture("schedule"), 60_000);
+  assert.equal(await fixture("ranks"), 0);
+  pages = firstPublication;
+  assert.equal(await step(), 1);
   await mf.setOptions(options("\n// reload with cursor persisted"));
+  await assertWarming(await search("rain"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
   assert.deepEqual(await similar(seed.mbid), { artist_mbid: seed.artist_mbid, recordings: [seed.mbid, related.mbid] });
   assert.equal(await similar(fixtures.last.items[0].mbid), null);
   assert.equal(await similar("invalid"), null);
-  assert.deepEqual((await (await search("cafe koji")).json()).map((row) => row.title), ["Café Rain"]);
+  const match = await search("cafe koji");
+  assert.equal(match.status, 200);
+  assert.deepEqual((await match.json()).map((row) => row.title), ["Café Rain"]);
+  const noMatch = await search("unmatched recording");
+  assert.equal(noMatch.status, 200);
+  assert.deepEqual(await noMatch.json(), []);
   assert.deepEqual(await (await search('" AND *')).json(), []);
   assert.equal((await search("a".repeat(161))).status, 400);
   // A full-length multibyte query fits the signed body; the limit counts UTF-16 units.
@@ -238,12 +260,13 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.equal(await fixture("ranks"), ranked + 1);
   const initial = await (await search("night rain")).json();
   assert.equal(initial.length, 2);
-  assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=${fixtures.first.next_cursor}`]);
+  assert.deepEqual(calls, [firstPage, nextPage, firstPage, nextPage]);
   pages = [fixtures.first, fixtures.first];
   await step();
+  assert.deepEqual(await (await search("night rain")).json(), initial);
   await fixture("legacy-page");
   assert.equal(await step(), 1);
-  assert.equal(calls.at(-1), `${origin}/v1/tracks?limit=100`);
+  assert.equal(calls.at(-1), firstPage);
   assert.deepEqual((await similar(seed.mbid)).recordings, [seed.mbid, related.mbid]);
   pages = [fixtures.first];
   assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
@@ -253,7 +276,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   redirect = true;
   const before = calls.length;
   await step();
-  assert.deepEqual(calls.slice(before), [`${origin}/v1/tracks?limit=100`]);
+  assert.deepEqual(calls.slice(before), [firstPage]);
   assert.deepEqual(await (await search("night rain")).json(), initial);
   redirect = false;
   await fixture("legacy-publish");
@@ -292,5 +315,10 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   pages = [fixtures.last];
   await mf.setOptions(options("\n// reload without an Access pair"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
-  assert.deepEqual(calls.slice(halfSet), [`${origin}/v1/tracks?limit=100`]);
+  assert.deepEqual(calls.slice(halfSet), [firstPage]);
+  pages = [{ items: [], next_cursor: null }];
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
+  const empty = await search("rain");
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), []);
 });

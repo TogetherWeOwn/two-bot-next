@@ -203,8 +203,11 @@ export class Catalogue extends DurableObject<Env> {
     // Checked last before ranking, so work queued behind the input gate after
     // its caller stopped waiting costs no ranking.
     if (Date.now() >= search.expires) return new Response(null, { status: 408 });
+    const { published, synced } = this.#state();
+    // The final page sets synced in the same transaction that publishes the slot.
+    if (synced === 0) return new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
     const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
-    const table = this.#state().published === 0 ? "tracks0" : "tracks1";
+    const table = published === 0 ? "tracks0" : "tracks1";
     const results = tokens.length ? this.sql.exec(
       `SELECT mbid, title, artist, release FROM ${table} WHERE ${table} MATCH ?
        ORDER BY bm25(${table}, 0, 0, 0, 5, 3, 1, 3), mbid LIMIT 25`,
