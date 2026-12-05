@@ -184,7 +184,8 @@ def cloudflare_evidence(path: str) -> dict:
         raise Refused(failure) from None
     except (OSError, ValueError, RecursionError, HTTPException):
         raise Refused(failure) from None
-    if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") != []:
+    # The Durable Object roster can omit errors or return null on success.
+    if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") not in (None, []):
         raise Refused(failure)
     return evidence
 

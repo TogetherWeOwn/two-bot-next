@@ -222,10 +222,24 @@ class MusicDeployTest(unittest.TestCase):
                 self.assertRaisesRegex(music.Refused, "serving staging version changed"):
             music.require_handoff(3, candidate)
 
+    def test_cloudflare_durable_object_roster_accepts_success_without_errors_array(self):
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        objects = [{"id": S1, "hasStoredData": True}]
+        path = f"/workers/durable_objects/namespaces/{NS}/objects"
+        response = {"success": True, "result": objects, "result_info": {"count": 1, "cursor": ""}}
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open") as open_response:
+            for envelope_fields in (response, response | {"errors": None}):
+                with self.subTest(envelope_fields=envelope_fields):
+                    reply = io.BytesIO(json.dumps(envelope_fields).encode())
+                    reply.status = 200
+                    open_response.return_value = reply
+                    self.assertEqual(music.inventory(path, "cursor", "cursor", "limit"), objects)
+
     def test_cloudflare_player_readback_refuses_unavailable_or_malformed_responses(self):
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open") as open_response:
             for body in (b"{", b'{"success":false,"errors":[]}', b'{"success":true,"errors":[{}]}',
+                         b'{"success":true,"errors":{}}', b'{"success":true,"errors":false}',
                          b" " * ((2 << 20) + 1)):
                 reply = io.BytesIO(body)
                 reply.status = 200
