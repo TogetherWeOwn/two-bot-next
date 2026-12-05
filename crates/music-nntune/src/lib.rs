@@ -1,7 +1,10 @@
 //! NNTune playback for one assigned voice channel per container.
 
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -43,6 +46,7 @@ pub struct Client {
     access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
     session_id: Option<String>,
+    refused: AtomicBool,
     http: reqwest::Client,
     #[cfg(any(test, feature = "fixture"))]
     capture: Option<Capture>,
@@ -76,6 +80,7 @@ impl Client {
             access: None,
             key: key.to_owned(),
             session_id: None,
+            refused: AtomicBool::new(false),
             http,
             #[cfg(any(test, feature = "fixture"))]
             capture: None,
@@ -120,6 +125,11 @@ impl Client {
         }
         self.session_id = Some(id.to_owned());
         Ok(self)
+    }
+
+    /// NNTune refused a play start with this key; no later start can succeed.
+    pub fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
@@ -291,6 +301,9 @@ impl Playback {
         }
         self.fence(previous.as_ref().map(Play::receipt));
         let result = self.client.api("/v1/plays", Some(payload)).await;
+        if matches!(result, Err(Error::Refused(_))) {
+            self.client.refused.store(true, Ordering::Relaxed);
+        }
         // Neither a busy nor a refused start created a play to end.
         if matches!(result, Err(Error::Busy | Error::Refused(_))) && previous.is_none() {
             self.uncertain = None;

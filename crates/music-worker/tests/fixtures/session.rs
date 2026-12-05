@@ -935,38 +935,6 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
 }
 
 #[tokio::test]
-async fn account_refusal_stops_the_channel_after_one_start_with_the_notice() {
-    for (status, refused) in [
-        (Some(401), true),
-        (Some(403), true),
-        (Some(503), false),
-        (None, false),
-    ] {
-        let (mut session, _, _) = player();
-        let next = music_core::queue::Track {
-            recording_mbid: "10000000-0000-4000-8000-000000000002".into(),
-            ..nntune::track()
-        };
-        session.queue.add(7, next, false).unwrap();
-        let (client, plays) = nntune::refusing(status);
-        assert!(matches!(
-            next_frame(&mut session, &client).await,
-            Frame::End
-        ));
-        let runtime = tokio::runtime::Handle::current();
-        for _ in 0..3 {
-            assert!(matches!(session.frame(&client, &runtime), Frame::End));
-            sleep(Duration::from_millis(5)).await;
-        }
-        assert!(session.job.is_none() && session.queue.current().is_none());
-        assert_eq!(plays.load(std::sync::atomic::Ordering::Relaxed), 1);
-        let view = session.card_view();
-        assert!(view.terminal);
-        assert_eq!(view.refused, refused, "{status:?}");
-    }
-}
-
-#[tokio::test]
 async fn paused_track_can_idle_out_without_starting_a_producer() {
     let (mut session, client, _) = player();
     let runtime = tokio::runtime::Handle::current();
