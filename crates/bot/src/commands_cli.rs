@@ -342,6 +342,11 @@ pub async fn publish_on_boot(token: &str, guild: u64) -> Result<(), String> {
         vars.get("TWO_COMMANDS_ALLOW_LIVE_GUILD")
             .is_some_and(|v| v == "1"),
     )?;
+    if two_bot_cutover::LIVE_GUILD_ID.parse::<u64>() == Ok(guild)
+        && crate::home_stats_command::capture_enabled(|name| vars.get(name).cloned())
+    {
+        return Ok(());
+    }
     let application = snowflake(
         vars.get("DISCORD_APPLICATION_ID").map(String::as_str),
         "DISCORD_APPLICATION_ID",

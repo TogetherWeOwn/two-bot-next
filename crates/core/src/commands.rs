@@ -657,6 +657,21 @@ pub fn core_commands() -> Vec<CommandDefinition> {
     ]
 }
 
+pub(crate) fn home_stats_command() -> CommandDefinition {
+    let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
+        name: name.to_owned(),
+        value: name.to_ascii_lowercase(),
+    });
+    CommandDefinition::new("stats", "Show this server's recent activity privately.")
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "range",
+            "Activity window (default: week).",
+            CommandOptionType::String,
+        )
+        .choices(choices.into())])
+}
+
 /// Discovery reply entry point, shared by the registry golden fixture.
 pub const HELP_DESCRIPTION: &str = "Show this server's live commands, grouped by who can use them.";
 

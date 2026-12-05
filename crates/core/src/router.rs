@@ -62,6 +62,9 @@ use std::sync::OnceLock;
 use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
@@ -161,6 +164,7 @@ pub enum HandlerId {
     WelcomePreview,
     GameMix,
     GamePrice,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -481,6 +485,7 @@ pub struct InteractionRouter {
     lobby_beacon: OnceLock<()>,
     music: OnceLock<bool>,
     music_published: AtomicBool,
+    home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -511,6 +516,7 @@ impl InteractionRouter {
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
             music_published: AtomicBool::new(false),
+            home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -582,6 +588,24 @@ impl InteractionRouter {
     /// Publish `/music` and yield it to the bot-crate music handler.
     pub fn enable_music(&self, lyrics: bool) {
         let _ = self.music.set(lyrics);
+    }
+
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
+    }
+
+    #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
     }
 
     /// A saved custom `/music` can share the name, so confirm the built-in
@@ -705,6 +729,7 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
         ] {
             register(id);
         }
@@ -1024,6 +1049,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
+            "stats" if self.home_stats_enabled() => Row {
+                handler: HandlerId::HomeStats,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
             // Scorecard check-in gates `ManageEvents` both in the published
             // definition (`feature_commands.rs`) and at dispatch (`rsvp.rs`
             // `require_manage_events`): Discord picker hiding is not
@@ -1258,6 +1288,9 @@ impl InteractionRouter {
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
         }
+        if self.home_stats_enabled() {
+            reserved.insert("stats".to_owned());
+        }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
                 crate::commands::LOBBY_BEACON_COMMANDS
@@ -1483,6 +1516,9 @@ impl InteractionRouter {
                 )
                 .permissions(PERM_MODERATE_MEMBERS),
             );
+        }
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
         }
         Ok(merged)
     }
@@ -2202,7 +2238,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,

@@ -608,6 +608,11 @@ impl CommandRuntime {
         let runtime = Self::from_gates(
             pool, executor, gates, self_roles, tickets, member, onboarding, activation,
         );
+        crate::home_stats_command::enable(
+            &runtime.interactions.router,
+            activation.application_id(),
+            |name| std::env::var(name).ok(),
+        );
         if let Some(lookup) = two_bot::game_price::PriceLookup::from_settings(
             std::env::var("TWO_GAME_PRICE").ok().as_deref(),
             std::env::var("GAME_DATA_API_KEY").ok(),
@@ -1977,6 +1982,11 @@ impl CommandRuntime {
                 )
                 .await;
             }
+            "stats" => {
+                let report =
+                    crate::home_stats_command::report(&self.pool, self.guild_id, interaction).await;
+                self.finish(interaction, report).await;
+            }
             "game-mix" => {
                 let guild_id = self.guild_id.to_string();
                 // The CLI requires an explicit live-guild opt-in. This
@@ -2131,6 +2141,7 @@ impl CommandRuntime {
         match name {
             "privacy" => Some(HandlerId::Privacy),
             "game-mix" => Some(HandlerId::GameMix),
+            "stats" if self.interactions.router.home_stats_enabled() => Some(HandlerId::HomeStats),
             "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
                 Some(HandlerId::AutomationAdmin)
             }
@@ -3770,6 +3781,7 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     // Onboarding ingress owns the preview, including its private refusal.
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
+    router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
     router
 }
 
