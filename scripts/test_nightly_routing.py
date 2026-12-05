@@ -221,6 +221,13 @@ class NightlyRoutingTests(unittest.TestCase):
             "-- --ignored --test-threads=1 ",
             command,
         )
+        # The sweep builds these binaries with `db` only through workspace feature
+        # unification from the bot crate; without it they would compile to no tests.
+        bot = (ROOT / "crates/bot/Cargo.toml").read_text()
+        self.assertRegex(
+            bot,
+            r'(?m)^two-bot-discord = \{[^}]*features = \[[^\]]*"db"',
+        )
         # libtest --skip is a substring filter, so no skip may match a leveling test.
         skips = re.findall(r"--skip (\S+)", command)
         for target in targets:
