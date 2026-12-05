@@ -231,7 +231,7 @@ async fn preflight_withholds_evidence_on_revocation_and_invalid_scope() {
     }
     for unsupported in [options, thread] {
         let (text, calls) = invoke(&unsupported, []).await;
-        assert!(text.contains("no options"));
+        assert!(text.contains("no options") && !text.contains(" — "));
         assert_eq!(calls.len(), 2);
     }
 }
