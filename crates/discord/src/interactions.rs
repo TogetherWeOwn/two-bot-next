@@ -757,31 +757,25 @@ impl InteractionRuntime {
         interaction: &Interaction,
         command: &str,
     ) -> Result<bool, crate::DiscordError> {
-        use twilight_model::application::interaction::application_command::CommandOptionValue;
-        use two_bot_core::lfg_list::{INVALID_PAGE, UNAVAILABLE};
+        use two_bot_core::lfg_list::UNAVAILABLE;
         let channel_id = crate::channel_moderation::invoking_channel_id(interaction);
         let (Some(guild), Some(channel_id), Some(InteractionData::ApplicationCommand(data))) =
             (interaction.guild_id, channel_id, interaction.data.as_ref())
         else {
             return Ok(false);
         };
-        let cursor = match data.options.as_slice() {
-            [] => Ok(None),
-            [option] if option.name == "cursor" => match &option.value {
-                CommandOptionValue::String(value) => Ok(Some(value.as_str())),
-                _ => Err(INVALID_PAGE),
-            },
-            _ => Err(INVALID_PAGE),
-        };
-        let result = match cursor {
-            Ok(cursor) => tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                crate::lfg_list::list(&self.pool, &guild.to_string(), &channel_id, cursor, command),
-            )
-            .await
-            .unwrap_or(Err(UNAVAILABLE)),
-            Err(error) => Err(error),
-        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::lfg_list::list(
+                &self.pool,
+                &guild.to_string(),
+                &channel_id,
+                &data.options,
+                command,
+            ),
+        )
+        .await
+        .unwrap_or(Err(UNAVAILABLE));
         // A read failure or timeout answers UNAVAILABLE: a member-visible
         // failure. An invalid cursor is a refusal and stays unmarked.
         if result.as_ref().err() == Some(&UNAVAILABLE) {

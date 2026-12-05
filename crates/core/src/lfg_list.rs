@@ -11,12 +11,16 @@ use crate::{lfg, message_safety, Secret};
 pub const PAGE_ROWS: usize = 5;
 pub const MAX_CURSOR_LEN: usize = 512;
 pub const EMPTY: &str = "No open game posts in this channel.";
+const EMPTY_UPCOMING: &str = "No open game posts with an upcoming start in this channel.";
 pub const INVALID_PAGE: &str = "This list page is invalid or stale. Run /lfg-list again.";
 pub const UNAVAILABLE: &str = "Unable to list game posts. Try /lfg-list again.";
 pub const PILOT_COMMAND: &str = "lfg-find";
+pub const UPCOMING_OPTION: &str = "upcoming";
 pub const PILOT_REFUSAL: &str = "Game discovery is unavailable in this channel.";
 const END: &str = "End of list.";
 const QUERY: &[u8] = b"lfg-list:v1:open-confirmed:created_at,id:5";
+const OPEN_CURSOR: u8 = 1;
+const UPCOMING_CURSOR: u8 = 2;
 
 /// Shared within one process, including across runtime instances. Restarts make
 /// old pages stale; no credential provisioning or unbounded cursor cache needed.
@@ -26,6 +30,7 @@ static CURSOR_KEY: OnceLock<Secret<[u8; 32]>> = OnceLock::new();
 pub struct ListCursor {
     pub created_at: OffsetDateTime,
     pub id: String,
+    pub upcoming: bool,
 }
 
 fn cursor_mac(guild: &str, channel: &str, payload: &[u8]) -> Hmac<Sha256> {
@@ -42,7 +47,11 @@ fn cursor_mac(guild: &str, channel: &str, payload: &[u8]) -> Hmac<Sha256> {
 
 impl ListCursor {
     fn encode(&self, guild: &str, channel: &str) -> String {
-        let mut payload = vec![1];
+        let mut payload = vec![if self.upcoming {
+            UPCOMING_CURSOR
+        } else {
+            OPEN_CURSOR
+        }];
         payload.extend(self.created_at.unix_timestamp_nanos().to_be_bytes());
         // Two bytes per UTF-16 unit guarantees even a maximum multibyte ID
         // fits: 1 + 16 + 256 + 32 bytes => at most 407 URL-safe characters.
@@ -60,9 +69,14 @@ impl ListCursor {
             return None;
         }
         let bytes = URL_SAFE_NO_PAD.decode(token).ok()?;
-        if bytes.len() < 51 || bytes.len() > 305 || bytes[0] != 1 {
+        if bytes.len() < 51 || bytes.len() > 305 {
             return None;
         }
+        let upcoming = match bytes[0] {
+            OPEN_CURSOR => false,
+            UPCOMING_CURSOR => true,
+            _ => return None,
+        };
         let (payload, tag) = bytes.split_at(bytes.len() - 32);
         cursor_mac(guild, channel, payload).verify_slice(tag).ok()?;
         let nanos = i128::from_be_bytes(payload[1..17].try_into().ok()?);
@@ -78,7 +92,11 @@ impl ListCursor {
             .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         let id = String::from_utf16(&units).ok()?;
-        lfg::valid_post_id(&id).then_some(Self { created_at, id })
+        lfg::valid_post_id(&id).then_some(Self {
+            created_at,
+            id,
+            upcoming,
+        })
     }
 }
 
@@ -144,10 +162,11 @@ fn quoted_id(id: &str) -> String {
     }
 }
 
-fn footer(post: &ListPost, guild: &str, channel: &str, command: &str) -> String {
+fn footer(post: &ListPost, guild: &str, channel: &str, command: &str, upcoming: bool) -> String {
     let token = ListCursor {
         created_at: post.created_at,
         id: post.id.clone(),
+        upcoming,
     }
     .encode(guild, channel);
     format!("Continue: `/{command} cursor:{token}`")
@@ -163,7 +182,7 @@ pub fn render_page(
     continued: bool,
     now: i64,
 ) -> Result<String, &'static str> {
-    render_page_for("lfg-list", guild, channel, posts, continued, now)
+    render_page_for("lfg-list", guild, channel, posts, continued, now, false)
 }
 
 pub fn render_page_for(
@@ -173,12 +192,18 @@ pub fn render_page_for(
     posts: &[ListPost],
     continued: bool,
     now: i64,
+    upcoming: bool,
 ) -> Result<String, &'static str> {
     if !canonical_snowflake(guild) || !canonical_snowflake(channel) || posts.len() > PAGE_ROWS + 1 {
         return Err(UNAVAILABLE);
     }
     if posts.is_empty() {
-        return Ok(if continued { END } else { EMPTY }.into());
+        return Ok(match (continued, upcoming) {
+            (true, _) => END,
+            (false, true) => EMPTY_UPCOMING,
+            (false, false) => EMPTY,
+        }
+        .into());
     }
     let mut content = String::new();
     let mut rendered = 0_usize;
@@ -202,7 +227,7 @@ pub fn render_page_for(
         let row = message_safety::neutralize_mentions(&row);
         // Reserve this row's actual continuation, not a rough byte estimate.
         let end = if rendered + 1 < posts.len() {
-            footer(post, guild, channel, command)
+            footer(post, guild, channel, command, upcoming)
         } else {
             END.into()
         };
@@ -220,7 +245,7 @@ pub fn render_page_for(
         return Err(UNAVAILABLE);
     };
     if rendered < posts.len() {
-        content.push_str(&footer(last, guild, channel, command));
+        content.push_str(&footer(last, guild, channel, command, upcoming));
     } else {
         content.push_str(END);
     }
@@ -238,6 +263,7 @@ mod tests {
         ListCursor {
             created_at: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
             id: id.to_owned(),
+            upcoming: false,
         }
     }
 
@@ -273,7 +299,7 @@ mod tests {
     fn signed_but_malformed_payloads_are_refused() {
         assert!(ListCursor::decode(&signed(payload(1, &[0, b'a'])), GUILD, CHANNEL).is_some());
         // Unknown version.
-        assert!(ListCursor::decode(&signed(payload(2, &[0, b'a'])), GUILD, CHANNEL).is_none());
+        assert!(ListCursor::decode(&signed(payload(3, &[0, b'a'])), GUILD, CHANNEL).is_none());
         // A dangling half UTF-16 unit.
         assert!(
             ListCursor::decode(&signed(payload(1, &[0, b'a', 0, b'b', 0])), GUILD, CHANNEL)
@@ -299,5 +325,25 @@ mod tests {
         assert!(ListCursor::decode(&tampered, GUILD, CHANNEL).is_none());
         assert!(ListCursor::decode("", GUILD, CHANNEL).is_none());
         assert!(ListCursor::decode(&"A".repeat(MAX_CURSOR_LEN + 1), GUILD, CHANNEL).is_none());
+    }
+
+    #[test]
+    fn cursor_authenticates_the_filter() {
+        let mut position = cursor("post");
+        for upcoming in [false, true] {
+            position.upcoming = upcoming;
+            let token = position.encode(GUILD, CHANNEL);
+            let decoded = ListCursor::decode(&token, GUILD, CHANNEL).unwrap();
+            assert_eq!(decoded.upcoming, upcoming);
+
+            let mut payload = URL_SAFE_NO_PAD.decode(token).unwrap();
+            payload[0] = if upcoming {
+                OPEN_CURSOR
+            } else {
+                UPCOMING_CURSOR
+            };
+            let switched = URL_SAFE_NO_PAD.encode(payload);
+            assert!(ListCursor::decode(&switched, GUILD, CHANNEL).is_none());
+        }
     }
 }

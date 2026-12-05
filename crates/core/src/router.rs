@@ -67,9 +67,10 @@ use super::backup::guild_config::{
 };
 use super::command_permissions::command_permission;
 use super::commands::{
-    core_commands, merge_registry, next_event_command, CommandDefinition, CustomCommand,
-    MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, NEXT_EVENT_COMMAND,
-    PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS, PERM_MODERATE_MEMBERS,
+    core_commands, merge_registry, next_event_command, CommandDefinition, CommandOption,
+    CommandOptionType, CustomCommand, MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT,
+    MUSIC_COMMANDS, NEXT_EVENT_COMMAND, PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS,
+    PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -1469,12 +1470,18 @@ impl InteractionRouter {
             let mut lfg = Vec::new();
             for definition in announcement_commands() {
                 if definition.name == "lfg-list" {
+                    let mut options = definition.options.clone();
+                    options.push(CommandOption::new(
+                        crate::lfg_list::UPCOMING_OPTION,
+                        "Only show games with an upcoming start",
+                        CommandOptionType::Boolean,
+                    ));
                     lfg.push(
                         CommandDefinition::new(
                             crate::lfg_list::PILOT_COMMAND,
                             "Find open games in this channel",
                         )
-                        .options(definition.options.clone()),
+                        .options(options),
                     );
                 }
                 if !self.gates.announcements
