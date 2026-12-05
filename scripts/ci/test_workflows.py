@@ -6768,7 +6768,9 @@ class WorkflowTests(unittest.TestCase):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
         self.assertTrue({"crates/discord", "crates/bot"}.issubset(workspace["members"]))
         bot = tomllib.loads((ROOT / "crates/bot/Cargo.toml").read_text())
-        self.assertIn("db", bot["dependencies"]["two-bot-discord"]["features"])
+        discord_dependency = bot["dependencies"]["two-bot-discord"]
+        self.assertFalse(discord_dependency.get("optional", False))
+        self.assertIn("db", discord_dependency["features"])
         discord = tomllib.loads((ROOT / "crates/discord/Cargo.toml").read_text())
         registered = {target["name"]: target["path"] for target in discord["test"]}
         [block] = re.findall(r"^if selected sweep-nonignored; then\n(.*?)\nfi$",
