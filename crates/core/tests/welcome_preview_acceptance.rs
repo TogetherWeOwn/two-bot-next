@@ -18,7 +18,7 @@
 //!   handler gives no-effect guidance for disabled/unconfigured welcomes
 //!   after the defer — the router never sees config, so enablement cannot
 //!   live there);
-//! - ZERO options: the preview renders a fixed documented fixture identity
+//! - One optional boolean delivery check. The preview renders a fixed fixture identity
 //!   (pinned in the bot crate's frozen `welcome_preview_acceptance_tests`),
 //!   never a targeted member — in particular no user option and no
 //!   role/channel management surface;
@@ -47,7 +47,7 @@
 
 use std::collections::HashSet;
 use two_bot_core::command_permissions::command_permission;
-use two_bot_core::commands::PERM_MANAGE_GUILD;
+use two_bot_core::commands::{CommandOptionType, PERM_MANAGE_GUILD};
 use two_bot_core::{
     help_text, CustomCommand, InteractionRouter, RouterGates, RouterRefusal, SlashContext,
     SlashOutcome,
@@ -97,10 +97,9 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
 }
 
 // RED at baseline: no definition named `welcome-preview` publishes. The shape
-// is the invocation contract: admin-gated, guild-only, no options — the
-// fixture is fixed, so there is nothing to target.
+// is the invocation contract: admin-gated, guild-only, optional delivery check.
 #[test]
-fn welcome_preview_publishes_guild_only_with_admin_gate_and_no_options() {
+fn welcome_preview_publishes_guild_only_with_optional_delivery_check() {
     let set = InteractionRouter::new(all_on())
         .publish_set(&[])
         .expect("the full set assembles");
@@ -121,11 +120,11 @@ fn welcome_preview_publishes_guild_only_with_admin_gate_and_no_options() {
         Some(PERM_MANAGE_GUILD.to_string()),
         "welcome-preview hides from non-admin pickers via Manage Server (32)"
     );
-    assert!(
-        def.options.is_empty(),
-        "zero options: the fixture is fixed, got {:?}",
-        def.options.iter().map(|o| &o.name).collect::<Vec<_>>()
-    );
+    assert_eq!(def.options.len(), 1, "the fixture takes no target option");
+    let check = &def.options[0];
+    assert_eq!(check.name, "check-delivery");
+    assert_eq!(check.kind, CommandOptionType::Boolean.as_u8());
+    assert_eq!(check.required, None);
 }
 
 // RED at baseline: the name is unknown, so nothing routes. Admin bits — the

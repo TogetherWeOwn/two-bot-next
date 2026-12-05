@@ -292,7 +292,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                 self.assertEqual(run.returncode, code, run.stderr)
                 self.assertTrue(Path(temp, "lcov-shard-1.info").read_text())
         planner = (ROOT / "scripts/ci/plan-coverage-shards.py").read_text()
-        self.assertIn('ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
+        self.assertIn('SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]', planner)
         skips = re.findall(r"--skip (\S+)", sweep)
         # libtest skips a test whose full path contains the filter.
         evidence = re.findall(r"fn (containment_runtime_evidence_\w+)", "\n".join(
