@@ -6942,9 +6942,9 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        moderation = "core-member_moderation_db"
-        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
-        plan_legs = other_legs + [moderation]
+        sweeps = ["sweep-nonignored", "sweep-ignored"]
+        required_db_legs = ["core-feeds_store", "core-member_moderation_db"]
+        plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
         sweep_cases = (
@@ -6966,21 +6966,24 @@ class WorkflowTests(unittest.TestCase):
             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
               ["sweep-extras"]], 1),
         )
-        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
-        # Keep the plan and matrix in agreement so only the moderation count can fail.
-        cases.extend([
-            (other_legs, paired + [["core-feeds_store"]], 1),
-            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
-        ])
-        for expected_legs, shards, code in cases:
-            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
+
+        def verify_plan(legs, shards, code):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
-                     "widened": True, "reason": "t"}))
+                    {"legs": legs, "shards": [legs], "execution": shards, "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
+
+        for shards, code in sweep_cases:
+            verify_plan(plan_legs, [*shards, *([leg] for leg in required_db_legs[1:])], code)
+        # A self-consistent plan and matrix must carry every required DB leg once.
+        for required in required_db_legs:
+            others = [leg for leg in required_db_legs if leg != required]
+            verify_plan([*sweeps, *others], [*paired, *([leg] for leg in others)], 1)
+            duplicates = [*required_db_legs, required]
+            verify_plan([*sweeps, *duplicates], [*paired, *([leg] for leg in duplicates)], 1)
         # Once-per-run steps run on the sweep-extras shard; the generated
         # lifecycle test is prepared on every shard that builds the sweep's
         # test targets, so every partition lists the same test binaries.
@@ -7522,7 +7525,8 @@ class WorkflowTests(unittest.TestCase):
             for line in shell_logical_lines(str(candidate.get("run", "")))
             if "--ignore-run-fail" not in line
         ]
-        expected = set()
+        # The required dedicated feeds leg covers this inventory once.
+        expected = set(ignored_test_names("feeds_store"))
         for suite in refused_suites:
             names = ignored_test_names(suite)
             self.assertTrue(names, suite)
@@ -7883,6 +7887,23 @@ class WorkflowTests(unittest.TestCase):
             if job_id != "coverage-shard":
                 for step in other_job.get("steps", []):
                     self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
+
+    def test_ignored_feeds_store_has_one_ci_route(self):
+        names = ignored_test_names("feeds_store")
+        self.assertTrue(names)
+        targeted = []
+        for workflow in ("check.yml", "nightly.yml"):
+            for job_id, job in self.workflows[workflow]["jobs"].items():
+                for step in job.get("steps", []):
+                    for command in shell_logical_lines(step.get("run", "")):
+                        if not re.search(r"-- (?:--\S+\s+)*--(?:include-)?ignored\b", command):
+                            continue
+                        if re.search(r"--test[ =]feeds_store\b", command):
+                            targeted.append((workflow, job_id))
+                        if "--workspace" in command or "nightly_partition.py plan " in command:
+                            skips = set(re.findall(r"--skip (\S+)", command))
+                            self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
+        self.assertEqual(targeted, [("check.yml", "coverage-shard")])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
