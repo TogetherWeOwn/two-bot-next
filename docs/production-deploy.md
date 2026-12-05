@@ -258,13 +258,15 @@ production drill record.
 
 ## Automatic promotion
 
-Once Statbot capture is live, every promotion requires an explicit dispatch
-with `enable_statbot_capture: true`. Dispatch `pipeline benchmark` on protected
-`main` with `statbot_capture: true` for the exact release SHA. After the run and
-its `capture-budget` job succeed on attempt 1, use the numeric Actions run ID
-as `statbot_budget_run_id` in the production dispatch. The protected rollback
-restores the pinned Worker version and container image together, including
-their capture bindings.
+Keep `PRODUCTION_AUTO_PROMOTE_DISABLED=true` while Statbot capture is live.
+Dispatch `pipeline benchmark` with `statbot_capture=true` while the staged
+release commit is the head of protected `main`. After the run and its
+`capture-budget` job succeed on attempt 1, dispatch `deploy-production` from
+protected `main` with the full release `sha`, `enable_statbot_capture=true`,
+and the numeric benchmark run ID as `statbot_budget_run_id`. Keep the other
+inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
+The protected rollback restores the pinned Worker version and container image
+together, including their capture bindings.
 
 While Statbot capture is off, a green staging commit can reach production
 automatically. The workflow starts on every completed `deploy-staging` and
