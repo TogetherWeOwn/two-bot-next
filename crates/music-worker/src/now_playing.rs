@@ -19,7 +19,7 @@ use music_core::{
 use music_nntune::{Client, Error};
 use music_worker::playback::AudioQuality;
 use serde_json::{json, Value};
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, sleep_until, Instant};
 
 pub struct CardConfig {
     marker: String,
@@ -67,6 +67,14 @@ impl CardConfig {
             _ => {}
         }
     }
+
+    fn accent(&self) -> Accent {
+        if self.cover.load(Ordering::Relaxed) {
+            Accent::Cover
+        } else {
+            Accent::State
+        }
+    }
 }
 
 pub struct View {
@@ -83,11 +91,10 @@ pub struct View {
 }
 
 impl View {
-    fn same_card(&self, other: &Self) -> bool {
+    fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.status == other.status
             && self.track == other.track
-            && self.upcoming == other.upcoming
             && self.favorites == other.favorites
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
@@ -239,6 +246,20 @@ fn delivery_stops_on_permanent_refusal_and_bounds_retry_after() {
 }
 
 const CATALOG_RETRY: Duration = Duration::from_secs(5);
+const QUEUE_EDIT_INTERVAL: Duration = Duration::from_secs(5);
+const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+struct PostedCard {
+    view: View,
+    accent: Accent,
+    queue_edit_at: Instant,
+}
+
+impl PostedCard {
+    fn needs_prompt_edit(&self, view: &View, accent: Accent) -> bool {
+        view.terminal || !view.same_playback(&self.view) || accent != self.accent
+    }
+}
 
 fn retryable(error: &Error) -> bool {
     matches!(
@@ -255,7 +276,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     view: impl Fn() -> Option<View>,
     send: impl Fn(Value, u64, u64) -> F,
 ) {
-    let mut posted: Option<(View, Accent)> = None;
+    let mut posted: Option<PostedCard> = None;
     let mut metadata = HashMap::new();
     let mut release = (None, None);
     let mut retry_at = Instant::now();
@@ -263,12 +284,22 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut metadata_changed = false;
     let mut first = None;
     let mut revision = 0u64;
+    let mut retry_delivery = false;
     while let Some(mut current) = view() {
         if first.is_none() && current.track.is_none() {
             if current.terminal {
                 return;
             }
         } else {
+            let now = Instant::now();
+            if let Some(last) = posted.as_ref().filter(|last| {
+                !retry_delivery
+                    && now < last.queue_edit_at
+                    && !last.needs_prompt_edit(&current, config.accent())
+            }) {
+                sleep_until(last.queue_edit_at.min(now + VIEW_POLL_INTERVAL)).await;
+                continue;
+            }
             let retry = Instant::now() >= retry_at;
             let visible = || current.track.iter().chain(&current.upcoming);
             metadata.retain(|id, row: &mut Result<Value, Error>| {
@@ -318,19 +349,17 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 continue;
             }
             current = latest;
-            let accent = if config.cover.load(Ordering::Relaxed) {
-                Accent::Cover
-            } else {
-                Accent::State
-            };
-            if posted
-                .as_ref()
-                .is_none_or(|(last, old_accent)| !current.same_card(last) || accent != *old_accent)
-                || metadata_changed
-                || current.terminal
+            let accent = config.accent();
+            let now = Instant::now();
+            if retry_delivery
+                || posted.as_ref().is_none_or(|last| {
+                    last.needs_prompt_edit(&current, accent)
+                        || (now >= last.queue_edit_at
+                            && (current.upcoming != last.view.upcoming || metadata_changed))
+                })
             {
                 revision += 1;
-                let now = Instant::now().into_std();
+                let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let update = payload(
                     &config, &current, &metadata, release.1, accent, revision, create,
@@ -341,15 +370,26 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 }
                 match delivery {
                     Delivery::End => return,
-                    Delivery::Backoff(wait) => sleep(wait).await,
+                    Delivery::Backoff(wait) => {
+                        // Take a fresh view when the bucket opens, even if the
+                        // failed edit's playback change has since been reversed.
+                        retry_delivery = true;
+                        sleep(wait).await;
+                        continue;
+                    }
                     Delivery::Delivered => {
-                        posted = Some((current, accent));
+                        posted = Some(PostedCard {
+                            view: current,
+                            accent,
+                            queue_edit_at: Instant::now() + QUEUE_EDIT_INTERVAL,
+                        });
                         metadata_changed = false;
+                        retry_delivery = false;
                     }
                 }
             }
         }
-        sleep(Duration::from_millis(500)).await;
+        sleep(VIEW_POLL_INTERVAL).await;
     }
 }
 
@@ -469,5 +509,206 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
             cover.clone()
         };
         assert_eq!(card["accent_color"], expected);
+    }
+}
+
+#[cfg(test)]
+mod edit_budget_tests {
+    use std::{cell::RefCell, future::ready};
+
+    use super::*;
+
+    fn fixture() -> (Arc<CardConfig>, Arc<Client>) {
+        let config = CardConfig::from_env(&|key| match key {
+            "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+            "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+            _ => None,
+        })
+        .unwrap();
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(|request| {
+                let path = request.url().path();
+                let title = match path.as_bytes().last() {
+                    Some(b'1') => "Current fixture",
+                    Some(b'2') => "Queue alpha",
+                    Some(b'3') => "Queue beta",
+                    Some(b'4') => "Queue gamma",
+                    _ => panic!("unexpected catalog request {path}"),
+                };
+                Ok(reqwest::Response::from(axum::http::Response::new(
+                    json!({"title": title}).to_string(),
+                )))
+            });
+        (config, Arc::new(client))
+    }
+
+    fn track(id: u8) -> Queued {
+        Queued {
+            recording_mbid: format!("10000000-0000-4000-8000-{id:012}"),
+            duration: Duration::from_secs(60),
+        }
+    }
+
+    fn playing(upcoming: Option<u8>) -> View {
+        View {
+            favorites: None,
+            status: Status::Playing,
+            track: Some(track(1)),
+            position: Duration::ZERO,
+            terminal: false,
+            play: 1,
+            upcoming: upcoming.into_iter().map(track).collect(),
+            shuffle: false,
+            loop_mode: LoopMode::Off,
+            quality: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_bursts_publish_the_latest_view_once_per_window() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || {
+                let millis = start.elapsed().as_millis();
+                let upcoming = match millis {
+                    0..500 => None,
+                    500..1_500 | 5_500..6_000 => Some(2),
+                    1_500..4_500 | 6_000..10_500 => Some(3),
+                    4_500..5_500 => Some(4),
+                    _ => return None,
+                };
+                Some(playing(upcoming))
+            },
+            |body, revision, _| {
+                sent.borrow_mut()
+                    .push((start.elapsed(), revision, body["body"].to_string()));
+                ready(Delivery::Delivered)
+            },
+        )
+        .await;
+
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 3);
+        assert_eq!((sent[0].0, sent[0].1), (Duration::ZERO, 1));
+        assert!(!sent[0].2.contains("Up next"));
+        assert_eq!((sent[1].0, sent[1].1), (Duration::from_secs(5), 2));
+        assert!(sent[1].2.contains("Queue gamma"));
+        assert!(!sent[1].2.contains("Queue alpha") && !sent[1].2.contains("Queue beta"));
+        assert_eq!((sent[2].0, sent[2].1), (Duration::from_secs(10), 3));
+        assert!(sent[2].2.contains("Queue beta"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_controls_and_attribution_removal_bypass_the_queue_window() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || {
+                let millis = start.elapsed().as_millis();
+                if millis >= 2_500 {
+                    return None;
+                }
+                let mut view = playing((millis >= 500).then_some(2));
+                view.favorites = Some((millis < 1_500).then(|| "Requester fixture".to_owned()));
+                if millis >= 500 {
+                    view.status = Status::Paused;
+                }
+                if millis >= 1_000 {
+                    view.shuffle = true;
+                    view.loop_mode = LoopMode::Track;
+                }
+                if millis >= 2_000 {
+                    view.terminal = true;
+                    view.status = Status::Stopped;
+                }
+                Some(view)
+            },
+            |body, _, _| {
+                sent.borrow_mut()
+                    .push((start.elapsed(), body["body"].to_string()));
+                ready(Delivery::Delivered)
+            },
+        )
+        .await;
+
+        let sent = sent.into_inner();
+        assert_eq!(
+            sent.iter()
+                .map(|(time, _)| time.as_millis())
+                .collect::<Vec<_>>(),
+            [0, 500, 1_000, 1_500, 2_000]
+        );
+        assert!(sent[0].1.contains(r#""label":"Pause""#));
+        assert!(sent[1].1.contains(r#""label":"Play""#));
+        assert!(sent[1].1.contains("Queue alpha"));
+        assert!(sent[2].1.contains("Shuffle: on") && sent[2].1.contains("Loop: track"));
+        assert!(sent[2].1.contains("Requester fixture"));
+        assert!(!sent[3].1.contains("Requester fixture"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_retry_uses_the_latest_view_when_the_bucket_opens() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || {
+                let millis = start.elapsed().as_millis();
+                let upcoming = match millis {
+                    0..500 => None,
+                    500..1_000 => Some(2),
+                    1_000..2_500 => Some(3),
+                    2_500..3_000 => Some(4),
+                    _ => return None,
+                };
+                let mut view = playing(upcoming);
+                if (500..1_000).contains(&millis) {
+                    view.status = Status::Paused;
+                }
+                Some(view)
+            },
+            |body, revision, play| {
+                sent.borrow_mut()
+                    .push((start.elapsed(), revision, play, body));
+                ready(if revision == 2 {
+                    delivery(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Some(&HeaderValue::from_static("2")),
+                    )
+                } else {
+                    Delivery::Delivered
+                })
+            },
+        )
+        .await;
+
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 3);
+        let (attempt_at, revision, play, rejected) = &sent[1];
+        assert_eq!(
+            (*attempt_at, *revision, *play),
+            (Duration::from_millis(500), 2, 1)
+        );
+        assert!(rejected["body"].to_string().contains("Queue alpha"));
+        let (retried_at, revision, play, retried) = &sent[2];
+        assert_eq!(
+            (*retried_at, *revision, *play),
+            (Duration::from_millis(2_500), 3, 1)
+        );
+        assert_eq!(retried["create"], json!(false));
+        let body = retried["body"].to_string();
+        assert!(body.contains("Queue gamma"));
+        assert!(!body.contains("Queue alpha") && !body.contains("Queue beta"));
+        assert!(body.contains(r#""label":"Pause""#));
     }
 }
