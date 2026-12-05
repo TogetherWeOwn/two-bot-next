@@ -6878,6 +6878,84 @@ class WorkflowTests(unittest.TestCase):
                     [],
                 )
 
+    def test_custom_command_db_targets_run_once_in_required_sweeps(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores = jobs["ignored-db-stores"]
+        shards = [jobs["coverage-shard"], jobs["coverage-archive-shard"]]
+        targets = {
+            "two-bot-core": ("crates/core", ["custom_command_store", "automation_transfer"]),
+            "two-bot-discord": ("crates/discord", [
+                "custom_command_runtime", "custom_command_uncertain_delivery_acceptance"]),
+        }
+        names = [name for _, group in targets.values() for name in group]
+        for job_id, job in self.workflows["check.yml"]["jobs"].items():
+            for step in job.get("steps", []):
+                for target in names:
+                    with self.subTest(job=job_id, target=target):
+                        self.assertNotRegex(step.get("run", ""), rf"--test\s+{target}\b")
+
+        # Both coverage routes replay the same legs on the same disposable
+        # service, with the CI opt-ins the fixtures need for the loopback host.
+        stores_db = stores["services"]["agent-testdb"]
+        for shard in shards:
+            self.assertIn("coverage-plan", shard["needs"])
+            self.assertEqual(shard["steps"], shards[0]["steps"])
+            env = shard["env"] if "TWO_CUSTOM_COMMAND_TEST_CI" in shard.get("env", {}) \
+                else shard["container"]["env"]
+            for key in ("TWO_CUSTOM_COMMAND_TEST_CI", "TWO_AUTOMATION_TRANSFER_TEST_CI"):
+                self.assertEqual(env[key], "1")
+            db = shard["services"]["agent-testdb"]
+            self.assertNotIn("ports", db)
+            self.assertEqual(db["image"], stores_db["image"])
+            for key in ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD"):
+                self.assertEqual(db["env"][key], stores_db["env"][key])
+        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
+
+        # The non-ignored sweep runs the unignored tests and sweep-ignored runs
+        # the rest; together they match the removed --include-ignored runs.
+        [legs] = [step for step in shards[0]["steps"] if step.get("id") == "legs"]
+        sweeps = {}
+        for leg, mode in (("sweep-nonignored", []), ("sweep-ignored", ["--ignored", "--test-threads=1"])):
+            [block] = re.findall(rf"^if selected {leg}; then\n(.*?)\nfi$",
+                                 legs["run"], re.MULTILINE | re.DOTALL)
+            [command] = shell_logical_lines(block.strip())
+            cargo, _, libtest = command.partition(" -- ")
+            self.assertEqual(shlex.split(cargo)[:6], [
+                "test_run", "$COV", "llvm-cov", "--workspace", "--lib", "--bins"])
+            self.assertIn("--tests", shlex.split(cargo))
+            self.assertIn("two-bot-core/db", shlex.split(cargo))
+            args = shlex.split(libtest)
+            self.assertEqual(args[:len(mode)], mode)
+            skips = args[len(mode):]
+            self.assertEqual(len(skips) % 2, 0)
+            self.assertTrue(all(arg == "--skip" for arg in skips[::2]), skips)
+            sweeps[leg] = skips[1::2]
+
+        # The bot enables the Discord DB feature, so the workspace sweep compiles
+        # both cfg(feature = "db") Discord targets without a dedicated leg.
+        bot = tomllib.loads((ROOT / "crates/bot/Cargo.toml").read_text())
+        self.assertIn("db", bot["dependencies"]["two-bot-discord"]["features"])
+        # Attributes may sit on either side of the test attribute.
+        test_fn = (r"(?m)^((?:#\[[^\n]*\]\n)*#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                   r"(?:#\[[^\n]*\]\n)*)(?:async )?fn (\w+)\(")
+        for crate_dir, group in targets.values():
+            manifest = tomllib.loads((ROOT / crate_dir / "Cargo.toml").read_text())
+            registered = {target["name"]: target["path"] for target in manifest["test"]}
+            for target in group:
+                with self.subTest(target=target):
+                    self.assertEqual(registered[target], f"tests/{target}.rs")
+                    source = (ROOT / crate_dir / registered[target]).read_text()
+                    self.assertTrue(source.startswith('#![cfg(feature = "db")]'))
+                    tests = re.findall(test_fn, source)
+                    for path, module in re.findall(r'#\[path = "([^"]+)"\]\nmod (\w+);', source):
+                        nested = (ROOT / crate_dir / "tests" / path).read_text()
+                        tests += [(attrs, f"{module}::{name}")
+                                  for attrs, name in re.findall(test_fn, nested)]
+                    self.assertTrue(any("#[ignore" in attrs for attrs, _ in tests))
+                    for attrs, name in tests:
+                        leg = "sweep-ignored" if "#[ignore" in attrs else "sweep-nonignored"
+                        self.assertEqual([skip for skip in sweeps[leg] if skip in name], [], name)
+
     def test_community_db_bootstrap_is_ready_before_cargo(self):
         job = self.workflows["check.yml"]["jobs"]["community-db"]
         service = job["services"]["agent-testdb"]
