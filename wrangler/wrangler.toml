@@ -125,7 +125,14 @@ class_name = "TwoBotContainer"
 type = "durable-object"
 storage = "sqlite"
 
+[[env.staging.services]]
+binding = "MUSIC_CONTROL"
+service = "two-music-staging"
+entrypoint = "MusicControl"
+
 [env.staging.vars]
+# Staging music also requires the matching MUSIC_CONTROL_HMAC Worker secret.
+TWO_MUSIC_ENABLED = "1"
 # B3 (TOG-9696) redirect snapshot: same empty placeholder as top level until
 # S1 lands the shared DB (vars are not inherited, so this must be repeated).
 REDIRECT_FALLBACK_CODE = ""

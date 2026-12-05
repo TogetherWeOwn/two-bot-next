@@ -87,6 +87,7 @@ mod interaction_admission;
 mod interaction_composition_tests;
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
+mod event_store_metrics;
 mod internal_action_rehearsal;
 #[cfg(test)]
 mod job_emission_conformance_tests;
@@ -679,6 +680,21 @@ async fn run(cli_args: &[String], row_staging: bool) {
     // Inert unless TWO_VOICE=1 with token + database present; any failure
     // degrades to voice-off with a warn, never a boot failure.
     let (shutdown, stopping) = tokio::sync::watch::channel(false);
+    let statbot_sizing = event_store_metrics::enabled(
+        std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
+        [
+            std::env::var("TWO_EVENT_STORE_CAPTURE").ok().as_deref(),
+            std::env::var("TWO_EVENT_STORE_LIFECYCLE").ok().as_deref(),
+            std::env::var("TWO_VOICE_PRESENCE_CAPTURE").ok().as_deref(),
+        ],
+    );
+    let sizing_task = config
+        .guild_id
+        .filter(|guild| statbot_sizing && *guild != 0)
+        .zip(store.as_ref())
+        .map(|(guild, store)| {
+            event_store_metrics::start(store.pool().clone(), guild, stopping.clone())
+        });
     // The game-activity flush runs its final pass on its own latch, sent only
     // once the gateway task (its only producer) has joined, never on the
     // service watch: frames the draining writer still applies, and the spans
@@ -1267,6 +1283,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
     // Same remaining deadline for the game-activity flush released above.
     join_worker_supervisors(flush_task.into_iter().collect(), &latch_mark).await;
     join_worker_supervisors(capture_task.into_iter().collect(), &latch_mark).await;
+    join_worker_supervisors(sizing_task.into_iter().collect(), &latch_mark).await;
     if result.is_err() {
         tracing::error!(
             msg = "shutdown_failed",

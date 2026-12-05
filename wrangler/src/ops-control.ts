@@ -34,7 +34,7 @@
  * https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
  */
 
-import { FORWARDED_FLAGS, forwardedFlagVars } from "./container-env.ts";
+import { EVENT_STORE_CAPTURE_FLAGS, FORWARDED_FLAGS, forwardedFlagVars } from "./container-env.ts";
 import { authenticated } from "./ownership.ts";
 import { TokenBuckets } from "./redirect.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
@@ -77,6 +77,7 @@ const ALLOWED_FLAGS: ReadonlySet<string> = new Set(FORWARDED_FLAGS);
  * serves, and the Rust runtime drops reach keys read-side.
  */
 const PUT_REFUSED_FLAGS: ReadonlySet<string> = new Set([
+  ...EVENT_STORE_CAPTURE_FLAGS,
   "TWO_MODERATION",
   "TWO_MODERATION_PROTECTED_ROLE_IDS",
   "TWO_OWEN_USER_ID",
