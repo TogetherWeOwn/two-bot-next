@@ -2084,7 +2084,7 @@ jobs:
     permissions: {contents: read}
     needs: [job-inputs]
     if: needs.job-inputs.outputs.rust == 'true' && github.event_name != 'pull_request' && !inputs.coverage_archive_baseline
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     timeout-minutes: 55
     container: *coverage_container
     env: *coverage_environment
@@ -2128,7 +2128,7 @@ jobs:
     needs: [job-inputs, coverage-plan, coverage-build]
     if: needs.coverage-build.outputs.archive-name != '' && needs.coverage-build.outputs.archive-sha256 != ''
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     timeout-minutes: 55
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
