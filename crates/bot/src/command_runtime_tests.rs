@@ -13377,6 +13377,119 @@ fn privacy_request_interaction_in(
     interaction
 }
 
+/// Run one `/privacy` deletion verb through its flow with the production
+/// subscriber; return the reply text and the `interaction_completed` line.
+async fn privacy_deletion_flow(
+    runtime: &CommandRuntime,
+    mock: &MockRest,
+    interaction: &Interaction,
+) -> (String, serde_json::Value) {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    let before = mock.requests().len();
+    two_bot_discord::flow::in_interaction_flow(interaction, runtime.on_interaction(interaction))
+        .await;
+    let requests = mock.requests();
+    assert!(requests.len() > before, "no reply");
+    let body: serde_json::Value =
+        serde_json::from_slice(&requests[requests.len() - 1].body).unwrap_or_default();
+    let content = body["data"]["content"]
+        .as_str()
+        .or_else(|| body["content"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let completed: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["msg"] == "interaction_completed")
+        .collect();
+    assert_eq!(completed.len(), 1, "exactly one completion line");
+    (content, completed[0].clone())
+}
+
+const PRIVACY_FLOW_GUILD: u64 = 100000000000000441;
+const PRIVACY_FLOW_MEMBER: u64 = 100000000000000442;
+
+fn privacy_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    let mut privacy_gates = gates(false, false);
+    privacy_gates.configured_guild = Some(PRIVACY_FLOW_GUILD);
+    CommandRuntime::new(
+        pool,
+        executor_at(origin),
+        router_with_commands(privacy_gates),
+        PRIVACY_FLOW_GUILD,
+        false,
+    )
+}
+
+/// A deletion store outage (not a refusal) shows the flow's exact `Ref:` and
+/// completes `failed` with the bounded `privacy_store` class, for the request,
+/// status and receipt verbs.
+#[tokio::test]
+async fn privacy_deletion_store_outage_in_a_flow_shows_its_reference() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+        .expect("lazy pool");
+    pool.close().await;
+    let runtime = privacy_flow_runtime(pool, origin);
+    for (subcommand, request_id) in [
+        ("delete", None),
+        ("deletion-status", Some("del-0123")),
+        ("deletion-receipt", Some("del-0123")),
+    ] {
+        let interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+        let (content, completed) = privacy_deletion_flow(&runtime, &mock, &interaction).await;
+        assert!(
+            content.ends_with(&format!("\n-# Ref: {reference}")),
+            "{subcommand}: {content:?}"
+        );
+        assert_eq!(completed["outcome"], "failed", "{subcommand}");
+        assert_eq!(completed["error_class"], "privacy_store", "{subcommand}");
+        assert_eq!(completed["ref"], reference.to_string(), "{subcommand}");
+    }
+    mock.shutdown().await;
+}
+
+/// A deletion status or receipt refusal (`InvalidArgument`: unknown or unsettled
+/// request) uses
+/// the same retry copy as an outage but is the member's own state, so the reply
+/// carries no `Ref:` and the flow completes `ok`.
+#[tokio::test]
+#[ignore = "requires disposable agent-testdb and mock REST only"]
+async fn privacy_deletion_refusals_in_a_flow_carry_no_reference() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = privacy_flow_runtime(db.pool().clone(), origin);
+    for subcommand in ["deletion-status", "deletion-receipt"] {
+        let interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            Some("del-unknown"),
+        );
+        let (content, completed) = privacy_deletion_flow(&runtime, &mock, &interaction).await;
+        assert_eq!(
+            content, "Privacy command failed; try again.",
+            "{subcommand}"
+        );
+        assert_eq!(completed["outcome"], "ok", "{subcommand}");
+    }
+    mock.shutdown().await;
+    db.close().await.expect("drop own disposable database");
+}
+
 #[test]
 fn privacy_action_decodes_known_analytics_and_deletion_subcommands() {
     assert_eq!(
