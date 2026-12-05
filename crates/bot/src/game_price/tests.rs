@@ -134,6 +134,55 @@ async fn miss_budget_preserves_cache_hits() {
     assert_funnel(&metrics, 4, 1, 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn full_cache_evicts_oldest_and_caches_new_title() {
+    let (lookup, calls) = lookup(Ok(GAME.into()));
+    let metrics = Metrics::default();
+    let oldest_title = "Oldest game";
+    let exact_variant = "Ｐortal 2";
+    // At the normal miss rate, entries expire before the cache can fill.
+    lookup.cache.lock().await.replies.insert(
+        oldest_title.into(),
+        (Instant::now(), Err(Failure::NotFound)),
+    );
+    tokio::time::advance(MISS_INTERVAL).await;
+    {
+        let mut cache = lookup.cache.lock().await;
+        let now = Instant::now();
+        cache
+            .replies
+            .insert(exact_variant.into(), (now, Err(Failure::NotFound)));
+        for i in 2..CACHE_CAPACITY {
+            cache
+                .replies
+                .insert(format!("Cached game {i}"), (now, Err(Failure::NotFound)));
+        }
+        assert_eq!(cache.replies.len(), CACHE_CAPACITY);
+    }
+
+    // Reading the oldest entry does not change its insertion age.
+    assert_eq!(
+        lookup.reply(oldest_title, &metrics).await,
+        Failure::NotFound.message()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let reply = lookup.reply("Portal 2", &metrics).await;
+    assert!(reply.contains("$9.99"));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(lookup.reply("Portal 2", &metrics).await, reply);
+    assert_eq!(
+        lookup.reply(exact_variant, &metrics).await,
+        Failure::NotFound.message()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_funnel(&metrics, 4, 3, 2);
+
+    let cache = lookup.cache.lock().await;
+    assert_eq!(cache.replies.len(), CACHE_CAPACITY);
+    assert!(!cache.replies.contains_key(oldest_title));
+}
+
 #[test]
 fn malformed_attribution_cannot_inject_links() {
     let prices: Data<Prices> = serde_json::from_str(PRICES).expect("fixture");
