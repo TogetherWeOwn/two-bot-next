@@ -272,8 +272,11 @@ class ChangedFilesTests(unittest.TestCase):
 
     def test_missing_base_ref_exits_without_a_skip(self):
         self.commit_files({"crates/music-worker/src/lib.rs": "// fixture\n"})
+        selector = self.root / "scripts" / "container-inputs.py"
+        selector.parent.mkdir()
+        shutil.copyfile(ROOT / "scripts" / "container-inputs.py", selector)
         result = subprocess.run(
-            [sys.executable, str(ROOT / "scripts/container-inputs.py"),
+            [sys.executable, str(selector),
              "--base-ref", "missing", "--head-ref", "HEAD"],
             cwd=self.root, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 2)
