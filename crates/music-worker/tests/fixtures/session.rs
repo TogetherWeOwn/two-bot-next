@@ -48,6 +48,36 @@ pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Opt
     }
 }
 
+#[test]
+fn radio_start_carries_no_requester() {
+    let mut session = Session::new();
+    let revision = session.queue.autoplay_revision().unwrap();
+    session
+        .queue
+        .commit_autoplay(
+            revision,
+            Track {
+                recording_mbid: RECORDING.to_owned(),
+                duration: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+    session.play = 1;
+    let (sender, mut reports) = mpsc::channel(1);
+    let mut reporter = PlaybackReports::new(sender, true);
+    reporter.observe(0, &session, &Frame::Audio(vec![1]));
+    reporter.observe(1, &session, &Frame::Idle);
+    let history = reports.try_recv().unwrap().history.unwrap();
+    assert_eq!(
+        (
+            history.source,
+            history.requester_user_id,
+            history.requested_at_ms
+        ),
+        ("radio", None, None)
+    );
+}
+
 fn shared(session: Session, endpoint: String) -> Shared {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Shared {

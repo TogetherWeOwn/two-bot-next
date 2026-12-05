@@ -40,7 +40,7 @@ function guild(t: TestContext, token?: string) {
     ...(token ? { LISTENBRAINZ_TOKEN: token } : {}),
   } as unknown as MusicEnv;
   const music = new GuildMusic(ctx as unknown as DurableObjectState, env);
-  return { music, env, background, alarm: () => alarm, fire: async () => { alarm = null; await music.alarm(); } };
+  return { music, background, alarm: () => alarm, fire: async () => { alarm = null; await music.alarm(); } };
 }
 test("GuildMusic sends ListenBrainz track payloads without member identity or requester", async (t) => {
   const { music, background, alarm, fire } = guild(t, "fixture-listenbrainz");
@@ -83,27 +83,13 @@ test("GuildMusic sends ListenBrainz track payloads without member identity or re
   ]);
 });
 
-test("Without a ListenBrainz token, playback reports only the radio start to enabled history", async (t) => {
-  const { music, env, fire } = guild(t);
+test("GuildMusic playback reporting makes no request when the ListenBrainz token is unset", async (t) => {
+  const { music, fire } = guild(t);
   const send = t.mock.method(globalThis, "fetch", () => { throw Error("unexpected network call"); });
-  const writes: unknown[] = [];
-  env.MUSIC_CONTROL_HMAC = "ab".repeat(32);
-  env.TWO_BOT = { fetch: async (request: Request) => (writes.push(await request.json()), new Response(null, { status: 204 })) } as Fetcher;
   await music.lease(GUILD, CHANNEL);
   const start = { recording_mbid: RECORDING, play: 1, started_at: STARTED };
-  const history = { played_at_us: STARTED * 1_000_000, source: "radio", requester_user_id: null, requested_at_ms: null };
-  const report = await playbackReport(new Request("https://music.internal/listen", {
-    method: "POST", body: JSON.stringify({ ...start, history }),
-  }));
-  assert.ok(report);
-  await music.reportPlayback(1, 1, report);
-  assert.deepEqual(writes, []);
-  env.MUSIC_HISTORY = "1";
-  await music.reportPlayback(1, 1, report);
+  await music.reportPlayback(1, 1, start);
   await music.reportPlayback(1, 1, { ...start, played_ms: 30_000 });
   await fire();
-  assert.deepEqual(writes, [{ guild_id: GUILD, operation: { action: "record", requested_at_ms: null, play: {
-    recording_mbid: RECORDING, played_at_us: history.played_at_us, source: "radio", requester_user_id: null,
-  } } }]);
   assert.equal(send.mock.callCount(), 0);
 });

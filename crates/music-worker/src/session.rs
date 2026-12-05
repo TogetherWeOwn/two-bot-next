@@ -448,8 +448,9 @@ fn queue_controls_edit_upcoming_tracks_and_share_the_member_cap() {
     );
     session.apply(Control::Remove { from: 2 }).unwrap();
     session.apply(Control::ReverseQueue).unwrap();
-    assert_eq!(nth(&session, 0).recording_mbid, id(9));
-    assert_eq!(nth(&session, 8).recording_mbid, id(1));
+    for (track, n) in session.queue.upcoming().zip((1..10).rev()) {
+        assert_eq!(track.recording_mbid, id(n));
+    }
     session.apply(Control::Shuffle).unwrap();
     let mut upcoming: Vec<_> = session
         .queue
@@ -634,15 +635,14 @@ impl PlaybackReports {
             .as_mut()
             .filter(|active| sent > active.first_frame && !active.announced)
         {
-            active.announced = true;
-            let _ = self.sender.try_send(active.listen.clone());
-            active.listen.history = None;
+            active.announced = self.sender.try_send(active.listen.clone()).is_ok();
         }
     }
 
     fn finish(&mut self, sent: usize) {
         self.announce(sent);
         if let Some(mut active) = self.active.take().filter(|active| active.announced) {
+            active.listen.history = None;
             active.listen.played_ms = Some((sent - active.first_frame) * 20);
             let _ = self.sender.try_send(active.listen);
         }

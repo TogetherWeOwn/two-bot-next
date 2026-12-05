@@ -313,17 +313,22 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
   await send(select("q2"));
   assert.equal(replies.at(-1)?.content, `Queue · 2/2\n6. ${recording_mbid}`);
   for (const action of ["clear_history", "clear_queue"]) {
-    await send(select(action));
+    assert.equal((await send(select(action))).json.type, 6);
     assert.match(String(replies.at(-1)?.content), /Only a DJ/);
   }
   assert.deepEqual(callbacks, ["roster", "roster"]);
   assert.deepEqual(commands, []);
+  const start = { recording_mbid, play: 1, started_at: Math.floor(Date.now() / 1_000), history: {
+    played_at_us: (Date.now() - 1) * 1_000, source: "radio" as const, requester_user_id: null, requested_at_ms: null,
+  } };
+  await music.reportPlayback(1, 1, start);
   await send(select("clear_history", [ROLE]));
+  await music.reportPlayback(1, 1, start);
   await send(select("clear_queue", [], "32"));
   roster = [USER];
   await send(select("reverse_queue"));
   assert.deepEqual(commands, ["clear_queue", "reverse_queue"]);
-  assert.deepEqual(callbacks.slice(-2), ["clear", "roster"]);
+  assert.deepEqual(callbacks, ["roster", "roster", "record", "clear", "roster"]);
   await send(select("h1"));
   assert.match(String(replies.at(-1)?.content), /Community Radio/u);
   assert.doesNotMatch(String(replies.at(-1)?.content), /<@/u);

@@ -16,20 +16,17 @@ export function queueSelection(id: unknown, type: unknown, values: unknown, flag
   const menu = queueControl(id);
   if (!menu || typeof flags !== "number" || (flags & 64) === 0) return;
   if (type === 2 && /^[hq]/.test(menu.action)) return id as string;
-  if (type === 3 && menu.action === "manage" && Array.isArray(values) && values.length === 1
-    && typeof values[0] === "string" && Object.hasOwn(MANAGEMENT, values[0])) {
-    return `twmq:${menu.marker}:${menu.card}:${values[0]}`;
-  }
+  if (type !== 3 || menu.action !== "manage" || !Array.isArray(values) || values.length !== 1) return;
+  const [action] = values;
+  if (typeof action === "string" && Object.hasOwn(MANAGEMENT, action)) return `twmq:${menu.marker}:${menu.card}:${action}`;
 }
 
 export function queueComponents(marker: string, card: string, view: "h" | "q", page: number, pages: number) {
   const id = (action: string) => `twmq:${marker}:${card}:${action}`;
   const button = (label: string, action: string) => ({ type: 2, style: 2, label, custom_id: id(action) });
-  const buttons = [
-    view === "q" ? button("History", "h1") : button("Queue", "q1"),
-    ...(page > 1 ? [button("Previous", `${view}${page - 1}`)] : []),
-    ...(page < pages ? [button("Next", `${view}${page + 1}`)] : []),
-  ];
+  const buttons = [view === "q" ? button("History", "h1") : button("Queue", "q1")];
+  if (page > 1) buttons.push(button("Previous", `${view}${page - 1}`));
+  if (page < pages) buttons.push(button("Next", `${view}${page + 1}`));
   return [
     { type: 1, components: [{ type: 3, custom_id: id("manage"), placeholder: "Manage queue",
       options: Object.entries(MANAGEMENT).map(([value, label]) => ({ value, label })) }] },
@@ -57,15 +54,14 @@ export const historyRequest = (env: MusicEnv, guild: string, operation: object, 
   callback(env, guild, "history", { operation }, signal);
 
 export function trackTitle(title: string) {
-  const clipped = Array.from(title.replace(/\s+/gu, " ").trim()).slice(0, 100).join("");
-  return clipped.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&") || "Unknown track";
+  return Array.from(title.replace(/\s+/gu, " ").trim()).slice(0, 100).join("")
+    .replace(/[\\`*_~|><#\[\]@]/gu, "\\$&") || "Unknown track";
 }
 
-type HistoryRow = { recording_mbid: string; requester_user_id: string | null; source: "queue" | "similar" | "radio" };
 export async function historyPage(env: MusicEnv, guild: string, control: NonNullable<ReturnType<typeof queueControl>>, signal: AbortSignal) {
   const response = await historyRequest(env, guild, { action: "recent" }, signal);
   if (!response?.ok) return;
-  const rows = await response.json<HistoryRow[]>();
+  const rows = await response.json<{ recording_mbid: string; requester_user_id: string | null; source: string }[]>();
   const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
   const page = Math.min(Number(control.action.slice(1)), pages);
   const first = (page - 1) * PAGE_SIZE;

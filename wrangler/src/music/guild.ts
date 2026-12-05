@@ -172,6 +172,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   readonly #cardWrites = new Set<string>();
   readonly #lyricViews = new Set<string>();
   readonly #scrobbler: Scrobbler;
+  #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
@@ -183,6 +184,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const ddl of [
       "CREATE TABLE IF NOT EXISTS slots (identity INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, channel TEXT, expires INTEGER, stopping INTEGER NOT NULL)",
       "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY, guild TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS history_clear (id INTEGER PRIMARY KEY, cutoff_us INTEGER NOT NULL)",
       // Interaction IDs already handled, kept while their signature could still be accepted.
       "CREATE TABLE IF NOT EXISTS presses (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)", "CREATE INDEX IF NOT EXISTS presses_expires ON presses (expires)",
       // One row per session card: routing, create state and scan cursor only.
@@ -290,12 +292,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       identity, epoch, Date.now(), poolSize(this.env),
     ).length === 1;
     if (!live()) return;
-    const { history, recording_mbid } = report;
-    if (history && this.env.MUSIC_GUILD_ID) {
+    const { history, recording_mbid } = report, guild = this.env.MUSIC_GUILD_ID;
+    if (history && guild && this.env.MUSIC_HISTORY === "1") {
       const { requested_at_ms, ...start } = history;
-      const play = { ...start, recording_mbid: recording_mbid.toLowerCase() };
-      const request = historyRequest(this.env, this.env.MUSIC_GUILD_ID, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
-      await request?.then((response) => response.body?.cancel()).catch(() => {});
+      await this.#historyChange(async () => {
+        const cutoff = this.#rows<{ cutoff_us: number }>("SELECT cutoff_us FROM history_clear WHERE id = 1")[0]?.cutoff_us ?? 0;
+        if (!live() || start.played_at_us <= cutoff) return;
+        const play = { ...start, recording_mbid: recording_mbid.toLowerCase() };
+        const response = await historyRequest(this.env, guild, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
+        await response?.body?.cancel();
+      }).catch(() => {});
     }
     if (!hasListenBrainzToken(this.env) || !live()) return;
     const metadata = await listenMetadata(this.env, report.recording_mbid);
@@ -475,14 +481,25 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const page = await historyPage(this.env, guild, queue, signal);
       return live(epoch) && card(epoch) ? page ?? UNAVAILABLE : ENDED;
     }
-    if (!await canManageQueue(this.env, press, signal)) return "Only a DJ, server manager, or sole listener can manage the queue.";
-    if (signal.aborted || !live(epoch) || !card(epoch)) return ENDED;
-    const changed = action === "clear_history" ? await historyRequest(this.env, guild, { action: "clear" }, signal)
-      : action === "clear_queue" || action === "reverse_queue"
-        ? await this.#bot(identity).command({ guild, channel, identity, epoch }, user, { action }, expires) : undefined;
-    await changed?.body?.cancel();
-    return changed?.status === 204 ? { message: action === "clear_history" ? "History cleared."
-      : action === "clear_queue" ? "Queue cleared." : "Queue reversed." } : UNAVAILABLE;
+    if (action !== "clear_history" && action !== "clear_queue" && action !== "reverse_queue") return UNAVAILABLE;
+    const mutate = async () => {
+      if (!await canManageQueue(this.env, press, signal)) return "Only a DJ, server manager, or sole listener can manage the queue.";
+      if (signal.aborted || !live(epoch) || !card(epoch)) return ENDED;
+      const cutoff = Date.now() * 1_000;
+      const response = action === "clear_history" ? await historyRequest(this.env, guild, { action: "clear" }, signal)
+        : await this.#bot(identity).command({ guild, channel, identity, epoch }, user, { action }, expires);
+      await response?.body?.cancel();
+      if (response?.status !== 204) return UNAVAILABLE;
+      if (action === "clear_history") this.sql.exec("INSERT OR REPLACE INTO history_clear VALUES (1, ?)", cutoff);
+      return { message: action === "clear_history" ? "History cleared." : action === "clear_queue" ? "Queue cleared." : "Queue reversed." };
+    };
+    return action === "clear_history" ? this.#historyChange(mutate) : mutate();
+  }
+
+  #historyChange<T>(run: () => Promise<T>): Promise<T> {
+    const change = this.#historyTail.then(run);
+    this.#historyTail = change.catch(() => {});
+    return change;
   }
 
   #claimPress(press: Press, now = Date.now()): boolean {
