@@ -14,10 +14,13 @@
 // target uses one half (matches the `interaction_routing` precedent).
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_clock.rs"]
+mod test_clock;
 
 use std::time::{Duration, Instant};
 
 use common::{MockRest, RestRequest, ScriptedResponse};
+use test_clock::{advance, mark_progress, stall_watchdog, ClockHold, STALL_GRACE};
 use two_bot_core::{ActionOutcome, KickOutcome, ModerationAction, ModerationExecution};
 use two_bot_discord::executor::KickAttemptState;
 use two_bot_discord::{ActionExecutor, DiscordError};
@@ -73,33 +76,55 @@ async fn kick_terminal_paths_hit_expected_route_with_audit_reason() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn kick_paces_removals_at_350ms_floor() {
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            ScriptedResponse::status(204),
-            ScriptedResponse::status(204),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exec = executor_for(&mock);
-    for _ in 0..3 {
-        let result = exec.kick_paced(GUILD, USER, REASON).await;
-        assert_eq!(result.outcome, KickOutcome::Kicked);
-    }
-    let reqs = mock.requests();
-    assert_eq!(reqs.len(), 3);
-    // The third call catches timestamps captured before the second call's wait.
-    for pair in reqs.windows(2) {
-        let gap = gap_ms(pair);
-        assert!(
-            (300..=3000).contains(&gap),
-            "kick lane holds the legacy 350 ms floor, got {gap} ms"
-        );
-    }
-    mock.shutdown().await;
+    stall_watchdog(STALL_GRACE, async {
+        // Keep real socket I/O from auto-advancing Tokio to an HTTP timeout.
+        let clock = ClockHold::start().await;
+        let mock = MockRest::start(
+            vec![ScriptedResponse::status(204); 3],
+            ScriptedResponse::status(500),
+        )
+        .await;
+        let exec = executor_for(&mock);
+        let floor = Duration::from_millis(350);
+        let last_tick = Duration::from_millis(1);
+
+        // The third kick also catches a stamp taken before the second kick's wait.
+        for index in 0..3 {
+            let started = tokio::time::Instant::now();
+            let wait = if index == 0 { Duration::ZERO } else { floor };
+            let mut kick = std::pin::pin!(exec.kick_paced_guarded(GUILD, USER, REASON, |_| {
+                assert_eq!(started.elapsed(), wait, "kick {index} admission wait");
+                std::future::ready(Ok::<(), std::convert::Infallible>(()))
+            }));
+            if index != 0 {
+                assert!(futures_util::poll!(&mut kick).is_pending());
+                let before_floor = floor - last_tick;
+                // Wait for the timer driver to process the 349 ms tick before polling.
+                tokio::join!(tokio::time::sleep(before_floor), advance(before_floor));
+                assert!(futures_util::poll!(&mut kick).is_pending());
+                advance(last_tick).await;
+            }
+            let result = kick.await.expect("authorization succeeds");
+            assert_eq!(result.outcome, KickOutcome::Kicked);
+            mark_progress();
+        }
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 3);
+        for req in reqs {
+            assert_eq!(req.method, "DELETE");
+            assert_eq!(req.path, kick_path());
+            assert!(req.header("x-audit-log-reason").is_some());
+        }
+        mock.shutdown().await;
+        let released = clock.released.clone();
+        drop(clock);
+        released.notified().await;
+    })
+    .await
+    .expect("paced kicks and loopback requests make progress");
 }
 
 #[tokio::test]
