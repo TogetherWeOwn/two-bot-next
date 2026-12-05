@@ -1970,7 +1970,7 @@ jobs:
           cov_run "$COV" llvm-cov --no-report -p two-bot-cutover --test game_activity_report_db --locked -- --test-threads=1 --skip regenerate_reference_docs
           fi
           if selected core-member_moderation_db; then
-          cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Keep the fail-closed starboard replay with the ignored sweep's
           # base partition, not every shard. Its exact-URL fixtures refuse the

@@ -125,9 +125,12 @@ def main(argv=None):
         print("::error::coverage_partition.py needs a test binary", file=sys.stderr)
         return 1
     label = os.path.basename(argv[0])
+    # Under the pinned Cargo build-dir layout, the path identifies the owning
+    # package even when another crate gives its integration test the same name.
     if (os.environ.get("TWO_COV_SKIP_MEMBER_MODERATION_DB") == "1"
             and "--ignored" in argv[1:]
-            and re.fullmatch(r"member_moderation_db-[0-9a-f]{16}", label)):
+            and re.search(r"(?:^|/)build/two-bot-core/[0-9a-f]{16}/out/"
+                          r"member_moderation_db-[0-9a-f]{16}\Z", argv[0])):
         print(f"{label}: reserved for a dedicated coverage leg", flush=True)
         return 0
     command = shlex.split(os.environ.get(INNER_RUNNER_ENV, "")) + list(argv)

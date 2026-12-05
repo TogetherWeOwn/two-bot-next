@@ -169,7 +169,10 @@ class RunnerExecutionTests(unittest.TestCase):
         self.assertEqual(self.run_runner("", fake_exit="101").returncode, 101)
 
     def test_only_ignored_sweep_defers_member_moderation_binary(self):
-        moderation = self.binary.with_name("member_moderation_db-b16cc71a11f8fffd")
+        build = self.binary.parent / "build"
+        fixture_path = Path("b16cc71a11f8fffd/out/member_moderation_db-b16cc71a11f8fffd")
+        moderation = build / "two-bot-core" / fixture_path
+        moderation.parent.mkdir(parents=True)
         self.binary.rename(moderation)
         self.binary = moderation
         with unittest.mock.patch.dict(os.environ, {"TWO_COV_SKIP_MEMBER_MODERATION_DB": "1"}):
@@ -179,12 +182,14 @@ class RunnerExecutionTests(unittest.TestCase):
                 self.assertIn("reserved for a dedicated coverage leg", result.stdout)
             self.assertEqual(self.run_runner("0/1").returncode, 0)
             self.assertIn("a::one", self.ran())
-            unrelated = moderation.with_name("member_audit_suppression_db-b16cc71a11f8fffd")
-            moderation.rename(unrelated)
-            self.binary = unrelated
-            self.assertEqual(self.run_runner("0/1", "--ignored").returncode, 0)
-            self.assertEqual(self.ran(), ["db::slow", "db::slower"])
-        unrelated.rename(moderation)
+            other_crate = build / "two-bot-store" / fixture_path
+            other_crate.parent.mkdir(parents=True)
+            audit = moderation.with_name("member_audit_suppression_db-b16cc71a11f8fffd")
+            for other in (other_crate, audit):
+                os.link(moderation, other)
+                self.binary = other
+                self.assertEqual(self.run_runner("0/1", "--ignored").returncode, 0)
+                self.assertEqual(self.ran(), ["db::slow", "db::slower"])
         self.binary = moderation
         self.assertEqual(self.run_runner("", "--ignored").returncode, 0)
         self.assertEqual(self.ran(), ["db::slow", "db::slower"])
@@ -351,6 +356,9 @@ class LegsStepTests(unittest.TestCase):
                     "database=postgres://agent_test:@agent-testdb:5432/agent_test",
                 ])
                 self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+                if failure:
+                    self.assertIn("tests failed in a gating coverage run", run.stderr)
+                    self.assertIn("gating coverage tests failed", run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
