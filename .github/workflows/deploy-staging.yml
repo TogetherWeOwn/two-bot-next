@@ -561,7 +561,7 @@ jobs:
           # annotation with the deployed commit, the SHA member of the
           # rollback provenance receipt the next snapshot records (as
           # production): the validated deploy SHA, never the workflow head.
-          command: deploy --config ${{ env.ROLLOUT_DIR }}/staging-deploy.json --env staging --message ${{ env.DEPLOY_SHA }} --no-bundle ${{ steps.music-fixtures.outputs.enabled == 'true' && format('--secrets-file {0}/staging-music-fixtures.json', runner.temp) || '' }}
+          command: deploy --config ${{ env.ROLLOUT_DIR }}/staging-deploy.json --env staging --message ${{ env.DEPLOY_SHA }} --no-bundle ${{ steps.music-fixtures.outputs.enabled == 'true' && format('--secrets-file {0}/staging-music-fixtures.json', runner.temp) || '' }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
       - name: Remove the Music fixture upload file
         if: always()
         shell: python3 {0}
