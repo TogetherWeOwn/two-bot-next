@@ -191,7 +191,10 @@ test("autoplay reads favorites only for live, verified listeners and stops when 
   let foreign = false;
   let limit = false;
   const reads: unknown[] = [];
-  instance.env.GUILD_MUSIC.getByName = () => ({ autoplayRevision: async () => revision }) as never;
+  instance.env.MUSIC_SIMILAR_AUTOPLAY = "1";
+  instance.env.GUILD_MUSIC.getByName = () => ({
+    autoplayRevision: async (_id: number, _epoch: number, mode?: string) => mode === "similar" ? null : revision,
+  }) as never;
   instance.env.MUSIC_CONTROL_HMAC = "cd".repeat(32);
   instance.env.TWO_BOT = { fetch: async (request: Request) => {
     assert.match(request.headers.get("x-music-signature")!, /^[0-9a-f]{64}$/);
@@ -213,7 +216,8 @@ test("autoplay reads favorites only for live, verified listeners and stops when 
     return Response.json({ user_id: user, channel_id: index === 5 ? "moved" : A, deaf: index === 3,
       self_deaf: index === 4, mute: index === 1, self_mute: index === 2 });
   });
-  const lookup = (epoch = 3, key = KEY) => instance.confirmAutoplay(epoch, key, new Request("https://music.internal/autoplay/candidates"));
+  const lookup = (epoch = 3, key = KEY) => instance.confirmAutoplay(epoch, key, new Request("https://music.internal/autoplay/candidates",
+    { headers: { "x-music-seed": "10000000-0000-4000-8000-000000000001" } }));
   assert.equal((await lookup()).status, 409);
   revision = 1;
   assert.equal((await lookup(2)).status, 409);
@@ -290,6 +294,48 @@ test("autoplay rechecks voice after guild admission and returns a name only on c
   assert.deepEqual(calls.splice(0), ["admit", "voice", "confirm", "settle"]);
   show_name = true;
   assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true, display_name: "Name canary" });
+});
+
+test("similar autoplay uses the private catalogue and holds admission through the actor commit", async () => {
+  const { instance, runtime } = bot(SESSION);
+  const recording_mbid = "10000000-0000-4000-8000-000000000001";
+  const similar = { artist_mbid: "20000000-0000-4000-8000-000000000001", recordings: [recording_mbid] };
+  let revision: number | null = 7;
+  let lookupCount = 0;
+  let held = false;
+  const candidates = new Request("https://music.internal/autoplay/candidates", { headers: { "x-music-seed": recording_mbid } });
+  const commit = () => new Request("https://music.internal/autoplay/similar", {
+    method: "POST", body: JSON.stringify({ switch_revision: 7, queue_revision: 9, recording_mbid, duration_ms: 1000 }),
+  });
+  instance.env.CATALOGUE = { getByName: () => ({ sameArtist: async (seed: string) => {
+    assert.equal(seed, recording_mbid);
+    lookupCount++;
+    return similar;
+  } }) } as never;
+  instance.env.GUILD_MUSIC.getByName = () => ({
+    autoplayRevision: async (_identity: number, _epoch: number, mode: string) => mode === "similar" ? revision : null,
+    admitAutoplay: async (_guild: string, _identity: number, _epoch: number, supplied: number, _attempt: string, mode: string) =>
+      mode === "similar" && supplied === revision ? (held = true, Date.now() + 5000) : null,
+    settleAutoplay: async () => { held = false; },
+  }) as never;
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
+    assert.equal(held, true);
+    assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
+    assert.ok(Number(new Headers(init.headers).get("x-music-command-expires")) > Date.now());
+    assert.deepEqual(JSON.parse(String(init.body)), { action: "commit_similar", queue_revision: 9, recording_mbid, duration_ms: 1000 });
+    return new Response(null, { status: 204 });
+  } }) });
+  assert.equal((await instance.confirmAutoplay(3, KEY, candidates)).status, 409);
+  assert.equal((await instance.confirmAutoplay(3, KEY, commit())).status, 409);
+  assert.equal(lookupCount, 0);
+  instance.env.MUSIC_SIMILAR_AUTOPLAY = "1";
+  assert.equal((await instance.confirmAutoplay(2, KEY, candidates)).status, 409);
+  assert.deepEqual(await (await instance.confirmAutoplay(3, KEY, candidates)).json(), { switch_revision: 7, similar });
+  revision = 8;
+  assert.equal((await instance.confirmAutoplay(3, KEY, commit())).status, 409);
+  revision = 7;
+  assert.equal((await instance.confirmAutoplay(3, KEY, commit())).status, 204);
+  assert.equal(held, false);
 });
 
 test("stops are confirmed and fenced, and only the running process's exit ends its lease", async () => {

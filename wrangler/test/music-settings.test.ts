@@ -129,6 +129,26 @@ test("signed v2 settings preserve an existing radio preference and reject invali
   assert.equal((await music.settings()).autoplay_mode, "radio");
 });
 
+test("similar admission requires the flag, live epoch, mode and current revision", async (t) => {
+  for (const flag of [undefined, "0", "1"]) {
+    const music = setup(t, { MUSIC_POOL_SIZE: "1", MUSIC_SIMILAR_AUTOPLAY: flag });
+    const { identity, epoch } = await music.lease(GUILD, "200000000000000001");
+    const switchMode = (mode: string) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, autoplay_mode: mode }), { target: SETTINGS_ROUTE }));
+    const attempt = "ab".repeat(16);
+    assert.equal((await switchMode("similar")).status, 200);
+    assert.equal(music.autoplayRevision(identity, epoch, "similar"), flag === "1" ? 1 : null);
+    assert.equal(music.autoplayRevision(identity, epoch), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch + 1, 1, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 0, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 1, attempt, "similar"), flag === "1" ? NOW * 1000 + 5000 : null);
+    music.settleAutoplay(identity, epoch, attempt);
+    assert.equal((await switchMode("radio")).status, 200);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 1, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 2, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 2, attempt), NOW * 1000 + 5000);
+  }
+});
+
 test("signed playback controls stay on one existing channel and return only bounded song details", async (t) => {
   const channel_id = "200000000000000001", member_id = "300000000000000001";
   const available = Array.from({ length: 6 }, (_, index) => `10000000-0000-4000-8000-00000000000${index}`);
