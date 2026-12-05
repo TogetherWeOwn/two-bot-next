@@ -27,6 +27,7 @@ mod command_registry_baseline_acceptance;
 mod containment_evidence_acceptance;
 mod custom_command_args_contract;
 mod custom_command_list_page_edges;
+mod database_url_acceptance;
 mod duplicate_event_ids_snapshot;
 mod e2e_matrix_coverage;
 mod epoch_claim_migration_acceptance;

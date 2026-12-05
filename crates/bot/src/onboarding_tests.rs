@@ -17,6 +17,8 @@ mod reopen_identity_review_acceptance;
 mod reopen_picker_acceptance;
 #[path = "welcome_preview_acceptance_tests.rs"]
 mod welcome_preview_acceptance;
+#[path = "welcome_preview_delivery_tests.rs"]
+mod welcome_preview_delivery;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
