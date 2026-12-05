@@ -708,15 +708,16 @@ missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation and CI SBOM image scanning can use this route on
-same-repository PRs into `main` and on `main` pushes, schedules
-and dispatches when the Boat route does not apply. Only `check.yml` opts into the
-Blacksmith fallback for SBOM image scans. Main builds that publish a deployable
-image, release attachment with `contents: write` and protected staging and
-production jobs use GitHub runners. Container smoke can use Blacksmith on
-the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
-`ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
-the account-wide cutoff.
+Fuzz compilation and the CI SBOM jobs can use this route on same-repository
+PRs into `main` and on `main` pushes, schedules and dispatches. Only
+`check.yml` opts into this fallback. The SBOM verifier uses the scan
+job's runner type because the Docker image store determines whether an image ID
+is a config or manifest digest. Release attachment, main image builds and
+protected staging and production jobs use
+GitHub runners. Container smoke can use Blacksmith on the same-repository
+PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
+`ubuntu-latest`. Delete the repo variable to turn the pilot off while
+preserving the account-wide cutoff.
 
 Boat is trusted to build and verify release SBOMs on eligible main runs.
 

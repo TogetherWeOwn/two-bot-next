@@ -91,10 +91,8 @@ RELEASE_READ_JOBS = {"sbom-target", "verify-sbom", "verdict"}
 
 
 def expected_runner(workflow, job_id):
-    if (workflow, job_id) == ("sbom.yml", "image"):
+    if workflow == "sbom.yml" and job_id in {"image", "verify"}:
         return with_boat_main(SBOM_IMAGE_RUNNER)
-    if (workflow, job_id) == ("sbom.yml", "verify"):
-        return BOAT_MAIN_RUNNER
     if workflow == "release.yml" and job_id in RELEASE_READ_JOBS:
         return BOAT_MAIN_RUNNER
     if (workflow, job_id) == ("pipeline-benchmark.yml", "benchmark"):

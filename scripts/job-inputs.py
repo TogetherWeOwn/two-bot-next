@@ -18,6 +18,7 @@ Job map (each a pure function of the changed paths):
   the selectors themselves change -- plus every push to main and the weekly
   schedule (fail-closed non-PR default). Docs-only and worker-UI-only PRs
   skip it (CI standard TOG-14877, adopted TOG-14881).
+  Drafts can also defer the scan for verified offline soak tooling edits.
 - ``docs``: informational only, no job gates on it. True when any changed
   path is documentation (``docs/`` or a ``*.md`` outside ``.github/``), so
   the ``docs-only PR skips heavy jobs`` verification has an explicit signal
@@ -283,6 +284,19 @@ IMAGE_ONLY_EXACT = frozenset({
     ".dockerignore",
 })
 
+# Both Dockerfiles use COPY . . from the repository root. These offline
+# report inputs are excluded by .dockerignore and have no readers in sbom.yml
+# (lockfile, Trivy config/installer, native component metadata and verifiers).
+# Keep this exact list in the same order as the final .dockerignore exclusions.
+SBOM_OFFLINE_PATHS = (
+    "scripts/soak_evidence.py",
+    "scripts/test_soak_evidence.py",
+    "scripts/test_soak_evidence_fields_acceptance.py",
+    "scripts/test_soak_evidence_intake_acceptance.py",
+    "scripts/fixtures/soak_evidence_sample.jsonl",
+    "scripts/fixtures/soak_evidence_sample.summary.json",
+)
+
 # deploy/ is image-safe but its readers are unverified: fail closed.
 FAIL_CLOSED_PREFIXES = (
     "deploy/",
@@ -458,11 +472,12 @@ def selection(changed, deleted=()):
     return jobs
 
 
-def git(root, *args):
+def git(root, *args, binary=False):
     try:
         output = subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True,
-            encoding="utf-8", errors="surrogateescape", check=True,
+            ["git", "-C", str(root), *args], capture_output=True, text=not binary, check=True,
+            encoding=None if binary else "utf-8",
+            errors=None if binary else "surrogateescape",
             timeout=GIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as error:
         raise JobInputsError(
@@ -519,6 +534,27 @@ def pr_comparison(root, base, head, merge):
     return prior, merge
 
 
+def offline_sbom_diff(changed, uncertain):
+    return bool(changed) and not uncertain and all(path in SBOM_OFFLINE_PATHS for path in changed)
+
+
+def draft_can_defer_sbom(root, base, head, changed, uncertain):
+    if not offline_sbom_diff(changed, uncertain):
+        return False
+    # check.yml tests the merge candidate, but sbom.yml inventories the head.
+    # Compare that exact build source against the event base too.
+    if not offline_sbom_diff(*git_changes(base, head, root)):
+        return False
+    # A Dockerfile-specific ignore overrides the shared root ignore. Require
+    # the exact final exclusions so subsequent negations cannot override them.
+    ignores = git(root, "ls-tree", "-r", base, "--", ".dockerignore",
+                  "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore")
+    if not re.fullmatch(r"100644 blob [0-9a-f]{40}\t\.dockerignore\n", ignores):
+        return False
+    ignore = git(root, "show", f"{base}:.dockerignore", binary=True)
+    return ignore.endswith(("\n" + "\n".join(SBOM_OFFLINE_PATHS) + "\n").encode("ascii"))
+
+
 def workflow_selection(changed, uncertain):
     jobs = selection(changed, uncertain)
     nextest = any(path in NEXTEST_INPUTS for path in (*changed, *uncertain))
@@ -544,16 +580,23 @@ def main(argv=None):
     parser.add_argument("--base-ref", required=True)
     parser.add_argument("--head-ref", required=True)
     parser.add_argument("--merge-ref", help="exact GitHub candidate merge commit")
+    parser.add_argument("--pr-draft", action="store_true", help="allow verified draft-only SBOM deferral")
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout containing the commits")
     parser.add_argument("--job", choices=OUTPUTS,
                         default=None,
                         help="print only this job's selection (default: all)")
     args = parser.parse_args(argv)
+    if args.pr_draft and args.merge_ref is None:
+        parser.error("--pr-draft requires --merge-ref")
     try:
         base, head = args.base_ref, args.head_ref
         if args.merge_ref is not None:
             base, head = pr_comparison(args.root, base, head, args.merge_ref)
-        jobs = workflow_selection(*git_changes(base, head, args.root))
+        changed, uncertain = git_changes(base, head, args.root)
+        jobs = workflow_selection(changed, uncertain)
+        if args.pr_draft and draft_can_defer_sbom(
+                args.root, args.base_ref, args.head_ref, changed, uncertain):
+            jobs[SUPPLY] = False
     except subprocess.CalledProcessError as exc:
         # Undecidable diff (shallow clone, missing ref): fail closed.
         print(f"job-inputs: git diff failed ({exc.returncode}); "
