@@ -370,10 +370,10 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
                     "art_url": "https://media.example/cover", "cover_dominant_color": "#9090d0",
                 }),
                 path if path == format!("/v1/tracks/{NEXT}") => json!({"title": "Next fixture"}),
-                path if path == format!("/v1/releases/{RELEASE}") => {
+                path => {
+                    assert_eq!(path, format!("/v1/releases/{RELEASE}"));
                     json!({"release": {"year": 2001}})
                 }
-                path => panic!("unexpected catalogue path: {path}"),
             };
             Ok(reqwest::Response::from(axum::http::Response::new(
                 body.to_string(),
