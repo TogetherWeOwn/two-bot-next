@@ -10284,7 +10284,8 @@ for (const optIn of ["false", "true"]) {
         self.assertNotEqual(groups["pull_request"].casefold(), groups["pull_request_review"].casefold())
 
     def test_pr_gate_cancels_only_in_progress_pull_request_runs(self):
-        for name in ("supply-chain", "review-rules", "pr-evidence"):
+        # pr-evidence keeps its main-push supersede group, pinned in test_pr_evidence_merge_attempt.
+        for name in ("supply-chain", "review-rules"):
             with self.subTest(workflow=name):
                 self.assertEqual(self.workflows[f"{name}.yml"]["concurrency"], {
                     "group": name + "-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",

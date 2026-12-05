@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}
+  # Literal prefix keeps the weekly tally out of the staging PRE sweep queue.
+  group: pr-size-tally-${{ github.event_name }}
 
 jobs:
   pr-size-weekly:

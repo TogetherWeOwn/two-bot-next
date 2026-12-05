@@ -19,10 +19,11 @@ def workflow(name):
 
 
 class WorkflowHardeningTests(unittest.TestCase):
-    def test_pr_evidence_groups_prs_and_isolates_main_pushes(self):
+    def test_pr_evidence_groups_only_main_pushes(self):
         evidence = workflow("pr-evidence.yml")
         self.assertEqual(evidence["concurrency"], {
-            "group": "pr-evidence-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+            "group": "pr-evidence-${{ github.event_name == 'push' && 'main' || "
+                     "github.event.pull_request.number || github.sha }}",
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
         })
         self.assertEqual(evidence["on"], {
