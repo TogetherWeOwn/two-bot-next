@@ -137,6 +137,11 @@ pub struct HostEventWrite<'guild> {
 }
 
 impl HostEventWrite<'_> {
+    /// Run scheduling claim queries on this already-admitted transaction.
+    pub fn scheduling_connection(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
     pub(crate) fn parts(&mut self) -> (&str, &mut Transaction<'static, Postgres>) {
         (self.guild, &mut self.tx)
     }

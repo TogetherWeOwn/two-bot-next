@@ -261,6 +261,7 @@ Catalog entries: 148.
 | `TWO_ASSISTANT_ENDPOINT` | env_only | Not specified in Next | environment only | Template-assistant OpenAI-compatible endpoint; environment-only destination boundary. |
 | `TWO_ASSISTANT_MODEL` | env_only | Not specified in Next | environment only | Template-assistant model name; environment-only so a web form cannot redirect it. |
 | `TWO_AUTOMATIONS` | cold | `false` | env at boot; stored unwired | Enable automation administration and custom command publication/routing. |
+| `TWO_EVENT_TOOLS` | cold | unset | env at boot | Set to `1` to publish `/event-tools` in the configured guild. |
 | `TWO_AUTOMOD` | cold | `false` | env at boot; stored unwired | Enable automod message inspection. |
 | `TWO_AUTOMOD_ALLOWED_DOMAINS` | hot | `[]` | stored, applied live by runtime refresh (reload-report hot) | Domains permitted by the external-link matcher. |
 | `TWO_AUTOMOD_BAD_WORDS` | hot | `[]` | stored, applied live by runtime refresh (reload-report hot) | Bad-word list normalized with NFKC and lowercase. |

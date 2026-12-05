@@ -316,6 +316,13 @@ step summary.
 
 ## Retention and explicit exceptions
 
+Event tools store host-written templates and reminder timing as server settings.
+Hosts can delete individual templates. Scheduling keeps a request digest and any
+confirmed Discord event ID to prevent duplicate events. The next scheduling
+attempt drops records older than 366 days. Guild purge removes the settings and
+scheduling records. See
+[event host tools](event-reminders.md#event-host-tools).
+
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
 presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target
