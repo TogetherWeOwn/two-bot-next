@@ -258,7 +258,7 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
+    "deploy-music-production.yml": "0b0487b7e9e00f3a3ed0f87f7e4a1b99d49b6c491815cd1ee9694abbb206f2cb",
     "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
@@ -10105,6 +10105,19 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('--var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0', deploy)
         self.assertIn('--pool "$pool"', steps["Verify the served version"])
         self.assertIn("Previous production music dispatch", steps["Recheck that the admitted CI attempt is still current and green"])
+
+    def test_music_lyrics_use_one_default_off_setting_per_environment(self):
+        value = "${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}"
+        music = self.workflows["deploy-music-production.yml"]["jobs"]
+        for environment in ("staging", "production"):
+            bot = self.workflows[f"deploy-{environment}.yml"]["jobs"]["deploy" if environment == "staging" else "production"]
+            self.assertEqual(bot["environment"], environment)
+            bot_deploy = next(step for step in bot["steps"] if step.get("name") == f"Deploy to {environment}")
+            self.assertIn(f"--var TWO_MUSIC_LYRICS_ENABLED:{value}", bot_deploy["with"]["command"])
+            self.assertEqual(music[environment]["environment"], environment)
+            music_deploy = next(step for step in music[environment]["steps"] if step.get("name") == "Deploy")
+            self.assertEqual(music_deploy["env"]["MUSIC_LYRICS"], value)
+            self.assertIn('--var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS"', music_deploy["run"])
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
