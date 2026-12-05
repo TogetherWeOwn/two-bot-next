@@ -247,6 +247,7 @@ FULL_LEGS = [
 SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
 # These guarded cutover inventories used to gate every Rust run in
 # ignored-db-runtime. Keep them required even in focused coverage plans.
+# The guarded member-moderation inventory also gates every Rust run here.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
     "cutover-legacy_verify_db",
@@ -255,6 +256,7 @@ ALWAYS_ON_LEGS = [
     "cutover-raid_list_db",
     "cutover-reengagement_list_db",
     "cutover-game_activity_report_db",
+    "core-member_moderation_db",
 ]
 
 # Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min

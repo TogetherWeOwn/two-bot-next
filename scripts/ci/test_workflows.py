@@ -56,6 +56,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
@@ -5900,6 +5901,21 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflows = load_workflows()
 
+    def test_codeql_uploads_both_languages_from_main(self):
+        workflow = self.workflows["codeql.yml"]
+        self.assertEqual(set(workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
+                        .issubset(workflow["on"]["push"]["paths"]))
+        job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
+        self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
+        analysis = job["steps"][-1]
+        self.assertTrue(analysis["uses"].startswith("github/codeql-action/analyze@"))
+        self.assertNotIn("if", analysis)
+        self.assertEqual(analysis["with"], {"category": "/language:${{ matrix.language }}"})
+
     def test_release_sbom_readers_checkout_only_their_python_files(self):
         jobs = self.workflows["release.yml"]["jobs"]
         for job_id in ("sbom-target", "verify-sbom"):
@@ -6927,30 +6943,41 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        moderation = "core-member_moderation_db"
+        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        plan_legs = other_legs + [moderation]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
-        for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
-                             (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
-                             (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
-                              + [["core-feeds_store"]], 1),
-                             (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["core-feeds_store"]], 1),
-                             (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
-                             (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
-                             ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
-                               ["core-feeds_store"]], 1),
-                             # Each invalid sweep layout keeps a valid extras
-                             # shard, so only its own defect can fail it.
-                             ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
-                               ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
-                               ["sweep-extras"]], 1)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
+        sweep_cases = (
+            (paired + [["core-feeds_store"]], 0),
+            (paired, 1),
+            (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
+            (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
+             + [["core-feeds_store"]], 1),
+            (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["core-feeds_store"]], 1),
+            (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
+            (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
+            ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"], ["core-feeds_store"]], 1),
+            # Keep the extras shard valid so each malformed sweep fails on its own defect.
+            ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
+              ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
+              ["sweep-extras"]], 1),
+        )
+        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
+        # Keep the plan and matrix in agreement so only the moderation count can fail.
+        cases.extend([
+            (other_legs, paired + [["core-feeds_store"]], 1),
+            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
+        ])
+        for expected_legs, shards, code in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
+                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
+                     "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
@@ -7098,8 +7125,7 @@ class WorkflowTests(unittest.TestCase):
             step["run"],
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
-        # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the gating ignored sweep.
+        # Audit suppression needs MEMBER_TESTDB in the ignored sweep too.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7219,10 +7245,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             logical_lines.index(parity_reruns[0]), logical_lines.index(later_export)
         )
-        # One MEMBER_TESTDB export serves both the ignored sweep and the
-        # fail-closed member_moderation_db re-run. Pin its count and logical
-        # command order so a redundant later export cannot mask a deleted or
-        # moved sweep export.
+        # One MEMBER_TESTDB export serves audit suppression in the ignored
+        # sweep and the dedicated member_moderation_db leg.
         member_exports = [
             index for index, line in enumerate(logical_lines)
             if line == "export MEMBER_TESTDB=agent-testdb"
@@ -7840,6 +7864,26 @@ class WorkflowTests(unittest.TestCase):
                         step.get("run", ""), rf"--test\s+{target}\b",
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
+
+    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        job = jobs["moderation-db"]
+        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
+        self.assertEqual(job["if"], rust_selected)
+        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
+        self.assertIn("agent-testdb", job["services"])
+        clippy, audit = job["steps"][-2:]
+        self.assertEqual(clippy["if"], rust_selected)
+        self.assertEqual(audit["if"], rust_selected)
+        self.assertEqual(clippy["run"],
+                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
+        self.assertEqual(audit["run"],
+                         "cargo test -p two-bot-core --features db --locked "
+                         "--test member_audit_suppression_db -- --ignored")
+        for job_id, other_job in jobs.items():
+            if job_id != "coverage-shard":
+                for step in other_job.get("steps", []):
+                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
@@ -13346,6 +13390,8 @@ for (const optIn of ["false", "true"]) {
                         # Read workflow/job history to debounce alerts and detect
                         # recovery; open, comment on and close the incident issue.
                         expected = {"contents": "read", "actions": "read", "issues": "write"}
+                    elif (name, job_id) == ("codeql.yml", "analyze"):
+                        expected["security-events"] = "write"
                     elif (name, job_id) == ("supply-chain.yml", "pr-lint"):
                         expected["pull-requests"] = "read"
                     elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):
