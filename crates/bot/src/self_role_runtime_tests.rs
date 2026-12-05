@@ -146,6 +146,14 @@ const JOB_PROCESSING_EXPIRY_SQL: &str =
 
 const RENDEZVOUS: Duration = Duration::from_secs(30);
 
+/// Real-time budget for the lost-response scenarios. The mock holds the
+/// response (or its body) for `EXCHANGE_STALL`, 1 s past `EXCHANGE_TIMEOUT`,
+/// so the executor always gives up first. That 1 s margin is what the
+/// post-timeout settle sleeps rely on. Keep both short: each scenario waits
+/// the full timeout, and the serial ignored sweep runs seven of them.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
+const EXCHANGE_STALL: Duration = Duration::from_secs(3);
+
 /// Lease keepers renew on real timers, so poll the stored expiries until both
 /// have moved past `past_ms` (bounded), then let the caller's assertion decide.
 async fn await_expiries_past(
@@ -1171,13 +1179,13 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
             "forbidden" => ScriptedResponse::json(403, json!({"message":"provider-secret"})),
             "rate-limited" => ScriptedResponse::rate_limited(0.1, "0.1"),
             "server-error" => ScriptedResponse::json(500, json!({"message":"provider-secret"})),
-            "timeout" => ScriptedResponse::status(204).delayed(Duration::from_secs(6)),
+            "timeout" => ScriptedResponse::status(204).delayed(EXCHANGE_STALL),
             _ => unreachable!(),
         };
         let failure = if case.starts_with("truncated-") {
             failure.truncated_body()
         } else if case.starts_with("stalled-") {
-            failure.delayed_body(Duration::from_secs(6))
+            failure.delayed_body(EXCHANGE_STALL)
         } else {
             failure
         };
@@ -1193,7 +1201,7 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
         script.extend(snapshot(&[NEW_ROLE, OTHER])); // later authoritative convergence
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
         let feature = if pending || case.starts_with("stalled-") {
-            runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5))
+            runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT)
         } else {
             runtime(pool, &clock, &mock)
         };
@@ -3155,7 +3163,7 @@ async fn execution_and_compensation(pool: &PgPool) -> TestResult {
         };
         script.push(match body_fault {
             "truncated" => response.truncated_body(),
-            "stalled" => response.delayed_body(Duration::from_secs(6)),
+            "stalled" => response.delayed_body(EXCHANGE_STALL),
             _ => response,
         });
         if status == 204 {
@@ -3175,7 +3183,7 @@ async fn execution_and_compensation(pool: &PgPool) -> TestResult {
         }
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
         let runtime = if body_fault == "stalled" {
-            runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5))
+            runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT)
         } else {
             runtime(pool, &clock, &mock)
         };
@@ -4278,15 +4286,15 @@ async fn legacy_start_latches_loss_for_unusable_claim_shapes() {
 /// ticket, and a received ambiguous status persists `response_ambiguous`
 /// through completion.
 async fn settlement_timeout_note_and_ambiguous_class(pool: &PgPool) -> TestResult {
-    // Timeout: the mutation overruns the 5 s moderation timeout, so no
+    // Timeout: the mutation overruns the moderation timeout, so no
     // response is received and the ticket stays pending with its timeout.
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut panel = panel(PanelMode::Select);
     panel.id = "settlement-timeout-note".into();
     let mut script = snapshot(&[OLD_ROLE, OTHER]);
-    script.push(ScriptedResponse::status(204).delayed(Duration::from_secs(6)));
+    script.push(ScriptedResponse::status(204).delayed(EXCHANGE_STALL));
     let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let feature = runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5));
+    let feature = runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT);
     let request = request(
         &panel.id,
         Selection::Select {
