@@ -17,6 +17,10 @@ const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
+// A retried cold start needs this long before the enqueue deadline: a realistic start, plus the
+// voice-state read and control request that still follow it. The retry is aborted that much early.
+const START_RETRY_RESERVE_MS = 3_000;
+const START_RETRY_MIN_MS = 10_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
@@ -91,14 +95,15 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
-  async launch(session: Session): Promise<void> {
+  async launch(session: Session, deadline?: number): Promise<void> {
     if (this.admitting) throw Error("launch already in progress");
     this.admitting = true;
-    try { await MusicBot.#launch(this, session); }
+    try { await MusicBot.#launch(this, session, deadline); }
     finally { this.admitting = false; }
   }
 
-  static async #launch(bot: MusicBot, session: Session): Promise<void> {
+  /** `deadline` (epoch ms) lets a member's command retry one failed cold start while it can still be answered. */
+  static async #launch(bot: MusicBot, session: Session, deadline?: number): Promise<void> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
     const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
@@ -120,10 +125,10 @@ export class MusicBot extends Container<MusicEnv> {
       await MusicBot.#retire(bot, session);
       throw Error("stopped during launch");
     }
-    const run = bot.startAndWaitForPorts({
+    const start = (cancellationOptions?: object) => bot.startAndWaitForPorts({
       // Serial qualification joins repeatedly destroy and reallocate the same container.
       // Give the SDK time to recover transient allocation failures within this epoch.
-      ...(session.qualification ? { cancellationOptions: {
+      ...(cancellationOptions ? { cancellationOptions } : session.qualification ? { cancellationOptions: {
         instanceGetTimeoutMS: 40_000,
         // SDK 0.3.7 subtracts allocation polls from the port-readiness poll budget.
         portReadyTimeoutMS: 50_000,
@@ -139,6 +144,21 @@ export class MusicBot extends Container<MusicEnv> {
         ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
     });
+    // One run covers both attempts, so a stop of this epoch waits for the retry and then wins.
+    const run = (async () => {
+      try {
+        await start();
+      } catch (error) {
+        const left = () => deadline === undefined || !Number.isSafeInteger(deadline) || session.qualification ? 0 : deadline - Date.now();
+        // Retry once with a clean container, only while this epoch, the stop marker and the deadline allow it.
+        if (left() < START_RETRY_MIN_MS || bot.stopped >= session.epoch
+          || (await bot.ctx.storage.get<number>(FENCE) ?? 0) !== session.epoch) throw error;
+        await bot.destroy().catch(() => {});
+        // The destroy takes time too: recheck everything before a credentialed process is started again.
+        if (bot.ctx.container?.running || bot.stopped >= session.epoch || left() < START_RETRY_MIN_MS) throw error;
+        await start({ abort: AbortSignal.timeout(left() - START_RETRY_RESERVE_MS) });
+      }
+    })();
     bot.launching = run.catch(() => {});
     try {
       await run;
@@ -167,7 +187,7 @@ export class MusicBot extends Container<MusicEnv> {
     if (this.stopped >= epoch || Date.now() >= expires || current && current.epoch !== epoch) return 409;
     if (!current || this.commandLaunch?.epoch === epoch) {
       if (!this.commandLaunch) {
-        const ready = this.launch(room).finally(() => { this.commandLaunch = undefined; });
+        const ready = this.launch(room, expires).finally(() => { this.commandLaunch = undefined; });
         this.commandLaunch = { epoch, ready };
       }
       if (this.commandLaunch.epoch !== epoch) return 409;
