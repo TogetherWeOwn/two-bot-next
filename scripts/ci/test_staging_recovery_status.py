@@ -8,11 +8,12 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import staging_recovery_status as status
+from staging_ownership_reconcile import reconcile
 
 SOURCE = "a" * 40
 ACCOUNT = "b" * 32
@@ -99,6 +100,50 @@ def provider_fixture():
 
 
 class StagingRecoveryStatusTests(unittest.TestCase):
+    def test_reconcile_requires_exact_stopped_owner_and_preserves_provider_pair(self):
+        worker, previous = VERSION, DEPLOYMENT
+        image = IMAGE.rsplit("@", 1)[1]
+        provider = {"worker": {"version_id": worker, "source_sha": SOURCE},
+                    "container": {"image_digest": image}}
+        current = {"deploymentId": worker, "running": False,
+                   "owner": {"deploymentId": previous, "phase": "active", "epoch": 7},
+                   "runtimeDatabaseFingerprint": FINGERPRINT, "runtimeDatabaseStartupGuard": True}
+        confirmed = {**current, "owner": {"deploymentId": worker, "phase": "active", "epoch": 8}}
+        actor = "github-actions:staging-ownership-reconcile:19"
+        takeover = Mock(return_value=confirmed)
+        read = Mock(side_effect=[current, confirmed])
+        receipt = reconcile(worker, previous, image, 7, FINGERPRINT, actor,
+                            Mock(return_value=provider), read, takeover)
+        takeover.assert_called_once_with({"action": "takeover", "actor": actor, "expectedEpoch": 7})
+        self.assertEqual(receipt, {"worker_version": worker, "previous_owner": previous,
+                                  "epoch": 8, "image_digest": image,
+                                  "running": False, "source_sha": SOURCE})
+        self.assertEqual(read.call_count, 2)
+
+        for invalid in (
+            {"running": True}, {"deploymentId": previous}, {"runtimeDatabaseStartupGuard": False},
+            {"owner": {"deploymentId": previous, "phase": "fenced", "epoch": 7}},
+            {"owner": {"deploymentId": previous, "phase": "active", "epoch": 6}},
+            {"owner": {"deploymentId": worker, "phase": "active", "epoch": 7}},
+        ):
+            with self.subTest(invalid=invalid):
+                takeover.reset_mock()
+                with self.assertRaises(status.GateError):
+                    reconcile(worker, previous, image, 7, FINGERPRINT, actor, Mock(return_value=provider),
+                              Mock(return_value={**current, **invalid}), takeover)
+                takeover.assert_not_called()
+
+        takeover.reset_mock()
+        with self.assertRaisesRegex(status.GateError, "provider_state_drift"):
+            reconcile(worker, previous, image, 7, FINGERPRINT, actor,
+                      Mock(side_effect=[provider, {**provider, "container": "changed"}]),
+                      Mock(return_value=current), takeover)
+        takeover.assert_not_called()
+        with self.assertRaisesRegex(status.GateError, "serving_image_mismatch"):
+            reconcile(worker, previous, "sha256:" + "a" * 64, 7, FINGERPRINT, actor,
+                      Mock(return_value=provider), Mock(return_value=current), takeover)
+        takeover.assert_not_called()
+
     def setUp(self):
         self.plan = status.plan_projection(plan_fixture())
         self.routes = provider_fixture()
