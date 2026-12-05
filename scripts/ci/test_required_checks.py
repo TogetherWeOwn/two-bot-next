@@ -179,19 +179,37 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("FUZZ_COMPILE_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
 
     def test_fuzz_compiler_cache_is_scoped_and_advisory(self):
-        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        job = self.workflows["check.yml"]["jobs"]["fuzz-compile"]
+        steps = job["steps"]
         by_name = {step.get("name"): step for step in steps}
-        install = by_name["Start fuzz compiler cache"]
+        start = by_name["Start fuzz compiler cache"]
         probe = by_name["Check fuzz compiler cache availability"]
+        restore = by_name["Restore cargo cache"]
+        enable = by_name["Enable fuzz compiler cache"]
+        install = by_name["Install pinned cargo-fuzz"]
         compile_step = by_name["Compile-only fuzz build (no execution)"]
-        self.assertEqual(install["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
-        self.assertEqual(install["continue-on-error"], "true")
+        self.assertNotIn("RUSTC_WRAPPER", job["env"])
+        self.assertEqual(start["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(start["continue-on-error"], "true")
         self.assertEqual(probe["if"], "steps.fuzz_cache.outcome == 'success'")
-        self.assertIn('if timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertIn('if timeout 30s sccache "$stable_rustc" --print cfg', probe["run"])
+        self.assertIn('timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertEqual(restore["if"], start["if"])
+        self.assertTrue(restore["with"]["cache-bin"].startswith(
+            "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && "
+        ))
+        self.assertEqual(enable["if"], "steps.fuzz_cache_ready.outputs.enabled == 'true'")
+        self.assertIn("RUSTC_WRAPPER=sccache", enable["run"])
+        self.assertIn("SCCACHE_IGNORE_SERVER_IO_ERROR=1", enable["run"])
+        self.assertNotIn("if", install)
+        self.assertNotIn("continue-on-error", install)
         self.assertNotIn("if", compile_step)
         self.assertNotIn("continue-on-error", compile_step)
-        self.assertLess(steps.index(install), steps.index(probe))
-        self.assertLess(steps.index(probe), steps.index(compile_step))
+        self.assertLess(steps.index(start), steps.index(probe))
+        self.assertLess(steps.index(probe), steps.index(restore))
+        self.assertLess(steps.index(restore), steps.index(enable))
+        self.assertLess(steps.index(enable), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(compile_step))
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
