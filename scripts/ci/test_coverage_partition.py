@@ -333,6 +333,9 @@ class LegsStepTests(unittest.TestCase):
                         'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
                         'if [ "${TRACE_TEST_DATABASE:-}" = 1 ]; then '
                         'printf "test_database=%s\\n" "$TEST_DATABASE_URL"; fi\n'
+                        'if [ "${REPORT_PG_ENV:-}" = 1 ]; then '
+                        'printf "libpq=%s/%s/%s\\n" "${PGPASSWORD-unset}" "${PGPASSFILE-unset}" '
+                        '"${PGOPTIONS-unset}"; fi\n'
                         'if [ "${TWO_COV_SKIP_MEMBER_MODERATION_DB:-}" = 1 ]; then echo skip-moderation; fi\n'
                         '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
@@ -413,6 +416,34 @@ class LegsStepTests(unittest.TestCase):
                     "database=postgres://agent_test@agent-testdb:5432/agent_test",
                 ])
                 self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+
+    def test_discord_channel_legs_preserve_runtime_settings_and_fail_closed(self):
+        for target in (
+            "channel_moderation_runtime",
+            "internal_channel_moderation",
+            "mutation_429_proves_no_effect_channel",
+        ):
+            command = (
+                f"llvm-cov --no-report -p two-bot-discord --features db --locked --test {target} "
+                "-- --include-ignored --test-threads=1 --skip regenerate_reference_docs"
+            )
+            # Only the shared-router step cleared inherited libpq settings.
+            pg_env = {}
+            expected = ["database=postgres://agent_test@agent-testdb:5432/agent_test"]
+            if target == "channel_moderation_runtime":
+                pg_env = dict(REPORT_PG_ENV="1", PGPASSWORD="fixture",
+                              PGPASSFILE="fixture", PGOPTIONS="fixture")
+                expected.append("libpq=unset/unset/unset")
+            for failure in ("", target):
+                with self.subTest(target=target, fail=bool(failure)):
+                    run, calls = self.run_step(
+                        f"discord-{target}", FAIL_TARGET=failure, **pg_env,
+                    )
+                    self.assertEqual([(part, args) for part, _, args in calls], [("", command)])
+                    self.assertEqual(run.stdout.splitlines(), expected)
+                    self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+                    if failure:
+                        self.assertIn("patch coverage measurement failed", run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
