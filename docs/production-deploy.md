@@ -1435,9 +1435,10 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
-Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
-`TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
-`check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
+The initial active production pool has one player. Two-bot declares
+`TWO_MUSIC_ENABLED` in `[env.production.vars]`. `check-env-bindings.py`
+requires the production `MusicControl` service binding when Music is enabled.
+Production secrets (`MUSIC_CONTROL_HMAC`,
 `NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `NNTUNE_ACCESS_CLIENT_ID`,
 `NNTUNE_ACCESS_CLIENT_SECRET`, `NNTUNE_STREAM_ORIGIN`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
@@ -1460,7 +1461,7 @@ and before its qualifying upload. After the last write, dispatch
 production) for the SHA that should be served, and confirm it verifies that
 SHA at 100% before any promotion or drain. If the Worker must stay drained,
 that SHA must commit `MUSIC_POOL_SIZE = "0"`: `production` serves the
-committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
+committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 
 | Secret | Value |
 |---|---|
@@ -1494,25 +1495,26 @@ Clear the Discord endpoint URLs when handing off the apps.
 
 1. `production-migrate.yml` for the music migration, then reapply the role
    plan; `two-bot db roles verify` must read 0.
-2. `deploy-music-production.yml` `staging`, then `production`, with one SHA:
-   the dormant music Worker exists before two-bot binds to it. Invite the three
-   apps to the production guild; set the production Worker secrets and its
-   public route (custom domain, not in the checked-in config). Leave the
-   Interactions Endpoint URLs on staging: with pool 0, `/interactions/<n>`
-   answers 404, so Discord's validation PING would fail.
-3. A reviewed two-bot change adds the production `MUSIC_CONTROL` binding;
-   `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
-4. Confirm the NNTune production prerequisites, the published privacy page and
-   the production `MusicBot` container config (a reviewed change).
+2. Qualify Discord playback and controls against production NNTune in staging
+   while production has no Music Worker and the source pool remains zero.
+3. Keep the two-bot Music flag off while provisioning the dormant production
+   Music Worker. With staging disarmed, use `deploy-music-production.yml`
+   `staging` then `production` at the same reviewed pool-zero SHA.
+4. Invite identity 1 to the production guild. Set the production Worker
+   secrets and public route, and verify the NNTune production prerequisites.
+   The production endpoint starts accepting Discord validation after the pool
+   is armed. Coordinate privacy publication in the same release window.
 5. Hand the apps over: staging `MUSIC_POOL_SIZE` 0, every staging music
    container confirmed exited in Cloudflare (the check sees only the pool),
    staging routing disabled.
-6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
-   via `staging` then `production` with one SHA; point the Interactions
-   Endpoint URLs at the production route (Discord PINGs each). Second,
-   `TWO_MUSIC_ENABLED = "1"` (the checker changes with it) via
-   `deploy-production.yml`; the first playback must start its container, else
-   roll back. Watch for 30 minutes.
+6. Activate in two reviewed changes. First, deploy the production container and
+   `MUSIC_POOL_SIZE = "1"` through `staging` then `production` using the same
+   SHA. Point identity 1's Interactions Endpoint URL at the production route
+   and confirm the Discord validation PING. Then deploy the production
+   `MUSIC_CONTROL` binding and `TWO_MUSIC_ENABLED = "1"` through
+   `deploy-production.yml`. Verify that playback starts the container and
+   reaches the guild. Watch for at least 30 minutes and through the first runs
+   of scheduled work. Roll back on a regression.
 
 **First-launch rollback:** roll two-bot back to its version with
 `TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit
