@@ -8159,6 +8159,9 @@ class WorkflowTests(unittest.TestCase):
         lines = shell_logical_lines(step["run"])
         sweep = lines.index("if selected sweep-ignored; then")
         [command] = lines[sweep + 1:lines.index("fi", sweep)]
+        # The test binary needs the db feature and the ignored tests selected.
+        self.assertIn("--features two-bot-core/db", command)
+        self.assertIn("-- --ignored", command)
         skips = re.findall(r"--skip (\S+)", command)
         for name in names:
             self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
