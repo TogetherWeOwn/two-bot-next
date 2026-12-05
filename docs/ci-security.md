@@ -232,9 +232,10 @@ The protected `TogetherWeOwn/two-bot-codeql-control` repository scans ready
 PRs against main. Its scanner checks out the exact PR head and runs Rust
 build scripts and procedural macros in an isolated sandbox. A separate job
 verifies the scan artifact and uploads both CodeQL analyses. The publisher
-posts `Trusted CodeQL` on the same head through the dedicated GitHub App.
-The repository ruleset binds the check to that App. Both the App check and
-the existing GitHub code scanning rule must pass.
+posts `Trusted CodeQL` on the same head through the
+`two-ops-codeql-publisher` GitHub App (App ID `6067693`). The repository
+ruleset uses that App ID as the required check's `integration_id`. Both the
+App check and the existing GitHub `CodeQL` check must pass.
 
 To recover a failed PR scan, check the control workflow for the PR and full
 head SHA. Retrigger it for the current head after correcting the failure.
