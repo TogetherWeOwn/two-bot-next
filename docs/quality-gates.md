@@ -199,11 +199,15 @@ wheel hash for the Debian Bookworm x86-64 check container. The step calls
 The OpenTelemetry API pin is 1.45.3, which includes the trace-header parsing
 fixes. The gate runs `semgrep scan` with vendored rules. MCP client and server
 commands are outside that path, and Semgrep still pins `mcp` to 1.29.0
-([upstream #11992](https://github.com/semgrep/semgrep/issues/11992)). The scan
-uses `wcmatch` to match checkout paths. Semgrep still requires `wcmatch` 8.x,
-and the runner fails the gate if the scan exceeds 600 seconds
-([upstream #12098](https://github.com/semgrep/semgrep/issues/12098),
-[GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf)).
+([upstream #11992](https://github.com/semgrep/semgrep/issues/11992)).
+The scan uses `wcmatch` to match checkout paths against the checked-out rule
+patterns. The installer uses hash-pinned uv to override Semgrep's `wcmatch`
+8.x constraint with the fixed 11.2 wheel while validating and hash-checking the
+other dependencies. Remove the override when Semgrep accepts the fixed version.
+[Upstream constraint](https://github.com/semgrep/semgrep/issues/12098) ·
+[wcmatch advisory](https://github.com/advisories/GHSA-53pm-wgxf-c6qf)
+
+The runner fails the gate if the scan exceeds 600 seconds.
 The scan uses the vendored rules with metrics and version checks disabled.
 The gate receives the diff refs through explicit environment variables.
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
