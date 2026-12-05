@@ -63,6 +63,11 @@ impl<T> DispatchWorker<T> {
         self.barrier = Some(queued);
         None
     }
+
+    /// Snapshot how many followups can be considered before applying work.
+    pub fn queued_len(&self) -> usize {
+        self.rx.len()
+    }
 }
 
 /// Stop reception/readiness before draining a retained overflow tail. Both an
