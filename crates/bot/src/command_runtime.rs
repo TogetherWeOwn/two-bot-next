@@ -1594,7 +1594,7 @@ impl CommandRuntime {
             .map_err(|_| RegistrySyncError::Publish)?;
         self.interactions
             .router
-            .confirm_game_price_publication(&defs);
+            .confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands

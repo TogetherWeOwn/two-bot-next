@@ -305,7 +305,10 @@ step summary.
 ## Retention and explicit exceptions
 
 Event tools store host-written templates and reminder timing as server settings.
-Hosts can delete individual templates. Guild purge removes the settings. See
+Hosts can delete individual templates. Scheduling keeps a request digest and any
+confirmed Discord event ID to prevent duplicate events. The next scheduling
+attempt drops records older than 366 days. Guild purge removes the settings and
+scheduling records. See
 [event host tools](event-reminders.md#event-host-tools).
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)

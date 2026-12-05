@@ -7,7 +7,7 @@
 //! erasure and backup/restore. Never prune these facts: they are replay guards,
 //! not expiring telemetry. At capacity new reminders fail closed.
 
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
 use crate::rsvp::MAX_RSVPS_PER_EVENT;
 use crate::scheduled::format_iso_ms;
@@ -130,13 +130,52 @@ async fn lock_guild(connection: &mut PgConnection, guild: &str) -> Result<(), sq
     Ok(())
 }
 
-pub async fn set_lead_minutes(pool: &PgPool, guild: &str, lead: i16) -> Result<(), sqlx::Error> {
+/// Serialize host writes with reminder admission and retention's table locks.
+/// The queue refuses pending purges. Once retention has deleted membership,
+/// a delayed interaction cannot recreate the settings.
+pub async fn begin_host_event_write(
+    pool: &PgPool,
+    guild: &str,
+    member: &str,
+    interaction_ms: i64,
+) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock_guild(&mut tx, guild).await?;
+    sqlx::query("LOCK TABLE automation_audit_log, guild_event_tools IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("LOCK TABLE retention_guild_purge_queue IN SHARE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM members WHERE guild_id = $1 AND member_id = $2
+                          AND left_at IS NULL
+                          AND COALESCE(joined_at, first_message_at, first_voice_at, last_active_at)
+                              <= to_timestamp($3::double precision / 1000))
+            AND NOT EXISTS (SELECT FROM retention_guild_purge_queue WHERE guild_id = $1)",
+    )
+    .bind(guild)
+    .bind(member)
+    .bind(interaction_ms)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active {
+        return Ok(Some(tx));
+    }
+    tx.rollback().await?;
+    Ok(None)
+}
+
+pub async fn set_lead_minutes(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    lead: i16,
+) -> Result<(), sqlx::Error> {
+    lock_guild(tx, guild).await?;
     sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, $2)
                  ON CONFLICT (guild_id) DO UPDATE SET lead_minutes = EXCLUDED.lead_minutes, updated_at = now()")
-        .bind(guild).bind(lead).execute(&mut *tx).await?;
-    tx.commit().await
+        .bind(guild).bind(lead).execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// Revalidate the mirror, attendees and time at dispatch, then atomically arm a

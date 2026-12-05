@@ -12189,7 +12189,7 @@ async fn game_price_slash_edits_its_ephemeral_defer() {
     runtime.enable_game_price(lookup);
     runtime
         .router()
-        .confirm_game_price_publication(&[game_price_command()]);
+        .confirm_optional_command_publication(&[game_price_command()]);
     let title = option("title", CommandOptionValue::String("<@fixture>".into()));
     runtime
         .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
@@ -14267,12 +14267,22 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     use CommandOptionValue::{Channel, Integer, String as Text, SubCommand};
 
     let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, '4444', '2014-12-01')",
+    )
+    .bind(GUILD_S)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let at = "2027-01-30T20:00:00Z";
     let response = serde_json::json!({
         "id": "9001", "guild_id": GUILD_S, "channel_id": CHANNEL_S,
         "name": "Games", "scheduled_start_time": at,
         "scheduled_end_time": "2027-01-30T21:00:00Z", "status": 1,
     });
+    let mut unmirrored = response.clone();
+    unmirrored["id"] = serde_json::json!("9002");
+    unmirrored["name"] = serde_json::json!("Unmirrored");
     let (mock, origin) = MockRest::start_script(vec![
         RestResponse::status(204),
         RestResponse::status(200),
@@ -14280,6 +14290,11 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
             body: Some(response.to_string()),
             ..RestResponse::status(201)
         },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(201)
+        },
+        RestResponse::status(201),
     ])
     .await;
     let rest = executor_at(origin);
@@ -14292,7 +14307,7 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     let run =
         async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
     let router = router_with_commands(gates(false, false));
-    router.publish_set(&[]).unwrap();
+    router.confirm_optional_command_publication(&router.publish_set(&[]).unwrap());
     let runtime = CommandRuntime::new(db.pool.clone(), rest.clone(), router, GUILD, false);
     let save = command("save", vec![slot(), option("title", Text("Games".into()))]);
     runtime.on_interaction_with_live(&save, None).await;
@@ -14347,6 +14362,12 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
         .await
         .unwrap();
     assert!(receipt.ends_with("/9001"));
+    let mut retry = allowed.clone();
+    retry.id = Id::new(7000);
+    assert_eq!(
+        execute(GUILD, &db.pool, &rest, &retry, now).await.unwrap(),
+        receipt
+    );
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
@@ -14355,6 +14376,70 @@ async fn event_tools_host_commands_use_the_guild_settings_and_event_executor() {
     assert_eq!(body["name"], "Games");
     run("delete", vec![slot()]).await.unwrap();
     assert!(run("show", vec![slot()]).await.is_err());
+    sqlx::query("ALTER TABLE scheduled_events ADD CHECK (name <> 'Unmirrored')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    run(
+        "save",
+        vec![slot(), option("title", Text("Unmirrored".into()))],
+    )
+    .await
+    .unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(execute(GUILD, &db.pool, &rest, interaction, now)
+            .await
+            .unwrap()
+            .ends_with("/9002"));
+    }
+    let save_options = || vec![slot(), option("title", Text("A new event".into()))];
+    run("save", save_options()).await.unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(execute(GUILD, &db.pool, &rest, interaction, now)
+            .await
+            .expect_err("unconfirmed event")
+            .contains("Check Discord Events"));
+    }
+    assert_eq!(mock.requests().len(), 5);
+
+    two_bot_cutover::retention::handle_guild_delete(&db.pool, GUILD_S, None)
+        .await
+        .unwrap();
+    assert!(run("save", save_options()).await.is_err());
+    assert!(run("reminder", vec![option("minutes", Integer(75))])
+        .await
+        .is_err());
+    // Reproduce the state after retention has deleted settings and membership
+    // and removed the queue row. The same late interaction must still refuse.
+    for table in [
+        "guild_event_tools",
+        "members",
+        "retention_guild_purge_queue",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE guild_id = $1"
+        )))
+        .bind(GUILD_S)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    assert!(run("save", save_options()).await.is_err());
+    assert!(run("reminder", vec![option("minutes", Integer(75))])
+        .await
+        .is_err());
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, '4444', '2015-01-02')",
+    )
+    .bind(GUILD_S)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(run("save", save_options()).await.is_err());
+    assert_eq!(
+        run("reminder", vec![]).await.unwrap(),
+        "Reminders start 15 minutes before each event."
+    );
     mock.shutdown().await;
     db.close().await;
 }

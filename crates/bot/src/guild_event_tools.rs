@@ -1,4 +1,7 @@
-use sqlx::PgPool;
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
 use twilight_model::{
     application::interaction::{
         application_command::{CommandDataOption, CommandOptionValue},
@@ -8,16 +11,20 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::{
-    event_reminder_store::{configured_lead_minutes, set_lead_minutes},
+    event_reminder_store::{begin_host_event_write, configured_lead_minutes, set_lead_minutes},
     guild_event_tools::{templates, LEAD_MAX, LEAD_MIN, TEMPLATE_SLOTS},
     internal_actions::{EventInput, EventPlace},
     message_safety::neutralize_mentions,
     scheduled::{format_iso_ms, validate_schedule_at},
+    scheduled_events::{ScheduledEvent, ScheduledEventMirror},
+    self_roles::DISCORD_EPOCH_MS,
 };
 use two_bot_discord::{internal_events::EventCall, ActionExecutor};
 
 const INVALID: &str = "Check the command options and try again.";
 const EMPTY: &str = "There is no template in that slot.";
+const UNCONFIRMED: &str =
+    "Discord did not confirm the event. Check Discord Events before trying again.";
 
 pub(crate) async fn execute(
     guild_id: u64,
@@ -59,9 +66,11 @@ pub(crate) async fn execute(
     if name == "reminder" {
         let minutes = match get("minutes") {
             Some(Integer(value)) if (LEAD_MIN..=LEAD_MAX).contains(value) => {
-                set_lead_minutes(pool, &guild, *value as i16)
+                let mut tx = host_write(pool, &guild, interaction).await?;
+                set_lead_minutes(&mut tx, &guild, *value as i16)
                     .await
                     .map_err(store_error)?;
+                tx.commit().await.map_err(store_error)?;
                 *value as i16
             }
             None => configured_lead_minutes(pool, &guild)
@@ -85,15 +94,19 @@ pub(crate) async fn execute(
             .map(|value| clean_text(value, 1000))
             .transpose()?;
         let template = templates::Template { title, description };
-        templates::save(pool, &guild, *slot, template)
+        let mut tx = host_write(pool, &guild, interaction).await?;
+        templates::save(&mut *tx, &guild, *slot, template)
             .await
             .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
         return Ok(format!("Saved template in slot {slot}."));
     }
     if name == "delete" {
-        let removed = templates::delete(pool, &guild, *slot)
+        let mut tx = host_write(pool, &guild, interaction).await?;
+        let removed = templates::delete(&mut *tx, &guild, *slot)
             .await
             .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
         return removed
             .then(|| format!("Deleted template in slot {slot}."))
             .ok_or(EMPTY);
@@ -136,31 +149,149 @@ pub(crate) async fn execute(
     }
     let starts = validate_schedule_at(at, now)
         .map_err(|_| "Enter a future start time with a UTC offset or Z.")?;
+    let channel = id.to_string();
     let input = EventInput {
         name: title,
         description,
         starts_at: format_iso_ms(starts),
         ends_at: format_iso_ms(starts + 3_600_000),
-        place: EventPlace::Channel(id.to_string()),
+        place: EventPlace::Channel(channel.clone()),
     };
+    schedule_event(pool, rest, &guild, interaction, channel, input).await
+}
+
+async fn host_write(
+    pool: &PgPool,
+    guild: &str,
+    interaction: &Interaction,
+) -> Result<Transaction<'static, Postgres>, &'static str> {
+    let member = interaction.author_id().ok_or(INVALID)?.to_string();
+    let created_ms = ((interaction.id.get() >> 22) + DISCORD_EPOCH_MS) as i64;
+    begin_host_event_write(pool, guild, &member, created_ms)
+        .await
+        .map_err(store_error)?
+        .ok_or("Event tools could not verify your current server membership. Try again shortly.")
+}
+
+struct HostEventMirror<'a> {
+    pool: &'a PgPool,
+    interaction: &'a Interaction,
+    accepted: OnceLock<String>,
+}
+
+impl ScheduledEventMirror for HostEventMirror<'_> {
+    async fn upsert(
+        &self,
+        guild: &str,
+        observed_at: &str,
+        event: &ScheduledEvent,
+    ) -> Result<(), String> {
+        // The executor invokes this only after validating Discord's response.
+        // Preserve the receipt even if the mirror fails or retention has run.
+        let _ = self.accepted.set(event.id.clone());
+        let mut tx = host_write(self.pool, guild, self.interaction).await?;
+        two_bot_core::website_store::upsert_event_in(&mut tx, guild, observed_at, event)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(())
+    }
+}
+
+async fn schedule_event(
+    pool: &PgPool,
+    rest: &ActionExecutor,
+    guild: &str,
+    interaction: &Interaction,
+    channel: String,
+    input: EventInput,
+) -> Result<String, &'static str> {
+    let fingerprint = serde_json::json!([channel, input.starts_at, input.name, input.description]);
+    let digest = Sha256::digest(fingerprint.to_string());
+    let attempt = format!("event:host_schedule:{guild}:{digest:x}");
+    let scheduled =
+        |event: &str| format!("Scheduled your event. https://discord.com/events/{guild}/{event}");
+    let mut tx = host_write(pool, guild, interaction).await?;
+    // Keep the fence after an uncertain create. A fresh interaction that
+    // requests the same event must check Discord instead of sending again.
+    sqlx::query(
+        "DELETE FROM automation_audit_log WHERE guild_id = $1 AND action = 'event_tools.schedule'
+         AND created_at < clock_timestamp() - interval '366 days'",
+    )
+    .bind(guild)
+    .execute(&mut *tx)
+    .await
+    .map_err(store_error)?;
+    let claim: Option<String> = sqlx::query_scalar(
+        "INSERT INTO automation_audit_log (id, guild_id, action, outcome, created_at)
+         SELECT $1, $2, 'event_tools.schedule', 'unknown', clock_timestamp()
+         WHERE (SELECT count(*) FROM automation_audit_log
+                WHERE guild_id = $2 AND action = 'event_tools.schedule') < 10000
+         ON CONFLICT (id) DO NOTHING
+         RETURNING created_at::text",
+    )
+    .bind(&attempt)
+    .bind(guild)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(store_error)?;
+    let Some(claim) = claim else {
+        let event: Option<Option<String>> =
+            sqlx::query_scalar("SELECT target_key FROM automation_audit_log WHERE id = $1")
+                .bind(&attempt)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        return match event {
+            Some(Some(event)) => Ok(scheduled(&event)),
+            Some(None) => Err(UNCONFIRMED),
+            None => Err("This server has reached the event scheduling limit."),
+        };
+    };
+    tx.commit().await.map_err(store_error)?;
     let call = EventCall::Upsert {
         event_id: None,
         input,
     };
-    let receipt = rest
-        .execute_event(&guild, &call, pool, two_bot_core::funnel::now_iso)
+    let mirror = HostEventMirror {
+        pool,
+        interaction,
+        accepted: OnceLock::new(),
+    };
+    if let Err(error) = rest
+        .execute_event(guild, &call, &mirror, two_bot_core::funnel::now_iso)
         .await
-        .map_err(|_| {
-            two_bot_core::interaction_scope::record_failure("guild_event_create");
-            "Discord did not confirm the event. Check Discord Events before trying again."
-        })?;
-    let event = receipt["event_id"]
-        .as_str()
-        .ok_or("Check Discord Events for the result.")?;
-    Ok(format!(
-        "Scheduled your event. https://discord.com/events/{guild}/{event}"
-    ))
+    {
+        two_bot_core::interaction_scope::record_failure("guild_event_create");
+        if error.is_safe_pre_mutation()
+            || error.is_admission_blocked()
+            || error.is_admission_storage()
+        {
+            sqlx::query("DELETE FROM automation_audit_log WHERE id = $1 AND created_at = $2::text::timestamptz")
+                .bind(&attempt)
+                .bind(&claim)
+                .execute(pool)
+                .await
+                .map_err(store_error)?;
+        }
+    }
+    let event = mirror.accepted.get().ok_or(UNCONFIRMED)?;
+    if let Err(error) = sqlx::query(
+        "UPDATE automation_audit_log SET target_key = $2, outcome = 'succeeded'
+         WHERE id = $1 AND created_at = $3::text::timestamptz",
+    )
+    .bind(&attempt)
+    .bind(event)
+    .bind(&claim)
+    .execute(pool)
+    .await
+    {
+        store_error(error);
+    }
+    Ok(scheduled(event))
 }
+
 fn clean_text(value: &CommandOptionValue, max: usize) -> Result<String, &'static str> {
     let CommandOptionValue::String(raw) = value else {
         return Err(INVALID);
