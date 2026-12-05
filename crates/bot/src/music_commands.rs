@@ -50,6 +50,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
 const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
+const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -95,6 +96,7 @@ pub enum Control {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Done,
+    PoolBusy,
     NowPlaying(Option<Song>),
     Queue {
         page: u32,
@@ -385,7 +387,8 @@ impl MusicControl for SignedMusic {
 
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
         Box::pin(async move {
-            let (path, budget) = if matches!(control, Control::Play(_) | Control::PlayNext(_)) {
+            let play = matches!(control, Control::Play(_) | Control::PlayNext(_));
+            let (path, budget) = if play {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
                 ("/internal/session/control", SESSION_TIMEOUT)
@@ -486,9 +489,20 @@ impl MusicControl for SignedMusic {
                     .send(path, body)
                     .await
                     .ok_or(ControlError::Unavailable)?;
-                (response.status() == hyper::StatusCode::NO_CONTENT)
-                    .then_some(Reply::Done)
-                    .ok_or(ControlError::Unavailable)
+                match response.status() {
+                    hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
+                    hyper::StatusCode::OK if play => {
+                        let body = Limited::new(response.into_body(), PLAY_POOL_BUSY.len())
+                            .collect()
+                            .await
+                            .map_err(|_| ControlError::Unavailable)?
+                            .to_bytes();
+                        (body.as_ref() == PLAY_POOL_BUSY)
+                            .then_some(Reply::PoolBusy)
+                            .ok_or(ControlError::Unavailable)
+                    }
+                    _ => Err(ControlError::Unavailable),
+                }
             })
             .await
             .unwrap_or(Err(ControlError::Unavailable))
@@ -933,6 +947,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     };
     match music.control(at, control).await {
         Ok(Reply::Done) => done.to_owned(),
+        Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::NowPlaying(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::NowPlaying(Some(song))) => format!("Now playing: {}", line(&song, BUDGET)),
         Ok(Reply::Queue { songs, .. }) if songs.is_empty() => "The queue is empty.".to_owned(),
