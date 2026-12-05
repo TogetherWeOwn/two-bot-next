@@ -294,7 +294,8 @@ fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
     );
     headers.insert(
         header::RETRY_AFTER,
-        header::HeaderValue::from_static("18446744073709551616"),
+        header::HeaderValue::from_str(&(u128::from(u64::MAX) + 1).to_string())
+            .expect("overflowing delay is a valid header"),
     );
     assert_eq!(
         retry_after(&headers, response_date),
