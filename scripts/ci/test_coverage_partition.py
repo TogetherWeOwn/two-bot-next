@@ -330,6 +330,8 @@ class LegsStepTests(unittest.TestCase):
                         'echo "${TWO_COV_PARTITION-unset}|'
                         '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"\n'
                         'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
+                        'if [ "${TRACE_TEST_DATABASE:-}" = 1 ]; then '
+                        'printf "test_database=%s\\n" "$TEST_DATABASE_URL"; fi\n'
                         'if [ "${TWO_COV_SKIP_MEMBER_MODERATION_DB:-}" = 1 ]; then echo skip-moderation; fi\n'
                         '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
@@ -426,14 +428,45 @@ class LegsStepTests(unittest.TestCase):
         self.assertNotIn("ops_overrides_acceptance_tests:: --test-threads=1", joined)
         self.assertNotIn("starboard_store", joined)
 
-    def test_base_partitions_run_no_serial_reruns(self):
-        run, calls = self.run_step("sweep-nonignored:0/6 sweep-ignored:0/6")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(len(self.sweeps(calls)), 2)
-        extras = [(part, args) for part, _, args in calls if "--workspace --lib --bins --tests" not in args
-                  or "-- property_" in args or "--exact --ignored" in args]
-        self.assertEqual(len(extras), 1, calls)
-        self.assertIn("starboard_store", extras[0][1])
+    def test_starboard_replay_runs_the_whole_inventory_only_on_ignored_base(self):
+        replay = (
+            "llvm-cov --no-report -p two-bot-store --locked "
+            "--test starboard_store --test starboard_api --test starboard_config_updated_at "
+            "-- --ignored --test-threads=1 --skip regenerate_reference_docs"
+        )
+        cases = {
+            "sweep-nonignored:1/6 sweep-ignored:0/6": True,
+            "sweep-ignored": True,
+            "sweep-nonignored:0/6 sweep-ignored:1/6": False,
+            "sweep-nonignored:0/6": False,
+        }
+        for legs, expected in cases.items():
+            with self.subTest(legs=legs):
+                run, calls = self.run_step(
+                    legs, TRACE_TEST_DATABASE="1", TEST_DATABASE_URL=self.bootstrap_url,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                dedicated = [
+                    (part, args) for part, _, args in calls
+                    if args.startswith("llvm-cov --no-report")
+                ]
+                self.assertEqual(dedicated, [("", replay)] if expected else [])
+                urls = [self.bootstrap_url] * len(self.sweeps(calls))
+                if expected:
+                    urls.append("postgres://agent_test@agent-testdb:5432/agent_test")
+                self.assertEqual(
+                    [line.removeprefix("test_database=") for line in run.stdout.splitlines()
+                     if line.startswith("test_database=")],
+                    urls,
+                )
+
+    def test_starboard_replay_propagates_each_target_failure(self):
+        for target in ("starboard_store", "starboard_api", "starboard_config_updated_at"):
+            with self.subTest(target=target):
+                run, calls = self.run_step("sweep-ignored:0/6", FAIL_TARGET=target)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn(f"--test {target} ", calls[-1][2])
+                self.assertIn("patch coverage measurement failed to build or report", run.stderr)
 
     def test_extras_shard_runs_the_serial_reruns_unpartitioned(self):
         run, calls = self.run_step("sweep-extras")
