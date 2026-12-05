@@ -605,7 +605,7 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         ),
     );
     let server = tokio::spawn(async move { axum::serve(listener, callback).await });
-    let (client, _, _) = nntune::playback();
+    let (client, _, _) = nntune::playback(nntune::Audio::new(None));
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let epoch = HeaderValue::from_static("7");
     let key = HeaderValue::from_static(KEY);
@@ -682,7 +682,7 @@ pub(super) fn player() -> (Session, Arc<Client>, Arc<std::sync::atomic::AtomicUs
     let mut session = Session::new();
     session.queue.add(7, nntune::track(), false).unwrap();
     session.queue.start_next();
-    let (client, _, ended) = nntune::playback();
+    let (client, _, ended) = nntune::playback(nntune::Audio::new(None));
     (session, client, ended)
 }
 
