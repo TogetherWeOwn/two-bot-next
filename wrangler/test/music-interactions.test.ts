@@ -66,8 +66,10 @@ const PING = { type: 1, application_id: APP };
 test("Lyrics is flag-gated and defers a private reply before the session reads playback", async (t) => {
   const { send, env, presses } = await endpoint(t);
   const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
-  assert.deepEqual((await send(payload)).json, { type: 4, data: { flags: 64,
+  const unavailable = (await send(payload)).json;
+  assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
     embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
+  assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
   assert.equal(presses.length, 0);
   env.TWO_MUSIC_LYRICS_ENABLED = "1";
   assert.deepEqual((await send(payload)).json, { type: 5, data: { flags: 64 } });
@@ -112,6 +114,7 @@ test("Discord relay retries only a 404", async (t) => {
   assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
   const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;
   assert.deepEqual([method, url], ["PATCH", `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`]);
+  assert.doesNotMatch(String(body), /lrclib/i);
   assert.deepEqual(JSON.parse(String(body)), { embeds: [{ description: "Fixture line" }], allowed_mentions: { parse: [] } });
 });
 

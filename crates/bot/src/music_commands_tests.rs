@@ -523,6 +523,8 @@ async fn music_controls_sign_the_discord_options() {
         let replies = answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
         if name == "lyrics" {
             let sent = replies.0.into_inner().unwrap().remove(0);
+            let payload = serde_json::to_string(&sent).unwrap().to_ascii_lowercase();
+            assert!(!payload.contains("lrclib"));
             let embeds = sent.data.unwrap().embeds.unwrap();
             assert_eq!(embeds[0].description.as_deref(), Some("Fixture lyric"));
             assert_eq!(*replies.1.lock().unwrap(), ["defer", "complete"]);
