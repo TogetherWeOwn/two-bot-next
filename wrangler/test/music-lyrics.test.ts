@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  LYRICS_UNAVAILABLE, fetchLyrics, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
+  fetchLyrics, followLyrics, LYRICS_UNAVAILABLE, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
 } from "../src/music/lyrics.ts";
 
 const track = (n: number) => `01234567-abcd-0000-0000-${String(n).padStart(12, "0")}`;
@@ -34,6 +34,17 @@ test("lyrics accept only a recording ID on the configured NNTune origin and neve
   assert.equal(init.redirect, "manual");
   assert.deepEqual(init.headers, { authorization: "Bearer ntk_fixture_only",
     "cf-access-client-id": "fixture-access-id", "cf-access-client-secret": "fixture-access-secret" });
+});
+
+test("the timed view holds while paused, follows seeks and stops when the track changes", async () => {
+  const reads = [1_000, 1_000, 3_400, 0].map((positionMs) => ({ track: ID, positionMs }));
+  const edits: [string, boolean][] = [];
+  await followLyrics({ track: ID, positionMs: 0 }, async () => ({
+    kind: "found", synced: [...fixture.synced].reverse(), plain: fixture.plain,
+  }), async () => reads.shift() ?? { track: track(2), positionMs: 0 },
+  async (text, initial) => (edits.push([text, initial]), true), Date.now() + 5_000, async () => {});
+  assert.deepEqual(edits, [["**Now** First line\n**Next** Second line", true], ["**Now** Second line", false],
+    ["**Next** First line", false], ["Playback moved on. Press Lyrics on the card for the current song.", false]]);
 });
 
 test("each display fetches fresh lyrics even when NNTune sends cache headers", async (t) => {
@@ -70,7 +81,7 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
 
 test("synced previews follow position, and full pages preserve plain or synced-only text", async (t) => {
   const bodies = [fixture, { ...fixture, plain: null, source: undefined }, { ...fixture, synced: null },
-    { ...fixture, synced: null, plain: "🎵".repeat(2_900) + "\n#<@123> *last*" }];
+    { ...fixture, synced: null, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
   t.mock.method(globalThis, "fetch", async () => Response.json(bodies.shift()));
   const synced = await fetchLyrics(env, ID);
   assert.deepEqual(playbackPosition({ current: ID, position_ms: 999 }), { track: ID, positionMs: 999 });
@@ -85,8 +96,8 @@ test("synced previews follow position, and full pages preserve plain or synced-o
   const long = await fetchLyrics(env, ID);
   const pages = lyricPages(long);
   assert.equal(pages.length, 2);
-  assert.ok(pages.every((page) => page.length <= 4_000 && page.isWellFormed()));
-  assert.equal(pages.join(""), "🎵".repeat(2_900) + "\n\\#\\<@123\\> \\*last\\*");
+  assert.ok(pages.every((page) => page.length <= 1_600 && page.isWellFormed()));
+  assert.equal(pages.join(""), "🎵".repeat(1_200) + "\n\\#\\<@123\\> \\*last\\*");
   assert.deepEqual(lyricPage(long, 3), { kind: "lyrics", description: pages[1], page: 2, pages: 2 });
   for (const requested of [0, NaN, 1.5]) {
     assert.deepEqual(lyricPage(long, requested), { kind: "lyrics", description: pages[0], page: 1, pages: 2 });

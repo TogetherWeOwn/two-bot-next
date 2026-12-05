@@ -3,8 +3,9 @@ import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
 const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_PAGE_UNITS = 4_000; // Discord embed descriptions allow 4,096.
-export const MAX_LYRICS_PAGES = 34; // Escaping can at most double the bounded response.
+// Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
+const MAX_PAGE_UNITS = 1_600;
+export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded response.
 export const LYRICS_CREDIT = "Lyrics from LRCLIB · lrclib.net";
 export const LYRICS_UNAVAILABLE = "Lyrics unavailable right now";
 export const NO_LYRICS = "No lyrics for this song";
@@ -119,4 +120,38 @@ export function lyricPage(lyrics: Lyrics, requested: number) {
   const pages = lyricPages(lyrics);
   const page = Math.min(Math.max(1, Math.trunc(requested) || 1), pages.length);
   return { kind: "lyrics", description: pages[page - 1]!, page, pages: pages.length };
+}
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function readPosition(response: Response): Promise<PlaybackPosition | null> {
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 410) return null;
+    throw Error("playback status unavailable");
+  }
+  const bytes = await boundedBody(response, 8_192, AbortSignal.timeout(2_000));
+  if (!bytes) throw Error("playback status unavailable");
+  return playbackPosition(JSON.parse(new TextDecoder().decode(bytes)));
+}
+
+/** Follow this song on the actual playback clock for the interaction token's lifetime. */
+export async function followLyrics(
+  initial: PlaybackPosition | null, load: (track: string) => Promise<Lyrics>, read: () => Promise<PlaybackPosition | null>,
+  edit: (text: string, initial: boolean) => Promise<boolean>, until: number, wait = delay,
+): Promise<void> {
+  if (!initial) return void await edit(NO_LYRICS, true);
+  const lyrics = await load(initial.track);
+  if (lyrics.kind !== "found" || !lyrics.synced.length) return void await edit(lyricPreview(lyrics, initial.positionMs), true);
+  let shown: string | undefined;
+  while (Date.now() < until) {
+    const current = await read();
+    const ended = current?.track !== initial.track;
+    const text = ended ? "Playback moved on. Press Lyrics on the card for the current song."
+      : lyricPreview(lyrics, current.positionMs);
+    if (text !== shown && !await edit(text, shown === undefined)) return;
+    if (ended) return;
+    shown = text;
+    await wait(1_500);
+  }
 }
