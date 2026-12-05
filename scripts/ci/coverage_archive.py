@@ -12,6 +12,10 @@ import sys
 import tarfile
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from script_intake import decode_legacy_json
+sys.path.pop(0)
+
 TARGET = Path("target/llvm-cov-target")
 MANIFEST = "invocations.json"
 BUILD_ARGS = ["--workspace", "--lib", "--bins", "--tests", "--features",
@@ -58,9 +62,9 @@ exec "$CARGO" "$@"
                             "COVERAGE_INVOCATIONS": str(plan), "CARGO": str(cargo),
                             "COVERAGE_REAL_CARGO": shutil.which("cargo") or "cargo"}
         messages = subprocess.check_output([cov, "llvm-cov", *BUILD_ARGS], env=env, text=True)
-        artifacts = [obj for line in messages.splitlines() if (obj := json.loads(line))["reason"]
+        artifacts = [obj for line in messages.splitlines() if (obj := decode_legacy_json(line))["reason"]
                      == "compiler-artifact"]
-        tests = [json.loads(line) for line in plan.read_text().splitlines()]
+        tests = [decode_legacy_json(line) for line in plan.read_text().splitlines()]
     test_paths = {test["binary"] for test in tests}
     compiled_tests = {a["executable"] for a in artifacts if a["profile"]["test"] and a["executable"]}
     if not tests or len(test_paths) != len(tests) or test_paths != compiled_tests:
@@ -129,7 +133,7 @@ def unpack(archive, digest):
 
 
 def load_plan():
-    manifest = json.loads((TARGET / MANIFEST).read_text())
+    manifest = decode_legacy_json((TARGET / MANIFEST).read_text())
     if manifest["binding"] != identity() or not manifest["tests"]:
         raise ValueError("coverage archive must match the same run, event tree and workspace path")
     return manifest

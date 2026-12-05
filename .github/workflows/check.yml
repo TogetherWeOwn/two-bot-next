@@ -1608,7 +1608,6 @@ jobs:
         with:
           artifact-ids: ${{ join(needs.*.outputs.archive-artifact-id, '') }}
           path: ${{ runner.temp }}/coverage-build
-
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
       # `patch-coverage` merge. The `always()` gate still collects coverage
@@ -2066,8 +2065,7 @@ jobs:
 
   coverage-build:
     name: coverage archive build
-    permissions:
-      contents: read
+    permissions: {contents: read}
     needs: [job-inputs]
     if: needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
