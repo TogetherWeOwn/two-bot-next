@@ -362,6 +362,20 @@ environment-scoped with no repository-level fallback:
   repository-scope copies, so only jobs running in those Environments can
   read them. The offline regression rejects any job that references the pair
   without declaring one of those Environments.
+- The `staging` Environment does not hold the account-wide deploy token (#3051).
+  Staging jobs read `STAGING_CLOUDFLARE_API_TOKEN`, an account API token whose
+  Worker permission is scoped per script (Individual Workers Editor) to
+  `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
+  plus account-level Containers and Cloudchamber access for the staging rollout.
+  Cloudflare answers 403 for any production Worker, read or write. The
+  `qualify` check that proves `two-music-production` was never uploaded uses
+  `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
+  Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
+  is the live negative test (production must answer 403, staging 200); run it
+  with the staging token after any re-scope. A new staging Worker script is
+  not covered until the token's policy lists it. The offline regression
+  rejects a staging job that reads `CLOUDFLARE_API_TOKEN` and any other job
+  that reads either staging-only secret.
 - As an in-file backstop behind the Environment branch policy, each
   `deploy-staging` Environment job (`schema-gate`, `roles-gate`, `deploy`)
   fails closed when its workflow ref is not `main`. The refusal is a step in
