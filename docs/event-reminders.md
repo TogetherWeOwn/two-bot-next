@@ -58,6 +58,8 @@ reminder; the next tick does not repost. An event whose attendees cannot all fit
 in one 2,000-UTF-16-unit message gets the bounded fallback notice described
 above, never a partial roster or a burst of messages. Events with invalid ids
 still fail closed with no post.
+If the event starts while admission commits, the scheduler records a failed
+reminder and keeps the attempt without posting.
 
 The immutable `rsvp.reminder_attempt` fact in `automation_audit_log` is the
 pre-wire uncertainty fence, following the existing scheduler and text-command
