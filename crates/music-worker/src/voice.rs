@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -81,6 +82,20 @@ async fn connect(uri: &str) -> Result<Socket, Failure> {
         .map_err(|_| Failure::Timeout)?
         .map(|(socket, _)| socket)
         .map_err(|_| Failure::Socket)
+}
+
+/// Bound an awaited step by the stall deadline. `select!` polls that deadline
+/// only between steps, so a slow discovery, reconnect or send would overrun it.
+async fn before<T>(
+    limit: Option<time::Instant>,
+    step: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    match limit {
+        Some(limit) => time::timeout_at(limit, step)
+            .await
+            .map_err(|_| Failure::Timeout)?,
+        None => step.await,
+    }
 }
 
 fn timer(period: Duration) -> time::Interval {
@@ -303,12 +318,13 @@ async fn session(
                         resumed_once = true;
                         resuming = true;
                         voice_state(true)?;
-                        socket = connect(&uri).await?;
+                        let limit = (!listening && draining.is_none()).then(|| stall.deadline());
+                        socket = before(limit, connect(&uri)).await?;
                         // The new connection's Hello sets its own interval.
                         heartbeat = timer(Duration::from_secs(45));
-                        send(&mut socket, json_message(7, json!({"server_id": join.server.to_string(),
+                        before(limit, send(&mut socket, json_message(7, json!({"server_id": join.server.to_string(),
                             "session_id": join.session.expose(), "token": join.token.expose(), "seq_ack": seq,
-                        }))).await?;
+                        })))).await?;
                         acknowledged = true;
                         hello = false;
                         continue;
@@ -330,7 +346,8 @@ async fn session(
                             // The send-only player asks the relay to suppress incoming streams.
                             // The qualification listener needs the relay's default delivery.
                             if !listening { send(&mut socket, json_message(15, json!({"any": 0}))).await?; }
-                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
+                            let limit = (!listening && draining.is_none()).then(|| stall.deadline());
+                            let (transport, address) = before(limit, VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams)).await?;
                             if !listening { stats.ssrc = Some(ready.ssrc); }
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
@@ -443,10 +460,11 @@ async fn session(
                     }
                 };
                 let udp = udp.as_mut().ok_or(Failure::Protocol)?;
+                let limit = Some(stall.deadline());
                 if sent == 0 && silence <= 1 {
-                    send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc}))).await?;
+                    before(limit, send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc})))).await?;
                 }
-                udp.send_opus(dave.active_session()?, &packet).await?;
+                before(limit, udp.send_opus(dave.active_session()?, &packet)).await?;
                 if silence == 0 && (stats.first_audio_sent_at.is_none() || start.is_some()) {
                     let now = Instant::now();
                     stats.first_audio_sent_at.get_or_insert(now);

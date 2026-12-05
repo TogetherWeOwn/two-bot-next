@@ -56,6 +56,8 @@ impl Gateway {
         let mut sequence = 0;
         let mut joins = Vec::new();
         let mut resumed = false;
+        // Like Discord, answer a join of the channel the bot is already in with its state alone.
+        let mut inside = false;
         let moved = tokio::time::sleep(Duration::from_secs(86_400));
         tokio::pin!(moved);
         loop {
@@ -110,7 +112,8 @@ impl Gateway {
                         update["self_deaf"] = json!(false);
                     }
                     dispatch(&mut ws, &mut sequence, "VOICE_STATE_UPDATE", update).await;
-                    if channel.is_some() {
+                    let was_inside = std::mem::replace(&mut inside, channel.is_some());
+                    if channel.is_some() && !was_inside {
                         let server = json!({
                             "endpoint": endpoint, "guild_id": GUILD.to_string(),
                             "token": format!("voice-token-{}", joins.len()),

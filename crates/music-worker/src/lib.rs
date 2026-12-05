@@ -54,6 +54,8 @@ pub enum Failure {
     Socket,
     Protocol,
     Dave,
+    /// Discord never confirmed the leave, so the bot may still be in the voice channel.
+    Leave,
 }
 
 impl From<io::Error> for Failure {

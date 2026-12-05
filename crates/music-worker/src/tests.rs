@@ -657,11 +657,143 @@ async fn gateway_retries_one_failed_voice_session_then_leaves() {
     assert_eq!(run.joins, [Some(7), None, Some(7), None]);
     // The retry identifies with the second join's credentials.
     assert_eq!(run.seen.unwrap().tokens, ["voice-token-1", "voice-token-3"]);
-    // Without a confirmed leave there is no retry.
+    // Without a confirmed leave there is no retry, and the failure says the bot may still be in voice.
     let run = gateway_server::session(fail, After::SilentLeave, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Err(Socket)");
+    assert_eq!(format!("{:?}", run.played), "Err(Leave)");
     assert!(run.stats.unobserved);
-    assert_eq!(run.joins, [Some(7), None]);
+    // The leave is repeated once inline, and once more by the shard owner on this long-lived runtime.
+    assert_eq!(run.joins, [Some(7), None, None, None]);
+}
+
+#[tokio::test]
+async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
+    use voice_server::Step::*;
+    let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);
+    let run = gateway_server::session(script, After::SilentLeave, 1).await;
+    assert_eq!(format!("{:?}", run.played), "Err(Leave)");
+    assert_eq!(run.seen.unwrap().frames, 6);
+    assert!(run.stats.unobserved);
+}
+
+#[tokio::test]
+async fn gateway_repeats_an_unconfirmed_leave_before_a_call_scoped_runtime_ends() {
+    use gateway_server::{Gateway, CHANNEL, GUILD};
+    use std::time::Duration;
+    use voice_server::{Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
+        .proxy_url(gateway.url.clone())
+        .build();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::SilentLeave));
+    let voice = tokio::spawn(voice.run(vec![Accept, Expect(0), Close(4017), Until]));
+    // Like the worker: a runtime that is dropped as soon as `block_on` returns.
+    let played = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stats = Stats::default();
+        let opus = [vec![1]];
+        runtime.block_on(gateway::play_with(
+            config, GUILD, CHANNEL, &opus, &mut stats,
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(played, Err(Failure::Leave)), "{played:?}");
+    // The drop task dies with the runtime, so the second leave is the inline one.
+    let joins = tokio::time::timeout(Duration::from_secs(5), joins).await;
+    assert_eq!(joins.unwrap().unwrap(), [Some(CHANNEL), None, None]);
+    voice.abort();
+}
+
+#[tokio::test]
+async fn gateway_spends_one_join_budget_on_retries_and_voice_resumes() {
+    use voice_server::Step::*;
+    // Each voice session loses its socket once keyed; a resumable close earns one resume.
+    let script = |ready: Value| {
+        let first =
+            voice_server::keyed(ready.clone(), [Close(4015), Accept, Expect(7), Close(4015)]);
+        first
+            .into_iter()
+            .chain(voice_server::keyed(ready, [Close(4015), Until]))
+            .collect()
+    };
+    let run = gateway_server::session(script, After::Nothing, 100).await;
+    assert_eq!(
+        format!("{:?}", run.played),
+        "Err(Socket)",
+        "{:?} {:?}",
+        run.joins,
+        run.seen
+    );
+    // The first call resumes once and is retried; the retry's resume finds the budget spent.
+    // Without a shared budget this call would send four joins.
+    assert_eq!(run.joins, [Some(7), Some(7), None, Some(7), None]);
+}
+
+#[tokio::test]
+async fn gateway_leaves_when_the_play_future_is_dropped_after_the_join() {
+    use gateway_server::{Gateway, CHANNEL, GUILD};
+    use std::time::Duration;
+    use voice_server::{keyed, Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
+        .proxy_url(gateway.url.clone())
+        .build();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
+    let script = keyed(voice.ready(), [Frames(2), Until]);
+    let voice = tokio::spawn(voice.run(script));
+    let mut stats = Stats::default();
+    // Two seconds of audio, cut off by a caller's timeout once the voice session is playing.
+    let opus = vec![vec![1, 2, 3]; 100];
+    let play = gateway::play_with(config, GUILD, CHANNEL, &opus, &mut stats);
+    assert!(tokio::time::timeout(Duration::from_millis(500), play)
+        .await
+        .is_err());
+    // The shard owner outlives the dropped future and confirms the leave before closing.
+    let joins = tokio::time::timeout(Duration::from_secs(5), joins).await;
+    assert_eq!(joins.unwrap().unwrap(), [Some(CHANNEL), None]);
+    voice.abort();
+}
+
+#[tokio::test]
+async fn voice_stall_deadline_cuts_awaited_discovery_and_reconnect() {
+    use std::time::{Duration, Instant};
+    use voice_server::{keyed, Step::*};
+    // The stall deadline is one second here. Each step below would finish after two and a half.
+    let slow_discovery = |ready| {
+        vec![
+            Accept,
+            Expect(0),
+            Send(2, ready),
+            Sleep(2_500),
+            Discover,
+            Until,
+        ]
+    };
+    let slow_reconnect =
+        |ready| keyed(ready, [Frames(2), Close(4015), Sleep(2_500), Accept, Until]);
+    for script in [
+        Box::new(slow_discovery) as Box<dyn FnOnce(Value) -> Vec<voice_server::Step>>,
+        Box::new(slow_reconnect),
+    ] {
+        let started = Instant::now();
+        let run = voice_server::play(script, false).await;
+        assert_eq!(format!("{:?}", run.result), "Err(Timeout)");
+        assert!(
+            started.elapsed() < Duration::from_millis(2_000),
+            "{:?}",
+            started.elapsed()
+        );
+        run.server.abort();
+    }
 }
 
 #[tokio::test]

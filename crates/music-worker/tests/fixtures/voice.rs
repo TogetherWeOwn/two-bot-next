@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_websockets::{CloseCode, Message, ServerBuilder, WebSocketStream};
-use two_bot_voice_probe::discovery::encode_response;
+use two_bot_voice_probe::discovery::{encode_response, DISCOVERY_LEN};
 
 pub const SSRC: u32 = 9;
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
@@ -55,6 +55,8 @@ pub enum Step {
     Ping,
     /// Close the WebSocket with this code.
     Close(u16),
+    /// Pause this many milliseconds before the next step.
+    Sleep(u64),
     /// Keep the connection open without reading it again.
     Hold,
     /// Read, acknowledge heartbeats and count RTP until the worker closes the connection.
@@ -136,7 +138,13 @@ impl VoiceServer {
                 }
                 Step::Expect(op) => while read(ws.as_mut().unwrap(), &mut seen).await != op {},
                 Step::Discover => {
-                    let (_, from) = self.udp.recv_from(&mut datagram).await.unwrap();
+                    // Skip RTP and keepalives that an earlier session left in the socket.
+                    let from = loop {
+                        let (size, from) = self.udp.recv_from(&mut datagram).await.unwrap();
+                        if size == DISCOVERY_LEN {
+                            break from;
+                        }
+                    };
                     worker = Some(from);
                     let reply = encode_response(SSRC, from);
                     self.udp.send_to(&reply, from).await.unwrap();
@@ -198,6 +206,9 @@ impl VoiceServer {
                     let code = CloseCode::try_from(code).unwrap();
                     let ws = ws.as_mut().unwrap();
                     ws.send(Message::close(Some(code), "")).await.unwrap();
+                }
+                Step::Sleep(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
                 Step::Hold => {
                     std::future::pending::<()>().await;
