@@ -1835,7 +1835,7 @@ mod tests {
             onboarding_picker: false,
             session_picker: false,
         });
-        let published = router.publish_set(&[]).unwrap();
+        let published = router.publish_set(&[]).expect("publish set");
         assert!(published
             .iter()
             .all(|def| !crate::commands::LOBBY_BEACON_COMMANDS.contains(&def.name.as_str())));
