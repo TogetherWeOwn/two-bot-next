@@ -41,6 +41,7 @@ use two_bot_core::commands::{
 };
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::Secret;
+use two_bot_cutover::music_history;
 use two_bot_cutover::music_member::{self, MusicWrite, PlaylistWrite};
 use two_bot_discord::brand::{ephemeral_reply_embed, EmbedKind};
 use two_bot_discord::voice_rooms::{RoomHttp, RoomHttpError};
@@ -51,6 +52,8 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> +
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_ROWS: usize = 25;
+/// The music Worker's per-member request limit.
+const PLAYLIST_PLAY_MAX: usize = 10;
 const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
@@ -135,7 +138,10 @@ pub enum PlaylistCommand {
     List(usize),
     Rename(i64, Secret<String>),
     Delete(i64),
+    Play(Invocation, i64),
     AddSong(Invocation, Secret<String>),
+    AddQueue(Invocation, Secret<String>),
+    AddHistory(Secret<String>),
 }
 
 impl PlaylistCommand {
@@ -171,6 +177,7 @@ impl PlaylistCommand {
                 .flatten();
             Some(parsed.ok_or("Use an ID from /music playlist list."))
         };
+        let in_voice = || invocation().ok_or("Join a voice channel first.");
         match (group, sub.name.as_str(), options.len()) {
             ("playlist", "list", 0) => Some(Ok(Self::List(1))),
             ("playlist", "list", 1) => match value("page")? {
@@ -184,10 +191,14 @@ impl PlaylistCommand {
                 Some(id()?.and_then(|id| name.map(|name| Self::Rename(id, name))))
             }
             ("playlist", "delete", 1) => Some(id()?.map(Self::Delete)),
-            ("add", "song", 1) => Some(name()?.and_then(|name| {
-                let at = invocation().ok_or("Join a voice channel first.")?;
-                Ok(Self::AddSong(at, name))
-            })),
+            ("playlist", "play", 1) => Some(id()?.and_then(|id| Ok(Self::Play(in_voice()?, id)))),
+            ("add", "song", 1) => {
+                Some(name()?.and_then(|name| Ok(Self::AddSong(in_voice()?, name))))
+            }
+            ("add", "queue", 1) => {
+                Some(name()?.and_then(|name| Ok(Self::AddQueue(in_voice()?, name))))
+            }
+            ("add", "history", 1) => Some(name()?.map(Self::AddHistory)),
             _ => None,
         }
     }
@@ -390,7 +401,8 @@ impl MusicControl for SignedMusic {
                 .ok_or(ControlError::Unavailable)?;
             let guild = guild.to_string();
             let member = member.to_string();
-            let recording;
+            let recordings;
+            let full = "Your playlist or collection is full.";
             let (write, saved, refused) = match &command {
                 PlaylistCommand::List(page) => {
                     let list = music_member::playlists(pool, &guild, &member, interaction);
@@ -407,17 +419,43 @@ impl MusicControl for SignedMusic {
                     "Playlist deleted.",
                     "Playlist unavailable.",
                 ),
+                PlaylistCommand::Play(at, id) => {
+                    let read =
+                        music_member::playlist_tracks(pool, &guild, &member, interaction, *id);
+                    return Ok(match playlist_store("tracks", read).await? {
+                        Some(tracks) => queue_playlist(self, at, tracks).await,
+                        None => "Playlist unavailable.".into(),
+                    });
+                }
                 PlaylistCommand::AddSong(at, name) => {
-                    recording = match self.control(at.clone(), Control::NowPlaying).await? {
-                        Reply::NowPlaying(Some(song)) if is_mbid(&song.mbid) => [song.mbid],
+                    recordings = match self.control(at.clone(), Control::NowPlaying).await? {
+                        Reply::NowPlaying(Some(song)) if is_mbid(&song.mbid) => vec![song.mbid],
                         Reply::NowPlaying(None) => return Ok("Nothing is playing.".into()),
                         _ => return Err(ControlError::Unavailable),
                     };
-                    (
-                        PlaylistWrite::Append(Secret::new(name.expose().as_str()), &recording),
-                        "Song saved to your playlist.",
-                        "Your playlist or collection is full.",
-                    )
+                    let write =
+                        PlaylistWrite::Append(Secret::new(name.expose().as_str()), &recordings);
+                    (write, "Song saved to your playlist.", full)
+                }
+                PlaylistCommand::AddQueue(at, name) => {
+                    recordings = queued_recordings(self, at).await?;
+                    if recordings.is_empty() {
+                        return Ok("Nothing is playing.".into());
+                    }
+                    let write =
+                        PlaylistWrite::Append(Secret::new(name.expose().as_str()), &recordings);
+                    (write, "Queue saved to your playlist.", full)
+                }
+                PlaylistCommand::AddHistory(name) => {
+                    let recent = music_history::recent(pool, &guild);
+                    let rows = playlist_store("history", async { recent.await.map(Ok) }).await?;
+                    recordings = history_recordings(rows);
+                    if recordings.is_empty() {
+                        return Ok("This server has no recent plays.".into());
+                    }
+                    let write =
+                        PlaylistWrite::Append(Secret::new(name.expose().as_str()), &recordings);
+                    (write, "Recent plays saved to your playlist.", full)
                 }
             };
             let write = music_member::write_playlist(pool, &guild, &member, interaction, write);
@@ -1021,6 +1059,68 @@ async fn playlist_store<T>(
     };
     tracing::warn!(operation, failure, "private playlist store request failed");
     Err(ControlError::Unavailable)
+}
+
+/// Queue a saved playlist in order until the member's request limit or the
+/// first refusal. Sends only recording IDs.
+async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<String>) -> String {
+    let total = tracks.len();
+    let mut queued = 0;
+    for track in tracks
+        .into_iter()
+        .filter(|track| is_mbid(track))
+        .take(PLAYLIST_PLAY_MAX)
+    {
+        match music.control(at.clone(), Control::Play(track)).await {
+            Ok(Reply::Done) => queued += 1,
+            Ok(Reply::PoolBusy) if queued == 0 => {
+                return "All music slots are busy. Try again in a moment.".into()
+            }
+            _ => break,
+        }
+    }
+    match queued {
+        0 if total == 0 => "That playlist is empty.".into(),
+        0 => UNAVAILABLE.into(),
+        _ => format!("Queued {queued} of {total} songs from your playlist."),
+    }
+}
+
+/// The current song, then every upcoming one, as recording IDs.
+async fn queued_recordings(
+    music: &dyn MusicControl,
+    at: &Invocation,
+) -> Result<Vec<String>, ControlError> {
+    let mut songs = match music.control(at.clone(), Control::NowPlaying).await? {
+        Reply::NowPlaying(Some(song)) => vec![song],
+        Reply::NowPlaying(None) => return Ok(Vec::new()),
+        _ => return Err(ControlError::Unavailable),
+    };
+    let mut page = 1;
+    loop {
+        match music.control(at.clone(), Control::Queue(page)).await? {
+            Reply::Queue {
+                pages, songs: rows, ..
+            } => {
+                songs.extend(rows);
+                if page >= pages {
+                    break;
+                }
+            }
+            _ => return Err(ControlError::Unavailable),
+        }
+        page += 1;
+    }
+    let ids = songs.into_iter().map(|song| song.mbid);
+    Ok(ids.filter(|id| is_mbid(id)).collect())
+}
+
+/// Recent server plays, oldest first, each recording once.
+fn history_recordings(rows: Vec<music_history::HistoryEntry>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let ids = rows.into_iter().rev().map(|row| row.recording_mbid);
+    ids.filter(|id| is_mbid(id) && seen.insert(id.clone()))
+        .collect()
 }
 
 fn choice(song: Song) -> Option<CommandOptionChoice> {
