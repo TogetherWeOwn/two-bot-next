@@ -56,7 +56,11 @@ fn metadata_backfill_preflight_refuses_before_connecting() {
         ("1", &["--apply"], "Discord token required"),
         ("0", &["--help"], "Usage:"),
         ("0", &["--apply", "--snapshot=roles"], "Snapshot activation"),
-        ("0", &["--protected-history=apply"], "requires dry-run mode"),
+        (
+            "0",
+            &["--protected-history=apply"],
+            "Invalid or inactive protected history mode.",
+        ),
         (
             "0",
             &["--protected-history=dry-run", "--max-rows=101"],
