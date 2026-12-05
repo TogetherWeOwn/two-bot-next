@@ -458,7 +458,9 @@ With `V12_EFFECTIVE_AT` missing, invalid, or in the future, the legacy rules
 apply. Once active, rows expire past their new window or, for pre-cutover
 records, their old window. Periods use UTC calendar months. Replays use the
 original capture time. Operational Discord audit entries use the earlier of
-occurrence and insertion for cohort. Other operational log kinds keep 45 days.
+occurrence and insertion for cohort. Voice join, leave and move audit entries
+collected before the cutover, or while it is inactive, expire after 30 days like
+raw voice records. Other operational log kinds keep 45 days.
 
 Once v12 takes effect, moderation history expires after three calendar years.
 The sweep preserves active enforcement and recovery guards and processes up

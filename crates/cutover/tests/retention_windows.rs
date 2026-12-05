@@ -1132,6 +1132,9 @@ async fn pre_v12_voice_boundary_audit_rows_expire_on_the_raw_voice_window() {
                 ("join-35", "voice_join", 35),
                 ("leave-29", "voice_leave", 29),
                 ("move-35", "voice_move", 35),
+                // Occurred before the cutover but was inserted after it: the
+                // earlier of the two timestamps picks the cohort.
+                ("backfilled-35", "voice_join", 35),
                 ("edit-35", "message_edit", 35),
                 ("edit-46", "message_edit", 46),
                 ("moderation-35", "moderation_action", 35),
@@ -1180,6 +1183,12 @@ async fn pre_v12_voice_boundary_audit_rows_expire_on_the_raw_voice_window() {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "UPDATE operational_audit_log SET created_at = now() WHERE entry_id = 'backfilled-35'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         let setting =
             cutover_days.map(|days| (now - Duration::days(days)).format(&Rfc3339).unwrap());
         let cutover = V12Cutover::from_setting(setting.as_deref());
