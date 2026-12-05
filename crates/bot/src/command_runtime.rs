@@ -3807,12 +3807,10 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
     router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
-    router
-}
-
-#[cfg(test)]
-pub(crate) fn register_event_tools_for_test(router: &mut InteractionRouter) {
+    // Registered always; publication stays off until `TWO_EVENT_TOOLS=1`
+    // calls `enable_event_tools`, so an unset flag advertises nothing.
     router.register(Box::new(SliceHandler(HandlerId::EventTools)));
+    router
 }
 
 struct CommandReceipt {
