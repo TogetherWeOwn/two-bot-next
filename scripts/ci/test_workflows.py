@@ -60,7 +60,7 @@ JOB_INVENTORY = {
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "community-db", "feeds-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -5435,7 +5435,7 @@ def workflow_policy_errors(workflows):
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                   "ignored-db-runtime", "moderation-db",
-                  "community-db", "feeds-db", "fuzz-compile"),
+                  "community-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5939,7 +5939,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                           "ignored-db-runtime", "moderation-db",
-                          "community-db", "feeds-db", "fuzz-compile"),
+                          "community-db", "fuzz-compile"),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6935,9 +6935,9 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        moderation = "core-member_moderation_db"
-        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
-        plan_legs = other_legs + [moderation]
+        sweeps = ["sweep-nonignored", "sweep-ignored"]
+        required_db_legs = ["core-feeds_store", "core-stream_live_store", "core-member_moderation_db"]
+        plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
         sweep_cases = (
@@ -6959,21 +6959,24 @@ class WorkflowTests(unittest.TestCase):
             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
               ["sweep-extras"]], 1),
         )
-        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
-        # Keep the plan and matrix in agreement so only the moderation count can fail.
-        cases.extend([
-            (other_legs, paired + [["core-feeds_store"]], 1),
-            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
-        ])
-        for expected_legs, shards, code in cases:
-            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
+
+        def verify_plan(legs, shards, code):
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
-                     "widened": True, "reason": "t"}))
+                    {"legs": legs, "shards": [legs], "execution": shards, "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
                 self.assertEqual(result.returncode, code, result.stderr)
+
+        for shards, code in sweep_cases:
+            verify_plan(plan_legs, [*shards, *([leg] for leg in required_db_legs[1:])], code)
+        # A self-consistent plan and matrix must carry every required DB leg once.
+        for required in required_db_legs:
+            others = [leg for leg in required_db_legs if leg != required]
+            verify_plan([*sweeps, *others], [*paired, *([leg] for leg in others)], 1)
+            duplicates = [*required_db_legs, required]
+            verify_plan([*sweeps, *duplicates], [*paired, *([leg] for leg in duplicates)], 1)
         # Once-per-run steps run on the sweep-extras shard; the generated
         # lifecycle test is prepared on every shard that builds the sweep's
         # test targets, so every partition lists the same test binaries.
@@ -7515,7 +7518,8 @@ class WorkflowTests(unittest.TestCase):
             for line in shell_logical_lines(str(candidate.get("run", "")))
             if "--ignore-run-fail" not in line
         ]
-        expected = set()
+        # The required dedicated feeds leg covers this inventory once.
+        expected = set(ignored_test_names("feeds_store"))
         for suite in refused_suites:
             names = ignored_test_names(suite)
             self.assertTrue(names, suite)
@@ -7878,6 +7882,23 @@ class WorkflowTests(unittest.TestCase):
                 for step in other_job.get("steps", []):
                     self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
+    def test_ignored_feeds_store_has_one_ci_route(self):
+        names = ignored_test_names("feeds_store")
+        self.assertTrue(names)
+        targeted = []
+        for workflow in ("check.yml", "nightly.yml"):
+            for job_id, job in self.workflows[workflow]["jobs"].items():
+                for step in job.get("steps", []):
+                    for command in shell_logical_lines(step.get("run", "")):
+                        if not re.search(r"-- (?:--\S+\s+)*--(?:include-)?ignored\b", command):
+                            continue
+                        if re.search(r"--test[ =]feeds_store\b", command):
+                            targeted.append((workflow, job_id))
+                        if "--workspace" in command or "nightly_partition.py plan " in command:
+                            skips = set(re.findall(r"--skip (\S+)", command))
+                            self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
+        self.assertEqual(targeted, [("check.yml", "coverage-shard")])
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
@@ -8114,22 +8135,28 @@ class WorkflowTests(unittest.TestCase):
         )
 
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
-        restores = 0
-        expected = {"check.yml": TRUSTED_CACHE_SCOPE,
-                    "reusable-rust-nextest.yml": (
-                        "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
-                        "|| github.event_name == 'workflow_dispatch')) && inputs.trusted-cache == 'true'")}
-        for name, guard in expected.items():
+        expected = {
+            "check.yml": (TRUSTED_CACHE_SCOPE, (
+                "check", "rust-tests", "coverage-shard", "ignored-db-stores",
+                "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
+            )),
+            "reusable-rust-nextest.yml": (
+                "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
+                "|| github.event_name == 'workflow_dispatch')) && inputs.trusted-cache == 'true'",
+                ("nextest",)),
+        }
+        for name, (guard, expected_jobs) in expected.items():
+            restore_jobs = []
             for job_id, job in self.workflows[name]["jobs"].items():
                 for step in job.get("steps", []):
                     if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
                         continue
-                    restores += 1
+                    restore_jobs.append(job_id)
                     with self.subTest(workflow=name, job=job_id):
                         condition = str(step.get("if", ""))
                         self.assertTrue(condition == guard or condition.endswith(" && " + guard),
                                         condition)
-        self.assertGreaterEqual(restores, 10)
+            self.assertCountEqual(restore_jobs, expected_jobs, name)
         jobs = self.workflows["check.yml"]["jobs"]
         self.assertEqual(jobs["nextest"]["with"]["trusted-cache"],
                          "${{ needs.job-inputs.outputs.trusted-cache }}")
@@ -12318,7 +12345,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard", "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db", "feeds-db",
+            "moderation-db", "community-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():

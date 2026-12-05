@@ -9,8 +9,8 @@ any unrecognized path selects every job, so release-candidate and staging
 validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
-- ``rust``: the ``check`` aggregator's cargo suite plus the coverage,
-  ``community-db`` and ``feeds-db`` jobs.
+- ``rust``: the ``check`` aggregator's cargo suite plus the coverage and
+  ``community-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
 - ``worker-drift-only``: on an affected-only run, use the standalone

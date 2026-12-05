@@ -399,6 +399,19 @@ class LegsStepTests(unittest.TestCase):
                     self.assertIn("tests failed in a gating coverage run", run.stderr)
                     self.assertIn("gating coverage tests failed", run.stderr)
 
+    def test_feeds_store_leg_uses_postgres_and_propagates_test_failure(self):
+        for failure in ("", "feeds_store"):
+            with self.subTest(failure=bool(failure)):
+                run, calls = self.run_step("core-feeds_store", FAIL_TARGET=failure)
+                self.assertEqual([(part, args) for part, _, args in calls], [(
+                    "", "llvm-cov --no-report -p two-bot-core --features db --test feeds_store "
+                    "--locked -- --ignored --test-threads=1 --skip regenerate_reference_docs",
+                )])
+                self.assertEqual(run.stdout.splitlines(), [
+                    "database=postgres://agent_test@agent-testdb:5432/agent_test",
+                ])
+                self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
         self.assertEqual(run.returncode, 0, run.stderr)
