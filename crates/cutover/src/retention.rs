@@ -107,6 +107,12 @@ const MAX_RAW_EXPIRY_BATCHES_PER_RUN: usize = 6;
 /// stored before the producer values were pinned.
 const FUNNEL_VOICE_EVENT_TYPES: &str =
     "'voice_session_start', 'voice_session_end', 'voice_session_started', 'voice_session_ended'";
+/// `operational_audit_log.event_kind` values written by
+/// `classify_voice_boundary` for voice join, leave and move. Privacy Policy
+/// Version 11 promised 30 days for raw voice-state records, so voice-boundary
+/// entries collected before v12 keep [`VOICE_RAW_RETENTION_DAYS`] rather than
+/// the 45-day operational window.
+const AUDIT_VOICE_BOUNDARY_KINDS: &str = "'voice_join', 'voice_leave', 'voice_move'";
 /// `event_store.event_type` for raw presence captures (Discord dispatch name).
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
 /// `event_store.event_type` values for raw voice captures, including the
@@ -1554,8 +1560,14 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
             ),
             VOICE_RAW_RETENTION_DAYS,
         )],
+        // Dry-run projection with v12 inactive: the v11 policy holds, so voice
+        // boundaries use the raw voice window like the Execute predicate.
         "operational_audit_log" => vec![(
-            format!("occurred_at < now() - make_interval(days => ${first_placeholder})"),
+            format!(
+                "CASE WHEN event_kind IN ({AUDIT_VOICE_BOUNDARY_KINDS})
+                THEN occurred_at < now() - make_interval(days => {VOICE_RAW_RETENTION_DAYS})
+                ELSE occurred_at < now() - make_interval(days => ${first_placeholder}) END"
+            ),
             AUDIT_CACHE_RETENTION_DAYS,
         )],
         "event_voice_sessions" => vec![(
@@ -1605,8 +1617,14 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
         "operational_audit_log" => {
             let cohort = "LEAST(occurred_at, created_at)";
             let age = AUDIT.predicate("occurred_at", cohort, &daily, effective);
+            // Voice boundaries collected before v12 (or while v12 is inactive,
+            // so the v11 policy holds) keep the 30-day raw voice promise.
+            let voice = format!("now() - make_interval(days => {VOICE_RAW_RETENTION_DAYS})");
             format!(
                 "CASE WHEN event_kind = 'moderation_action' THEN {age}
+                WHEN event_kind IN ({AUDIT_VOICE_BOUNDARY_KINDS})
+                    AND ({effective}::timestamptz IS NULL OR {cohort} < {effective})
+                THEN occurred_at < {voice}
                 ELSE occurred_at < {daily} END"
             )
         }
@@ -2422,6 +2440,14 @@ mod ledger_tests {
                 .expect("operational_audit_log needs a projection exclusion");
         assert!(audit_condition.contains("$2"), "{audit_condition}");
         assert_eq!(audit_days, AUDIT_CACHE_RETENTION_DAYS);
+        assert!(
+            audit_condition.contains("'voice_join', 'voice_leave', 'voice_move'"),
+            "{audit_condition}"
+        );
+        assert!(
+            audit_condition.contains(&format!("days => {VOICE_RAW_RETENTION_DAYS}")),
+            "{audit_condition}"
+        );
 
         let (attendance_condition, attendance_days) =
             guild_projection_time_exclusions("event_voice_sessions", 2)
