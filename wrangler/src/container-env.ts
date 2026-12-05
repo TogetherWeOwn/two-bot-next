@@ -7,7 +7,7 @@
  * Explicit names only — never a prefix wildcard. A name joins
  * FORWARDED_FLAGS when it is a non-secret runtime flag the bot reads from
  * its process environment. Everything else the Rust crates mention goes in
- * NOT_FORWARDED with a reason; test/container-env.test.ts fails when a
+ * NOT_FORWARDED with a reason; test/container-env-drift.test.ts fails when a
  * `TWO_*` name in crates/ is in neither list. Classification reference:
  * `crates/core/src/settings.rs` (`SETTING_CLASSES`, `is_env_only_key`,
  * `is_declared_env_only`) — env-only there means "never from the database",
@@ -32,6 +32,7 @@ export const FORWARDED_FLAGS = [
   ...EVENT_STORE_CAPTURE_FLAGS,
   // Feature gates read at gateway boot (FeatureGates, ModerationGates).
   "TWO_ANNOUNCEMENTS",
+  "TWO_LFG_PILOT_CHANNEL_ID",
   "TWO_AUTOMATIONS",
   "TWO_TEXT_COMMANDS",
   "TWO_FEED_POLL_SECONDS",
@@ -293,6 +294,8 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_GAME_PRICE: "game price gate forwarded explicitly only with the Game Data API Worker secret",
   TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
+  TWO_MUSIC_LYRICS_ENABLED: "lyrics gate forwarded explicitly only inside the live music gate",
+  TWO_MUSIC_FIXTURE_IDS: "private Music fixture binding forwarded explicitly only to the staging Container",
   TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_DISCORD_SNAPSHOT_REACTION_USERS: "operator-only reaction-user switch requiring published policy wording",
   TWO_DISCORD_SNAPSHOT_POLL_VOTERS: "operator-only poll-voter switch requiring published policy wording",

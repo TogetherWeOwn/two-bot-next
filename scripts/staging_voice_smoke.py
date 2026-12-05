@@ -656,7 +656,10 @@ def read_naming_observations(path):
         report = decode_json(raw)
     except (ValueError, RecursionError):
         raise SmokeError("invalid naming observations JSON") from None
+    return validate_naming_observations(report)
 
+
+def validate_naming_observations(report):
     if not isinstance(report, dict) or report.keys() != {"occupied_name", "empty_name", "readbacks"}:
         raise SmokeError("expected occupied and empty names and ordered readbacks")
     occupied, empty, readbacks = report["occupied_name"], report["empty_name"], report["readbacks"]
@@ -692,6 +695,15 @@ def naming_transition(check, before, after):
     return Result(check, "pass", "expected name change read back on the same room")
 
 
+def evaluate_naming_observations(occupied, empty, readbacks):
+    before, vacant, after = [
+        None if row is None else (row["humans"] > 0) == has_humans and row["name"] == name
+        for row, has_humans, name in zip(readbacks, (True, False, True), (occupied, empty, occupied))
+    ]
+    return [naming_transition("empty-room-rename", before, vacant),
+            naming_transition("occupied-room-return", vacant, after)]
+
+
 def run_naming_observations(source, evidence):
     # Keep the original observations when the requested receipt path aliases them.
     try:
@@ -713,12 +725,7 @@ def run_naming_observations(source, evidence):
     except SmokeError as error:
         results = [Result("room-naming-input", "fail", str(error))]
     else:
-        before, vacant, after = [
-            None if row is None else (row["humans"] > 0) == has_humans and row["name"] == name
-            for row, has_humans, name in zip(readbacks, (True, False, True), (occupied, empty, occupied))
-        ]
-        results = [naming_transition("empty-room-rename", before, vacant),
-                   naming_transition("occupied-room-return", vacant, after)]
+        results = evaluate_naming_observations(occupied, empty, readbacks)
     for result in results:
         print(result.line())
     verdicts = {result.verdict for result in results}

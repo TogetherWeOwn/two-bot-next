@@ -16,6 +16,7 @@ const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["1000000000
   "300000000000000001", "400000000000000001", "500000000000000001", "600000000000000001", "700000000000000001"];
 const ID = "twm:k3v9q2m7x4c8b1n5z6w0:41:pause";
 const MARKER = ID.split(":")[1]!;
+const LYRICS_ID = ID.replace(":pause", ":lyrics");
 const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
 const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
@@ -35,8 +36,11 @@ async function endpoint(t: TestContext, outcome: () => ReturnType<MusicBot["pres
   const fetch = t.mock.method(globalThis, "fetch", async () => status(503)());
   const env = {
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_APP_1: APP, MUSIC_BOT_PUBKEY_1: hex(await crypto.subtle.exportKey("raw", keys.publicKey)),
-    GUILD_MUSIC: { getByName: (name: string) => ({ press: (press: Press) => (assert.equal(name, GUILD), presses.push(press), outcome()) }) },
-    DISCORD_FOLLOWUPS: { deliver: async (...args: string[]) => (deliveries.push(args), true) },
+    GUILD_MUSIC: { getByName: (name: string) => ({
+      press: (press: Press) => (assert.equal(name, GUILD), presses.push(press), outcome()),
+      lyricView: async (press: Press, token: string) => { assert.equal(token, TOKEN); presses.push(press); },
+    }) },
+    DISCORD_FOLLOWUPS: { deliver: async (...args: string[]) => (deliveries.push(args.slice(0, 3)), true) },
   } as unknown as InteractionEnv;
   const send = async (payload: unknown, { path = "/interactions/1", time = Date.now(), tamper = false, settle = true } = {}) => {
     const body = typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -58,6 +62,19 @@ const click = (overrides: Record<string, unknown> = {}) => ({
 });
 
 const PING = { type: 1, application_id: APP };
+
+test("Lyrics is flag-gated and defers a private reply before the session reads playback", async (t) => {
+  const { send, env, presses } = await endpoint(t);
+  const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
+  const unavailable = (await send(payload)).json;
+  assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
+    embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
+  assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
+  assert.equal(presses.length, 0);
+  env.TWO_MUSIC_LYRICS_ENABLED = "1";
+  assert.deepEqual((await send(payload)).json, { type: 5, data: { flags: 64 } });
+  assert.equal(presses[0]?.customId, LYRICS_ID);
+});
 
 test("only a signed, fresh, prompt request to a pooled identity's endpoint is answered", async (t) => {
   const { send, presses, env } = await endpoint(t);
@@ -93,6 +110,12 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
+  answers.push(204);
+  assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
+  const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;
+  assert.deepEqual([method, url], ["PATCH", `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`]);
+  assert.doesNotMatch(String(body), /lrclib/i);
+  assert.deepEqual(JSON.parse(String(body)), { embeds: [{ description: "Fixture line" }], allowed_mentions: { parse: [] } });
 });
 
 test("Discord relay refuses unsafe path inputs and returns a bounded transport failure", async (t) => {
@@ -193,7 +216,7 @@ test("a foreign or malformed press is refused at once without reaching the sessi
   assert.equal(presses.length, 0);
 });
 
-function guild(t: TestContext, voice: () => Response) {
+function guild(t: TestContext, voice: () => Response, overrides?: Partial<MusicEnv>) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const [forwarded, lookups] = [[] as [number, Press][], [] as [string, string | null][]];
@@ -203,10 +226,117 @@ function guild(t: TestContext, voice: () => Response) {
     return { toArray: () => rows, one: () => rows[0] };
   };
   const env = { MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-1", GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
-    MUSIC_BOT: { getByName: () => ({ press: async (epoch: number, press: Press) => (forwarded.push([epoch, press]), null) }) } } as unknown as MusicEnv;
-  const state = { storage: { sql: { exec }, getAlarm: async () => null, setAlarm: async () => {} }, id: { equals: (other: { name: string }) => other.name === GUILD } };
-  return { music: new GuildMusic(state as unknown as DurableObjectState, env), forwarded, lookups };
+    MUSIC_BOT: { getByName: () => ({ press: async (epoch: number, press: Press) => (forwarded.push([epoch, press]), null) }) },
+    ...overrides } as unknown as MusicEnv;
+  const pending: Promise<unknown>[] = [];
+  const state = { storage: { sql: { exec }, getAlarm: async () => null, setAlarm: async () => {} },
+    id: { equals: (other: { name: string }) => other.name === GUILD }, waitUntil: (p: Promise<unknown>) => pending.push(p) };
+  return { music: new GuildMusic(state as unknown as DurableObjectState, env), forwarded, lookups, pending };
 }
+
+test("GuildMusic follows a live lyrics card, rejects a mismatched message and ignores replay", { timeout: 5_000 }, async (t) => {
+  const track = "01234567-abcd-0000-0000-000000000001";
+  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
+    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const playback = () => Response.json({ current: track, position_ms: 0 });
+  const edits: string[] = [];
+  const firstLine = Promise.withResolvers<void>();
+  const { music, lookups, pending } = guild(t, () => Response.json(lyrics), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
+    MUSIC_BOT: { getByName: () => ({ command: playback, lyricPosition: playback }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: { editLyrics: async (_app: string, _token: string, text: string) => {
+      edits.push(text);
+      if (text === "**Now** Opening") firstLine.resolve();
+      return true;
+    } } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
+  });
+  const press = { ...PRESS, customId: LYRICS_ID };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  await music.lyricView({ ...press, id: "700000000000000002", message: OTHER }, TOKEN);
+  assert.deepEqual(edits, [ENDED]);
+  assert.equal(lookups.length, 0);
+  await music.lyricView(press, TOKEN);
+  await music.lyricView(press, TOKEN);
+  assert.equal(pending.length, 1);
+  await Promise.race([firstLine.promise, ...pending]);
+  assert.deepEqual(edits, [ENDED, "**Now** Opening"]);
+  await music.release(1, 1);
+  await Promise.all(pending);
+  assert.deepEqual(edits, [ENDED, "**Now** Opening", "Playback moved on. Press Lyrics on the card for the current song."]);
+  assert.equal(lookups.length, 1);
+});
+
+test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps history replies private", async (t) => {
+  const { send, env } = await endpoint(t);
+  const marker = control(ID)!.marker, customId = (action: string) => `twmq:${marker}:${MESSAGE}:${action}`;
+  const recording_mbid = "10000000-0000-4000-8000-000000000001";
+  const callbacks: string[] = [], commands: string[] = [], replies: Record<string, unknown>[] = [];
+  let roster = [USER, OTHER];
+  const { music } = guild(t, status(500), {
+    MUSIC_HISTORY: "1", MUSIC_DJ_ROLE_ID: ROLE, MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    TWO_BOT: { fetch: async (req: Request) => {
+      const { operation } = await req.json<{ operation?: { action: string } }>();
+      callbacks.push(operation?.action ?? "roster");
+      if (operation?.action === "clear") return status(204)();
+      if (operation?.action === "recent") return Response.json(Array.from({ length: 6 }, (_, index) => ({
+        recording_mbid, requester_user_id: index === 5 ? USER : null, source: index === 5 ? "queue" : "radio",
+      })));
+      return Response.json({ user_ids: roster });
+    } } as Fetcher,
+    MUSIC_BOT: { getByName: () => ({
+      command: async (_room: unknown, _member: string, { action }: { action: string }) => action === "status"
+        ? Response.json({ current: null, upcoming: Array(6).fill(recording_mbid) }) : (commands.push(action), status(204)()),
+    }) } as MusicEnv["MUSIC_BOT"],
+  });
+  env.GUILD_MUSIC = { getByName: () => music } as MusicEnv["GUILD_MUSIC"];
+  env.DISCORD_FOLLOWUPS.deliver = (app, token, content, components) => deliverFollowup(app, token, content, [], false, components);
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname.includes("/voice-states/")) return Response.json({ user_id: USER, channel_id: CHANNEL });
+    replies.push(JSON.parse(String(init.body)));
+    return status(204)();
+  });
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, marker);
+  await music.cardSettled(1, 1, marker, MESSAGE);
+  await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", ":queue") } }));
+  assert.match(JSON.stringify(replies.at(-1)?.components), /Manage queue.*History.*Next/);
+  let next = 1n;
+  const select = (action: string, roles: string[] = [], permissions = "0") => click({
+    id: String(BigInt(PRESS_ID) + next++), message: { id: OTHER, flags: 64 },
+    member: { user: { id: USER }, roles, permissions },
+    data: /^[hq]/.test(action) ? { component_type: 2, custom_id: customId(action) }
+      : { component_type: 3, custom_id: customId("manage"), values: [action] },
+  });
+  await send(select("q2"));
+  assert.equal(replies.at(-1)?.content, `Queue · 2/2\n6. ${recording_mbid}`);
+  for (const action of ["clear_history", "clear_queue"]) {
+    assert.equal((await send(select(action))).json.type, 6);
+    assert.match(String(replies.at(-1)?.content), /Only a DJ/);
+  }
+  assert.deepEqual(callbacks, ["roster", "roster"]);
+  assert.deepEqual(commands, []);
+  const start = { recording_mbid, play: 1, started_at: Math.floor(Date.now() / 1_000), history: {
+    played_at_us: (Date.now() - 1) * 1_000, source: "radio" as const, requester_user_id: null, requested_at_ms: null,
+  } };
+  await music.reportPlayback(1, 1, start);
+  await send(select("clear_history", [ROLE]));
+  await music.reportPlayback(1, 1, start);
+  await send(select("clear_queue", [], "32"));
+  roster = [USER];
+  await send(select("reverse_queue"));
+  assert.deepEqual(commands, ["clear_queue", "reverse_queue"]);
+  assert.deepEqual(callbacks, ["roster", "roster", "record", "clear", "roster"]);
+  await send(select("h1"));
+  assert.match(String(replies.at(-1)?.content), /Community Radio/u);
+  assert.doesNotMatch(String(replies.at(-1)?.content), /<@/u);
+  await send(select("h2"));
+  assert.equal(replies.at(-1)?.content, `History · 2/2\n\nUnknown track\n06・<@${USER}>`);
+  assert.deepEqual(replies.at(-1)?.allowed_mentions, { parse: [] });
+  assert.equal(replies.at(-1)?.flags, 64);
+});
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
   let next = 1n; // each press is a new interaction

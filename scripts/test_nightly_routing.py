@@ -55,7 +55,7 @@ class NightlyRoutingTests(unittest.TestCase):
     def test_dedicated_discord_executor_suite_runs_all_fixtures_with_unchanged_guard(self):
         workflow = WORKFLOW.read_text()
         dedicated = workflow.split("- name: Discord channel-moderation executor ignored tests", 1)[1]
-        dedicated = dedicated.split("- name: Feed store ignored tests with their guarded URL", 1)[0]
+        dedicated = dedicated.split("\n      - name: ", 1)[0]
         self.assertIn("steps.databases.outcome == 'success'", dedicated)
         self.assertIn("TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test", dedicated)
         self.assertIn("cargo test -p two-bot-discord --all-features --test internal_channel_moderation --locked", dedicated)

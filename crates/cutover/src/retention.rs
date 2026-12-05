@@ -842,6 +842,8 @@ async fn run_retention_core(
                     }
                 }
             }
+            *active_step = RetentionStep::Expiry;
+            crate::music_history::expire(&mut tx).await?;
             tx.commit().await?;
             RetentionReport {
                 presence_raw_deleted: presence,
@@ -1491,6 +1493,9 @@ const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
 /// the reviewed embedded plan, never caller input. Binds $1 = guild.
 fn guild_purge_predicate(table: &str) -> String {
     match table {
+        "music_playlist_items" => {
+            "playlist_id IN (SELECT id FROM music_playlists WHERE guild_id = $1)".to_owned()
+        }
         // Starboard uses BIGINT IDs; the retention queue supplies decimal text.
         "starboard_starrers" => "guild_id = $1::bigint".to_owned(),
         "lfg_signups" | "lfg_roles" => {

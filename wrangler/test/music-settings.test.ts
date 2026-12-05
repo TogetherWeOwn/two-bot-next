@@ -77,7 +77,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal((await music.fetch(play({ ...args, play_next: "yes" }))).status, 400);
   assert.equal((await music.fetch(play({ ...args, play_next: true }))).status, 204);
   assert.deepEqual(calls, [false, true].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
 });
 
 test("a signed staff change is applied once; unsigned, stale and malformed ones never write", async (t) => {
@@ -135,16 +135,19 @@ test("signed playback controls stay on one existing channel and return only boun
   const calls: unknown[] = [];
   const lookups: string[] = [];
   const music = setup(t, {
-    MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture",
+    MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", TWO_MUSIC_LYRICS_ENABLED: "1",
     MUSIC_BOT: { getByName: (name: string) => ({
       command: (...args: unknown[]) => {
         calls.push([name, ...args]);
-        return (args[2] as { action: string }).action === "status" ? Response.json({ current: available[0], upcoming: available, requester: member_id })
+        return (args[2] as { action: string }).action === "status" ? Response.json({ current: available[0], position_ms: 0, upcoming: available, requester: member_id })
           : new Response(null, { status: 204 });
       },
     }) } as never,
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname === `/v1/tracks/${available[0]}/lyrics`) {
+      return Response.json({ track_id: available[0], synced: null, plain: "Fixture lyric", instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" });
+    }
     const mbid = url.pathname.split("/").at(-1)!;
     assert.ok(available.includes(mbid));
     lookups.push(mbid);
@@ -170,6 +173,9 @@ test("signed playback controls stay on one existing channel and return only boun
   const page = await (await music.fetch(request("queue", { page: 3 }))).json();
   assert.deepEqual(page, { kind: "queue", page: 2, pages: 2, songs: [{ mbid: available[5], title: "First", artist: "Artist" }] });
   assert.deepEqual(lookups, [available[0], available[5]]);
+  const lyrics = () => request("lyrics", { page: 1 });
+  assert.equal((await setup(t).fetch(lyrics())).status, 404);
+  assert.deepEqual(await (await music.fetch(lyrics())).json(), { kind: "lyrics", description: "Fixture lyric" });
   const edits = [
     { action: "remove", from: 1 }, { action: "move", from: 6, to: 1 }, { action: "shuffle" }, { action: "loop", mode: "queue" },
     { action: "seek", seconds: 0 }, { action: "previous" },
@@ -184,7 +190,7 @@ test("signed playback controls stay on one existing channel and return only boun
     assert.equal((await music.fetch(request("seek", { seconds }))).status, 400);
   }
   const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
-  assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, ...edits]
+  assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, { action: "status" }, ...edits]
     .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
 });
 

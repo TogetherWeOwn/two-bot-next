@@ -85,6 +85,9 @@ For cleanup use `rm -r -- "$dir"` or `rm -- "$file"` without force flags.
 
 ## Before pushing Rust changes
 
+T3 worktree setup installs the tracked pre-push hook. Use ordinary Git pushes
+so the hook runs. `scripts/prepush` checks the committed branch on demand.
+
 Run `python3 scripts/check_affected_rust.py` after committing and before pushing.
 It checks formatting and Clippy for packages affected by the diff from
 `origin/main`. Use `--base REF` for another base, `--plan` to see the packages,

@@ -505,7 +505,8 @@ test("receiver answers relay with allowlisted headers only; container error text
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
 
-  h.setReceiver((seen) => new Response(JSON.stringify({ ok: false, request_id: seen.headers["x-request-id"], error: { code: "unauthorized", message: "Signature verification failed", retryable: false } }), {
+  let upstream!: Response;
+  h.setReceiver((seen) => upstream = new Response(JSON.stringify({ ok: false, request_id: seen.headers["x-request-id"], error: { code: "unauthorized", message: "Signature verification failed", retryable: false } }), {
     status: 401,
     headers: {
       "content-type": "application/json",
@@ -524,9 +525,7 @@ test("receiver answers relay with allowlisted headers only; container error text
   assert.equal(relayed.headers.get("set-cookie"), null);
   assert.equal(relayed.headers.get("x-secret"), null);
   assert.equal((await relayed.json() as { ok: boolean }).ok, false);
-  // The drained happy path settles the SDK proxy pipe.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(h.bot["inflightRequests"], 0, "drained relays must release the proxy slot");
+  assert.ok(upstream.bodyUsed && !upstream.body?.locked, "the native reader must release the consumed body");
 
   // Refused shapes bypass the SDK proxy pipe. The pinned SDK (0.3.7,
   // unmodified) forwards container bodies through
@@ -1038,19 +1037,14 @@ test("BOT_PORT may not collide with the receiver port while it is enabled", asyn
 
 test("the receiver port joins startup port checks only while enabled", async (t) => {
   const dark = await harness(t, { ...DARK_ENV, INTERNAL_ACTIONS_INGRESS: "1" });
-  await dark.warm();
+  await dark.bot.startAndWaitForPorts();
   assert.deepEqual([...new Set(dark.seen.map((r) => r.port))], [8080]);
 
   const on = await harness(t, ENABLED_ENV);
-  await on.warm();
+  await on.bot.startAndWaitForPorts();
   assert.deepEqual([...new Set(on.seen.map((r) => r.port))].sort(), [8080, RECEIVER_PORT]);
   assert.deepEqual(on.bot.requiredPorts, [8080, RECEIVER_PORT]);
-  // Dark leaves the SDK default (a field declared without initializer, so
-  // undefined) untouched: the port set it resolves is the one base main resolves.
   assert.equal(dark.bot.requiredPorts, undefined);
-  const resolved = (bot: object) => (bot as { getPortsToCheck(ports?: number): Promise<number[]> }).getPortsToCheck();
-  assert.deepEqual(await resolved(dark.bot), [8080]);
-  assert.deepEqual(await resolved(on.bot), [8080, RECEIVER_PORT]);
 });
 
 test("a receiver that never listens fails startup instead of reporting ready", async (t) => {
@@ -1060,7 +1054,7 @@ test("a receiver that never listens fails startup instead of reporting ready", a
     h.runtime.running = true;
     // Only the health port ever listens; the sidecar cannot reach the receiver.
   });
-  t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
+  const tcp = t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
     fetch: async () => {
       if (port === 8080) return Object.assign(Response.json({ ready: true }), { webSocket: null });
       throw new Error("connection refused");
@@ -1068,8 +1062,9 @@ test("a receiver that never listens fails startup instead of reporting ready", a
   }));
   await assert.rejects(
     h.bot.startAndWaitForPorts(8080, { portReadyTimeoutMS: 400, waitInterval: 100 }),
-    /connection refused|port 8091|Failed to verify port/i,
+    /deadline exceeded/,
   );
+  assert.ok(tcp.mock.calls.some(({ arguments: [port] }) => port === RECEIVER_PORT));
 });
 
 // TOG-16851: with the receiver on and listening on the Worker's wildcard bind,

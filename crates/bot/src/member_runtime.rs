@@ -50,8 +50,8 @@ use crate::{
     jobs::{self, ErrorClass, Job},
 };
 
-// The interaction slice will compile this seam into the runtime when it has a caller.
-#[cfg(test)]
+#[path = "mod_preflight_command.rs"]
+pub(crate) mod mod_preflight_command;
 #[path = "warning_history_authorizer.rs"]
 mod warning_history_authorizer;
 #[cfg(test)]

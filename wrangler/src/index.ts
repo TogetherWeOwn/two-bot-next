@@ -4,11 +4,11 @@
  * One singleton Container runs the Rust bot. The gateway is an *outbound*
  * WebSocket — it generates no inbound traffic, so Container idle billing
  * would sleep the instance and silently drop guild/voice events (ADR 0001).
- * The keepalive below prevents that: every KEEPALIVE_SECONDS the DO wakes
- * itself via schedule() (never a raw alarm() override — the Container base
- * class owns alarm()), renews the activity timeout, and probes /readyz.
+ * The native Container inactivity timeout keeps the process alive while the
+ * DO hibernates. A durable alarm wakes the DO every KEEPALIVE_SECONDS to
+ * check the fenced process and probe /readyz.
  * Inbound fetches to /health and /readyz are proxied to the container
- * (renewing activity implicitly); everything else 404s.
+ * after ownership and staging admission.
  *
  * Secrets (DISCORD_TOKEN, DATABASE_URL) arrive as Worker secrets and are
  * forwarded as container env vars on start. They are never logged.
@@ -20,8 +20,9 @@
  * exists; otherwise REDIRECT_MAPPINGS_JSON carries a snapshot of the same rows.
  */
 
-import { Container } from "@cloudflare/containers";
-import { env as workerEnv, WorkerEntrypoint } from "cloudflare:workers";
+import type { Container } from "@cloudflare/containers";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { BotContainerRuntime, type ContainerTask } from "./bot-container-runtime.ts";
 import {
   controlRequest, forwardControl, FORWARD_TIMEOUT_MS, MUSIC_CALLBACK_PREFIX, MUSIC_HOST, musicEnabled, relayControl,
 } from "./music-bridge.ts";
@@ -162,7 +163,7 @@ import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
 import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
-import { withRequestId } from "./worker-request-id.ts";
+import { requestErrorText, withRequestId } from "./worker-request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,
@@ -198,8 +199,10 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   MUSIC_CONTROL?: Fetcher;
   /** Exact "1" routes music control both ways; anything else keeps it dark. */
   TWO_MUSIC_ENABLED?: string;
+  TWO_MUSIC_LYRICS_ENABLED?: string;
   /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
   MUSIC_CONTROL_HMAC?: string;
+  TWO_MUSIC_FIXTURE_IDS?: string;
   TWO_GAME_PRICE?: string;
   GAME_DATA_API_KEY?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
@@ -443,6 +446,7 @@ interface KeepalivePayload {
 }
 
 interface ReadinessState {
+  lastTaskId?: string;
   failures: number;
   firstFailureAt: number | null;
   alerted: boolean;
@@ -808,6 +812,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  if (env.TWO_DEPLOY_ENV === "staging" && env.TWO_MUSIC_FIXTURE_IDS) {
+    vars["TWO_MUSIC_FIXTURE_IDS"] = env.TWO_MUSIC_FIXTURE_IDS;
+  }
   if (env.TWO_GAME_PRICE === "1" && env.GAME_DATA_API_KEY) {
     vars["TWO_GAME_PRICE"] = "1";
     vars["GAME_DATA_API_KEY"] = env.GAME_DATA_API_KEY;
@@ -935,19 +942,14 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (musicReady(env)) {
     vars["TWO_MUSIC_ENABLED"] = "1";
     vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC!;
+    if (env.TWO_MUSIC_LYRICS_ENABLED === "1") vars["TWO_MUSIC_LYRICS_ENABLED"] = "1";
   }
   return vars;
 }
 
-export class TwoBotContainer extends Container<Env> {
+export class TwoBotContainer extends BotContainerRuntime<Env> {
   override defaultPort = containerPort(this.env.BOT_PORT);
-  // Belt and braces: the schedule() keepalive below is the primary guard;
-  // a long sleepAfter means a missed tick or two never costs the session.
-  sleepAfter = "30m";
-  pingEndpoint = "health";
-  // SDK auto-start (containerFetch -> startAndWaitForPorts) bypasses start().
   // Class defaults feed every startup path; explicit envVars replace them.
-  // https://developers.cloudflare.com/containers/examples/env-vars-and-secrets/
   override envVars = containerEnvVars(this.env, this.defaultPort);
 
   private readonly ownership = new OwnershipFence(this.ctx.storage);
@@ -968,8 +970,7 @@ export class TwoBotContainer extends Container<Env> {
   constructor(ctx: DurableObjectState<{}>, env: Env) {
     super(ctx, env);
     // Each receiver port joins startup port checks only while its receiver is
-    // enabled. Dark never touches the property, so the SDK resolves exactly
-    // the ports it does on base main (`requiredPorts` stays undefined).
+    // enabled. Otherwise startup checks the bot port alone.
     const wanted = [this.defaultPort];
     if (receiverEnabled(env)) wanted.push(RECEIVER_PORT);
     if (eventsubReceiverForwarded(env)) wanted.push(EVENTSUB_RECEIVER_PORT);
@@ -984,13 +985,16 @@ export class TwoBotContainer extends Container<Env> {
           const [pending] = await this.listSchedules<true | typeof AUTOMOD_STAGING_PURPOSE>("stagingExpiry");
           if (pending?.payload === true) {
             this.recoveryFailed = true;
+            if (await this.deferStagingTeardown(use)) await this.retainAttachedContainer();
             return;
           }
           if (use?.purpose === AUTOMOD_STAGING_PURPOSE && use.phase === "active") {
             await this.scheduleStagingExpiry(use.expiresAt, AUTOMOD_STAGING_PURPOSE);
+            await this.retainAttachedContainer();
             return;
           }
           if (await this.deferStagingTeardown(use)) {
+            await this.retainAttachedContainer();
             if (!pending) await this.scheduleStagingExpiry(Date.now(), true);
             return;
           }
@@ -1000,6 +1004,14 @@ export class TwoBotContainer extends Container<Env> {
           await this.requireRecoveryDatabase();
           const active = await this.stagingUse.require({ deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner });
           await this.scheduleStagingExpiry(active.expiresAt);
+        }
+        await this.retainAttachedContainer();
+        if (ctx.container?.running) {
+          try {
+            await this.configureContainer(ctx.container);
+          } catch {
+            console.warn(JSON.stringify({ event: "container_outbound_refresh_failed" }));
+          }
         }
       } catch (error) {
         refused(error);
@@ -1022,9 +1034,17 @@ export class TwoBotContainer extends Container<Env> {
     });
   }
 
+  private async retainAttachedContainer(): Promise<void> {
+    try {
+      await this.retainRunningContainer();
+    } catch {
+      console.warn(JSON.stringify({ event: "container_inactivity_refresh_failed" }));
+    }
+  }
+
   private id(): string { return deploymentId(this.env.CF_VERSION_METADATA?.id); }
 
-  /** Nested SDK calls use nested DO gates, never a non-reentrant JS mutex.
+  /** Nested container calls use nested DO gates, never a non-reentrant JS mutex.
    * Catch inside the gate: throwing there resets the DO. All container I/O
    * stays inside the gate, so a takeover drains admitted starts/probes first.
    * https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
@@ -1273,6 +1293,13 @@ export class TwoBotContainer extends Container<Env> {
     }
   }
 
+  protected async configureContainer(container: NonNullable<DurableObjectState["container"]>): Promise<void> {
+    if (musicReady(this.env)) {
+      const { MusicOutbound } = this.ctx.exports as { MusicOutbound: Fetcher };
+      await container.interceptOutboundHttp(MUSIC_HOST, MusicOutbound);
+    }
+  }
+
   private async requireStagingUse(): Promise<StagingUse> {
     await this.requireCompetingStagingUse(() => this.stopStagingUse());
     try {
@@ -1297,8 +1324,7 @@ export class TwoBotContainer extends Container<Env> {
     // floor an expiry: an early callback must not discard the only deadline.
     const when = Math.ceil(expiresAt / 1000);
     if (pending?.time === when && pending.payload === mode) return;
-    this.deleteSchedules("stagingExpiry");
-    await this.schedule(new Date(when * 1000), "stagingExpiry", mode);
+    await this.schedule(new Date(when * 1000), "stagingExpiry", mode, true);
   }
 
   private async stopStagingUse(): Promise<void> {
@@ -1325,7 +1351,37 @@ export class TwoBotContainer extends Container<Env> {
         deployment_id: use.deploymentId, sha: use.sha, epoch: use.epoch } : {}) }));
   }
 
-  /** SDK alarm callback. Keep it off the Worker routes and derive scope from storage. */
+  protected async runContainerTask(task: ContainerTask): Promise<void> {
+    if (task.callback === "stagingExpiry") await this.stagingExpiry();
+    if (task.callback === "keepalive") {
+      const schedule = this.scheduleDetails<KeepalivePayload>(task);
+      if (schedule.payload) await this.keepalive(schedule.payload, schedule);
+    }
+  }
+
+  protected async recoverContainerAlarms(): Promise<void> {
+    if (this.boundedStaging()) {
+      if ((await this.listSchedules("stagingExpiry")).length === 0) await this.stagingExpiry();
+      return;
+    }
+    await this.gated(async () => {
+      try {
+        await this.ownership.require(this.id());
+      } catch (error) {
+        if (!(error instanceof OwnershipRefused)) throw error;
+        await this.destroyInactive();
+        return;
+      }
+      if (this.recoveryFailed) {
+        await this.destroyInactive();
+        return;
+      }
+      await this.retainAttachedContainer();
+      await this.armKeepalive();
+    });
+  }
+
+  /** Alarm callback. Keep it off the Worker routes and derive scope from storage. */
   public async stagingExpiry(): Promise<void> {
     if (!this.boundedStaging()) return;
     await this.gated(async () => {
@@ -1389,7 +1445,6 @@ export class TwoBotContainer extends Container<Env> {
           this.recoveryFailed = false;
           this.stagingReceipt("expiry", use, "stopped");
         } catch {
-          // SDK 0.3.7 consumes a scheduled row even when its callback throws.
           // Persist a successor before returning; never revive the gateway.
           if (!held) this.recoveryFailed = true;
           await this.scheduleStagingExpiry(Date.now() + 15_000, true);
@@ -1402,7 +1457,7 @@ export class TwoBotContainer extends Container<Env> {
 
   override async onActivityExpired(): Promise<void> {
     if (!this.boundedStaging()) return super.onActivityExpired();
-    // Native inactivity is a second stop path, never a staging restart path.
+    // Startup failure must stop an unconfirmed staging process.
     await this.gated(async () => {
       if (!await this.confirmedTeardownHold()) await this.stopStagingUse();
     });
@@ -1472,6 +1527,7 @@ export class TwoBotContainer extends Container<Env> {
           let upstream: Response;
           try {
             upstream = await deadlineFetch(this.containerFetch(`http://c${OPS_SUMMARY_PATH}`, {
+              headers: { [REQUEST_ID_HEADER]: ensureRequestId(request.headers.get(REQUEST_ID_HEADER)) },
               signal: fetchSignal,
             }), fetchSignal);
           } catch {
@@ -1562,9 +1618,8 @@ export class TwoBotContainer extends Container<Env> {
       await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
     }
     request.signal.throwIfAborted();
-    this.renewActivityTimeout();
-    // The SDK proxy leaves rejected pipeTo promises unhandled. These bounded
-    // reads cancel the upstream body directly while still using fenced startup.
+    // Bounded reads cancel the upstream body directly while still using
+    // fenced startup.
     const url = new URL(request.url);
     url.protocol = "http:";
     return container.getTcpPort(this.defaultPort).fetch(new Request(url, request));
@@ -2220,8 +2275,7 @@ export class TwoBotContainer extends Container<Env> {
     }
   }
 
-  // SDK 0.3.7 containerFetch auto-starts via startAndWaitForPorts, NOT start.
-  // Guard all three supported entries, including direct binding/RPC calls.
+  // Guard all three startup entries, including direct binding/RPC calls.
   override async start(...args: Parameters<Container<Env>["start"]>): Promise<void> {
     this.checkRecoveryStartOptions(args[0]);
     return this.owned(() => super.start(...args));
@@ -2229,7 +2283,7 @@ export class TwoBotContainer extends Container<Env> {
 
   override async startAndWaitForPorts(...args: Parameters<Container<Env>["startAndWaitForPorts"]>): Promise<void> {
     // containerFetch always names one port. While a receiver is enabled its
-    // port is checked with it; the explicit port stays first for the SDK.
+    // port is checked with it; the explicit port stays first for startup.
     const [ports, ...rest] = args;
     const options = typeof ports === "object" && ports !== null && !Array.isArray(ports)
       ? ports.startOptions : rest[1];
@@ -2274,18 +2328,16 @@ export class TwoBotContainer extends Container<Env> {
     if (use && Date.now() + this.keepaliveSeconds() * 1000 >= use.expiresAt) return;
     if (this.keepaliveRunning) return;
     if (this.keepaliveArming) return this.keepaliveArming;
-    // SDK 0.3.7 inserts a new row on every schedule() call. An old epoch's
-    // pending callback is never authority to keep this deployment alive.
+    // An old epoch's pending callback cannot keep this deployment alive.
     this.keepaliveArming = (async () => {
       const [pending] = await this.listSchedules<KeepalivePayload>("keepalive");
       if (pending?.payload?.deploymentId === this.id() && pending.payload.epoch === owner.epoch
         && (!use || (pending.payload.runId === use.runId && pending.payload.runAttempt === use.runAttempt
           && pending.payload.expiresAt === use.expiresAt))) return;
-      this.deleteSchedules("keepalive");
       await this.schedule(this.keepaliveSeconds(), "keepalive", {
         startedAt: Date.now(), deploymentId: this.id(), epoch: owner.epoch,
         ...(use ? { runId: use.runId, runAttempt: use.runAttempt, expiresAt: use.expiresAt } : {}),
-      } satisfies KeepalivePayload);
+      } satisfies KeepalivePayload, true);
     })().catch(() => {
       // Scheduling failures are monitoring failures, not permission failures.
       // Never suppress the ownership read above or expose provider error text.
@@ -2306,7 +2358,6 @@ export class TwoBotContainer extends Container<Env> {
 
   /** Stale epochs drain without renewing, probing, notifying or rearming. */
   public async keepalive(payload: KeepalivePayload, schedule?: { taskId: string }): Promise<void> {
-    // The SDK can pass undefined for rows deleted from its due-task snapshot.
     if (!schedule || this.keepaliveRunning) return;
     this.keepaliveRunning = true;
     try {
@@ -2324,7 +2375,6 @@ export class TwoBotContainer extends Container<Env> {
           }
         }
         await this.keepaliveArming;
-        this.renewActivityTimeout();
         let admitted = true;
         try {
           let status: number | null = null;
@@ -2332,8 +2382,7 @@ export class TwoBotContainer extends Container<Env> {
           try {
             // Refresh the release tag before any error event below: a failed
             // probe must not reuse a previous image's SHA. containerFetch can
-            // trigger startup and port checks, and the SDK awaits onError from
-            // those paths, so the clear must precede the fetch.
+            // trigger startup and port checks, so clear the tag before fetching.
             this.lastRelease = null;
             const probeSignal = AbortSignal.timeout(6000);
             const res = await deadlineFetch(
@@ -2354,7 +2403,7 @@ export class TwoBotContainer extends Container<Env> {
             // Cap the keepalive /readyz read like the metrics scrape: a
             // compromised container controls this body, so an oversized answer
             // is a failed probe, never a buffered parse. Small bodies still
-            // drain fully, so the SDK 0.3.7 proxy pipe settles cleanly.
+            // drain fully so no upstream work remains after the alarm.
             const body = await readBoundedText(res, MAX_PROBE_BODY_BYTES, probeSignal);
             if (probeSignal.aborted) {
               // A probe that only completed past its deadline is no evidence
@@ -2413,19 +2462,21 @@ export class TwoBotContainer extends Container<Env> {
             failedStep: probe.failure?.failedStep,
             errorCode: probe.failure?.errorCode,
           };
-          await this.recordReadiness(status, notifications, context);
+          await this.recordReadiness(schedule.taskId, status, notifications, context);
           await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
         } finally {
           // Collapse duplicate chains, preserving unrelated SDK schedules.
           // No takeover can interleave with this owned callback's I/O.
-          this.deleteSchedules("keepalive");
+          let successor = false;
           if (admitted) {
             await this.ownership.require(this.id());
             const use = this.boundedStaging() ? await this.requireStagingUse() : undefined;
             if (!use || Date.now() + this.keepaliveSeconds() * 1000 < use.expiresAt) {
-              await this.schedule(this.keepaliveSeconds(), "keepalive", payload);
+              await this.schedule(this.keepaliveSeconds(), "keepalive", payload, true);
+              successor = true;
             }
           }
+          if (!successor) this.deleteSchedules("keepalive");
         }
         // Persistence, primary logs, remediation and the successor are complete
         // before optional transport starts. Stay inside the same ownership gate.
@@ -2449,7 +2500,7 @@ export class TwoBotContainer extends Container<Env> {
     return Math.max(1, Math.ceil(DEFAULT_UNREADY_SECONDS / this.keepaliveSeconds()));
   }
 
-  private async recordReadiness(status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
+  private async recordReadiness(taskId: string, status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
     const now = Date.now();
     const ready = status !== null && status >= 200 && status < 300;
     const threshold = this.unreadyAlertFailures();
@@ -2458,6 +2509,7 @@ export class TwoBotContainer extends Container<Env> {
     // protect this transition from interleaving read/modify/write calls.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#access-storage
     const previous = await this.ctx.storage.get<ReadinessState>(READINESS_KEY);
+    if (previous?.lastTaskId === taskId) return;
     const failures = ready ? 0 : (previous?.failures ?? 0) + 1;
     let event: ReadinessEvent | undefined;
     if (ready && previous?.alerted) {
@@ -2466,6 +2518,7 @@ export class TwoBotContainer extends Container<Env> {
       event = "container_unready_alert";
     }
     const state: ReadinessState = {
+      lastTaskId: taskId,
       failures,
       firstFailureAt: ready ? null : previous?.firstFailureAt ?? now,
       alerted: !ready && (previous?.alerted === true || event === "container_unready_alert"),
@@ -2820,8 +2873,7 @@ export class TwoBotContainer extends Container<Env> {
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
       log_url: LOG_QUERY_URL,
     }));
-    // The SDK logs errors thrown by hooks too; replace rather than rethrow the
-    // original exception, and do not retain a credential-bearing cause.
+    // Keep exception text independent of any container environment values.
     throw new Error("container_lifecycle_failed");
   }
 }
@@ -2843,9 +2895,11 @@ export function musicOutbound(request: Request, env: Env): Promise<Response> | R
   return forwardControl(request, env.MUSIC_CONTROL, "https://two-music.internal");
 }
 
-// Registered (via the SDK's static setter) only while enabled, so a dark
-// deployment starts the container exactly as before, with no interception.
-if (musicReady(workerEnv as Partial<Env>)) TwoBotContainer.outboundByHost = { [MUSIC_HOST]: musicOutbound };
+export class MusicOutbound extends WorkerEntrypoint<Env> {
+  override fetch(request: Request): Promise<Response> | Response {
+    return musicOutbound(request, this.env);
+  }
+}
 
 /** TWO Music's private service-binding entrypoint into two-bot. */
 export class MusicCallback extends WorkerEntrypoint<Env> {
@@ -3185,6 +3239,7 @@ const worker = {
         // stamp it here like the health/readyz forward above.
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         try {
           return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
         } catch (error) { return refused(error); }
@@ -3245,14 +3300,22 @@ const worker = {
     // the 302 via waitUntil — the visitor never waits on the database, and a
     // failed write costs a click, never a member. Record failures are logged
     // with slug only (never visitor data — see redirect.ts privacy note).
+    const redirectResponse = (status: number, headers: Record<string, string>, message: string) => {
+      let body: string | null = message;
+      // Signed POSTs can fall through here when their feature is disabled.
+      // Keep those machine response bodies stable across requests.
+      if (status >= 400 && (request.method === "GET" || request.method === "HEAD")) {
+        headers["cache-control"] = "no-store";
+        body = request.method === "HEAD" ? null : requestErrorText(message, requestId);
+      }
+      return new Response(body, { status, headers });
+    };
     // Workers have no Node listen-port setting. Validate redirect configuration
     // before serving campaigns or the redirect probe, without logging values.
     const invalidConfig = (errorClass: string) => {
-      console.error(`invite_redirect_invalid_config ${JSON.stringify({ errorClass })}`);
-      return new Response("redirect service misconfigured\n", {
-        status: 503,
-        headers: withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30" }),
-      });
+      console.error(JSON.stringify({ event: "invite_redirect_invalid_config", errorClass, request_id: requestId }));
+      return redirectResponse(503, withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30" }),
+        "redirect service misconfigured\n");
     };
     if (!isValidFallback(env.REDIRECT_FALLBACK_CODE)) return invalidConfig("invalid_fallback");
     let store: RedirectStore;
@@ -3273,7 +3336,7 @@ const worker = {
         lookup: (slug) => store.lookup(slug),
         recordClick: (click: RedirectClick) => store.recordClick(click),
         onError: (msg, detail) =>
-          console.error(`${msg} ${JSON.stringify(detail)}`),
+          console.error(JSON.stringify({ event: msg, ...detail, request_id: requestId })),
         throttle: (key) => clickBuckets.take(key),
         missCache: missCacheFor(env),
       },
@@ -3283,20 +3346,17 @@ const worker = {
       ctx.waitUntil(
         store.recordClick(click).catch((err: unknown) =>
           console.error(
-            `invite_click_record_failed ${JSON.stringify({ campaign: click.campaign, errorClass: redirectErrorClass(err) })}`,
+            JSON.stringify({ event: "invite_click_record_failed", campaign: click.campaign, errorClass: redirectErrorClass(err), request_id: requestId }),
           ),
         ),
       );
     }
-    return new Response(result.body, {
-      status: result.status,
-      headers: result.headers,
-    });
+    return redirectResponse(result.status, result.headers, result.body);
   },
 };
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId));
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId), ctx);
   },
 };

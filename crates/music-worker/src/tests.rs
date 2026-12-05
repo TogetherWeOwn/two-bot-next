@@ -758,9 +758,18 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
         })
         .await;
     assert!(matches!(played.0, Ok(55)), "{played:?}");
-    assert_eq!(voice.await.unwrap().frames, 60);
+    let seen = voice.await.unwrap();
+    assert_eq!(seen.frames, 60);
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
+    let first_audio = stats.first_audio_sent_at.unwrap();
+    // The welcome permits the first send. The relay can receive that packet
+    // before the player records its timestamp, but the next send follows it.
+    let first_send = seen.last_binary_sent_at.unwrap()..=seen.second_rtp_received_at.unwrap();
+    assert!(
+        first_send.contains(&first_audio),
+        "{first_audio:?} outside {first_send:?}"
+    );
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
 }
 
@@ -798,6 +807,7 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
     assert!(matches!(heard.0, Ok(0)), "{heard:?}");
     let stats = heard.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
+    assert_eq!(stats.first_audio_sent_at, None);
     assert_eq!(stats.heard_ssrcs, [5]);
     assert_eq!(voice.await.unwrap().frames, 0);
     assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);

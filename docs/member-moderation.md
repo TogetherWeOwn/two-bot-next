@@ -411,4 +411,6 @@ The database tests accept only `agent-testdb:5432` as `agent_test` with an empty
 password, or the ephemeral CI Postgres service (`MEMBER_TESTDB=ci` inside GitHub
 Actions). They never read `DATABASE_URL`, Discord credentials, or inherited
 credential fallbacks. Each run uses and cleans its own generated scratch schema.
-The CI `moderation db` job executes these explicitly ignored integration tests.
+On Rust candidates, the dedicated `core-member_moderation_db` coverage leg
+runs these explicitly ignored integration tests. The `moderation db` job runs
+the audit-suppression test and DB-feature Clippy.

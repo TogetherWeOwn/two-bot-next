@@ -15,6 +15,7 @@ pub(super) fn enqueue_body() -> String {
         "recording_mbid": RECORDING,
         "duration_ms": 1000,
         "requester": REQUESTER,
+        "requested_at_ms": 1420070400000_u64,
     })
     .to_string()
 }
@@ -36,6 +37,44 @@ pub(super) fn assert_listen(reports: &mut mpsc::Receiver<Listen>, played_ms: Opt
             listen.played_ms
         ),
         (RECORDING, 1, played_ms)
+    );
+    if played_ms.is_none() {
+        let history = listen.history.unwrap();
+        assert_eq!(history.source, "queue");
+        assert_eq!(history.requester_user_id.as_deref(), Some(REQUESTER));
+        assert_eq!(history.requested_at_ms, Some(1420070400000));
+    } else {
+        assert!(listen.history.is_none());
+    }
+}
+
+#[test]
+fn radio_start_carries_no_requester() {
+    let mut session = Session::new();
+    let revision = session.queue.autoplay_revision().unwrap();
+    session
+        .queue
+        .commit_autoplay(
+            revision,
+            Track {
+                recording_mbid: RECORDING.to_owned(),
+                duration: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+    session.play = 1;
+    let (sender, mut reports) = mpsc::channel(1);
+    let mut reporter = PlaybackReports::new(sender, true);
+    reporter.observe(0, &session, &Frame::Audio(vec![1]));
+    reporter.observe(1, &session, &Frame::Idle);
+    let history = reports.try_recv().unwrap().history.unwrap();
+    assert_eq!(
+        (
+            history.source,
+            history.requester_user_id,
+            history.requested_at_ms
+        ),
+        ("radio", None, None)
     );
 }
 
@@ -233,6 +272,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::from_secs(10))
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
     assert!(shared.ready.notified().now_or_never().is_some());
 
     assert_eq!(
@@ -242,6 +282,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
             .status(),
         204
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_none());
     assert!(shared.ready.notified().now_or_never().is_none());
     assert_eq!(
         post(&router, KEY, r#"{"action":"previous"}"#)
@@ -255,6 +296,7 @@ async fn private_seek_and_previous_use_the_player_control_protocol() {
         shared.lock().unwrap().queue.position(),
         Some(Duration::ZERO)
     );
+    assert!(shared.lock().unwrap().start_to_audio.is_some());
 }
 
 #[tokio::test]
@@ -494,13 +536,13 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
         ),
     );
     let server = tokio::spawn(async move { axum::serve(listener, callback).await });
-    let (client, _, _) = nntune::playback();
+    let (client, _, _) = nntune::playback(nntune::Audio::new(None));
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let epoch = HeaderValue::from_static("7");
     let key = HeaderValue::from_static(KEY);
-    assert!(PlaybackReports::start(&http, None, &epoch, &key).is_none());
+    assert!(PlaybackReports::start(&http, None, &epoch, &key, false).is_none());
     let (mut reporter, task) =
-        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key).unwrap();
+        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key, false).unwrap();
     let (packets, frames) = mpsc::channel(2);
     packets.try_send(vec![1]).unwrap();
     packets.try_send(vec![2]).unwrap();
@@ -514,10 +556,10 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
 
     let earliest = UNIX_EPOCH.elapsed().unwrap().as_secs();
     let runner = tokio::runtime::Handle::current();
-    for (sent, packet) in [vec![1], vec![2]].into_iter().enumerate() {
-        let frame = shared.playback_frame(&client, &runner, Some(&mut reporter), sent);
-        assert!(matches!(frame, Frame::Audio(actual) if actual == packet));
-    }
+    let first = shared.playback_frame(&client, &runner, Some(&mut reporter), 0);
+    assert!(matches!(first, Frame::FirstAudio(packet, _) if packet == [1]));
+    let second = shared.playback_frame(&client, &runner, Some(&mut reporter), 1);
+    assert!(matches!(second, Frame::Audio(packet) if packet == [2]));
     reporter.finish(2);
     reporter.finish(2);
     shared.session.lock().unwrap().stop();
@@ -571,7 +613,7 @@ pub(super) fn player() -> (Session, Arc<Client>, Arc<std::sync::atomic::AtomicUs
     let mut session = Session::new();
     session.queue.add(7, nntune::track(), false).unwrap();
     session.queue.start_next();
-    let (client, _, ended) = nntune::playback();
+    let (client, _, ended) = nntune::playback(nntune::Audio::new(None));
     (session, client, ended)
 }
 
@@ -695,13 +737,14 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     release.send(()).unwrap();
     assert!(matches!(
         next_frame(&mut session, &client).await,
-        Frame::Audio(_)
+        Frame::FirstAudio(..)
     ));
 
     timeout(Duration::from_secs(3), async {
         while session.job.is_some() {
             match session.frame(&client, &runtime) {
                 Frame::Audio(_) => {}
+                Frame::FirstAudio(..) => panic!("a play has only one first frame"),
                 Frame::Idle => sleep(Duration::from_millis(5)).await,
                 Frame::End => panic!("the second track should finish without stopping the session"),
             }
@@ -770,6 +813,7 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
             recording_mbid: track.recording_mbid.clone(),
             duration_ms: u64::try_from(track.duration.as_millis()).unwrap(),
             requester: REQUESTER.into(),
+            requested_at_ms: None,
             play_next: false,
         })
         .unwrap();

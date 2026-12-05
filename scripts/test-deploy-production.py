@@ -36,6 +36,7 @@ WRANGLER_DIR = ROOT / "wrangler"
 WRANGLER_TOML = WRANGLER_DIR / "wrangler.toml"
 LINES = WORKFLOW.read_text().splitlines()
 REPO = "TogetherWeOwn/two-bot-next"
+METRICS_STAMP = "32015a65ab67e2bb62c93f0f73211058a5dc84d4"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 BUILD_ID = "700-1"
 DEPLOY_ID = "2026.10.21.1+0123456"
@@ -183,6 +184,7 @@ def workflow_job(name, run_id=CI_RUN_ID, attempt=1, check_id=None):
 def green():
     return {
         "compare": {"status": "ahead"},
+        "compare-metrics": {"status": "ahead"},
         "ci-runs": {"total_count": 1, "workflow_runs": [workflow_run()]},
         "ci-run": workflow_run(),
         "ci-jobs": {"total_count": 2, "jobs": [workflow_job(name) for name in ("ci-ok", "worker check")]},
@@ -1158,6 +1160,8 @@ class GuardBehaviourTests(unittest.TestCase):
                 raise failed_call()
             if path == f"repos/{REPO}/compare/{downstream}...main":
                 key = "compare"
+            elif path == f"repos/{REPO}/compare/{METRICS_STAMP}...{downstream}":
+                key = "compare-metrics"
             elif (path.startswith(f"repos/{REPO}/compare/{downstream}...")
                     and re.fullmatch(r"[0-9a-f]{40}", path.split("...")[-1])):
                 # Older-than-live check: whether the live revision already
@@ -1169,7 +1173,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 key = query["check_name"]
             elif path == f"repos/{REPO}/actions/workflows/check.yml/runs":
                 self.assertEqual(query["head_sha"], downstream)
-                # Release evidence is main's push run, never the daily schedule.
+                # Release evidence is main's push run, never a scheduled check run.
                 self.assertEqual(query["event"], "push")
                 self.assertNotIn("status", query)
                 self.assertNotIn("branch", query)
@@ -1270,6 +1274,9 @@ class GuardBehaviourTests(unittest.TestCase):
                 line.split("=", 1) for line in (output.read_text().splitlines() if output.exists() else [])
             )
             return code, outputs, summary.read_text() if summary.exists() else "", calls, stdout.getvalue()
+
+    def test_staged_takeover_refuses_source_without_stamped_metrics(self):
+        self.assertRefused(self.guard(**{"compare-metrics": {"status": "behind"}}), "stage a newer source")
 
     def assertRefused(self, result, reason):
         code, outputs, _, _, stdout = result
@@ -1787,7 +1794,7 @@ class GuardBehaviourTests(unittest.TestCase):
                      {"workflow_runs": [workflow_run()]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "head_sha": "f" * 40}]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "run_number": None}]},
-                     # A green daily schedule never stands in for a red main push.
+                     # A green scheduled check run never stands in for a red main push.
                      {"total_count": 2, "workflow_runs": [workflow_run(conclusion="failure"),
                                                           workflow_run(run_id=102, number=2, event="schedule")]}):
             with self.subTest(runs=runs):

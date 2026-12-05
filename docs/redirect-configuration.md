@@ -54,7 +54,7 @@ campaign management UI or contact deployed services.
 
 ## Diagnostics and privacy
 
-Configuration errors log only `invite_redirect_invalid_config` plus the fixed
+Configuration errors log `invite_redirect_invalid_config`, the request ID and the fixed
 `errorClass` `invalid_fallback` or `invalid_snapshot`; neither config values nor
 JSON parse fragments are logged. Lookup errors log
 `invite_redirect_lookup_failed` with the validated, bounded slug and exactly one
