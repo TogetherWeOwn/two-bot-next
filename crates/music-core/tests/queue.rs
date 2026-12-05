@@ -83,6 +83,42 @@ fn loop_skip_seek_and_previous() {
 }
 
 #[test]
+fn previous_preserves_the_member_cap_and_retains_history_on_refusal() {
+    let mut queue = queue(false);
+    queue.add(1, track("previous"), false).unwrap();
+    queue.add(2, track("playing"), false).unwrap();
+    queue.start_next();
+    queue.skip();
+    for id in ["a", "b", "c"] {
+        queue.add(1, track(id), false).unwrap();
+    }
+    assert_eq!(queue.previous(), None);
+    assert_eq!(queue.current(), Some(&track("playing")));
+    assert_eq!(order(&queue), ["a", "b", "c"]);
+    assert_eq!(queue.remove(0), Some(track("a")));
+    assert_eq!(queue.previous(), Some(&track("previous")));
+    assert_eq!(order(&queue), ["playing", "b", "c"]);
+}
+
+#[test]
+fn previous_can_replay_an_entry_already_in_the_queue_at_the_member_cap() {
+    let mut queue = queue(false);
+    for id in ["previous", "playing", "upcoming"] {
+        queue.add(1, track(id), false).unwrap();
+    }
+    queue.set_loop(LoopMode::Queue);
+    queue.start_next();
+    queue.finish();
+    assert_eq!(order(&queue), ["upcoming", "previous"]);
+    assert_eq!(queue.previous(), Some(&track("previous")));
+    assert_eq!(order(&queue), ["playing", "upcoming"]);
+    assert_eq!(
+        queue.add(1, track("extra"), false),
+        Err(AddError::MemberCap)
+    );
+}
+
+#[test]
 fn autoplay_yields_to_requests_and_keeps_fifty_tracks() {
     let mut queue = queue(false);
     let old = queue.autoplay_revision().unwrap();

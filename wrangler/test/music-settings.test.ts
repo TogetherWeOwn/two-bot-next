@@ -154,6 +154,7 @@ test("signed playback controls stay on one existing channel and return only boun
   assert.deepEqual(lookups, [available[0], available[5]]);
   const edits = [
     { action: "remove", from: 1 }, { action: "move", from: 6, to: 1 }, { action: "shuffle" }, { action: "loop", mode: "queue" },
+    { action: "seek", seconds: 0 }, { action: "previous" },
   ];
   for (const { action, ...fields } of edits) {
     assert.equal((await music.fetch(request(action, fields))).status, 204);
@@ -161,6 +162,9 @@ test("signed playback controls stay on one existing channel and return only boun
   }
   assert.equal((await music.fetch(request("move", { from: 6, to: 0 }))).status, 400);
   assert.equal((await music.fetch(request("loop", { mode: "invalid" }))).status, 400);
+  for (const seconds of [-1, 0.5, 1201, "10"]) {
+    assert.equal((await music.fetch(request("seek", { seconds }))).status, 400);
+  }
   const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
   assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, ...edits]
     .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
