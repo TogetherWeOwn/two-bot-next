@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MusicCallback, musicOutbound, TwoBotContainer } from "../src/index.ts";
+import { MusicCallback, MusicOutbound, musicOutbound, TwoBotContainer } from "../src/index.ts";
 import { FORWARD_TIMEOUT_MS, MUSIC_HOST } from "../src/music-bridge.ts";
 import { deploymentId } from "../src/ownership.ts";
 
@@ -12,19 +12,23 @@ function recorder(response = () => Response.json({ ok: true })) {
 }
 
 test("the two-bot container reaches music only through the gated outbound host", async () => {
-  // Dark module load: no interception is registered, so container startup is unchanged.
-  assert.equal(TwoBotContainer.outboundByHost, undefined);
-  const worker = globalThis as { __WORKER_ENV__?: object };
-  // Enabled with a key but no MUSIC_CONTROL binding: still dark.
-  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC };
-  assert.equal((await import(`../src/index.ts?unbound`)).TwoBotContainer.outboundByHost, undefined);
-  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: "two-music" };
-  assert.equal((await import(`../src/index.ts?plain`)).TwoBotContainer.outboundByHost, undefined);
-  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: [HMAC], MUSIC_CONTROL: recorder() };
-  assert.equal((await import(`../src/index.ts?json`)).TwoBotContainer.outboundByHost, undefined);
-  worker.__WORKER_ENV__ = { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: recorder() };
-  const enabled = await import(`../src/index.ts?enabled`);
-  assert.deepEqual(enabled.TwoBotContainer.outboundByHost, { [MUSIC_HOST]: enabled.musicOutbound });
+  const registrations: [string, Fetcher][] = [];
+  const native = { interceptOutboundHttp: async (host: string, handler: Fetcher) => registrations.push([host, handler]) };
+  const bind = async (env: object) => {
+    const handler = new MusicOutbound({} as ExecutionContext, env as never);
+    const bot = Object.assign(Object.create(TwoBotContainer.prototype), {
+      env, ctx: { exports: { MusicOutbound: handler } },
+    }) as { configureContainer(container: typeof native): Promise<void> };
+    await bot.configureContainer(native);
+    return handler;
+  };
+  for (const env of [
+    {},
+    { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC },
+    { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: "two-music" },
+    { TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: [HMAC], MUSIC_CONTROL: recorder() },
+  ]) await bind(env);
+  assert.deepEqual(registrations, []);
   const target = recorder();
   const call = (env: object) => musicOutbound(new Request("http://music.internal/internal/search", { method: "POST", body: "{}" }), env as never);
   for (const flag of [undefined, "0", "true", " 1"]) {
@@ -35,7 +39,9 @@ test("the two-bot container reaches music only through the gated outbound host",
     assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: target })).status, 503);
   }
   assert.equal(target.seen.length, 0);
-  assert.equal((await call({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target })).status, 200);
+  const handler = await bind({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: HMAC, MUSIC_CONTROL: target });
+  assert.deepEqual(registrations, [[MUSIC_HOST, handler]]);
+  assert.equal((await handler.fetch(new Request("http://music.internal/internal/search", { method: "POST", body: "{}" }))).status, 200);
   assert.equal(target.seen[0]!.url, "https://two-music.internal/internal/search");
 });
 

@@ -161,6 +161,7 @@ mod shutdown;
 #[cfg(test)]
 mod smoke_error_contract_tests;
 mod staging_help_smoke_reconcile;
+mod staging_music_fixture_reconcile;
 mod steam_jobs;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
@@ -415,7 +416,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
     }
 
-    // Staging-only boot reconcile for the /help embed smoke channel: uses
+    // Staging-only boot reconcile for the help and Music fixtures: uses
     // the token the process already holds, runs only when the staging
     // deployment marker and staging guild both match, and never blocks or
     // fails boot. Spawned detached so a slow Discord never delays gateway

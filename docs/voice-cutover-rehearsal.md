@@ -175,6 +175,12 @@ Recorded 2026-10-04 from the staging gate-on plan. This is the written
 baseline the 2026-10-03 verdict asked for. Channel ids live on the private
 tracking card, not in this public repo.
 
+Once the staging boot reconciler provisions the Music fixtures, include
+`music-fixture-2`, `music-fixture-3` and `music-fixture-4` in the permanent
+set for the acceptance check below. Expect six permanent rooms plus any
+designated creators outside that set. The earlier rehearsal receipts still
+record the rooms present at the time.
+
 The staging guild (`TWO Staging`) keeps three permanent voice channels
 that the bot has never tracked:
 

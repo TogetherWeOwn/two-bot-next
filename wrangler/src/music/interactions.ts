@@ -3,6 +3,7 @@ import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
+import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite|lyrics)$/;
@@ -20,7 +21,7 @@ export type InteractionEnv = MusicEnv;
 /** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
-export type PressResult = string | { message: string } | null;
+export type PressResult = string | { message: string; components?: QueueComponents } | null;
 
 export function control(customId: unknown): { marker: string; revision: string; action: string } | undefined {
   const match = typeof customId === "string" ? CONTROL.exec(customId) : null;
@@ -47,12 +48,14 @@ async function verified(key: Uint8Array, signature: Uint8Array, timestamp: strin
 export function press(payload: Record<string, any>, identity: number, guild: string | undefined, until: number): Press | undefined {
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
-  if (payload.type !== 3 || data?.component_type !== 2 || !control(data.custom_id)) return;
+  const customId = data?.component_type === 2 && control(data.custom_id)
+    ? data.custom_id : queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
+  if (payload.type !== 3 || !customId) return;
   if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(String(channel)) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
   if (!Array.isArray(roles) || roles.length > 250 || !roles.every((role) => SNOWFLAKE.test(role))) return;
   return { id: payload.id, until, identity, guild, channel: channel as string, message: message.id, user: member.user.id,
-    roles: roles as string[], permissions: member.permissions, customId: data.custom_id };
+    roles: roles as string[], permissions: member.permissions, customId };
 }
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
@@ -101,9 +104,9 @@ export async function interaction(
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const content = typeof result === "string" ? refusalContent(result) : result.message;
+    const { message, components } = typeof result === "string" ? { message: refusalContent(result) } : result;
     try {
-      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, content)) return;
+      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, message, components)) return;
     } catch { /* the binding may be unavailable */ }
     console.warn(JSON.stringify({ event: "music_followup_failed", request_id: requestId }));
   })());
