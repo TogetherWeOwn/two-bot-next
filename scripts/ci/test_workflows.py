@@ -7961,6 +7961,22 @@ class WorkflowTests(unittest.TestCase):
                             self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
         self.assertEqual(targeted, [("check.yml", "coverage-shard"), ("check.yml", "coverage-archive-shard")])
 
+    def test_ignored_starboard_targets_have_one_dedicated_ci_route(self):
+        targets = ("starboard_store", "starboard_api", "starboard_config_updated_at")
+        for target in targets:
+            with self.subTest(target=target):
+                self.assertTrue(ignored_test_names(target))
+                target_arg = re.compile(rf"--test(?:\s+|=){target}(?=\s|$)")
+                routes = [
+                    (workflow, job_id, step.get("id"))
+                    for workflow, spec in self.workflows.items()
+                    for job_id, job in spec["jobs"].items()
+                    for step in job.get("steps", [])
+                    for command in shell_logical_lines(step.get("run", ""))
+                    if not command.startswith("#") and target_arg.search(command)
+                ]
+                self.assertEqual(routes, [("check.yml", "coverage-shard", "legs")])
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
