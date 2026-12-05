@@ -15,7 +15,7 @@ Guards (indentation aware, stdlib only, hermetic, no GitHub needed):
   here) and no label events (they would cancel an in-progress run).
 - no paths/branches filter on the trigger: a filtered trigger leaves
   required checks pending (see scripts/ci/test_required_checks.py).
-- push to main, the weekly schedule and the release dispatch are untouched.
+- push to main, the weekly Sunday schedule and manual dispatch stay available.
 - concurrency still cancels superseded PR runs instead of stacking them.
 """
 
@@ -119,9 +119,11 @@ class CheckTriggerSurfaceTests(unittest.TestCase):
             if len(line) - len(line.lstrip()) > push_indent and line.strip().startswith("branches:")
         )
         self.assertEqual(flow_list(branches_line.split("branches:", 1)[1]), ["main"])
-        self.assertTrue(
-            any(re.match(r"^\s*schedule:\s*$", line) for line in on_block),
-            "weekly full-matrix schedule must stay",
+        schedule, _ = section_lines(self.text, "schedule:", 2)
+        self.assertEqual(
+            [line.strip() for line in schedule],
+            ["- cron: '9 4 * * 0'"],
+            "the full-matrix schedule must run Sundays at 04:09 UTC",
         )
         self.assertTrue(
             any(re.match(r"^\s*workflow_dispatch:\s*$", line) for line in on_block),

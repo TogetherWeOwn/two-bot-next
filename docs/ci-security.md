@@ -678,7 +678,7 @@ Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
 reusable nextest and the SBOM verification job. The runner policy fixtures
 pin the permitted Boat and Blacksmith routes.
 
-The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
+The `rust-tests` job (`rust tests`) runs only in the weekly scheduled run and on manual dispatch,
 so its Boat route (first attempt of a same-repository PR targeting `main`,
 public repository) is dormant.
 Both the original and triggering actors must

@@ -114,9 +114,7 @@ no permanent staging keepalive, host timer or new always-on cost is authorized.
 - After every `deploy-staging` run (job `voice-synthetic`). A failure fails the
   staging deploy, and `deploy-production` only promotes a commit whose latest
   `deploy-staging` run succeeded, so a broken voice lifecycle cannot ship.
-- Every 6 hours (`voice-synthetic.yml` schedule) to catch drift. A failed run on
-  main is re-run once by the host flake ledger and opens a `[main-red]` card if
-  it fails again.
+- Manually from Actions via `voice-synthetic` on `main`.
 - On pull requests only the offline suites (`scripts/test_staging_voice_synthetic.py`,
   `scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py` and
   `scripts/test_staging_voice_synthetic_owned_room_acceptance.py`)

@@ -81,7 +81,7 @@ AUTOMOD = "staging-automod-preview.yml"
 PRODUCTION = "deploy-production.yml"
 SOAK = "soak"
 PUBLISHER = "staging-soak-evidence"
-INVOCATIONS = ("schedule", "workflow_dispatch", "workflow_call")
+INVOCATIONS = ("workflow_dispatch", "workflow_call")
 EXPRESSION = "${{"
 
 # Both historical spellings of the staging lock. Whichever deploy-staging
@@ -1860,7 +1860,6 @@ class ExistingSafetyControls(unittest.TestCase):
         wfs = load_all()
         deploy, voice = wfs[DEPLOY], wfs[VOICE]
         self.assertEqual(set(voice["on"]), set(INVOCATIONS))
-        self.assertEqual(voice["on"]["schedule"], [{"cron": "41 */6 * * *"}])
         # The staging trigger policy lives in test_workflows.py.
         self.assertIn("workflow_dispatch", events(deploy))
         job = voice["jobs"]["synthetic"]
