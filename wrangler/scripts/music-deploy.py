@@ -16,6 +16,7 @@ local claim:
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0
+  deploy-followups  upload and verify the private Discord delivery Worker
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -34,6 +35,7 @@ import urllib.request
 from pathlib import Path
 
 CONFIG = "music.wrangler.toml"
+FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
 WORKFLOW = ".github/workflows/deploy-music-production.yml"
 POOL = "MUSIC_POOL_SIZE"
 RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
@@ -113,8 +115,8 @@ def require_handoff(production_pool: int, staging_version: dict | None) -> None:
         raise Refused("staging still holds the shared music apps; drain it to MUSIC_POOL_SIZE 0 first")
 
 
-def wrangler(env: str, *args: str) -> dict:
-    command = ["npx", "--no-install", "wrangler", *args, "--config", CONFIG, "--env", env, "--json"]
+def wrangler(env: str, *args: str, config: str = CONFIG) -> dict:
+    command = ["npx", "--no-install", "wrangler", *args, "--config", config, "--env", env, "--json"]
     try:
         out = subprocess.run(command, check=True, capture_output=True, text=True).stdout
         return json.loads(out[out.index("{"):out.rindex("}") + 1])
@@ -133,24 +135,26 @@ def _open(request: urllib.request.Request):
     return urllib.request.build_opener(_NoRedirect).open(request, timeout=30)
 
 
-def production_absent() -> bool:
-    """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
+def settings_request(name: str) -> urllib.request.Request:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     # A malformed token could echo into a header error; only a plain token is used.
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
-        raise Refused("Cloudflare account and token are required to prove production absent")
-    def script(name: str) -> urllib.request.Request:
-        return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
-                                      headers={"Authorization": f"Bearer {token}"})
+        raise Refused("Cloudflare account and token are required to inspect script settings")
+    return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
+                                  headers={"Authorization": f"Bearer {token}"})
+
+
+def production_absent() -> bool:
+    """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
     # A 404 proves nothing in the wrong account: this one must host production two-bot.
     try:
-        with _open(script("two-bot-next-production")):
+        with _open(settings_request("two-bot-next-production")):
             pass
     except OSError as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
-        with _open(script("two-music-production")):
+        with _open(settings_request("two-music-production")):
             return False  # it exists
     except urllib.error.HTTPError as error:
         if error.code != 404:
@@ -164,9 +168,41 @@ def production_absent() -> bool:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
-def served(env: str) -> dict:
-    version_id = single_version(wrangler(env, "deployments", "status"))
-    return wrangler(env, "versions", "view", version_id)
+def served(env: str, config: str = CONFIG) -> dict:
+    version_id = single_version(wrangler(env, "deployments", "status", config=config))
+    return wrangler(env, "versions", "view", version_id, config=config)
+
+
+def require_private_telemetry(settings: object) -> None:
+    if not isinstance(settings, dict):
+        raise Refused("Discord delivery script settings are missing")
+    observability = settings.get("observability")
+    if not isinstance(observability, dict) or observability.get("enabled") is not False:
+        raise Refused("Discord delivery observability must be disabled")
+    for sink in ("logs", "traces"):
+        if sink in observability:
+            config = observability[sink]
+            if not isinstance(config, dict) or config.get("enabled") is not False or config.get("destinations"):
+                raise Refused(f"Discord delivery {sink} must be disabled")
+            if sink == "logs" and config.get("invocation_logs") not in (False, None):
+                raise Refused("Discord delivery invocation logs must be disabled")
+    if settings.get("logpush") or settings.get("tail_consumers") or settings.get("streaming_tail_consumers"):
+        raise Refused("Discord delivery telemetry exports must be disabled")
+
+
+def verify_followups(env: str, sha: str, message: str) -> None:
+    live = served(env, FOLLOWUPS_CONFIG)
+    if require_tag(live, sha) != message:
+        raise Refused(f"{env} Discord delivery does not serve this run's upload")
+    try:
+        with _open(settings_request(f"two-music-followups-{env}")) as response:
+            payload = json.loads(response.read(65536))
+    except (OSError, ValueError) as error:
+        raise Refused("could not read Discord delivery script settings") from error
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise Refused("could not verify Discord delivery script settings")
+    require_private_telemetry(payload.get("result"))
+    print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 
 def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
@@ -182,7 +218,7 @@ def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -202,7 +238,13 @@ def main(argv: list[str]) -> int:
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "live":
+        if args.check == "deploy-followups":
+            if not args.run:
+                raise Refused("deploy-followups requires the current upload message")
+            subprocess.run(["npx", "--no-install", "wrangler", "deploy", "--config", FOLLOWUPS_CONFIG,
+                            "--env", args.env, "--tag", args.sha, "--message", args.run], check=True)
+            verify_followups(args.env, args.sha, args.run)
+        elif args.check == "live":
             version = served(args.env)
             message = require_tag(version, args.sha)
             if args.run is not None and message != args.run:
@@ -216,6 +258,8 @@ def main(argv: list[str]) -> int:
         elif args.check == "promote":
             staging = served("staging")
             run_id = proven(staging, {"staging"}, args.sha, args.repo)
+            if Path(FOLLOWUPS_CONFIG).is_file():
+                verify_followups("staging", args.sha, f"music staging run {run_id}")
             pool = committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production")
             require_handoff(pool, staging)
             print(f"staging serves {args.sha} from run {run_id}; production pool {pool} handoff verified")

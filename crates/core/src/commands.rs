@@ -324,6 +324,7 @@ pub const MUSIC_COMMANDS: &[&str] = &["music"];
 pub const MUSIC_QUERY_MAX: u32 = 160;
 pub const MUSIC_QUEUE_PAGES: i64 = 100;
 pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
+pub const MUSIC_SEEK_MAX_SECONDS: i64 = 1200;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
@@ -363,6 +364,16 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("pause", "Pause playback"),
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),
+            sub("seek", "Jump to a position in the current song").sub_options(vec![
+                CommandOption::new(
+                    "seconds",
+                    "Seconds from the start",
+                    CommandOptionType::Integer,
+                )
+                .required()
+                .int_range(0, MUSIC_SEEK_MAX_SECONDS),
+            ]),
+            sub("previous", "Play the previous song"),
             sub("stop", "Stop playback and leave the channel"),
             sub("remove", "Remove an upcoming song")
                 .sub_options(vec![position("from", "Queue position")]),
@@ -394,16 +405,20 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 .autocomplete(),
             ]),
             sub("clear-favorites", "Remove every song from your favorites"),
-            sub(
-                "autoplay",
-                "Staff: play members' favorites when the queue ends",
-            )
-            .sub_options(vec![CommandOption::new(
-                "enabled",
-                "Turn favorites autoplay on or off",
-                CommandOptionType::Boolean,
-            )
-            .required()]),
+            sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
+                CommandOption::new("mode", "24/7 mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![choice("On", "on"), choice("Off", "off")]),
+            ]),
+            sub("autoplay", "Staff: choose what plays when the queue ends").sub_options(vec![
+                CommandOption::new("mode", "Autoplay mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![
+                        choice("Off", "off"),
+                        choice("Similar", "similar"),
+                        choice("Community Radio", "radio"),
+                    ]),
+            ]),
             sub("accent", "Staff: save the card accent preference").sub_options(vec![
                 CommandOption::new(
                     "style",
@@ -572,7 +587,12 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             "welcome-preview",
             "Privately preview the current welcome for a synthetic newcomer. No delivery.",
         )
-        .permissions(PERM_MANAGE_GUILD),
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "check-delivery",
+            "Check where the bot can post the welcome without sending it",
+            CommandOptionType::Boolean,
+        )]),
         // Optional browse selectors only: every call stays scoped to the
         // invoking guild; there is deliberately no guild, member or
         // live-guild override. The page ceiling mirrors

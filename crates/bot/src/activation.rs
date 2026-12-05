@@ -134,7 +134,7 @@ pub mod fixtures {
     }
 
     /// Every identity that must not run a job gated on automations or
-    /// announcements: the live pair (cleared for self_roles only), an unknown
+    /// announcements: the live pair, an unknown
     /// guild, a mismatched pair, and a missing or unparseable token or guild.
     #[must_use]
     pub fn refused() -> Vec<(&'static str, BootActivation)> {
@@ -188,7 +188,7 @@ mod tests {
         let on = all_on();
         // Staging pair: every capability is permitted, so nothing narrows.
         assert_eq!(staging().constrain_features(on), on);
-        // Live pair: only self_roles is cleared, so the posting jobs turn off and
+        // Live pair: posting jobs turn off and
         // the unrelated poll interval is untouched.
         let narrowed = live().constrain_features(on);
         assert!(!narrowed.automations && !narrowed.announcements && !narrowed.text_commands);
@@ -204,12 +204,11 @@ mod tests {
         let off = FeatureGates::from_map(&std::collections::HashMap::new()).unwrap();
         assert_eq!(staging().constrain_features(off), off);
         // The fixtures are the identities the fence itself recognizes.
+        let live_allowed = [LiveCapability::SelfRoles, LiveCapability::ModPreflight];
         for capability in LiveCapability::ALL {
             assert!(staging().permitted(capability));
-            assert_eq!(
-                live().permitted(capability),
-                capability == LiveCapability::SelfRoles
-            );
+            let actual = live().permitted(capability);
+            assert_eq!(actual, live_allowed.contains(&capability));
         }
     }
 
@@ -234,8 +233,8 @@ mod tests {
     fn go_live_delivery_is_staging_only() {
         // Boot calls `go_live_delivery_permitted` once when delivery is
         // enabled: staging posts, and every other identity (the live pair,
-        // cleared for self_roles only, plus unknown/mismatched/missing
-        // identities) refuses startup. Pinning the helper (not just the
+        // plus unknown/mismatched/missing identities) refuses startup.
+        // Pinning the helper (not just the
         // generic fence) fails if the capability choice widens to a
         // live-cleared capability; the boot call site stays a one-line
         // delegation to this helper.

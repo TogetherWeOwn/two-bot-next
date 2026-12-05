@@ -22,10 +22,11 @@ export async function playbackReport(request: Request): Promise<PlaybackReport |
 }
 
 /** Build only ListenBrainz's track fields from NNTune's recording response. */
-export async function listenMetadata(env: NntuneEnv, recording: string): Promise<{ track: Track; durationMs: number } | undefined> {
+export async function listenMetadata(env: NntuneEnv, recording: string, deadline?: AbortSignal): Promise<{ track: Track; durationMs: number } | undefined> {
   if (!MBID.test(recording)) return;
   const { base, headers } = nntuneApi(env);
-  const signal = AbortSignal.timeout(3_000);
+  const timeout = AbortSignal.timeout(3_000);
+  const signal = deadline ? AbortSignal.any([timeout, deadline]) : timeout;
   const response = await fetch(new URL(`/v1/tracks/${recording}`, base), { headers, redirect: "manual", signal });
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});

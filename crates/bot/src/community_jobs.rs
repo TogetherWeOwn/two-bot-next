@@ -39,6 +39,7 @@ use two_bot_core::community_store::{
     mark_stream_coverage, run_closed_week, CommunityStoreError, ScorecardLoad,
 };
 use two_bot_core::inactivity_store::{GuildSweep, SweepBudget};
+use two_bot_core::presence_store::HourlyWrite;
 use two_bot_core::settings::{to_env_string, LiveSettings};
 use two_bot_core::{
     bot_floor_due, decide_probe_cycle, decide_probe_lease, format_iso_millis, now_iso,
@@ -449,35 +450,44 @@ async fn presence_tick_inner(
     let counts = get(rest, &format!("/guilds/{guild}?with_counts=true")).await?;
     // Sanitize before the roster read: a missing/negative count is a failed
     // read and consumes no bot-floor listing budget.
-    let presence = sanitize_presence_count(counts["approximate_presence_count"].as_i64());
-    if presence.is_none() {
-        // Return before the roster read: a failed presence write consumes no
-        // bot-floor listing budget.
+    let Some(presence) = sanitize_presence_count(counts["approximate_presence_count"].as_i64())
+    else {
         tracing::warn!(job = "presence_probe", "presence_probe_read_failed");
         return Ok(());
-    }
-    let last_floor_ms = presence_store::last_bot_floor_at(pool, guild)
-        .await
-        .map_err(|_| ErrorClass::Database)?
-        .and_then(|at| parse_iso_millis(&at));
-    let fresh_floor = if bot_floor_due(last_floor_ms, now_ms, BOT_FLOOR_MAX_AGE_MS) {
-        match bot_floor_scan(rest, guild).await {
-            Ok(scan) => Some(scan),
-            Err(_) => {
-                tracing::warn!(job = "presence_probe", "presence_probe_bot_floor_failed");
-                None
-            }
-        }
-    } else {
-        None
     };
-    let decision = decide_probe_cycle(presence, last_floor_ms, fresh_floor, now_ms);
-    let recorded =
-        presence_store::record_reading(pool, guild, decision, &format_iso_millis(now_ms))
+    let hourly_write =
+        presence_store::record_hourly_if_floor_current(pool, guild, presence, now_ms)
             .await
             .map_err(|_| ErrorClass::Database)?;
+    let (recorded, db_exchanges) = match hourly_write {
+        HourlyWrite::CurrentFloor { inserted } => (inserted, 1_u8),
+        HourlyWrite::CheckFloor { last_scan_at } => {
+            let last_floor_ms = last_scan_at.and_then(|at| parse_iso_millis(&at));
+            let fresh_floor = if bot_floor_due(last_floor_ms, now_ms, BOT_FLOOR_MAX_AGE_MS) {
+                match bot_floor_scan(rest, guild).await {
+                    Ok(scan) => Some(scan),
+                    Err(_) => {
+                        tracing::warn!(job = "presence_probe", "presence_probe_bot_floor_failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let decision = decide_probe_cycle(Some(presence), last_floor_ms, fresh_floor, now_ms);
+            let inserted =
+                presence_store::record_reading(pool, guild, decision, &format_iso_millis(now_ms))
+                    .await
+                    .map_err(|_| ErrorClass::Database)?;
+            (inserted, 2)
+        }
+    };
     if recorded {
-        tracing::info!(job = "presence_probe", "presence_probe_recorded");
+        tracing::info!(
+            job = "presence_probe",
+            db_exchanges,
+            "presence_probe_recorded"
+        );
     }
     Ok(())
 }
