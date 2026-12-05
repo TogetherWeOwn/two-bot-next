@@ -403,6 +403,104 @@ async fn cancelled_guild_purge_keeps_guild_rows() {
     db.close().await.unwrap();
 }
 
+/// Block until a backend of this test database waits on a lock while running a
+/// statement that starts with `prefix`.
+async fn wait_for_lock_wait(pool: &PgPool, prefix: &'static str) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE $1 || '%')",
+        )
+        .bind(prefix)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no backend waited on a lock in `{prefix}`");
+}
+
+/// A rejoin ordered before the drain's deletes cancels the purge even while its
+/// queue DELETE waits behind the Execute pass's table lock; a rejoin after the
+/// commit changes nothing already purged.
+#[tokio::test]
+async fn rejoin_during_held_execute_pass_fences_the_purge() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GONE_GUILD)
+        .bind(MEMBER)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
+         VALUES ($1, to_char(now() - interval '31 days', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 10, NULL)",
+    )
+    .bind(GUILD_A)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
+
+    // Hold the pass: its presence DELETE waits on this row lock after the
+    // pass has already taken its table locks.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM presence_probe WHERE guild_id = $1 FOR UPDATE")
+        .bind(GUILD_A)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let pass_pool = pool.clone();
+    let pass = tokio::spawn(async move { run_retention(&pass_pool, RetentionMode::Execute).await });
+    wait_for_lock_wait(pool, "DELETE FROM presence_probe").await;
+    let rejoin_pool = pool.clone();
+    let rejoin = tokio::spawn(async move { cancel_guild_purge(&rejoin_pool, GONE_GUILD).await });
+    wait_for_lock_wait(pool, "DELETE FROM retention_guild_purge_queue").await;
+    holder.rollback().await.unwrap();
+
+    let report = pass.await.unwrap().unwrap();
+    assert!(
+        rejoin.await.unwrap().unwrap(),
+        "the rejoin must still dequeue the guild after the pass"
+    );
+    assert_eq!(report.guild_rows_purged, 0, "got {report:?}");
+    assert_eq!(report.guild_purges_failed, 0, "got {report:?}");
+    assert_eq!(
+        count(
+            pool,
+            "SELECT count(*) FROM members WHERE guild_id = '333333333333333333'"
+        )
+        .await,
+        1,
+        "a rejoin ordered before the drain must leave every guild row intact"
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        0
+    );
+
+    // Rejoin after commit: a purge already committed is not undone.
+    assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert!(report.guild_rows_purged > 0, "got {report:?}");
+    assert!(!cancel_guild_purge(pool, GONE_GUILD).await.unwrap());
+    assert_eq!(
+        count(
+            pool,
+            "SELECT count(*) FROM members WHERE guild_id = '333333333333333333'"
+        )
+        .await,
+        0,
+        "a rejoin after commit changes nothing already purged"
+    );
+    db.close().await.unwrap();
+}
+
 /// A user deletion request completes in under 72 hours and yields a receipt.
 #[tokio::test]
 async fn user_deletion_request_completes_within_72h_and_yields_receipt() {
