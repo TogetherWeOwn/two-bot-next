@@ -7,7 +7,7 @@ channel only. It retains the announcements and configured-guild gates, but an
 automation pause does not block this read. No new role grants are required.
 
 `/lfg-find` gives members the same private list and jump links in `TWO_LFG_PILOT_CHANNEL_ID` after checking View Channel and Read Message History. Continue with `/lfg-find cursor:<token>`.
-The binding is limited to the TWO and staging bot/guild pairs. Clear it and verify the guild registry after the protected restart to disable the pilot.
+The binding is limited to the TWO and staging bot/guild pairs. The gateway publishes the pilot commands. The standalone command CLI omits them and applying its registry can withdraw them. To disable the pilot, clear the binding and verify the gateway-published registry after the protected restart.
 Pilot organizer commands still require Manage Events. Close and signup check the stored channel, and signup checks the message ID.
 
 Only open posts with a confirmed, canonical Discord message identity are listed.

@@ -775,7 +775,10 @@ async fn closed_pool() -> sqlx::PgPool {
 #[tokio::test]
 async fn regular_member_finds_and_joins_the_original_pilot_post() {
     with_database(|pool| Box::pin(async move {
-        let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
+        let mock = MockRest::with_responder(|request| match request.method.as_str() {
+            "PATCH" => ScriptedResponse::json(200, json!({"id": "8000"})),
+            _ => ScriptedResponse::status(204),
+        }).await;
         let dormant = pilot_runtime(closed_pool().await, &mock, None);
         let event = serde_json::from_value(pilot_slash(7500, "lfg-find", CHANNEL, PILOT_VIEW)).expect("dormant interaction");
         assert!(!dormant.router.publish_set(&[]).expect("dormant registry").iter().any(|def| def.name == "lfg-find"));
@@ -802,8 +805,7 @@ async fn regular_member_finds_and_joins_the_original_pilot_post() {
         assert!(content.contains(&format!("https://discord.com/channels/{LIVE_GUILD_ID}/{CHANNEL}/8000")));
         assert!(!content.contains("HIDDEN_OTHER_CHANNEL"));
         invoke_pilot(&runtime, pilot_slash(7502, "lfg-list", CHANNEL, PILOT_VIEW)).await;
-        let requests = mock.requests();
-        assert_eq!(body(requests.last().expect("staff list refusal"))["data"]["content"], two_bot_core::router::MANAGE_EVENTS_REQUIRED);
+        assert_eq!(body(mock.requests().last().expect("staff list refusal"))["data"]["content"], two_bot_core::router::MANAGE_EVENTS_REQUIRED);
         let denied = [("5555", PILOT_VIEW), (CHANNEL, Permissions::READ_MESSAGE_HISTORY), (CHANNEL, Permissions::VIEW_CHANNEL)];
         for (offset, (channel, permissions)) in denied.into_iter().enumerate() {
             invoke_pilot(&runtime, pilot_slash(7510 + offset as u64, "lfg-find", channel, permissions)).await;
