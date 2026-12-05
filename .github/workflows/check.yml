@@ -3745,40 +3745,20 @@ jobs:
       # exporting RUSTC_WRAPPER, which would change the existing cache key.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
+        continue-on-error: true
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
           workspaces: fuzz
           cache-targets: 'false'
-          # Exercise the locked source bootstrap during draft timing runs.
-          cache-bin: ${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && !github.event.pull_request.draft && 'true' || 'false' }}
+          cache-bin: ${{ steps.fuzz_cache_ready.outputs.enabled == 'true' }}
           save-if: ${{ github.event_name == 'push' }}
       - name: Enable fuzz compiler cache
         if: steps.fuzz_cache_ready.outputs.enabled == 'true'
         shell: bash
         run: printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
       - name: Install pinned cargo-fuzz
-        env:
-          SCCACHE_RECACHE: '1' # Force a cold compile for this temporary benchmark.
         run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Record cold cargo-fuzz bootstrap cache statistics
-        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
-        shell: bash
-        run: |
-          if ! timeout 10s sccache --show-stats; then
-            echo '::warning::compiler cache statistics unavailable'
-          fi
-          timeout 10s sccache --zero-stats
-      - name: Repeat locked cargo-fuzz bootstrap with a warm compiler cache
-        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
-        run: cargo install cargo-fuzz --version 0.13.2 --locked --force
-      - name: Record warm cargo-fuzz bootstrap cache statistics
-        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
-        shell: bash
-        run: |
-          if ! timeout 10s sccache --show-stats; then
-            echo '::warning::compiler cache statistics unavailable'
-          fi
       # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
       # root lockfile) is this gate's version inventory. `--locked` fails the
       # required job instead of silently resolving fresh crates.io versions.

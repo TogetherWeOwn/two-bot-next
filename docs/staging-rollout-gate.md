@@ -630,6 +630,8 @@ merge or an unverified deployment is not `t0`.
    retained for 30 days. For a current source, wait for the full check to
    finish before dispatching. If a partial rerun omitted the producer, rerun
    all jobs on that same push so the latest attempt publishes its own archive.
+   An authorized prior-source pin can use its guarded source build when the
+   authenticated attempt inventory shows the archive is absent or expired.
    The deploy fails before any staging mutation if admission fails.
 2. Snapshot the existing application named `two-bot-next-twobotcontainer-staging`,
    its Durable Object namespace and rollout IDs. An absent or ambiguous

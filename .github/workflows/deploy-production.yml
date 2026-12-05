@@ -2,12 +2,11 @@ name: deploy-production
 run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.release_plan_run_id != '' && format('attendance release plan {0}', inputs.release_plan_run_id) || 'deploy-production' }}
 
 # Production deploy and rollback, plus automatic promotion of green staging.
-# Triggers: manual dispatch, a completed deploy-staging or check run on main
+# Triggers: manual dispatch, a completed deploy-staging run on main
 # (`workflow_run`), and a daily schedule backstop. Never runs on push or
-# pull_request. Staging and CI finish in either order on the same main SHA
-# (10-20: staging green 12:17Z, check.yml 12:40Z), so both completions
-# notify: whichever finishes last promotes, the earlier one skips green
-# (`ci-pending` / `staging-pending`). An automatic run promotes exactly what a manual dispatch with
+# pull_request. For new source, staging admits the completed exact-main CI
+# build before deployment. The daily backstop retries if a newer CI attempt
+# is pending at promotion time. An automatic run promotes what a manual dispatch with
 # an empty `sha` would: the commit of the latest successful deploy-staging
 # run on main (merges supersede pending staging deploys, so the newest main
 # SHA is rarely staged), after a 30-minute soak past the staging-green time.
@@ -58,7 +57,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/he
 # docs/production-deploy.md.
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] promotion notifier only: the guard re-resolves the SHA from the API and refuses unless it is on origin/main with green ci-ok, worker check and a successful deploy-staging run, in the protected production Environment
-    workflows: [deploy-staging, check]
+    workflows: [deploy-staging]
     types: [completed]
     branches: [main]
   # Daily backstop: promotes a staged-then-soaked commit the workflow_run
@@ -194,10 +193,7 @@ jobs:
           WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WORKFLOW_RUN_UPDATED_AT: ${{ github.event.workflow_run.updated_at }}
-          # Which workflow completed (deploy-staging or check) and the event
-          # that started it: a check run counts only when it ran on a push.
           WORKFLOW_RUN_PATH: ${{ github.event.workflow_run.path }}
-          WORKFLOW_RUN_EVENT: ${{ github.event.workflow_run.event }}
           # Promotion hold with expiry (repo/org variable, ISO-8601 UTC):
           # automatic runs skip green while now is before it. Empty means
           # no hold. Manual dispatch ignores it.
@@ -232,10 +228,6 @@ jobs:
           skip = ""
           soak_seconds = 0
           staging_conclusion = ""
-          # The completed workflow behind a workflow_run trigger: "check"
-          # (check.yml on main) or "staging" (deploy-staging, the default).
-          trigger = ""
-          ci_trigger_sha = ""
           sha = os.environ.get("SHA", "").strip().lower()
           version = os.environ.get("ROLLBACK", "").strip().lower()
           image = os.environ.get("IMAGE", "").strip()
@@ -253,28 +245,13 @@ jobs:
                       print("::error::Refusing production run: "
                             "the completed staging run carries no verifiable head SHA")
                       sys.exit(1)
-                  run_conclusion = os.environ.get("WORKFLOW_RUN_CONCLUSION", "")
-                  run_path = os.environ.get("WORKFLOW_RUN_PATH", "").strip()
-                  trigger = "check" if run_path.split("@")[0] == ".github/workflows/check.yml" else "staging"
-                  if trigger == "staging":
-                      staging_conclusion = run_conclusion
-                      if staging_conclusion != "success":
-                          skip = "staging-not-green"
-                          sha = run_sha
-                  elif run_conclusion != "success":
-                      # A red CI completion promotes nothing; its SHA can
-                      # never pass the ci-ok gate below anyway.
-                      skip = "ci-not-green"
+                  if os.environ.get("WORKFLOW_RUN_PATH", "").split("@")[0] != ".github/workflows/deploy-staging.yml":
+                      print("::error::Refusing production run: unexpected workflow completion")
+                      sys.exit(1)
+                  staging_conclusion = os.environ.get("WORKFLOW_RUN_CONCLUSION", "")
+                  if staging_conclusion != "success":
+                      skip = "staging-not-green"
                       sha = run_sha
-                  elif os.environ.get("WORKFLOW_RUN_EVENT", "") != "push":
-                      # Only main's push CI vouches for a commit; a PR run
-                      # from a branch that happens to be named main does not.
-                      skip = "ci-not-push"
-                      sha = run_sha
-                  else:
-                      # Green push CI: promote only when its SHA is the
-                      # latest successful staging deploy (resolved below).
-                      ci_trigger_sha = run_sha
                   # A green completion promotes the LATEST successful staging
                   # deploy (the empty-sha path below), never the triggering
                   # run's SHA: a re-run of an older staging run must not
@@ -451,13 +428,6 @@ jobs:
                   refuse("no successful deploy-staging run on main to promote")
               sha = selected_source.strip().lower()
               print(f"Promoting the latest successful staging deploy: {sha}")
-              if ci_trigger_sha and sha != ci_trigger_sha:
-                  # CI finished before staging did (or for a commit staging
-                  # superseded): the staging completion, or that commit's own
-                  # CI completion, promotes instead. Never a failure.
-                  print(f"CI-triggered SHA {ci_trigger_sha} is not the latest staged {sha}")
-                  skip = "staging-pending"
-                  sha = ci_trigger_sha
           if not re.fullmatch(r"[0-9a-f]{40}", sha):
               # Accept an unambiguous 7-39 character hex prefix: resolve it to
               # the full commit via the commits API, then run every downstream
@@ -561,16 +531,7 @@ jobs:
               sys.exit(0)
 
           if skip:
-              # A completed-but-unsuccessful trigger, or CI that finished
-              # before staging, promotes nothing: the run stays green without
-              # touching any API beyond this point.
-              skip_green(skip, {
-                  "staging-not-green": f"the triggering deploy-staging run concluded `{staging_conclusion}`, not success",
-                  "ci-not-green": "the triggering check.yml run did not succeed",
-                  "ci-not-push": "the triggering check.yml run was not a push to main",
-                  "staging-pending": "CI finished on a commit that is not the latest successful staging deploy; "
-                                     "the staging completion promotes it",
-              }.get(skip, skip))
+              skip_green(skip, f"the triggering deploy-staging run concluded `{staging_conclusion}`, not success")
 
           # compare/{sha}...main is `ahead` or `identical` exactly when main
           # contains the SHA, i.e. the SHA is an ancestor of origin/main.
@@ -620,9 +581,7 @@ jobs:
               ):
                   refuse("could not verify the latest check.yml attempt; failing closed")
               if pending_skips and current.get("status") != "completed":
-                  # Staging finished before CI: CI's own completion triggers
-                  # this workflow again and promotes. Never a failure.
-                  skip_green("ci-pending", "check.yml is still running on this SHA; its completion promotes it")
+                  skip_green("ci-pending", "check.yml is still running on this SHA; the daily backstop retries")
               if current.get("status") != "completed" or current.get("conclusion") != "success":
                   refuse(f"check.yml latest run/attempt has no successful completed verdict on {sha}")
               return current
@@ -2006,9 +1965,15 @@ jobs:
           python3 ../tooling/scripts/bot_promotion.py admit --sha "$SHA" \
             --run-id "$STAGING_RUN_ID" --attempt "$STAGING_ATTEMPT" \
             --account-id "$CLOUDFLARE_ACCOUNT_ID" --out "$RUNNER_TEMP/bot-promotion" "${approved[@]}"
-      # The production event ID is recorded separately. Promoted Rust bytes
-      # retain their original staging build/deploy stamps; only the explicitly
-      # authorized live-SHA recovery path builds a fresh image.
+      - name: Admit the tested main CI runtime archive for live-SHA recovery
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 ../tooling/scripts/deploy_runtime_image.py --sha "$SHA" --recovery \
+            --context "$RUNNER_TEMP/production-runtime-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      # The production event ID is recorded separately. The promoted image
+      # retains its original staging build/deploy stamps.
       - name: Render the production deploy config with build identity
         if: env.MODE == 'deploy'
         run: | # zizmor: ignore[github-env] fixed RUNNER_TEMP path only; no trigger, input or API data reaches GITHUB_ENV here
@@ -2017,6 +1982,11 @@ jobs:
           artifact_arg=()
           if [ "$ALLOW_UNSTAGED" != "true" ]; then
             artifact_arg=(--artifact "$RUNNER_TEMP/bot-promotion/admitted.json")
+          else
+            context="$RUNNER_TEMP/production-runtime-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if [ -f "$context/Dockerfile" ]; then
+              artifact_arg=(--image-context "$context")
+            fi
           fi
           if [ "${ENABLE_STATBOT_CAPTURE:-false}" = true ]; then
             artifact_arg+=(--enable-statbot-capture)
@@ -2026,8 +1996,7 @@ jobs:
             --sha "$SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
             --deploy-id "$DEPLOY_ID" "${artifact_arg[@]}"
           if [ "$ALLOW_UNSTAGED" = "true" ]; then
-            # Recovery uses its own source, never an artifact or certification.
-            # Package it before the shared no-bundle deployment step.
+            # Bundle the guarded live source before the no-bundle deployment.
             npx --no-install wrangler deploy --config "$config" --env production \
               --dry-run --containers-rollout=none --outdir "$RUNNER_TEMP/recovery-modules"
             python3 - "$config" "$RUNNER_TEMP/recovery-modules" <<'PY'

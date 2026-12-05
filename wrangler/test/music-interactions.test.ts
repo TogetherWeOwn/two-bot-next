@@ -66,13 +66,14 @@ const click = (overrides: Record<string, unknown> = {}) => ({
 const PING = { type: 1, application_id: APP };
 
 test("Lyrics is flag-gated and defers a private reply before the session reads playback", async (t) => {
-  const { send, env, presses } = await endpoint(t);
+  const { send, env, presses, fetch } = await endpoint(t);
   const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
   const unavailable = (await send(payload)).json;
   assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
     embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
   assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
   assert.equal(presses.length, 0);
+  assert.equal(fetch.mock.callCount(), 0);
   env.TWO_MUSIC_LYRICS_ENABLED = "1";
   assert.deepEqual((await send(payload)).json, { type: 5, data: { flags: 64 } });
   assert.equal(presses[0]?.customId, LYRICS_ID);
@@ -406,6 +407,48 @@ test("GuildMusic returns the initial fallback outcome when playback status fails
   await Promise.all(pending);
   assert.deepEqual(edits, [[APP, TOKEN, "Lyrics unavailable right now"]]);
   assert.deepEqual(lookups, []);
+});
+
+test("a live lyrics takedown replaces the original Discord embed and ends the view", { timeout: 5_000 }, async (t) => {
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const track = "01234567-abcd-0000-0000-000000000001";
+  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
+    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const playback = () => Response.json({ current: track, position_ms: now - start });
+  let reads = 0;
+  const { music, pending } = guild(t, status(500), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
+    MUSIC_BOT: { getByName: () => ({ command: playback, lyricPosition: () => { reads++; return playback(); } }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: new DiscordFollowups({} as ExecutionContext, {}),
+  });
+  const requests: (string | null)[] = [];
+  const edits: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init: RequestInit) => {
+    if (String(input) === `https://nntune.com/v1/tracks/${track}/lyrics`) {
+      requests.push(new Headers(init.headers).get("if-none-match"));
+      return requests.length === 1
+        ? Response.json(lyrics, { headers: { etag: '"fixture"', "cache-control": "max-age=86400" } })
+        : Response.json({ error: "lyrics_removed" }, { status: 404 });
+    }
+    assert.equal(String(input), `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`);
+    assert.equal(init.method, "PATCH");
+    edits.push(JSON.parse(String(init.body)));
+    now = start + 60_000;
+    return new Response(null, { status: 204 });
+  });
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  await music.lyricView({ ...PRESS, customId: LYRICS_ID }, TOKEN);
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.deepEqual(requests, [null, '"fixture"']);
+  assert.deepEqual(edits, ["**Now** Opening", "No lyrics for this song"].map((description) => ({
+    embeds: [{ description }], allowed_mentions: { parse: [] },
+  })));
+  assert.equal(reads, 2);
 });
 
 test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps history replies private", async (t) => {

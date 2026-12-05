@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Catalogue } from "./index.ts";
 import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
@@ -15,6 +16,8 @@ export { SNOWFLAKE } from "./discord-ids.ts";
 
 export interface MusicEnv extends LyricsEnv {
   DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
+  CATALOGUE: DurableObjectNamespace<Catalogue>;
+  MUSIC_SIMILAR_AUTOPLAY?: string;
   LISTENBRAINZ_TOKEN?: string;
   MUSIC_HISTORY?: string;
   MUSIC_DJ_ROLE_ID?: string;
@@ -52,6 +55,7 @@ function fail(reason: string): never {
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
 type AutoplayMode = "off" | "similar" | "radio";
+type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
@@ -705,22 +709,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       autoplay_mode, accent: row.accent };
   }
 
-  autoplayRevision(identity: number, epoch: number): number | null {
-    return this.#autoplayRevision(identity, epoch, Date.now() + 1);
+  autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
+    return this.#autoplayRevision(identity, epoch, Date.now() + 1, mode);
   }
 
-  #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
+  #autoplayRevision(identity: number, epoch: number, expires: number, mode: ActiveAutoplay): number | null {
+    if (mode !== "radio" && (mode !== "similar" || this.env.MUSIC_SIMILAR_AUTOPLAY !== "1")) return null;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
-    // Similar has no candidates until the local catalogue picker is wired.
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING.radio)[0]?.revision ?? null;
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING[mode])[0]?.revision ?? null;
   }
 
-  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, mode: ActiveAutoplay = "radio"): number | null {
     this.#bind(guild);
     const expires = Date.now() + AUTOPLAY_TURN_MS;
     if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
-      || this.#autoplayRevision(identity, epoch, expires) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+      || this.#autoplayRevision(identity, epoch, expires, mode) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
     return expires;
   }

@@ -16,6 +16,7 @@
   },
   "routes": [
     {"name": "rank", "allow": "*"},
+    {"name": "next-event", "allow": "*"},
     {"name": "leaderboard", "allow": "*"},
     {"name": "help", "allow": "*"},
     {"name": "privacy", "allow": "*"},

@@ -79,6 +79,11 @@ enum Control {
     ReserveAutoplay {
         confirmation: Confirmation,
     },
+    CommitSimilar {
+        queue_revision: u64,
+        recording_mbid: String,
+        duration_ms: u64,
+    },
     Enqueue {
         recording_mbid: String,
         duration_ms: u64,
@@ -359,6 +364,24 @@ impl Session {
             Control::Status => return Ok(()),
             Control::Card { .. } | Control::ReserveAutoplay { .. } => {
                 return Err(StatusCode::BAD_REQUEST)
+            }
+            Control::CommitSimilar {
+                queue_revision,
+                recording_mbid,
+                duration_ms,
+            } => {
+                let track = Track {
+                    recording_mbid,
+                    duration: Duration::from_millis(duration_ms),
+                };
+                music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
+                if self.autoplay_revision() != Some(queue_revision)
+                    || self.queue.commit_autoplay(queue_revision, track).is_none()
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                self.accept_current();
+                self.attribution = None;
             }
         }
         self.activity = Instant::now();
@@ -874,6 +897,9 @@ async fn control(
     if let Control::ReserveAutoplay { confirmation } = command {
         shared.lock()?.reserve(&confirmation)?;
         return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if matches!(command, Control::CommitSimilar { .. }) && expires.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
     }
     let mut session = loop {
         let settled = shared.settled.notified();
