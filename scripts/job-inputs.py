@@ -31,6 +31,8 @@ Job map (each a pure function of the changed paths):
   own inputs (the nextest profile, the reusable lane or the flake-ledger
   parser). It never follows the full plan: other changes leave it to the
   weekly run, because the coverage sweep already runs the same tests.
+- ``fuzz`` selects the fuzz workspace and its local inputs. The workflow
+  applies this affected-only decision to drafts; ready PRs run the lane.
 
 Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
 - Rust tests read a pinned doc set by content (parity/cutover/commands/
@@ -91,8 +93,9 @@ DB_COMPAT = "db-compat"
 MIGRATIONS = "migrations"
 WORKFLOW_FIXTURES = "workflow-fixtures"
 NEXTEST = "nextest"
+FUZZ = "fuzz"
 OUTPUTS = (RUST, WORKER, PARITY, SUPPLY, DOCS, VOICE, DB_COMPAT, MIGRATIONS, WORKFLOW_FIXTURES,
-           NEXTEST)
+           NEXTEST, FUZZ)
 ALL_JOBS = frozenset({RUST, WORKER, PARITY, SUPPLY})
 NO_JOBS = frozenset()
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -248,6 +251,19 @@ NEXTEST_INPUTS = frozenset({
     ".github/workflows/reusable-rust-nextest.yml",
     "scripts/ci/flake_ledger.py",
 })
+
+# fuzz/Cargo.toml starts a separate workspace, but its local dependencies
+# inherit the root manifest and embed files from sql/. Exclude only the
+# known unrelated crate trees; the offline fixture checks fuzz/Cargo.lock
+# so a new local dependency cannot silently invalidate these exclusions.
+FUZZ_UNRELATED_CRATES = frozenset({
+    "music-audio", "music-nntune", "music-worker", "music-worker-dave",
+    "testsupport", "voice-probe",
+})
+FUZZ_UNRELATED_PREFIXES = (
+    "docs/", "scripts/", "tests/voice_templates/", "wrangler/",
+    *(f"crates/{crate}/" for crate in sorted(FUZZ_UNRELATED_CRATES)),
+)
 
 # Repo chrome no test suite reads. Source policy such as the Gitleaks
 # configuration and Dependabot settings uses the full default.
@@ -412,6 +428,7 @@ VOICE_EXACT = frozenset({
     ".github/workflows/deploy-staging.yml",
     ".github/workflows/voice-synthetic.yml",
     "scripts/job-inputs.py",
+    "scripts/staging_voice_smoke.py",
     "scripts/staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",
@@ -446,6 +463,21 @@ def db_compat_selected(paths):
                             "crates/cutover/src/db.rs", "crates/cutover/src/staging_migrate.rs",
                             "crates/store/src/migrations.rs", "crates/store/src/pool.rs",
                             "crates/bot/src/database_roles_cli.rs", "crates/store/src/web.rs"}):
+            return True
+    return False
+
+
+def fuzz_selected(changed, uncertain):
+    """Keep the complete lane unless the diff has only known unrelated paths."""
+    if uncertain or not changed:
+        return True
+    for path in changed:
+        parts = Path(path).parts
+        if (parts[-1] in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
+                or ".cargo" in parts or path in SELECTOR_EXACT):
+            return True
+        if (path not in SKIP_EXACT and path != "fuzz/README.md"
+                and not path.startswith(FUZZ_UNRELATED_PREFIXES)):
             return True
     return False
 
@@ -558,10 +590,12 @@ def draft_can_defer_sbom(root, base, head, changed, uncertain):
 def workflow_selection(changed, uncertain):
     jobs = selection(changed, uncertain)
     nextest = any(path in NEXTEST_INPUTS for path in (*changed, *uncertain))
+    fuzz = fuzz_selected(changed, uncertain)
     full = (bool(uncertain) or not changed
             or any(classify(path) == ALL_JOBS for path in changed))
     if full:
-        return {job: nextest if job == NEXTEST else job != DOCS or jobs[DOCS] for job in OUTPUTS}
+        return ({job: job != DOCS or jobs[DOCS] for job in OUTPUTS}
+                | {NEXTEST: nextest, FUZZ: fuzz})
 
     jobs[VOICE] = voice_selected(changed)
     jobs[DB_COMPAT] = jobs[MIGRATIONS] = db_compat_selected(changed)
@@ -572,6 +606,7 @@ def workflow_selection(changed, uncertain):
         not is_docs(path) or Path(path).suffix != ".md" or path == "docs/ci-speed-rollout.md"
         for path in changed)
     jobs[NEXTEST] = nextest
+    jobs[FUZZ] = fuzz
     return jobs
 
 

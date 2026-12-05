@@ -1,6 +1,7 @@
 """Offline contracts for the coverage partition runner, planner layout and legs step."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +26,7 @@ def load(name, path):
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
 planner = load("plan_coverage_shards", "scripts/ci/plan-coverage-shards.py")
 merge = load("merge_coverage_shards", "scripts/ci/merge-coverage-shards.py")
+tree_reuse = load("tree_reuse", "scripts/ci/tree_reuse.py")
 
 # A libtest stand-in: --list (FAKE_SILENT_LIST drops the summary), --exact, --ignored, substring
 # --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
@@ -195,6 +197,43 @@ class RunnerExecutionTests(unittest.TestCase):
 
 
 class PlannerExecutionTests(unittest.TestCase):
+    def test_workflow_groups_the_full_inventory_by_event(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/check.yml").read_text())
+        [step] = [step for step in workflow["jobs"]["coverage-plan"]["steps"]
+                  if step.get("id") == "plan"]
+        full_legs = [leg["id"] for leg in planner.FULL_LEGS]
+        dedicated = [leg for leg in full_legs if leg not in planner.SWEEP_LEGS]
+        for event in ("pull_request", "push", "merge_group", "workflow_dispatch", "schedule"):
+            is_pr = event == "pull_request"
+            partitions = 2 if is_pr else 8
+            with tempfile.TemporaryDirectory() as temp, self.subTest(event=event):
+                root = Path(temp)
+                (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+                output = root / "outputs"
+                env = dict(os.environ, PLAN_EVENT=event, PLAN_FULL=str(is_pr).lower(),
+                           PLAN_BASE="HEAD", PLAN_HEAD="HEAD", PLAN_REF="refs/heads/main",
+                           SWEEP_PARTITIONS=step["env"]["SWEEP_PARTITIONS"], GITHUB_OUTPUT=str(output))
+                proc = subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                shards = json.loads(outputs["matrix"])["include"]
+                expected = [
+                    f"sweep-nonignored:{index}/{partitions} sweep-ignored:{partitions - 1 - index}/{partitions}"
+                    for index in range(partitions)
+                ] + ["sweep-extras"]
+                groups = [dedicated] if is_pr else [dedicated[::2], dedicated[1::2]]
+                expected.extend(" ".join(group) for group in groups)
+                self.assertEqual(shards, [{"shard_index": i, "legs": legs}
+                                          for i, legs in enumerate(expected)])
+                self.assertEqual(json.loads(outputs["archive-matrix"])["include"], [] if is_pr else shards[1:3])
+                self.assertEqual(outputs["widened"], "true")
+                self.assertEqual(outputs["legs"].split(), full_legs)
+                self.assertEqual(int(outputs["expected-shards"]), 4 if is_pr else 11)
+                if is_pr:
+                    self.assertEqual(len(shards), tree_reuse.PR_SHARDS)
+                merge.check_leg_tokens(entry["legs"] for entry in shards)
+
     def test_full_plan_splits_both_sweeps_into_paired_partitions(self):
         result = planner._full_plan(2, "test")
         shards = planner.execution_shards(result, 6)

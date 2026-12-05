@@ -17,6 +17,7 @@ import runpy
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -395,8 +396,9 @@ class SelectionTests(unittest.TestCase):
                       ["docs/guide.md", "unknown/input.bin"]):
             with self.subTest(paths=paths):
                 selection = inputs.workflow_selection(paths, [])
-                self.assertEqual({job for job, selected in selection.items() if selected} - {DOCS},
-                                 set(inputs.OUTPUTS) - {DOCS, inputs.NEXTEST})
+                self.assertEqual({job for job, selected in selection.items() if selected}
+                                 - {DOCS, inputs.FUZZ},
+                                 set(inputs.OUTPUTS) - {DOCS, inputs.NEXTEST, inputs.FUZZ})
 
     def test_nextest_follows_only_its_own_inputs(self):
         # The full plan never drags in the 13-minute nextest lane; a change,
@@ -410,6 +412,13 @@ class SelectionTests(unittest.TestCase):
                       ["scripts/ci/test_workflows.py"], ["docs/guide.md"], ["Cargo.lock"]):
             with self.subTest(paths=paths):
                 self.assertFalse(inputs.workflow_selection(paths, [])[inputs.NEXTEST])
+
+    def test_fuzz_crate_exclusions_are_outside_the_locked_dependency_graph(self):
+        lock = tomllib.loads((ROOT / "fuzz/Cargo.lock").read_text())
+        local_packages = {pkg["name"] for pkg in lock["package"] if "source" not in pkg}
+        for crate in inputs.FUZZ_UNRELATED_CRATES:
+            manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
+            self.assertNotIn(manifest["package"]["name"], local_packages)
 
     def test_docs_keeps_real_consumers_and_sql_keeps_migration_lanes(self):
         docs = inputs.workflow_selection(["docs/production-deploy.md"], [])
@@ -450,6 +459,71 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", label)
         return self.git("rev-parse", "HEAD")
+
+    def select_jobs(self, base, head, merge, **mode):
+        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        output = self.root / ".git/selector-outputs"
+        output.write_text("")
+        env = {**os.environ, "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+               "FULL_SUITE": "false", "REUSE": "false", "BASE_SHA": base,
+               "HEAD_SHA": head, "MERGE_SHA": merge, "RUNNER_TEMP": str(self.root),
+               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output), **mode}
+        run = subprocess.run(["bash", "-e", "-c", script], cwd=self.root, env=env,
+                             capture_output=True, text=True, timeout=5)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_fuzz_selection_on_git_candidates(self):
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        source = (ROOT / "scripts/job-inputs.py").read_text()
+        selector.write_text(source)
+        base = self.commit("trusted base selector")
+        for relative, expected in (
+            ("fuzz/fuzz_targets/helix_token.rs", "true"),
+            ("fuzz/corpus/helix_token/seed", "true"),
+            ("fuzz/Cargo.toml", "true"),
+            ("crates/music-audio/Cargo.toml", "true"),
+            ("crates/store/migrations/0001_init.sql", "true"),
+            ("crates/sqlx/src/lib.rs", "true"),
+            ("sql/database_roles.sql", "true"),
+            (".github/scripts/install-rust-toolchain.sh", "true"),
+            ("unknown/new-input", "true"),
+            ("scripts/maintenance.py", "false"),
+            ("crates/music-audio/src/lib.rs", "false"),
+        ):
+            with self.subTest(path=relative):
+                self.git("switch", "-q", "--detach", base)
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n")
+                head = self.commit("change one input")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", head, "-m", "candidate")
+                merge = self.git("rev-parse", "HEAD")
+                self.assertEqual(self.select_jobs(base, head, merge)["fuzz"], expected)
+
+        # Unrelated Rust changes still run the other Rust lanes.
+        self.assertEqual(self.select_jobs(base, head, merge)["rust"], "true")
+        for mode in ({"PR_DRAFT": "false"}, {"PR_DRAFT": ""}, {"EVENT_NAME": "schedule"},
+                     {"EVENT_NAME": "workflow_dispatch"}, {"MERGE_SHA": head}):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.select_jobs(base, head, merge, **mode)["fuzz"], "true")
+        self.assertEqual(self.select_jobs(base, head, merge, EVENT_NAME="push", REUSE="true")["fuzz"], "false")
+
+        self.git("switch", "-q", "--detach", base)
+        selector.write_text(source.replace('if __name__ == "__main__":',
+                                           'OUTPUTS = OUTPUTS[:-1]\n\nif __name__ == "__main__":'))
+        legacy = self.commit("base selector without a fuzz output")
+        (self.root / "guide.md").write_text("unrelated docs\n")
+        head = self.commit("unrelated draft")
+        self.git("switch", "-q", "--detach", legacy)
+        self.git("merge", "-q", "--no-ff", head, "-m", "candidate with old base")
+        plan = self.select_jobs(legacy, head, self.git("rev-parse", "HEAD"))
+        self.assertEqual(plan["fuzz"], "true")
+        self.assertEqual(plan["parity"], "false")
 
     def test_mutation_planner_uses_real_selector(self):
         planner = runpy.run_path(str(ROOT / ".github/scripts/mutation_scope.py"))
@@ -659,13 +733,6 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", mixed_head, "-m", "mixed candidate")
         mixed_merge = self.git("rev-parse", "HEAD")
 
-        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
-        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
-        script = textwrap.dedent(step.split("run: |\n", 1)[1])
-        output = self.root / "outputs"
-        env = {**os.environ, "EVENT_NAME": "pull_request", "FULL_SUITE": "true", "REUSE": "false",
-               "BASE_SHA": base, "RUNNER_TEMP": str(self.root),
-               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
         # A checkout-local copy cannot decide which suites run.
         for checkout, candidate, candidate_head, expected in (
             (merge, merge, head, "false"),
@@ -675,22 +742,20 @@ class GitCandidateSelectionTests(unittest.TestCase):
             with self.subTest(candidate=candidate, head=candidate_head):
                 self.git("switch", "-q", "--detach", checkout)
                 path.write_text("raise SystemExit('checkout selector must not run')\n")
-                output.write_text("")
-                run = subprocess.run(["bash", "-e", "-c", script], cwd=self.root,
-                                     env={**env, "MERGE_SHA": candidate, "HEAD_SHA": candidate_head},
-                                     capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                plan = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(plan.pop("full-suite"), expected, run.stdout)
+                plan = self.select_jobs(base, candidate_head, candidate, FULL_SUITE="true", PR_DRAFT="false")
+                self.assertEqual(plan.pop("full-suite"), expected)
                 self.assertEqual(tuple(plan), inputs.OUTPUTS)
+                self.assertEqual(plan[inputs.FUZZ], "true")
                 for lane in (RUST, WORKER, SUPPLY, inputs.MIGRATIONS, inputs.DB_COMPAT,
                              inputs.WORKFLOW_FIXTURES):
-                    self.assertEqual(plan[lane], expected, run.stdout)
+                    self.assertEqual(plan[lane], expected, lane)
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
         guide.write_text("original")
-        common = self.commit("common")
+        event_base = self.commit("event base")
+        guide.write_text("main advance shared with topic")
+        prior = self.commit("shared advance after event base")
         self.git("switch", "-qc", "topic")
         guide.write_text("edited")
         head = self.commit("docs change")
@@ -698,25 +763,59 @@ class GitCandidateSelectionTests(unittest.TestCase):
         migration = self.root / "crates/store/migrations/0500_fixture.sql"
         migration.parent.mkdir(parents=True)
         migration.write_text("-- fixture\n")
-        base = self.commit("migration on base")
+        candidate_base = self.commit("migration on candidate base")
         self.git("merge", "-q", "--no-ff", "topic", "-m", "candidate")
         merge = self.git("rev-parse", "HEAD")
-        changed, uncertain = inputs.git_changes(common, merge, self.root)
+        changed, uncertain = inputs.git_changes(prior, merge, self.root)
         self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.DB_COMPAT])
+        self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.FUZZ])
+        # Until the trusted event-base selector can verify a pair, the workflow
+        # falls back to the full plan, which also includes database compatibility.
+        with self.assertRaises(inputs.JobInputsError):
+            inputs.pr_comparison(self.root, event_base, head, merge)
 
-        # Exercise the actual identity check before the build and database work.
-        script = (ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+        # Exercise the actual identity and prior revision checks without building
+        # Rust or running the disposable database.
+        script = ((ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+                  + '\nprintf "%s\\n" "$prior_sha"\n')
         env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
-               "GITHUB_SHA": merge, "PR_BASE_SHA": base, "PR_HEAD_SHA": head}
-        for ref, expected in ((merge, 0), (head, 1)):
-            with self.subTest(ref=ref):
+               "GITHUB_SHA": merge, "PR_BASE_SHA": candidate_base, "PR_HEAD_SHA": head}
+        tree = self.git("rev-parse", f"{merge}^{{tree}}")
+        alternate = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                             "-m", "different candidate with the same parents")
+        advanced = self.git("commit-tree", tree, "-p", candidate_base, "-m", "newer main")
+        octopus = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                           "-p", event_base, "-m", "extra parent")
+        reversed_merge = self.git("commit-tree", tree, "-p", head, "-p", candidate_base,
+                                  "-m", "merge from the other side")
+        ambiguous = self.git("commit-tree", tree, "-p", merge, "-p", reversed_merge,
+                             "-m", "candidate with two merge bases")
+        wrong_candidate = "requires the exact two-parent candidate"
+        invalid_base = "requires the event base to be an ancestor"
+        for case, ref, overrides, failure in (
+            ("exact event base", merge, {}, None),
+            ("base advanced", merge, {"PR_BASE_SHA": event_base}, None),
+            ("wrong checkout", alternate, {}, wrong_candidate),
+            ("wrong head", merge, {"PR_HEAD_SHA": prior}, wrong_candidate),
+            ("unrelated base", merge, {"PR_BASE_SHA": head}, invalid_base),
+            ("rewound base", merge, {"PR_BASE_SHA": advanced}, invalid_base),
+            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, invalid_base),
+            ("non-merge candidate", head, {"GITHUB_SHA": head}, wrong_candidate),
+            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, wrong_candidate),
+            ("multiple merge bases", ambiguous, {"GITHUB_SHA": ambiguous, "PR_HEAD_SHA": reversed_merge},
+             "requires a unique merge base"),
+        ):
+            with self.subTest(case=case):
                 self.git("switch", "-q", "--detach", ref)
                 run = subprocess.run(["bash", "-c", script], cwd=self.root,
-                                     env=env, capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                self.assertEqual(migration.is_file(), expected == 0)
-                if expected:
-                    self.assertIn("checkout does not match the PR event merge", run.stderr)
+                                     env={**env, **overrides}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                if failure:
+                    self.assertIn(failure, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.stdout, f"{prior}\n")
+                    self.assertTrue(migration.is_file())
 
 
 class DocsIndexWiringTests(unittest.TestCase):
@@ -1136,10 +1235,8 @@ class WorkflowSurfaceTests(unittest.TestCase):
         self.assertIn("coverage-shard", merge)
 
     def test_fuzz_compile_lane_skips_at_the_job_level(self):
-        # Compile-only libFuzzer lane follows the same rust selector as the
-        # test lanes; ci-ok only accepts its skip when rust was deselected.
         head = self.job_text(self.text, "fuzz-compile").split("\n    steps:\n", 1)[0]
-        self.assertIn(f"\n    {self.LANE_GUARD}\n", head)
+        self.assertIn("\n    if: needs.job-inputs.outputs.fuzz != 'false'\n", head)
         self.assertIn("job-inputs", head)
         body = self.job_text(self.text, "fuzz-compile")
         self.assertIn("fuzz build", body)
@@ -1195,6 +1292,7 @@ class VoiceSelectionTest(unittest.TestCase):
             "tests/voice_templates/corpus.json",
             "Cargo.lock",
             "scripts/staging_voice_synthetic.py",
+            "scripts/staging_voice_smoke.py",
             "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",
             "scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py",
             "scripts/test_staging_voice_synthetic_owned_room_acceptance.py",

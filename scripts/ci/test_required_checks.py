@@ -131,7 +131,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("name"), "fuzz compile")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
+        self.assertEqual(job.get("if"), "needs.job-inputs.outputs.fuzz != 'false'")
         self.assertEqual(job.get("runs-on"), HEAVY_BLACKSMITH_RUNNER)
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
@@ -179,19 +179,37 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("FUZZ_COMPILE_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
 
     def test_fuzz_compiler_cache_is_scoped_and_advisory(self):
-        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        job = self.workflows["check.yml"]["jobs"]["fuzz-compile"]
+        steps = job["steps"]
         by_name = {step.get("name"): step for step in steps}
-        install = by_name["Start fuzz compiler cache"]
+        start = by_name["Start fuzz compiler cache"]
         probe = by_name["Check fuzz compiler cache availability"]
+        restore = by_name["Restore cargo cache"]
+        enable = by_name["Enable fuzz compiler cache"]
+        install = by_name["Install pinned cargo-fuzz"]
         compile_step = by_name["Compile-only fuzz build (no execution)"]
-        self.assertEqual(install["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
-        self.assertEqual(install["continue-on-error"], "true")
+        self.assertNotIn("RUSTC_WRAPPER", job["env"])
+        self.assertEqual(start["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(start["continue-on-error"], "true")
         self.assertEqual(probe["if"], "steps.fuzz_cache.outcome == 'success'")
-        self.assertIn('if timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertIn('if timeout 30s sccache "$stable_rustc" --print cfg', probe["run"])
+        self.assertIn('timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertEqual(restore["if"], start["if"])
+        self.assertTrue(restore["with"]["cache-bin"].startswith(
+            "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && "
+        ))
+        self.assertEqual(enable["if"], "steps.fuzz_cache_ready.outputs.enabled == 'true'")
+        self.assertIn("RUSTC_WRAPPER=sccache", enable["run"])
+        self.assertIn("SCCACHE_IGNORE_SERVER_IO_ERROR=1", enable["run"])
+        self.assertNotIn("if", install)
+        self.assertNotIn("continue-on-error", install)
         self.assertNotIn("if", compile_step)
         self.assertNotIn("continue-on-error", compile_step)
-        self.assertLess(steps.index(install), steps.index(probe))
-        self.assertLess(steps.index(probe), steps.index(compile_step))
+        self.assertLess(steps.index(start), steps.index(probe))
+        self.assertLess(steps.index(probe), steps.index(restore))
+        self.assertLess(steps.index(restore), steps.index(enable))
+        self.assertLess(steps.index(enable), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(compile_step))
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
@@ -558,6 +576,52 @@ class RequiredChecksReportTests(unittest.TestCase):
             with self.subTest(aggregator=name, job="job-inputs"):
                 self.assertEqual(self.run_aggregator(name, {"job-inputs": "failure"}), 1)
 
+    def test_evidence_refuses_cancelled_coverage_upstream(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        evidence = jobs["ci-evidence"]
+        self.assertIn("github.workflow_ref != ''", evidence["if"])
+        self.assertEqual(evidence["needs"], "ci-ok")
+        self.assertEqual(jobs["ci-ok"]["outputs"]["upstream-cancelled"],
+                         "${{ steps.aggregate.outputs.upstream-cancelled }}")
+        guard = evidence["steps"][0]
+        for condition in ("always()", "cancelled()", "needs.ci-ok.result == 'cancelled'",
+                          "needs.ci-ok.outputs.upstream-cancelled == 'true'"):
+            self.assertIn(condition, guard["if"])
+        for result, cancelled in (("cancelled", "true"), ("failure", "false")):
+            with self.subTest(result=result):
+                code, outputs, _ = self.aggregate("ci-ok", {"coverage-shard": result})
+                self.assertEqual(code, 1)
+                self.assertEqual(outputs["upstream-cancelled"], cancelled)
+        guard_result = subprocess.run(["bash", "-c", guard["run"]], capture_output=True, text=True, timeout=5)
+        self.assertEqual(guard_result.returncode, 1)
+        self.assertIn("upstream cancelled", guard_result.stdout)
+
+    def test_evidence_checks_publisher_inputs_before_running_it(self):
+        steps = self.workflows["check.yml"]["jobs"]["ci-evidence"]["steps"]
+        self.assertIn("/.github/scripts/pr_evidence.py", steps[1]["with"]["sparse-checkout"].splitlines())
+        publish = steps[-1]
+        self.assertEqual(publish["env"]["EVIDENCE_HEAD"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(publish["env"]["GH_TOKEN"], "${{ github.token }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / "summary"
+            summary.touch()
+            publisher = root / ".github/scripts/pr_evidence.py"
+            publisher.parent.mkdir(parents=True)
+            publisher.write_text("import sys\nassert sys.argv[1:] == ['publish']\nprint('published')\n")
+            gh = root / "gh"
+            gh.touch(mode=0o755)
+            env = {"PATH": f"{root}{os.pathsep}{os.defpath}", "GH_TOKEN": "fixture", "EVIDENCE_HEAD": "a" * 40,
+                   "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_STEP_SUMMARY": str(summary)}
+            for missing in (None, "GH_TOKEN", "EVIDENCE_HEAD", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_STEP_SUMMARY"):
+                with self.subTest(missing=missing):
+                    run = subprocess.run(
+                        ["bash", "-c", publish["run"]], cwd=root,
+                        env={k: v for k, v in env.items() if k != missing}, capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(run.returncode, int(missing is not None), run.stderr)
+                    self.assertIn("published" if missing is None else "ci-evidence requires", run.stdout)
+
     def test_container_inputs_is_an_always_run_gate_even_on_docs_only_changes(self):
         selector = self.workflows["check.yml"]["jobs"]["container-inputs"]
         self.assertNotIn("if", selector)
@@ -607,6 +671,19 @@ class RequiredChecksReportTests(unittest.TestCase):
             for result in ("", "cancelled", "failure"):
                 with self.subTest(job=job, result=result):
                     self.assertEqual(self.run_aggregator("ci-ok", {job: result}, selected="false"), 1)
+
+    def test_fuzz_skip_is_independent_of_rust_and_requires_an_explicit_false(self):
+        for rust, fuzz, result, want in (
+            ("true", "false", "skipped", 0),
+            ("false", "true", "skipped", 1),
+            ("true", "", "skipped", 1),
+            ("true", "invalid", "skipped", 1),
+            ("true", "false", "failure", 1),
+        ):
+            with self.subTest(rust=rust, fuzz=fuzz, result=result):
+                self.assertEqual(self.run_aggregator(
+                    "ci-ok", {"fuzz-compile": result},
+                    mode={"RUST_SELECTED": rust, "FUZZ_SELECTED": fuzz}), want)
 
     def test_docs_fixture_route_preserves_unrelated_regressions(self):
         jobs = self.workflows["check.yml"]["jobs"]

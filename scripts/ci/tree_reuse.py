@@ -26,17 +26,17 @@ MARKER_STEP = "Attest full required suite for tree reuse"
 # Lanes a PR may skip: `rust tests` runs only on schedule/dispatch, and `rust
 # nextest` only when job-inputs selects `nextest` (ci-ok fails it if selected
 # and not green). Main pushes run neither, so their skip never hides a lane.
-PR_SKIP_ALLOWED = {"rust tests", "rust nextest"}
+PR_SKIP_ALLOWED = {"rust tests", "rust nextest", "coverage archive build", "coverage shard"}
 EXEMPT = {"ci-evidence", "container smoke"}  # outside ci-ok; smoke reruns on main
 # ci-ok lanes of a full PR run (pinned to check.yml by test_tree_reuse.py).
 REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", "audio receive privacy", "coverage plan",
-            "coverage archive build", "patch coverage", "ignored db (stores)", "ignored db (runtime)", "worker check",
+            "patch coverage", "ignored db (stores)", "ignored db (runtime)", "worker check",
             "parity docs", "community db", "feeds db check", "moderation db", "fuzz compile",
             "prior revision database compatibility", "PR SBOM dry-run / image scan and SBOM",
             "PR SBOM dry-run / verify SBOM inventories and evidence"}
-# A full plan runs 8 sweep-partition shards, the sweep-extras shard and 2
-# dedicated-leg shards (coverage-plan: --shards 2 --sweep-partitions 8).
-SHARD_PREFIX, SHARDS = "coverage shard (", 11
+# A full PR plan runs two sweep partitions, one extras shard and one
+# dedicated-leg shard. Main's full matrix runs when reuse is unavailable.
+SHARD_PREFIX, PR_SHARDS = "coverage shard (", 4
 KEYS = ("reuse", "reason", "source-sha", "source-pr", "source-run-id",
         "source-run-attempt", "main-tree", "source-tree")
 
@@ -95,8 +95,8 @@ def check_source(api, repo, number, head, before):
     missing = REQUIRED - set(names)
     require(not missing, f"source run lacks {sorted(missing)} (incomplete or partial attempt)")
     shards = sorted(int(m[1]) for name in names if (m := re.match(r"coverage shard \((\d+),", name)))
-    require(shards == list(range(SHARDS)) == list(range(sum(n.startswith(SHARD_PREFIX) for n in names))),
-            f"source run does not list coverage shards 0..{SHARDS - 1} once each")
+    require(shards == list(range(PR_SHARDS)) == list(range(sum(n.startswith(SHARD_PREFIX) for n in names))),
+            f"source run does not list coverage shards 0..{PR_SHARDS - 1} once each")
     marker = False
     for job in jobs:
         name = str(job.get("name"))

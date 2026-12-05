@@ -362,13 +362,15 @@ struct GatewayReport {
     events: BTreeMap<String, u64>,
     checkpoint_failures: BTreeMap<String, u64>,
     session_checkpoint_last_success: Option<u64>,
+    interaction_ack_phases: two_bot_core::metrics::InteractionAckPhases,
 }
 
 async fn gateway(
     State((state, jobs)): State<(SharedState, SharedStatus)>,
 ) -> ([(header::HeaderName, &'static str); 1], Json<GatewayReport>) {
     let current = *state.gateway.read().await;
-    let snapshot = two_bot_core::metrics::global().gateway_snapshot();
+    let metrics = two_bot_core::metrics::global();
+    let snapshot = metrics.gateway_snapshot();
     let session_checkpoint_last_success = jobs
         .read()
         .await
@@ -387,6 +389,7 @@ async fn gateway(
         events: snapshot.events.into_iter().collect(),
         checkpoint_failures: snapshot.checkpoint_failures.into_iter().collect(),
         session_checkpoint_last_success,
+        interaction_ack_phases: metrics.interaction_ack_phases(),
     })
 }
 
@@ -933,6 +936,26 @@ mod tests {
         assert!(json["checkpoint_failures"]["pre_commit"].is_u64());
         assert!(json["checkpoint_failures"]["commit"].is_u64());
         assert_eq!(json["session_checkpoint_last_success"], 1_700_000_000);
+        let phases = &json["interaction_ack_phases"];
+        assert_eq!(
+            phases["bucket_upper_bounds_micros"],
+            serde_json::json!([50_000, 100_000, 150_000, 250_000, 1_000_000, 3_000_000])
+        );
+        assert_eq!(phases["process_incarnation"].as_array().unwrap().len(), 4);
+        let samples = phases["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 4);
+        for (sample, (kind, phase)) in samples.iter().zip([
+            ("slash", "receipt_to_callback"),
+            ("slash", "callback_to_confirmation"),
+            ("component", "receipt_to_callback"),
+            ("component", "callback_to_confirmation"),
+        ]) {
+            assert_eq!(sample["kind"], kind);
+            assert_eq!(sample["phase"], phase);
+            assert!(sample["count"].is_u64());
+            assert!(sample["sum_micros"].is_u64());
+            assert_eq!(sample["cumulative_counts"].as_array().unwrap().len(), 6);
+        }
     }
 
     #[tokio::test]
