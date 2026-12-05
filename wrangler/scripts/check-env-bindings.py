@@ -110,12 +110,9 @@ VOICE_PRESENCE_ENVS = {"staging"}
 # never a committed var.
 MUSIC_GATE_VAR = "TWO_MUSIC"
 MUSIC_GATE_ENVS = {"staging"}
-# Only staging can connect to the live music control path. Production must
-# explicitly deploy with the control disabled (docs/production-deploy.md).
+# Enabled Music must call the MusicControl entrypoint in the same environment.
 MUSIC_ENABLED_VAR = "TWO_MUSIC_ENABLED"
-STAGING_MUSIC_CONTROL = {
-    "binding": "MUSIC_CONTROL", "service": "two-music-staging", "entrypoint": "MusicControl",
-}
+MUSIC_CONTROL_SERVICES = {"staging": "two-music-staging", "production": "two-music-production"}
 # TOG-22862 (CISO AC4): the mutating admin controls (PUT /ops/config,
 # POST /ops/kill-switch) stay dark unless the environment opts in with these
 # exact-"1" switches. A top-level var would be required in every environment,
@@ -250,11 +247,11 @@ def _collect_errors(cfg: dict) -> list[str]:
         if variables.get(MUSIC_GATE_VAR, "1") != "1":
             errors.append(f'{prefix}: {MUSIC_GATE_VAR} must be exactly "1" or absent')
         music = variables.get(MUSIC_ENABLED_VAR, "0")
-        allowed_music = ("0", "1") if env_name == "staging" else ("0",)
+        allowed_music = ("0", "1") if env_name in MUSIC_CONTROL_SERVICES else ("0",)
         if music not in allowed_music:
             errors.append(f"{prefix}: invalid {MUSIC_ENABLED_VAR} for this environment")
         if env_name == "production" and MUSIC_ENABLED_VAR not in variables:
-            errors.append(f'{prefix}: production must declare {MUSIC_ENABLED_VAR} = "0"')
+            errors.append(f'{prefix}: production must declare {MUSIC_ENABLED_VAR} as "0" or "1"')
         if OPS_CONFIG_WRITES_VAR in variables and env_name not in OPS_CONFIG_WRITES_ENVS:
             errors.append(
                 f"{prefix}: {OPS_CONFIG_WRITES_VAR} is staging-only "
@@ -315,10 +312,15 @@ def _collect_errors(cfg: dict) -> list[str]:
 
     for env_name, env in envs.items():
         prefix = f"[env.{env_name}]"
-        if env_name == "staging" and env.get("vars", {}).get(MUSIC_ENABLED_VAR) == "1":
-            controls = [service for service in env.get("services", []) if service.get("binding") == "MUSIC_CONTROL"]
-            if controls != [STAGING_MUSIC_CONTROL]:
-                errors.append(f"{prefix}: enabled music requires the staging MusicControl service binding")
+        controls = [service for service in env.get("services", []) if service.get("binding") == "MUSIC_CONTROL"]
+        if controls or env.get("vars", {}).get(MUSIC_ENABLED_VAR) == "1":
+            expected = {
+                "binding": "MUSIC_CONTROL",
+                "service": MUSIC_CONTROL_SERVICES.get(env_name),
+                "entrypoint": "MusicControl",
+            }
+            if controls != [expected]:
+                errors.append(f"{prefix}: music requires the {env_name} MusicControl service binding")
         containers = env.get("containers", [])
         if not any(c.get("class_name") == REQUIRED_CONTAINERS_CLASS for c in containers):
             errors.append(
