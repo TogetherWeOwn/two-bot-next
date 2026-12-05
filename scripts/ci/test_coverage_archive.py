@@ -16,6 +16,7 @@ HARNESS = """#!/usr/bin/env python3
 import os, pathlib, sys
 assert pathlib.Path.cwd().name == os.environ["CARGO_PKG_NAME"] == "package"
 assert pathlib.Path("../target/llvm-cov-target/debug/helper").is_file()
+assert pathlib.Path("../docs/generated/commands.md").read_text() == "reference fixture"
 args = sys.argv
 assert args[args.index("--skip") + 1] == "b"
 name = "c" if "--ignored" in args else "a"
@@ -35,6 +36,9 @@ class CoverageArchiveTests(unittest.TestCase):
         self.path = self.root / "build.tar.gz"
         self.pkg = self.root / "package"
         self.pkg.mkdir()
+        self.commands = self.root / archive.COMMANDS
+        self.commands.parent.mkdir(parents=True)
+        self.commands.write_text("reference fixture")
         self.git("init", "-q")
         self.git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
                  "commit", "-qm", "fixture", "--allow-empty")
@@ -75,6 +79,7 @@ class CoverageArchiveTests(unittest.TestCase):
     def test_same_run_archive_replays_original_filters_and_failure(self):
         self.pack_fixture().check_returncode()
         shutil.rmtree(self.target)
+        self.commands.unlink()
         self.restore().check_returncode()
         self.assertEqual((self.target / "debug/helper").stat().st_mode & 0o7777, 0o755)
         self.assertTrue((self.target / "debug/build/package/hash/fingerprint").is_dir())

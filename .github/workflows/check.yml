@@ -1590,6 +1590,7 @@ jobs:
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
       - name: Generate command reference before coverage compilation
+        if: github.job != 'coverage-archive-shard'
         run: python3 scripts/generate_command_reference.py
 
       # Once per run, on the sweep-extras shard.
@@ -2074,9 +2075,7 @@ jobs:
     timeout-minutes: 55
     container: *coverage_container
     env: *coverage_environment
-    outputs:
-      archive-artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      archive-sha256: ${{ steps.build.outputs.sha256 }}
+    outputs: {archive-artifact-id: "${{ steps.upload.outputs.artifact-id }}", archive-sha256: "${{ steps.build.outputs.sha256 }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -2112,17 +2111,12 @@ jobs:
       - name: Upload immutable instrumented build
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-build-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/coverage-build.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        with: {name: "coverage-build-${{ github.run_attempt }}", path: "${{ runner.temp }}/coverage-build.tar.gz",
+               if-no-files-found: error, compression-level: 0, retention-days: 7}
   coverage-archive-shard:
     name: coverage shard
     permissions: {contents: read}
     needs: [job-inputs, coverage-plan, coverage-build]
-    if: needs.coverage-build.result == 'success' && needs.coverage-plan.result == 'success'
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55

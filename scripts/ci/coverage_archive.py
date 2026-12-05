@@ -17,6 +17,7 @@ from script_intake import decode_legacy_json
 sys.path.pop(0)
 
 TARGET = Path("target/llvm-cov-target")
+COMMANDS = Path("docs/generated/commands.md")
 MANIFEST = "invocations.json"
 BUILD_ARGS = ["--workspace", "--lib", "--bins", "--tests", "--features",
               "two-bot-core/db", "--locked", "--no-fail-fast", "--no-report"]
@@ -84,7 +85,7 @@ exec "$CARGO" "$@"
         markers = {path.parent.parent / "fingerprint" for path in files if path.parent.name == "out"}
         for path in sorted(files | {marker for marker in markers if marker.is_dir()}):
             tar.add(path, path.relative_to(target), recursive=False)
-        data = json.dumps({"binding": binding, "tests": tests}).encode()
+        data = json.dumps({"binding": binding, "tests": tests, "commands": COMMANDS.read_text(encoding="utf-8")}).encode()
         entry = tarfile.TarInfo(MANIFEST)
         entry.size = len(data)
         tar.addfile(entry, io.BytesIO(data))
@@ -129,6 +130,8 @@ def unpack(archive, digest):
                 or not os.access(binary, os.X_OK) or not cwd.is_relative_to(Path.cwd())
                 or not cwd.is_dir() or runtime_env(test["env"]) != test["env"]):
             raise ValueError("coverage archive contains an invalid test invocation")
+    with COMMANDS.open("x", encoding="utf-8") as commands:
+        commands.write(manifest["commands"])
     print(f"restored coverage archive {manifest['binding']}: {len(manifest['tests'])} harnesses, sha256={digest}")
 
 
