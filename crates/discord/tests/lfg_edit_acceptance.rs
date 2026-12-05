@@ -3,8 +3,7 @@
 //! Each database is disposable. No application database or live Discord is used.
 #![cfg(feature = "db")]
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};

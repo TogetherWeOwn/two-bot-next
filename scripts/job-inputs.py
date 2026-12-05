@@ -3,15 +3,19 @@
 
 Generalizes the merged TOG-12056 container-inputs pattern to the whole
 matrix: PRs that touch only worker UI or unrelated docs skip the ~30-minute
-Rust jobs, and Rust-only PRs skip the worker job. Fail-closed end to end:
+Rust jobs, and affected-only runs for Rust source diffs can use a focused
+Worker drift test. Fail-closed end to end:
 any unrecognized path selects every job, so release-candidate and staging
 validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
-- ``rust``: the ``check`` aggregator's cargo suite plus the coverage,
-  ``community-db`` and ``feeds-db`` jobs.
+- ``rust``: the ``check`` aggregator's cargo suite plus the coverage and
+  ``community-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
+- ``worker-drift-only``: on an affected-only run, use the standalone
+  environment drift test in place of the npm steps. Other Worker checks
+  still follow ``worker``.
 - ``parity``: the ``parity-docs`` job (baseline ancestry + link guard).
 - ``supply``: the ``supply-chain`` SBOM/vulnerability scan. Runs when Rust
   code, dependency manifests, the runtime image inputs, ``.github/**`` or
@@ -31,6 +35,8 @@ Job map (each a pure function of the changed paths):
   own inputs (the nextest profile, the reusable lane or the flake-ledger
   parser). It never follows the full plan: other changes leave it to the
   weekly run, because the coverage sweep already runs the same tests.
+- ``fuzz`` selects the fuzz workspace and its local inputs. The workflow
+  applies this affected-only decision to drafts; ready PRs run the lane.
 
 Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
 - Rust tests read a pinned doc set by content (parity/cutover/commands/
@@ -46,8 +52,9 @@ Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
   ANY docs/ change still selects ``worker`` because
   wrangler/test/runbook.test.ts asserts on the docs/ directory listing
   itself.
-- The worker drift test (wrangler/test/container-env.test.ts) reads every
-  ``TWO_*`` name in crates/ and src/, so Rust changes select ``worker``.
+- The Worker drift test (wrangler/test/container-env-drift.test.ts) reads
+  every ``TWO_*`` name in crates/ and src/, so changes there select ``worker``.
+  Rust sources read by other Worker tests also need the full npm suite.
 - The corpus test (crates/core/tests/voice_template_corpus.rs) includes
   tests/voice_templates/corpus.json, and validate.py pins docs/voice-rooms.md:
   both select ``rust``. Coverage and validator assets under
@@ -91,8 +98,10 @@ DB_COMPAT = "db-compat"
 MIGRATIONS = "migrations"
 WORKFLOW_FIXTURES = "workflow-fixtures"
 NEXTEST = "nextest"
+FUZZ = "fuzz"
+WORKER_DRIFT_ONLY = "worker-drift-only"
 OUTPUTS = (RUST, WORKER, PARITY, SUPPLY, DOCS, VOICE, DB_COMPAT, MIGRATIONS, WORKFLOW_FIXTURES,
-           NEXTEST)
+           NEXTEST, WORKER_DRIFT_ONLY, FUZZ)
 ALL_JOBS = frozenset({RUST, WORKER, PARITY, SUPPLY})
 NO_JOBS = frozenset()
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -124,7 +133,7 @@ SELECTOR_EXACT = frozenset({
 })
 
 # Rust sources and their fixtures: the worker drift test
-# (wrangler/test/container-env.test.ts) reads every TWO_* name in crates/
+# (wrangler/test/container-env-drift.test.ts) reads every TWO_* name in crates/
 # AND src/, so Rust changes select the worker job too. The legacy-registry
 # fixture is read by the parity job as well.
 RUST_PREFIXES = (
@@ -134,6 +143,31 @@ RUST_WORKER_PREFIXES = (
     "crates/",
     "src/",
 )
+# Other Worker assertions read these Rust files directly. The alert job
+# catalog also reads constants from every immediate child of crates/core/src.
+WORKER_RUST_INPUTS = frozenset({
+    "crates/bot/src/automod_gateway.rs",
+    "crates/bot/src/backup_cli.rs",
+    "crates/bot/src/command_runtime.rs",
+    "crates/bot/src/community_jobs.rs",
+    "crates/bot/src/community_scorecard_retry.rs",
+    "crates/bot/src/feed_jobs.rs",
+    "crates/bot/src/gateway.rs",
+    "crates/bot/src/gateway_failure.rs",
+    "crates/bot/src/jobs.rs",
+    "crates/bot/src/lfg_jobs.rs",
+    "crates/bot/src/main.rs",
+    "crates/bot/src/member_runtime.rs",
+    "crates/bot/src/restore_drill.rs",
+    "crates/bot/src/self_role_handlers.rs",
+    "crates/bot/src/server.rs",
+    "crates/bot/src/shutdown.rs",
+    "crates/bot/src/voice_snapshot.rs",
+    "crates/bot/src/website_jobs.rs",
+    "crates/core/src/backup/dump_file.rs",
+    "crates/core/src/send_admission/postgres.rs",
+    "crates/discord/src/ratelimit_guard.rs",
+})
 TESTS_PREFIX = "tests/"
 
 # Voice-template fixtures: only the corpus is compiled into Rust tests via
@@ -248,6 +282,19 @@ NEXTEST_INPUTS = frozenset({
     ".github/workflows/reusable-rust-nextest.yml",
     "scripts/ci/flake_ledger.py",
 })
+
+# fuzz/Cargo.toml starts a separate workspace, but its local dependencies
+# inherit the root manifest and embed files from sql/. Exclude only the
+# known unrelated crate trees; the offline fixture checks fuzz/Cargo.lock
+# so a new local dependency cannot silently invalidate these exclusions.
+FUZZ_UNRELATED_CRATES = frozenset({
+    "music-audio", "music-nntune", "music-worker", "music-worker-dave",
+    "testsupport", "voice-probe",
+})
+FUZZ_UNRELATED_PREFIXES = (
+    "docs/", "scripts/", "tests/voice_templates/", "wrangler/",
+    *(f"crates/{crate}/" for crate in sorted(FUZZ_UNRELATED_CRATES)),
+)
 
 # Repo chrome no test suite reads. Source policy such as the Gitleaks
 # configuration and Dependabot settings uses the full default.
@@ -412,6 +459,7 @@ VOICE_EXACT = frozenset({
     ".github/workflows/deploy-staging.yml",
     ".github/workflows/voice-synthetic.yml",
     "scripts/job-inputs.py",
+    "scripts/staging_voice_smoke.py",
     "scripts/staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",
@@ -446,6 +494,21 @@ def db_compat_selected(paths):
                             "crates/cutover/src/db.rs", "crates/cutover/src/staging_migrate.rs",
                             "crates/store/src/migrations.rs", "crates/store/src/pool.rs",
                             "crates/bot/src/database_roles_cli.rs", "crates/store/src/web.rs"}):
+            return True
+    return False
+
+
+def fuzz_selected(changed, uncertain):
+    """Keep the complete lane unless the diff has only known unrelated paths."""
+    if uncertain or not changed:
+        return True
+    for path in changed:
+        parts = Path(path).parts
+        if (parts[-1] in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
+                or ".cargo" in parts or path in SELECTOR_EXACT):
+            return True
+        if (path not in SKIP_EXACT and path != "fuzz/README.md"
+                and not path.startswith(FUZZ_UNRELATED_PREFIXES)):
             return True
     return False
 
@@ -558,11 +621,18 @@ def draft_can_defer_sbom(root, base, head, changed, uncertain):
 def workflow_selection(changed, uncertain):
     jobs = selection(changed, uncertain)
     nextest = any(path in NEXTEST_INPUTS for path in (*changed, *uncertain))
+    fuzz = fuzz_selected(changed, uncertain)
     full = (bool(uncertain) or not changed
             or any(classify(path) == ALL_JOBS for path in changed))
     if full:
-        return {job: nextest if job == NEXTEST else job != DOCS or jobs[DOCS] for job in OUTPUTS}
+        return dict.fromkeys(OUTPUTS, True) | {
+            DOCS: jobs[DOCS], NEXTEST: nextest, WORKER_DRIFT_ONLY: False, FUZZ: fuzz,
+        }
 
+    jobs[WORKER_DRIFT_ONLY] = all(
+        path.startswith(RUST_WORKER_PREFIXES) and path.endswith(".rs")
+        and path not in WORKER_RUST_INPUTS and Path(path).parent != Path("crates/core/src")
+        for path in changed)
     jobs[VOICE] = voice_selected(changed)
     jobs[DB_COMPAT] = jobs[MIGRATIONS] = db_compat_selected(changed)
     # test_workflows.py reads this guide. Keep its suite on every code change
@@ -572,6 +642,7 @@ def workflow_selection(changed, uncertain):
         not is_docs(path) or Path(path).suffix != ".md" or path == "docs/ci-speed-rollout.md"
         for path in changed)
     jobs[NEXTEST] = nextest
+    jobs[FUZZ] = fuzz
     return jobs
 
 

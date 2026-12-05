@@ -332,7 +332,8 @@ fn deletion_receipt_scope(guild_id: &str, requester_id: &str) -> String {
         "guild {guild_id} member {requester_id} member-footprint erasure \
          (erasable rows in the member erasure plan; request ledger retained). \
          This includes any saved favorites (music_favorites), naming preference (music_member_settings), \
-         and private playlists and tracks (music_playlists, music_playlist_items)."
+         private playlists and tracks (music_playlists, music_playlist_items), \
+         and plays requested by you (music_play_history)."
     )
 }
 

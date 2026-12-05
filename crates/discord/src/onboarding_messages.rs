@@ -84,12 +84,22 @@ pub fn picker_components(
     member_roles: &[&str],
     session_picks: &[SessionPick],
 ) -> Vec<Component> {
+    picker_components_with_apply_id(picker, member_roles, session_picks, None)
+}
+
+/// Render the picker with an optional custom ID for its apply control.
+pub fn picker_components_with_apply_id(
+    picker: Option<PickerKind>,
+    member_roles: &[&str],
+    session_picks: &[SessionPick],
+    apply_id: Option<&str>,
+) -> Vec<Component> {
     match picker {
         None => vec![],
         Some(PickerKind::Games) => {
             let selected = preselected_game_keys(member_roles);
             let apply = select_row(
-                GAME_SELECT_ID,
+                apply_id.unwrap_or(GAME_SELECT_ID),
                 "Apply game roles (unselected are removed)",
                 0,
                 10,
@@ -123,7 +133,7 @@ pub fn picker_components(
             vec![apply, preview]
         }
         Some(PickerKind::Session) => vec![select_row(
-            SESSION_SELECT_ID,
+            apply_id.unwrap_or(SESSION_SELECT_ID),
             "What do you want to do right now?",
             1,
             2,

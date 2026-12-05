@@ -9,8 +9,8 @@ scripts/test-pr-lint.py does: indentation aware, stdlib only, hermetic.
 Guards:
 - pull_request fires on opened/synchronize/reopened, including drafts, plus
   `edited` for the co-hosted pr-lint job (a title/body edit must re-run
-  the convention check). Marking a draft ready keeps those inputs and the
-  head SHA, so it needs no fresh run.
+  the convention check). Readiness and size-exception changes refresh the
+  combined gate.
 - gitleaks is never skipped by an edit or a failed pr-lint. An `edited` run
   shares the concurrency group, so it can cancel the synchronize run's scan;
   a skipped gitleaks would then pass the required check with the head never
@@ -19,10 +19,8 @@ Guards:
 - workflow_dispatch is untouched: release-please PRs opened with
   GITHUB_TOKEN trigger no workflows, so the release dispatch in
   release.yml is the only path that runs the required checks there.
-- concurrency keys on the PR number (or dispatch input) with
-  cancel-in-progress, so superseded pushes cancel the stale scan instead
-  of stacking duplicates; push-to-main falls back to the commit SHA, so
-  back-to-back merges never cancel each other's scan.
+- concurrency keys on the PR number and event, with cancel-in-progress
+  for PR updates. Main pushes and dispatches use the workflow run ID.
 - the gitleaks archive is verified against a pinned SHA-256 before it is
   extracted or run, and a PR is scanned with the base branch's policy
   (.github/scripts/gitleaks-scan.sh) after an offline self-test, so a PR
@@ -40,7 +38,8 @@ WORKFLOW = ROOT / ".github/workflows/supply-chain.yml"
 SCAN_SCRIPT = ROOT / ".github/scripts/gitleaks-scan.sh"
 SELF_TEST_SCRIPT = ROOT / ".github/scripts/test-gitleaks-scan.sh"
 
-REQUIRED_PR_TYPES = ["opened", "edited", "synchronize", "reopened"]
+REQUIRED_PR_TYPES = ["opened", "edited", "synchronize", "reopened",
+                     "ready_for_review", "labeled", "unlabeled"]
 
 
 def section_lines(text, header, indent):
@@ -117,12 +116,11 @@ class SecretScanSurfaceTests(unittest.TestCase):
         group_line = next(line for line in concurrency_block if line.strip().startswith("group:"))
         group = group_line.split("group:", 1)[1]
         self.assertIn("github.event.pull_request.number", group)
-        # #217: main pushes key on the SHA so every main commit keeps its scan.
-        self.assertRegex(group, r"\|\|\s*github\.sha\s*\}\}\s*$")
+        # Each main run gets its own group, including repeated runs on a SHA.
+        self.assertRegex(group, r"\|\|\s*github\.run_id\s*\}\}\s*$")
         self.assertNotIn("github.ref", group)
         cancel_line = next(line for line in concurrency_block if line.strip().startswith("cancel-in-progress:"))
-        # Cancel only PR runs: main pushes key on their SHA but must never
-        # cancel each other, and manual dispatches must run to completion.
+        # Main pushes and manual dispatches must run to completion.
         self.assertEqual(
             cancel_line.split("cancel-in-progress:", 1)[1].strip(),
             "${{ github.event_name == 'pull_request' }}",
@@ -155,11 +153,12 @@ class SecretScanSurfaceTests(unittest.TestCase):
         scan = self.gitleaks_step("Scan the full history")
         self.assertIn("run: bash .github/scripts/gitleaks-scan.sh", scan)
         # Context values reach the shell as env vars, never interpolated into `run:`.
-        self.assertIn("EVENT_NAME: ${{ github.event_name }}", scan)
+        self.assertIn("EVENT_NAME: ${{ github.event.pull_request.number && 'pull_request' || "
+                      "github.event_name }}", scan)
         # base_ref is empty on merge_group; the queue target arrives as a full
         # ref and the wrapper strips the prefix. Dispatch uses trusted main.
         self.assertIn(
-            "BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || "
+            "BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref || "
             "(github.event_name == 'workflow_dispatch' && 'refs/heads/main') }}",
             scan,
         )

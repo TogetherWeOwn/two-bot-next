@@ -4,16 +4,20 @@ import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 
 /** The only outbound URL containing an interaction token is in the private, untraced Worker. */
-export async function deliverFollowup(application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS): Promise<boolean> {
+export async function deliverFollowup(
+  application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS, edit = false,
+): Promise<boolean> {
   if (typeof application !== "string" || !SNOWFLAKE.test(application) || !validInteractionToken(token)
     || typeof content !== "string" || content.length === 0 || content.length > 2_000) return false;
   try {
     for (const delay of [0, ...delays]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-      const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}`, {
-        method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
+      const path = edit ? "/messages/@original" : "";
+      const data = edit ? { embeds: [{ description: content }] } : { content, flags: 64 };
+      const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}${path}`, {
+        method: edit ? "PATCH" : "POST", redirect: "manual", signal: AbortSignal.timeout(edit ? 3_000 : 10_000),
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content, flags: 64, allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({ ...data, allowed_mentions: { parse: [] } }),
       });
       await response.body?.cancel();
       // Discord can briefly return 404 before it receives the interaction ACK.
@@ -27,6 +31,10 @@ export async function deliverFollowup(application: string, token: string, conten
 export class DiscordFollowups extends WorkerEntrypoint {
   deliver(application: string, token: string, content: string): Promise<boolean> {
     return deliverFollowup(application, token, content);
+  }
+
+  editLyrics(application: string, token: string, description: string, initial: boolean): Promise<boolean> {
+    return deliverFollowup(application, token, description, initial ? [250, 750] : [], true);
   }
 }
 

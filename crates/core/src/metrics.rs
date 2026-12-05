@@ -846,6 +846,7 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
     interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
@@ -1228,6 +1229,15 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.rsvp_refused = values.rsvp_refused.saturating_add(1);
+    }
+
+    pub fn onboarding_start(&self, completed: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = &mut values.onboarding_start[usize::from(completed)];
+        *count = count.saturating_add(1);
     }
 
     /// One fire-and-forget voice command refused by the actor inbox gate.
@@ -2123,6 +2133,13 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out = String::with_capacity(16_384);
+        let names = [
+            "two_bot_onboarding_start_opens_total",
+            "two_bot_onboarding_start_completions_total",
+        ];
+        for (name, count) in names.into_iter().zip(values.onboarding_start) {
+            scalar(&mut out, name, "counter", count);
+        }
         for (name, value) in [
             (
                 "two_bot_game_price_lookups_total",

@@ -283,6 +283,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "music_favorites", measure: TableMeasure::Unmeasurable("member favorites have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_member_settings", measure: TableMeasure::Unmeasurable("naming preferences have no write timestamp and are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_member_erasure_fences", measure: TableMeasure::Columns(&["fenced_at"]) },
+    TableSpec { table: "music_play_history", measure: TableMeasure::Unmeasurable("excluded from logical archives to preserve erasures and DJ clears", DISPOSITION_ACCEPT_WITH_REASON) },
     TableSpec { table: "music_playlists", measure: TableMeasure::Unmeasurable("private playlist names are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_playlist_items", measure: TableMeasure::Unmeasurable("private playlist tracks are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },

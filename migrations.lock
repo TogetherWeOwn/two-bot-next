@@ -1,7 +1,7 @@
 {
   "version": 1,
   "migrations": {
-    "crates/cutover/migrations/0507_music_playlists.sql": {
+    "crates/cutover/migrations/0508_music_playlists.sql": {
       "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
       "justification": "Store private member playlists and their ordered recording IDs."
     },
@@ -640,6 +640,10 @@
     "crates/cutover/migrations/0475_attendance_recovery_boundary.sql": {
       "sha256": "c67287ffe1412d04dd4191fe1b3ad5c4f4b5e3ae69f203c98c361f10876838bc",
       "justification": "Retain the first accepted recovery after omission as a historical attendance credit fence independent of positive refresh stamps; additive nullable timestamp, with a migration/old-archive restore boundary for evidence lacking recovery history, and no attendance backfill."
+    },
+    "crates/cutover/migrations/0507_music_play_history.sql": {
+      "sha256": "1c68cc65680dff19326bc8ce9b09d632e5efc607470707058a88ed08766a8d67",
+      "justification": "Add bounded per-guild music playback history with member erasure coverage."
     }
   }
 }

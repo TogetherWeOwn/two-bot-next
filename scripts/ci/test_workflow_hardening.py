@@ -53,6 +53,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         for job_id in ("job-inputs", "container-inputs"):
             step = next(s for s in jobs[job_id]["steps"] if s.get("id") == "select")
             self.assertEqual(step["env"]["EVENT_NAME"], "${{ github.event_name }}")
+            if job_id == "job-inputs":
+                self.assertEqual(step["env"]["PR_DRAFT"], "${{ github.event.pull_request.draft }}")
             self.assertNotIn("${{", step["run"])
             # A ready candidate can narrow its plan only after the trusted
             # selector returns a valid Markdown result.
@@ -71,10 +73,12 @@ class WorkflowHardeningTests(unittest.TestCase):
                         output = Path(tmp) / "output"
                         result = ("rust=false\\nworker=false\\nparity=false\\nsupply=false\\n"
                                   "docs=true\\nvoice=false\\ndb-compat=false\\nmigrations=false\\n"
-                                  "workflow-fixtures=false\\nnextest=false\\n" if job_id == "job-inputs" else "false\\n")
+                                  "workflow-fixtures=false\\nnextest=false\\nworker-drift-only=false\\n"
+                                  "fuzz=false\\n"
+                                  if job_id == "job-inputs" else "false\\n")
                         if succeeds is None and job_id == "job-inputs":
-                            # An older or malformed selector cannot grant a partial skip.
-                            result = "rust=false\\nworker=false\\n"
+                            # The current base schema has fuzz but no Worker drift evidence.
+                            result = result.replace("worker-drift-only=false\\n", "")
                         if succeeds is None and job_id == "container-inputs":
                             continue  # The independent container selector is unchanged here.
                         shim = ("git() { test \"$*\" = 'show " + "a" * 40
@@ -84,6 +88,7 @@ class WorkflowHardeningTests(unittest.TestCase):
                         proc = subprocess.run(
                             ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
                             env={"PATH": os.defpath, "EVENT_NAME": event, "FULL_SUITE": full,
+                                 "PR_DRAFT": "false" if event == "pull_request" else "",
                                  "REUSE": "false", "BASE_SHA": "a" * 40,
                                  "HEAD_SHA": "b" * 40, "MERGE_SHA": "c" * 40,
                                  "RUNNER_TEMP": tmp, "GITHUB_WORKSPACE": tmp, "GITHUB_OUTPUT": str(output)},
@@ -95,16 +100,18 @@ class WorkflowHardeningTests(unittest.TestCase):
                                     if job_id == "job-inputs" else ("build",)):
                             self.assertEqual(values[key], str(selected).lower())
                         if job_id == "job-inputs":
+                            self.assertEqual(values["fuzz"], "true")
                             self.assertEqual(values["docs"], str(not selected).lower())
                             self.assertEqual(values["db-compat"],
                                              str(selected and event == "pull_request").lower())
+                            self.assertEqual(values["worker-drift-only"], "false")
                             self.assertEqual(values["full-suite"], full if selected else "false")
                         self.assertIn("(event=" + event + ")", proc.stdout)
 
     def test_job_inputs_reuse_selects_no_lane_only_on_a_main_push(self):
         step = next(s for s in workflow("check.yml")["jobs"]["job-inputs"]["steps"] if s.get("id") == "select")
         lanes = ("rust", "worker", "parity", "supply", "docs", "voice", "db-compat", "migrations",
-                 "workflow-fixtures", "nextest")
+                 "workflow-fixtures", "nextest", "worker-drift-only", "fuzz")
         # The selector must never be consulted on a reuse; a shim proves it.
         shim = "git() { exit 97; }\npython3() { exit 98; }\n"
         for event, reuse, attested in (("push", "true", True), ("push", "false", False),
@@ -122,11 +129,13 @@ class WorkflowHardeningTests(unittest.TestCase):
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 self.assertEqual(values.pop("full-suite"), str(not attested).lower())
                 self.assertEqual(tuple(values), lanes)
+                self.assertEqual(values["worker-drift-only"], "false")
                 if attested:
                     self.assertEqual(set(values.values()), {"false"})
                 else:
                     self.assertEqual(values["rust"], "true")
                     self.assertEqual(values["supply"], "true")
+                    self.assertEqual(values["fuzz"], "true")
 
     def test_supported_shell_transports_the_original_python_guards_unchanged(self):
         # Fingerprints cover the original reviewed programs, excluding trailing
@@ -187,8 +196,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         scopes = {
             "check.yml": {"job-inputs": {"actions": "read", "pull-requests": "read"}},
             "deploy-staging.yml": {"certify-promotion": {"actions": "read"}},
-            "pr-size.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"},
-                            "pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
+            "supply-chain.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"}},
+            "pr-size.yml": {"pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
             "production-migrate.yml": {"apply": {"actions": "read"}},
             "staging-migrate.yml": {"apply": {"actions": "read"}},
             "release.yml": {"attach-sbom": {"contents": "write"}},
