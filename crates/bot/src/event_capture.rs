@@ -1,7 +1,7 @@
 //! Bounded, best-effort analytics intake. Discord effects and gateway
 //! checkpoints never wait for this writer.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use time::OffsetDateTime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::watch;
 use twilight_model::gateway::{
     event::Event,
     presence::{ActivityType, Status},
@@ -30,21 +31,77 @@ pub struct Capture {
     health: CaptureHealth,
 }
 
-/// A lost batch or stopped writer invalidates capture for this process.
+const PENDING: u8 = 0;
+const ACTIVE: u8 = 1;
+const LOST: u8 = 2;
+
+/// Capture becomes active after its writer commits one batch. A lost row or
+/// stopped writer invalidates it for the rest of this process.
 #[derive(Clone)]
-pub struct CaptureHealth(Arc<AtomicBool>);
+pub struct CaptureHealth(Arc<HealthState>);
+
+struct HealthState {
+    writer: &'static str,
+    state: AtomicU8,
+}
+
+/// Why capture stopped being complete. Logged once per writer.
+#[derive(Clone, Copy)]
+pub(crate) enum CaptureLoss {
+    QueueFull,
+    QueueClosed,
+    WriteFailed,
+    WriterExited,
+}
+
+impl<T> From<&TrySendError<T>> for CaptureLoss {
+    fn from(error: &TrySendError<T>) -> Self {
+        match error {
+            TrySendError::Full(_) => Self::QueueFull,
+            TrySendError::Closed(_) => Self::QueueClosed,
+        }
+    }
+}
+
+impl CaptureLoss {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::QueueClosed => "queue_closed",
+            Self::WriteFailed => "write_failed",
+            Self::WriterExited => "writer_exited",
+        }
+    }
+}
 
 impl CaptureHealth {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+    pub(crate) fn new(writer: &'static str) -> Self {
+        Self(Arc::new(HealthState {
+            writer,
+            state: AtomicU8::new(PENDING),
+        }))
     }
 
-    pub(crate) fn invalidate(&self) {
-        self.0.store(false, Ordering::Relaxed);
+    /// Record a committed batch. A lost writer stays lost.
+    pub fn committed(&self) {
+        let _ =
+            self.0
+                .state
+                .compare_exchange(PENDING, ACTIVE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn invalidate(&self, loss: CaptureLoss) {
+        if self.0.state.swap(LOST, Ordering::Relaxed) != LOST {
+            tracing::warn!(
+                writer = self.0.writer,
+                reason = loss.as_str(),
+                "statbot capture invalidated"
+            );
+        }
     }
 
     pub fn healthy(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.state.load(Ordering::Relaxed) == ACTIVE
     }
 }
 
@@ -52,7 +109,7 @@ pub(crate) struct CaptureWriter(pub CaptureHealth);
 
 impl Drop for CaptureWriter {
     fn drop(&mut self) {
-        self.0.invalidate();
+        self.0.invalidate(CaptureLoss::WriterExited);
     }
 }
 
@@ -136,7 +193,7 @@ impl Capture {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
-        let health = CaptureHealth::new();
+        let health = CaptureHealth::new("voice_presence");
         let writer = CaptureWriter(health.clone());
         let task = tokio::spawn(write_loop(
             pool,
@@ -208,8 +265,8 @@ impl Capture {
             observed_ms: checkpoint.updated_at_ms,
             fields,
         };
-        if self.sender.try_send(row).is_err() {
-            self.health.invalidate();
+        if let Err(error) = self.sender.try_send(row) {
+            self.health.invalidate(CaptureLoss::from(&error));
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -224,10 +281,13 @@ impl Capture {
         if room.guild_id != self.guild {
             return;
         }
-        let Ok(permit) = self.sender.try_reserve() else {
-            self.health.invalidate();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(error) => {
+                self.health.invalidate(CaptureLoss::from(&error));
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         };
         let channel = room.channel_id;
         let dedup_key = match kind {
@@ -352,12 +412,14 @@ async fn flush(
     let mut lost = dropped.swap(0, Ordering::Relaxed);
     if !batch.is_empty() {
         match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, batch)).await {
-            Ok(Ok(Some(lag))) => {
-                two_bot_core::metrics::global().set_event_store_consumer_lag_secs(lag)
+            Ok(Ok(lag)) => {
+                health.committed();
+                if let Some(lag) = lag {
+                    two_bot_core::metrics::global().set_event_store_consumer_lag_secs(lag);
+                }
             }
-            Ok(Ok(None)) => {}
             _ => {
-                health.invalidate();
+                health.invalidate(CaptureLoss::WriteFailed);
                 lost += batch.len() as u64;
             }
         }
@@ -431,6 +493,55 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
 }
 
 #[cfg(test)]
+pub(crate) mod tracing_capture {
+    use std::sync::{Arc, Mutex};
+
+    /// Plain-text log sink for one test's subscriber.
+    #[derive(Clone, Default)]
+    pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    pub(crate) struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Capture {
+        pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            let sink = Arc::clone(&self.0);
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Sink(Arc::clone(&sink)))
+                .finish()
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+}
+
+/// The single invalidation warning in `logs`, which must not name `member`.
+#[cfg(test)]
+pub(crate) fn invalidation(logs: &tracing_capture::Capture, member: &str) -> String {
+    let text = logs.text();
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("statbot capture invalidated"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(!text.contains(member) && !text.contains("sentinel"));
+    warnings[0].to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use two_bot_cutover::{db::CutoverDb, privacy};
@@ -444,6 +555,121 @@ mod tests {
         assert!(!enabled(None, Some("execute")));
         assert!(!enabled(Some("1"), Some("dry-run")));
         assert!(enabled(Some("1"), Some("execute")));
+    }
+
+    fn local(capacity: usize) -> (Capture, mpsc::Receiver<Row>) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        let health = CaptureHealth::new("voice_presence");
+        health.committed();
+        let dropped = Arc::default();
+        let capture = Capture {
+            guild: GUILD,
+            sender,
+            dropped,
+            health,
+        };
+        (capture, receiver)
+    }
+
+    fn presence() -> Event {
+        Event::PresenceUpdate(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "guild_id": GUILD.to_string(), "user": {"id": MEMBER}, "status": "online",
+                "client_status": {}, "activities": []
+            }))
+            .expect("presence"),
+        ))
+    }
+
+    fn cursor() -> GatewaySession {
+        GatewaySession {
+            session_id: "gateway-session-sentinel".into(),
+            sequence: 1,
+            resume_url: String::new(),
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn health_is_active_only_between_first_commit_and_first_loss() {
+        let logs = tracing_capture::Capture::default();
+        tracing::subscriber::with_default(logs.subscriber(), || {
+            let health = CaptureHealth::new("voice_presence");
+            assert!(!health.healthy());
+            health.committed();
+            health.committed();
+            assert!(health.healthy());
+            health.invalidate(CaptureLoss::WriteFailed);
+            health.invalidate(CaptureLoss::QueueFull);
+            health.committed();
+            assert!(!health.healthy());
+        });
+        let warning = invalidation(&logs, MEMBER);
+        assert!(warning.contains("WARN"));
+        assert!(warning.contains(r#"writer="voice_presence" reason="write_failed""#));
+    }
+
+    #[test]
+    fn dropped_events_invalidate_capture() {
+        let logs = tracing_capture::Capture::default();
+        tracing::subscriber::with_default(logs.subscriber(), || {
+            let (capture, receiver) = local(1);
+            capture.gateway(&presence(), &cursor());
+            assert!(capture.health().healthy());
+            capture.gateway(&presence(), &cursor());
+            assert!(!capture.health().healthy());
+            drop(receiver);
+            capture.gateway(&presence(), &cursor());
+            assert_eq!(capture.dropped.load(Ordering::Relaxed), 2);
+        });
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_full""#));
+
+        let logs = tracing_capture::Capture::default();
+        tracing::subscriber::with_default(logs.subscriber(), || {
+            let (capture, receiver) = local(1);
+            drop(receiver);
+            let room = VoiceRoom {
+                guild_id: GUILD,
+                channel_id: 7,
+                creator_channel_id: 8,
+                owner_id: 9,
+                original_creator_id: 9,
+                name_seed: 0,
+                created_at: String::new(),
+            };
+            capture.room(&room, RoomEvent::Created, None, []);
+            assert!(!capture.health().healthy());
+        });
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_closed""#));
+    }
+
+    #[tokio::test]
+    async fn failed_flush_and_writer_exit_invalidate_capture() {
+        let logs = tracing_capture::Capture::default();
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
+        // Nothing listens on port 1, so the insert fails without a database.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .unwrap();
+        let (capture, mut receiver) = local(1);
+        capture.gateway(&presence(), &cursor());
+        let mut batch = Vec::new();
+        receiver.recv_many(&mut batch, 1).await;
+        flush(&pool, "1", &mut batch, &capture.dropped, &capture.health).await;
+        assert!(batch.is_empty());
+        assert!(!capture.health().healthy());
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="write_failed""#));
+
+        let logs = tracing_capture::Capture::default();
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
+        let (close, drained) = watch::channel(false);
+        let (capture, worker) = Capture::start(GUILD, pool, drained);
+        capture.health().committed();
+        close.send_replace(true);
+        worker.await.expect("writer stopped");
+        assert!(!capture.health().healthy());
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="writer_exited""#));
     }
 
     #[tokio::test]
@@ -464,7 +690,7 @@ mod tests {
             guild: GUILD,
             sender,
             dropped: Arc::default(),
-            health: CaptureHealth::new(),
+            health: CaptureHealth::new("voice_presence"),
         };
         let mut cursor = GatewaySession {
             session_id: "gateway-session-sentinel".into(),
@@ -540,6 +766,12 @@ mod tests {
                 .expect("pre-opt-out rows"),
             None
         );
+        // A fresh writer stays inactive until a batch commits, even when
+        // every row is a duplicate.
+        let health = CaptureHealth::new("voice_presence");
+        assert!(!health.healthy());
+        flush(db.pool(), &guild, &mut rows, &AtomicU64::new(0), &health).await;
+        assert!(health.healthy());
         cursor.updated_at_ms = two_bot_core::funnel::now_millis_for_test() + 1000;
         cursor.sequence += 1;
         privacy::set_analytics_settings(&db, &guild, false, true, true)
