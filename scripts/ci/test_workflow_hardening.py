@@ -11,6 +11,8 @@ import unittest
 
 import yaml
 
+from runner_policy import expected_runner
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -40,7 +42,8 @@ class WorkflowHardeningTests(unittest.TestCase):
         for filename, job_id, version, condition in callers:
             with self.subTest(workflow=filename):
                 job = workflow(filename)["jobs"][job_id]
-                self.assertEqual(job["runs-on"], "ubuntu-latest")
+                # Boat runs the same Ubuntu 24.04 x64 image family as ubuntu-latest.
+                self.assertEqual(job["runs-on"], expected_runner(filename, job_id))
                 steps = [step for step in job["steps"]
                          if step.get("uses", "").startswith("actions/setup-python@")]
                 self.assertEqual(len(steps), 1)

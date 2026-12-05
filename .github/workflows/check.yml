@@ -1141,9 +1141,12 @@ jobs:
       && github.run_attempt == '1'
       && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
       && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat'
       || github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
@@ -4392,7 +4395,7 @@ jobs:
     # its own SHA-bound check evidence and has no GitHub workflow_ref or jobs.
     if: ${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}
     permissions: {contents: read, actions: read}
-    runs-on: ubuntu-latest
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 5
     steps:
       - name: Require evidence upstream to finish without cancellation

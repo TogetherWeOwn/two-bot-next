@@ -14,7 +14,17 @@ jobs:
     name: Rust changed-line mutation (WARN)
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: &boat-main-or-heavy-pr >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 40
     container:
       image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
@@ -86,7 +96,7 @@ jobs:
     name: Python changed-line mutation (WARN)
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,7 +141,7 @@ jobs:
     name: Worker changed-line mutation (WARN)
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
