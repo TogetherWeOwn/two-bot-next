@@ -12632,6 +12632,7 @@ for (const optIn of ["false", "true"]) {
                 self.assert_runner_cases(expression, defaults, cases + main_cases)
 
         sbom = self.workflows["sbom.yml"]
+        self.assertEqual(sbom["jobs"]["verify"]["runs-on"], sbom["jobs"]["image"]["runs-on"])
         opt_in = sbom["on"]["workflow_call"]["inputs"]["allow_blacksmith"]
         self.assertEqual(opt_in["type"], "boolean")
         self.assertEqual(opt_in["default"], "false")
