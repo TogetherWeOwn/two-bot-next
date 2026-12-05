@@ -271,7 +271,6 @@ struct BusyTarget {
     interaction_id: u64,
     token: String,
     flow: Option<two_bot_core::interaction_scope::FlowMeta>,
-    callback: BusyCallback,
 }
 
 enum BusyCallback {
@@ -915,12 +914,28 @@ impl CommandRuntime {
         receipt: CommandReceipt,
         ack: Option<InteractionAck>,
     ) -> bool {
-        let busy = self.busy_target(&interaction, Some(&receipt));
+        let busy = self.busy_target(&interaction);
+        let callback = match (interaction.kind, interaction.data.as_ref()) {
+            (
+                InteractionType::ApplicationCommand,
+                Some(InteractionData::ApplicationCommand(data)),
+            ) => match data.name.as_str() {
+                "automod-preview" => BusyCallback::AutomodPreview(receipt.callback_deadline()),
+                name if self
+                    .shared_defer_handler(name, interaction.application_id.get())
+                    .is_some() =>
+                {
+                    BusyCallback::SharedDeferSlash(receipt.received_at)
+                }
+                _ => BusyCallback::Standard,
+            },
+            _ => BusyCallback::Standard,
+        };
         let slot = match interaction.author_id() {
             Some(user) => match self.user_slots.acquire(user.get()) {
                 Some(slot) => Some(slot),
                 None => {
-                    self.reply_busy(busy, ack);
+                    self.reply_busy(busy, callback, ack);
                     return false;
                 }
             },
@@ -951,7 +966,7 @@ impl CommandRuntime {
             two_bot_discord::flow::in_flow(flow, InteractionAck::track(ack, work)),
         );
         if !admitted {
-            self.reply_busy(busy, ack);
+            self.reply_busy(busy, callback, ack);
         }
         admitted
     }
@@ -969,45 +984,28 @@ impl CommandRuntime {
     }
 
     /// Where to send the busy reply, for interactions that accept one.
-    fn busy_target(
-        &self,
-        interaction: &Interaction,
-        receipt: Option<&CommandReceipt>,
-    ) -> Option<BusyTarget> {
+    fn busy_target(&self, interaction: &Interaction) -> Option<BusyTarget> {
         let known = self.application_id.load(Ordering::Relaxed);
         if !accepts_busy_reply(interaction)
             || (known != 0 && interaction.application_id.get() != known)
         {
             return None;
         }
-        let callback = match (interaction.kind, interaction.data.as_ref(), receipt) {
-            (
-                InteractionType::ApplicationCommand,
-                Some(InteractionData::ApplicationCommand(data)),
-                Some(receipt),
-            ) => match data.name.as_str() {
-                "automod-preview" => BusyCallback::AutomodPreview(receipt.callback_deadline()),
-                name if self
-                    .shared_defer_handler(name, interaction.application_id.get())
-                    .is_some() =>
-                {
-                    BusyCallback::SharedDeferSlash(receipt.received_at)
-                }
-                _ => BusyCallback::Standard,
-            },
-            _ => BusyCallback::Standard,
-        };
         Some(BusyTarget {
             interaction_id: interaction.id.get(),
             token: interaction.token.clone(),
             flow: two_bot_discord::flow::interaction_meta(interaction),
-            callback,
         })
     }
 
     /// Tell the invoker to retry: one callback on a small dedicated lane. When
     /// that lane is saturated too, the event is dropped with only a log line.
-    fn reply_busy(self: &Arc<Self>, target: Option<BusyTarget>, ack: Option<InteractionAck>) {
+    fn reply_busy(
+        self: &Arc<Self>,
+        target: Option<BusyTarget>,
+        callback: BusyCallback,
+        ack: Option<InteractionAck>,
+    ) {
         let Some(target) = target else {
             return;
         };
@@ -1017,10 +1015,9 @@ impl CommandRuntime {
             // Shedding load is a member-visible failure: the busy reply
             // carries the flow's reference like any other error.
             two_bot_core::interaction_scope::record_failure("dispatch_busy");
-            let id = target.interaction_id;
-            let token = &target.token;
+            let (id, token) = (target.interaction_id, &target.token);
             let response = ephemeral(BUSY_REPLY);
-            let result = match target.callback {
+            let result = match callback {
                 BusyCallback::AutomodPreview(deadline) => {
                     return runtime
                         .answer_preview(id, token, preview_response(BUSY_REPLY), deadline)
@@ -1297,7 +1294,7 @@ impl CommandRuntime {
                     // same one-call ephemeral busy reply as the shared lanes
                     // instead of silence. The busy target is captured before
                     // the handler moves the interaction.
-                    let busy = self.busy_target(&interaction, None);
+                    let busy = self.busy_target(&interaction);
                     let interaction_id = interaction.id.get();
                     let user = interaction.author_id().map(|id| id.get());
                     let flow = two_bot_discord::flow::interaction_meta(&interaction);
@@ -1310,7 +1307,7 @@ impl CommandRuntime {
                     });
                     if !admitted {
                         tickets.record_component_saturation(interaction_id);
-                        self.reply_busy(busy, ack);
+                        self.reply_busy(busy, BusyCallback::Standard, ack);
                     }
                     admitted
                 } else {
@@ -1844,20 +1841,14 @@ impl CommandRuntime {
             return;
         };
         if handler == HandlerId::GamePrice {
+            let received = Some(receipt.received_at);
             let Some(title) = game_price_title(interaction) else {
-                self.answer(
-                    interaction,
-                    ephemeral("Enter a full game title."),
-                    Some(receipt.received_at),
-                )
-                .await;
+                self.answer(interaction, ephemeral("Enter a full game title."), received)
+                    .await;
                 return;
             };
             if let Some(lookup) = self.game_price.get() {
-                if self
-                    .defer(interaction, &name, Some(receipt.received_at))
-                    .await
-                {
+                if self.defer(interaction, &name, received).await {
                     let reply = lookup.reply(title, two_bot_core::metrics::global()).await;
                     self.finish(interaction, reply).await;
                 }
@@ -1963,10 +1954,7 @@ impl CommandRuntime {
         }
         // Acknowledge before any database wait or Discord cleanup. If the
         // acknowledgement fails, do not mutate state without a reply path.
-        if !self
-            .defer(interaction, &name, Some(receipt.received_at))
-            .await
-        {
+        if !self.defer(interaction, &name, callback_receipt).await {
             return;
         }
         match name.as_str() {

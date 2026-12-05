@@ -3896,35 +3896,29 @@ async fn shared_defer_slash_busy_and_router_refusals_use_gateway_receipt() {
     let (mock, origin) = MockRest::start(vec![204, 204]).await;
     let runtime = runtime_without_db(gates(false, false), false, origin);
     let expired = Instant::now() - Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-    let dispatch = |event, received, admitted| {
+    let dispatch = async |event: &Event, received, admitted| {
         preview_callback_acceptance::dispatch_worker(|| {
             assert_eq!(
                 runtime.dispatch_received(event, true, received, "2026-01-01T00:00:00Z"),
                 admitted
             );
         })
+        .await
+        .expect("busy or refusal worker completed");
     };
     let disabled = interaction_event(slash("sticky", Some(CHANNEL), Vec::new()));
-    dispatch(&disabled, expired, true)
-        .await
-        .expect("router refusal worker completed");
+    dispatch(&disabled, expired, true).await;
     let busy = interaction_event(slash("privacy", Some(CHANNEL), Vec::new()));
     let slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
         .map(|_| runtime.acquire_user_slot_for_test(88).expect("member slot"))
         .collect();
-    dispatch(&busy, expired, false)
-        .await
-        .expect("expired busy worker completed");
+    dispatch(&busy, expired, false).await;
     assert_eq!(runtime.executor().requests(), 0);
     assert!(mock.requests().is_empty());
 
-    dispatch(&busy, Instant::now(), false)
-        .await
-        .expect("in-budget busy worker completed");
+    dispatch(&busy, Instant::now(), false).await;
     drop(slots);
-    dispatch(&disabled, Instant::now(), true)
-        .await
-        .expect("in-budget router refusal completed");
+    dispatch(&disabled, Instant::now(), true).await;
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
     let expected = [BUSY_REPLY, AUTOMATIONS_DISABLED_REPLY];
