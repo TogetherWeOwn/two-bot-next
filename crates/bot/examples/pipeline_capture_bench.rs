@@ -16,9 +16,7 @@ use twilight_gateway::{Event, EventTypeFlags};
 use two_bot::{channel_activity, event_capture};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::GatewaySession;
-use two_bot_cutover::gateway_session::{
-    GatewayCapture, GatewaySessionStore, LifecycleCapture,
-};
+use two_bot_cutover::gateway_session::{GatewayCapture, GatewaySessionStore, LifecycleCapture};
 use two_bot_discord::{NoClassification, NoInvites, Pipeline};
 use two_bot_testsupport::pipeline_integrity::{
     add_observer, completed_statement_profile, ServerDelta,
@@ -343,7 +341,11 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         ("MESSAGE_CREATE", channel_on, 20 * SECONDS),
         ("VOICE_STATE_UPDATE", voice_on, 10 * SECONDS),
         ("PRESENCE_UPDATE", voice_on, SECONDS),
-        ("GUILD_MEMBER_UPDATE", member_scope.is_some(), SECONDS.div_ceil(2)),
+        (
+            "GUILD_MEMBER_UPDATE",
+            member_scope.is_some(),
+            SECONDS.div_ceil(2),
+        ),
         ("GUILD_MEMBER_ADD", lifecycle_on, SECONDS / 2),
     ]
     .into_iter()
