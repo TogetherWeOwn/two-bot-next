@@ -57,6 +57,13 @@ struct HistoryRole {
     permissions: Permissions,
 }
 
+/// Whether a message ID is older than the history window, so nothing remains to read.
+pub fn past_window(id: Id<MessageMarker>) -> bool {
+    let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(i64::from(MAX_AGE_DAYS));
+    crate::snowflake_to_date_ms(&id.to_string())
+        .is_some_and(|ms| i128::from(ms) < cutoff.unix_timestamp_nanos() / 1_000_000)
+}
+
 /// Returns whether the window is complete. A capped run can resume from its cursor.
 pub async fn run(
     pool: &PgPool,
@@ -65,11 +72,6 @@ pub async fn run(
     max_pages: usize,
 ) -> Result<bool, BackfillError> {
     let mut cursor = scope.cursor(pool).await?;
-    let cutoff = time::OffsetDateTime::now_utc() - time::Duration::days(i64::from(MAX_AGE_DAYS));
-    let cutoff_ms = cutoff.unix_timestamp_nanos() / 1_000_000;
-    let past_window = |id: Id<MessageMarker>| {
-        crate::snowflake_to_date_ms(&id.to_string()).is_some_and(|ms| i128::from(ms) < cutoff_ms)
-    };
     if cursor.is_some_and(past_window) {
         return Ok(true);
     }
@@ -100,15 +102,7 @@ pub async fn read_bounded_page(
     if !(1..=PAGE_SIZE).contains(&limit) {
         return Err(BackfillError::Unreadable);
     }
-    if cursor
-        .and_then(|id| crate::snowflake_to_date_ms(&id.to_string()))
-        .is_some_and(|ms| {
-            i128::from(ms)
-                < (time::OffsetDateTime::now_utc() - time::Duration::days(i64::from(MAX_AGE_DAYS)))
-                    .unix_timestamp_nanos()
-                    / 1_000_000
-        })
-    {
+    if cursor.is_some_and(past_window) {
         return Ok(Vec::new());
     }
     prove_public(pool, rest, scope).await?;

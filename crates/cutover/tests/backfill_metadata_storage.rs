@@ -354,7 +354,7 @@ async fn protected_preview_checks_the_cursor_and_leaves_expired_history_untouche
         (
             "start",
             true,
-            "dry-run: 0 source rows, no history writes.\n",
+            "dry-run: 0 source rows, no history writes. Stored cursor: start (unset).\n",
         ),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
