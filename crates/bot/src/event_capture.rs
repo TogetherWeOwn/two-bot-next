@@ -496,8 +496,21 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
 #[path = "../../core/tests/support/tracing_capture.rs"]
 pub(crate) mod tracing_capture;
 
+/// The single invalidation warning in `logs`, which must not name `member`.
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) fn invalidation(logs: &tracing_capture::Capture, member: &str) -> String {
+    let text = logs.text();
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("statbot capture invalidated"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(!text.contains(member) && !text.contains("sentinel"));
+    warnings[0].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use two_bot_cutover::{db::CutoverDb, privacy};
     use two_bot_testsupport::TestDatabase;
@@ -510,18 +523,6 @@ pub(crate) mod tests {
         assert!(!enabled(None, Some("execute")));
         assert!(!enabled(Some("1"), Some("dry-run")));
         assert!(enabled(Some("1"), Some("execute")));
-    }
-
-    /// The single invalidation warning for `logs`, with no member data.
-    pub(crate) fn invalidation(logs: &tracing_capture::Capture) -> String {
-        let text = logs.text();
-        let warnings: Vec<_> = text
-            .lines()
-            .filter(|line| line.contains("statbot capture invalidated"))
-            .collect();
-        assert_eq!(warnings.len(), 1, "{text}");
-        assert!(!text.contains(MEMBER) && !text.contains("sentinel"));
-        warnings[0].to_owned()
     }
 
     fn local(capacity: usize) -> (Capture, mpsc::Receiver<Row>) {
@@ -571,7 +572,7 @@ pub(crate) mod tests {
             health.committed();
             assert!(!health.healthy());
         });
-        let warning = invalidation(&logs);
+        let warning = invalidation(&logs, MEMBER);
         assert!(warning.contains("WARN"));
         assert!(warning.contains(r#"writer="voice_presence" reason="write_failed""#));
     }
@@ -589,7 +590,7 @@ pub(crate) mod tests {
             capture.gateway(&presence(), &cursor());
             assert_eq!(capture.dropped.load(Ordering::Relaxed), 2);
         });
-        assert!(invalidation(&logs).contains(r#"reason="queue_full""#));
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_full""#));
 
         let logs = tracing_capture::Capture::default();
         tracing::subscriber::with_default(logs.clone(), || {
@@ -607,7 +608,7 @@ pub(crate) mod tests {
             capture.room(&room, RoomEvent::Created, None, []);
             assert!(!capture.health().healthy());
         });
-        assert!(invalidation(&logs).contains(r#"reason="queue_closed""#));
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_closed""#));
     }
 
     #[tokio::test]
@@ -626,7 +627,7 @@ pub(crate) mod tests {
         flush(&pool, "1", &mut batch, &capture.dropped, &capture.health).await;
         assert!(batch.is_empty());
         assert!(!capture.health().healthy());
-        assert!(invalidation(&logs).contains(r#"reason="write_failed""#));
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="write_failed""#));
 
         let logs = tracing_capture::Capture::default();
         let _logs = tracing::subscriber::set_default(logs.clone());
@@ -636,7 +637,7 @@ pub(crate) mod tests {
         close.send_replace(true);
         worker.await.expect("writer stopped");
         assert!(!capture.health().healthy());
-        assert!(invalidation(&logs).contains(r#"reason="writer_exited""#));
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="writer_exited""#));
     }
 
     #[tokio::test]

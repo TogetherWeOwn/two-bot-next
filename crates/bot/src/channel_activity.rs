@@ -332,7 +332,7 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event_capture::{tests::invalidation, tracing_capture};
+    use crate::event_capture::{invalidation, tracing_capture};
     use futures_util::FutureExt;
     use serde_json::{json, Value};
     use std::pin::pin;
@@ -458,7 +458,9 @@ mod tests {
         assert!(!capture.health().healthy());
         drop(receiver);
         enqueue(&capture, 2..3);
-        assert!(invalidation(&logs).contains(r#"writer="channel_activity" reason="queue_full""#));
+        assert!(
+            invalidation(&logs, USER).contains(r#"writer="channel_activity" reason="queue_full""#)
+        );
         drop(guard);
 
         let url =
@@ -486,7 +488,7 @@ mod tests {
         db.close().await.unwrap();
         assert!(!health.healthy());
         // The failed batch, not the writer's later exit, invalidated capture.
-        assert!(invalidation(&logs).contains(r#"reason="write_failed""#));
+        assert!(invalidation(&logs, USER).contains(r#"reason="write_failed""#));
         drop(guard);
 
         let text = DROP_METRICS.render(None);
