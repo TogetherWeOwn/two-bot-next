@@ -67,9 +67,9 @@ use super::backup::guild_config::{
 };
 use super::command_permissions::command_permission;
 use super::commands::{
-    core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS,
-    PERM_MODERATE_MEMBERS,
+    core_commands, merge_registry, next_event_command, CommandDefinition, CustomCommand,
+    MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, NEXT_EVENT_COMMAND,
+    PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS, PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -159,6 +159,7 @@ pub const DARK_RESERVED_NAMES: &[&str] =
 pub enum HandlerId {
     Rank,
     Leaderboard,
+    NextEvent,
     Help,
     Privacy,
     Reopen,
@@ -744,6 +745,9 @@ impl InteractionRouter {
         ] {
             register(id);
         }
+        if next_event_guild(gates.configured_guild) {
+            register(HandlerId::NextEvent);
+        }
         if member_present {
             register(HandlerId::TempbanList);
             // Member verbs (`CommandRuntime::build`, while the consumer exists).
@@ -1036,6 +1040,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
+            NEXT_EVENT_COMMAND => Row {
+                handler: HandlerId::NextEvent,
+                gate: RowGate::Always,
+                permission_refusal: None,
+            },
             // Next-only discovery surface: always on, open to
             // everyone, answered from the live publish set.
             "help" => Row {
@@ -1165,7 +1174,9 @@ impl InteractionRouter {
             _ => return None,
         };
 
-        if !self.guild_ok(guild_id) {
+        if !self.guild_ok(guild_id)
+            || (row.handler == HandlerId::NextEvent && !next_event_guild(guild_id))
+        {
             return Some(SlashOutcome::Ignore);
         }
         let pilot_enabled =
@@ -1288,6 +1299,7 @@ impl InteractionRouter {
     fn all_builtin_names() -> HashSet<String> {
         core_commands()
             .iter()
+            .chain(std::iter::once(&next_event_command()))
             .chain(std::iter::once(&scorecard_attendance_command()))
             .chain(automation_commands().iter())
             .chain(announcement_commands().iter())
@@ -1440,7 +1452,10 @@ impl InteractionRouter {
         custom: &[CustomCommand],
         withhold_builtin: Option<&str>,
     ) -> Result<MergedRegistry, RegistryError> {
-        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(6);
+        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(7);
+        if next_event_guild(self.gates.configured_guild) {
+            extra.push(vec![next_event_command()]);
+        }
         if self.gates.scorecard {
             extra.push(vec![scorecard_attendance_command()]);
         }
@@ -1555,6 +1570,14 @@ impl InteractionRouter {
         }
         Ok(merged)
     }
+}
+
+/// Staging uses the same command with its own guild-scoped mirror and REST reads.
+#[must_use]
+pub fn next_event_guild(guild_id: Option<u64>) -> bool {
+    guild_id.is_some_and(|id| {
+        LIVE_GUILD_ID.parse::<u64>() == Ok(id) || STAGING_GUILD_ID.parse::<u64>() == Ok(id)
+    })
 }
 
 #[cfg(test)]

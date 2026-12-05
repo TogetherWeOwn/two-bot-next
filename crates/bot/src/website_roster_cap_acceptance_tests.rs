@@ -49,7 +49,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use two_bot_core::apply_web_contract;
 use two_bot_discord::executor::ActionExecutor;
 use two_bot_testsupport::TestDatabase;
@@ -57,7 +57,7 @@ use two_bot_testsupport::TestDatabase;
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use crate::jobs::ErrorClass;
 use crate::tracing_capture;
-use crate::website_jobs::{run_once, Kind};
+use crate::website_jobs::{run_once, Kind, ObservationLane};
 
 const GUILD: &str = "2222";
 const MEMBER_PAGE: &str = "/api/v10/guilds/2222/members?";
@@ -239,7 +239,16 @@ async fn tick(kind: Kind, pool: &PgPool, mock: &MockRest) -> Result<(), ErrorCla
     )
     .unwrap();
     let (_stop, shutdown) = watch::channel(false);
-    run_once(kind, pool, &rest, GUILD, &Mutex::new(()), &shutdown, true).await
+    run_once(
+        kind,
+        pool,
+        &rest,
+        GUILD,
+        &ObservationLane::default(),
+        &shutdown,
+        true,
+    )
+    .await
 }
 
 /// Every website row, every field and timestamp included.

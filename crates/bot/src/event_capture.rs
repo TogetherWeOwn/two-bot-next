@@ -1,7 +1,7 @@
 //! Bounded, best-effort analytics intake. Discord effects and gateway
 //! checkpoints never wait for this writer.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +27,33 @@ pub struct Capture {
     guild: u64,
     sender: mpsc::Sender<Row>,
     dropped: Arc<AtomicU64>,
+    health: CaptureHealth,
+}
+
+/// A lost batch or stopped writer invalidates capture for this process.
+#[derive(Clone)]
+pub struct CaptureHealth(Arc<AtomicBool>);
+
+impl CaptureHealth {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub fn healthy(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct CaptureWriter(pub CaptureHealth);
+
+impl Drop for CaptureWriter {
+    fn drop(&mut self) {
+        self.0.invalidate();
+    }
 }
 
 #[derive(Serialize)]
@@ -109,13 +136,27 @@ impl Capture {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
-        let task = tokio::spawn(write_loop(pool, guild, receiver, dropped.clone(), drained));
+        let health = CaptureHealth::new();
+        let writer = CaptureWriter(health.clone());
+        let task = tokio::spawn(write_loop(
+            pool,
+            guild,
+            receiver,
+            dropped.clone(),
+            drained,
+            writer,
+        ));
         let capture = Self {
             guild,
             sender,
             dropped,
+            health,
         };
         (capture, task)
+    }
+
+    pub fn health(&self) -> CaptureHealth {
+        self.health.clone()
     }
 
     pub fn gateway(&self, event: &Event, checkpoint: &GatewaySession) {
@@ -168,6 +209,7 @@ impl Capture {
             fields,
         };
         if self.sender.try_send(row).is_err() {
+            self.health.invalidate();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -183,6 +225,7 @@ impl Capture {
             return;
         }
         let Ok(permit) = self.sender.try_reserve() else {
+            self.health.invalidate();
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -274,6 +317,7 @@ async fn write_loop(
     mut receiver: mpsc::Receiver<Row>,
     dropped: Arc<AtomicU64>,
     mut drained: watch::Receiver<bool>,
+    writer: CaptureWriter,
 ) {
     let guild = guild.to_string();
     let mut tick = tokio::time::interval(CADENCE);
@@ -288,17 +332,23 @@ async fn write_loop(
                     let Ok(row) = receiver.try_recv() else { break };
                     batch.push(row);
                 }
-                flush(&pool, &guild, &mut batch, &dropped).await;
+                flush(&pool, &guild, &mut batch, &dropped, &writer.0).await;
             }
         }
     }
     receiver.close();
     while receiver.recv_many(&mut batch, BATCH).await != 0 {
-        flush(&pool, &guild, &mut batch, &dropped).await;
+        flush(&pool, &guild, &mut batch, &dropped, &writer.0).await;
     }
 }
 
-async fn flush(pool: &PgPool, guild: &str, batch: &mut Vec<Row>, dropped: &AtomicU64) {
+async fn flush(
+    pool: &PgPool,
+    guild: &str,
+    batch: &mut Vec<Row>,
+    dropped: &AtomicU64,
+    health: &CaptureHealth,
+) {
     let mut lost = dropped.swap(0, Ordering::Relaxed);
     if !batch.is_empty() {
         match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, batch)).await {
@@ -306,7 +356,10 @@ async fn flush(pool: &PgPool, guild: &str, batch: &mut Vec<Row>, dropped: &Atomi
                 two_bot_core::metrics::global().set_event_store_consumer_lag_secs(lag)
             }
             Ok(Ok(None)) => {}
-            _ => lost += batch.len() as u64,
+            _ => {
+                health.invalidate();
+                lost += batch.len() as u64;
+            }
         }
         batch.clear();
     }
@@ -411,6 +464,7 @@ mod tests {
             guild: GUILD,
             sender,
             dropped: Arc::default(),
+            health: CaptureHealth::new(),
         };
         let mut cursor = GatewaySession {
             session_id: "gateway-session-sentinel".into(),

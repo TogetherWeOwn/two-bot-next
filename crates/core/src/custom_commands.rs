@@ -332,6 +332,7 @@ pub fn check_capacity(
 pub fn builtin_command_names() -> HashSet<String> {
     super::commands::core_commands()
         .iter()
+        .chain(std::iter::once(&super::commands::next_event_command()))
         .chain(super::feature_commands::feature_commands().iter())
         .chain(super::moderation::moderation_commands().iter())
         .map(|d| d.name.clone())
@@ -1793,6 +1794,7 @@ mod tests {
             "command-remove",
             "schedule",
             "rsvp",
+            "next-event",
         ] {
             let mut input = put_input(reserved);
             input.text_trigger = None;
@@ -1847,7 +1849,7 @@ mod tests {
             moderation: true,
             voice: true,
             voice_assistant: true,
-            configured_guild: Some(1),
+            configured_guild: crate::TWO_GUILD_ID.parse().ok(),
             tickets: false,
             self_roles: false,
             onboarding_picker: false,

@@ -351,7 +351,7 @@ async fn tick(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
 ) -> Result<(), ErrorClass> {
     tick_gated(pool, rest, guild, observation, true).await
 }
@@ -360,7 +360,7 @@ async fn tick_gated(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
     rank_heal: bool,
 ) -> Result<(), ErrorClass> {
     let (_stop, shutdown) = watch::channel(false);
@@ -380,7 +380,7 @@ async fn tick_shutdown(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
 ) -> Result<(), ErrorClass> {
     let (_stop, shutdown) = watch::channel(true);
     run_once(Kind::Rank, pool, rest, guild, observation, &shutdown, true).await
@@ -517,7 +517,7 @@ async fn higher_rank_removed_before_grant_is_not_repaired() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.truth.insert("1001".to_owned(), Vec::new());
     let (mock, shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()), "observed-nested roster publishes");
     let requests = mock.requests();
@@ -554,7 +554,7 @@ async fn departed_member_is_skipped_and_remainder_publishes() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.member_status.insert("1001".to_owned(), 404);
     let (mock, shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()), "observed remainder publishes");
     let requests = mock.requests();
@@ -590,7 +590,7 @@ async fn failed_member_reread_fails_the_tick_closed() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.member_status.insert("1001".to_owned(), 500);
     let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert!(
         outcome.is_err(),
@@ -627,7 +627,7 @@ async fn wrong_identity_member_evidence_fails_the_tick_closed() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.wrong_identity.insert("1001".to_owned());
     let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert!(outcome.is_err(), "misbound member evidence fails closed");
     let requests = mock.requests();
@@ -660,7 +660,7 @@ async fn incomplete_member_evidence_fails_the_tick_closed() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.incomplete.insert("1001".to_owned());
     let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert!(outcome.is_err(), "incomplete member evidence fails closed");
     let requests = mock.requests();
@@ -696,8 +696,14 @@ async fn role_removed_between_grants_skips_the_second_grant() {
         members: ["1001".to_owned(), "1002".to_owned()].into(),
     });
     let (mock, shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
-    let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
+    let context = Context::for_tests(String::new(), pool.clone(), executor(&mock), GUILD.into());
+    let (_stop, shutdown) = watch::channel(false);
+    let (counter, outcome) = tokio::join!(
+        biased;
+        context.run_tick(Kind::Counter, &shutdown, false),
+        context.run_tick(Kind::Rank, &shutdown, true),
+    );
+    assert_eq!(counter, Ok(()), "counter publishes the shared roster");
     assert_eq!(outcome, Ok(()), "observed repair publishes");
     let requests = mock.requests();
     assert_audit_reason(&requests);
@@ -709,6 +715,7 @@ async fn role_removed_between_grants_skips_the_second_grant() {
     );
     {
         let seen = shared.lock().unwrap();
+        assert_eq!(seen.roster_calls, 1, "both ticks use one complete roster");
         assert_eq!(
             seen.puts
                 .iter()
@@ -724,6 +731,16 @@ async fn role_removed_between_grants_skips_the_second_grant() {
     }
     let (granted, rung) = &grants[0];
     assert_eq!(rung, "11");
+    let grant_at = requests
+        .iter()
+        .position(|request| request.method == "PUT")
+        .unwrap();
+    let recheck = &requests[grant_at - 1];
+    assert_eq!(recheck.method, "GET");
+    assert_eq!(
+        recheck.path,
+        format!("/api/v10/guilds/{GUILD}/members/{granted}")
+    );
     assert_eq!(
         rank_of(&pool, GUILD, granted).await.as_deref(),
         Some("member")
@@ -755,7 +772,7 @@ async fn externally_added_rank_between_grant_and_publish_is_observed() {
         roles: ["11".to_owned(), "12".to_owned(), "13".to_owned()].into(),
     });
     let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()), "observed repair publishes");
     let requests = mock.requests();
@@ -787,7 +804,7 @@ async fn failed_post_repair_verification_keeps_prior_snapshot() {
     let pool = fixture.pool().clone();
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let (baseline, _) = discord(discord_state(&[(1001, PROSPECT_ONLY)])).await;
     tick(&pool, &executor(&baseline), GUILD, &observation)
         .await
@@ -844,7 +861,7 @@ async fn non_sticking_grant_keeps_prior_snapshot() {
     let pool = fixture.pool().clone();
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let (baseline, _) = discord(discord_state(&[(1001, PROSPECT_ONLY)])).await;
     tick(&pool, &executor(&baseline), GUILD, &observation)
         .await
@@ -902,7 +919,7 @@ async fn valid_repair_still_heals_and_publishes() {
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
     let (mock, shared) = discord(discord_state(&[(1001, MEMBER_ONLY)])).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()), "valid repair publishes");
     let requests = mock.requests();
@@ -935,7 +952,7 @@ async fn already_nested_roster_publishes_without_puts() {
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
     let (mock, _shared) = discord(discord_state(&[(1001, NESTED_PAIR)])).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()), "nested roster publishes");
     let requests = mock.requests();
@@ -968,7 +985,7 @@ async fn over_cap_repair_still_fails_closed() {
     let pairs: Vec<(u64, &[&str])> = (1001..=1026).map(|id| (id, MEMBER_ONLY)).collect();
     assert!(pairs.len() > MAX_RANK_SELF_HEAL_GRANTS_PER_TICK);
     let (mock, _shared) = discord(discord_state(&pairs)).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Err(ErrorClass::Configuration));
     let requests = mock.requests();
@@ -1006,7 +1023,7 @@ async fn refused_identity_still_sends_no_put() {
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
     let (mock, _shared) = discord(discord_state(&[(1001, MEMBER_ONLY)])).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick_gated(&pool, &executor(&mock), GUILD, &observation, false).await;
     assert_eq!(outcome, Err(ErrorClass::Configuration));
     let requests = mock.requests();
@@ -1041,7 +1058,7 @@ async fn invalid_ladder_still_fails_closed() {
         {"id":"14","name":"Veteran","position":4},
     ]});
     let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Err(ErrorClass::Configuration));
     let requests = mock.requests();
@@ -1070,7 +1087,7 @@ async fn shutdown_tick_sends_no_requests() {
     apply_web_contract(&pool).await.unwrap();
     seed_raid_members(&pool, GUILD).await;
     let (mock, _shared) = discord(discord_state(&[(1001, MEMBER_ONLY)])).await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick_shutdown(&pool, &executor(&mock), GUILD, &observation).await;
     assert_eq!(outcome, Ok(()));
     assert!(mock.requests().is_empty(), "stopped tick sends no requests");

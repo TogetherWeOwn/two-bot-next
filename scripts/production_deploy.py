@@ -129,6 +129,11 @@ def render(args):
         containers[0]["image_vars"] = {"BOT_BUILD_REVISION": args.sha,
                                       "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}",
                                       "BOT_DEPLOY_ID": args.deploy_id}
+        if image_context := getattr(args, "image_context", None):
+            context = Path(image_context).resolve()
+            containers[0]["image"] = str(context / "Dockerfile")
+            containers[0]["image_build_context"] = str(context)
+            del containers[0]["image_vars"]
     # Worker-edge span lines log this SHA as `release` (same commit as the
     # container image). Generated-only: a committed value would go stale, so
     # the committed TOML must never carry it.
@@ -537,7 +542,9 @@ def main(argv=None):
     render_cmd.add_argument("--run-id", required=True)
     render_cmd.add_argument("--attempt", required=True)
     render_cmd.add_argument("--deploy-id", required=True)
-    render_cmd.add_argument("--artifact", help="admitted immutable staging artifact; never rebuild")
+    image = render_cmd.add_mutually_exclusive_group()
+    image.add_argument("--artifact", help="admitted immutable staging artifact; never rebuild")
+    image.add_argument("--image-context", help="prepared local CI image stamp context for recovery")
     render_cmd.add_argument("--enable-statbot-capture", action="store_true")
 
     readyz_cmd = commands.add_parser("readyz", help="judge one /readyz answer against the revision")

@@ -588,6 +588,74 @@ fn post_candidates([a, b]: [&'static str; 2]) -> axum::routing::MethodRouter {
 }
 
 #[tokio::test]
+async fn similar_uses_last_fifty_and_yields_to_an_enqueue_in_flight() {
+    let recordings: Vec<_> = (0..=50)
+        .map(|n| format!("10000000-0000-4000-8000-{n:012}"))
+        .collect();
+    for enqueue in [false, true] {
+        let mut session = Session::new();
+        for recording_mbid in &recordings {
+            let track = Track {
+                recording_mbid: recording_mbid.clone(),
+                duration: Duration::from_secs(1),
+            };
+            session.queue.add(1, track, false).unwrap();
+            session.queue.start_next();
+            session.queue.finish();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+        let shared = Arc::new(shared(session, endpoint));
+        let router = app(shared.clone());
+        let catalogue = recordings.clone();
+        let (sent, mut committed) = mpsc::unbounded_channel();
+        let callback = Router::new()
+            .route("/autoplay/candidates", axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-music-seed"], catalogue[50].as_str());
+                Json(json!({"switch_revision": 8, "similar": {"artist_mbid": RECORDING, "recordings": catalogue}}))
+            }))
+            .route("/autoplay/similar", axum::routing::post(move |Json(mut body): Json<serde_json::Value>| async move {
+                assert_eq!(body.as_object_mut().unwrap().remove("switch_revision"), Some(json!(8)));
+                if enqueue {
+                    assert_eq!(post(&router, KEY, &enqueue_body()).await.unwrap().status(), 204);
+                }
+                body["action"] = json!("commit_similar");
+                let request = axum::http::Request::post("/control")
+                    .header(SESSION, KEY)
+                    .header("x-music-command-expires", u64::MAX.to_string())
+                    .body(Body::from(body.to_string())).unwrap();
+                let status = router.oneshot(request).await.unwrap().status();
+                sent.send(status).unwrap();
+                status
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+        let eligible = recordings[0].clone();
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |request| {
+                assert_eq!(request.url().path(), format!("/v1/tracks/{eligible}"));
+                Ok(reqwest::Response::from(axum::http::Response::new(
+                    json!({"mbid": eligible, "duration_ms": 1000}).to_string(),
+                )))
+            });
+        let task = tokio::spawn(shared.clone().run_autoplay(Arc::new(client)));
+        shared.autoplay_ready.notify_one();
+        let status = timeout(Duration::from_secs(3), committed.recv())
+            .await
+            .unwrap();
+        assert_eq!(status.unwrap(), if enqueue { 409 } else { 204 });
+        let session = shared.lock().unwrap();
+        let current = session.queue.current().unwrap();
+        assert_eq!(
+            current.recording_mbid,
+            if enqueue { RECORDING } else { &recordings[0] }
+        );
+        task.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let (capture, mut captured) = mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

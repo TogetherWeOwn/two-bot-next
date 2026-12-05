@@ -80,16 +80,122 @@ After promotion, use Cloudflare's Worker script settings API to read
 `x-request-id` header on `/readyz`, then check the beacon on `/ops/dashboard`
 at the production origin.
 
-For Music, confirm both serving SHAs and telemetry settings. With the production
-interaction route and pool active, click an expired card through Discord and
-verify the ephemeral refusal with `Ref:`. Find `music_interaction_refused` by
-reference and its sampled trace by Ray ID. Repeat as needed at 10% sampling.
+For Music, use the [launch telemetry receipt](#music-launch-telemetry-receipt)
+to record both serving versions, telemetry settings and the expired-card
+reference in Logs and Traces.
 
 On an isolated site with full sampling, sign card and Lyrics presses with a test
 key and unique synthetic tokens. Verify one outcome after relay retries under
 each request ID in Logs and Traces. Check both sinks for zero matches on the
 synthetic token, webhook URL and message body, including outbound URL span
 fields. Record the serving SHA, run, time window and counts.
+
+## Music launch telemetry receipt
+
+The receipt pairs the public Music Worker's Logs and Traces readback with the
+private Discord follow-up relay's telemetry-off verification. Generate it
+from the successful protected Music production deploy and keep it with the
+launch evidence.
+
+### Use the verified deploy output
+
+Use the first attempt of the successful `deploy-music-production` workflow
+dispatched from `main` with the `production` action. Take the full Music source
+SHA from the dispatch input in the run title. Set `run_id` and `music_sha`
+from that run. The capture command selects the successful `music production`
+job from the run's first attempt.
+
+The job's **Deploy** step emits `production Discord delivery serves <version>
+tagged <sha> with telemetry disabled` after checking the relay's single
+serving version and Cloudflare's settings. The **Verify the served version**
+step emits `production serves <version> tagged <sha>` after checking the
+public Worker's single serving version. The receipt requires both lines
+with the same source SHA and distinct version IDs. The relay line records
+the deploy verifier's affirmative telemetry-off readback at deploy time.
+The job summary alone carries the source SHA and leaves out both version IDs.
+
+### Capture the public settings
+
+Run the following during the protected launch watch using existing read access.
+Check in Cloudflare Deployments that both scripts still serve the job's version
+IDs at 100% before and after the settings capture. Script-level settings can
+change without a new Worker version. Record the UTC capture time with the
+receipt. The settings file keeps Logs and invocation logs enabled at a sample
+rate of 1, Traces enabled at 0.1, and query-string redaction enabled.
+
+```bash
+set -euo pipefail
+job_id=$(gh run view "$run_id" -R TogetherWeOwn/two-bot-next --attempt 1 \
+  --json workflowName,event,headBranch,conclusion,displayTitle,jobs |
+  jq -er --arg title "music production $music_sha" '
+    select(.workflowName == "deploy-music-production" and .event == "workflow_dispatch"
+      and .headBranch == "main" and .conclusion == "success" and .displayTitle == $title)
+    | [.jobs[] | select(.name == "music production" and .conclusion == "success")]
+    | select(length == 1) | .[0].databaseId')
+
+printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+  curl --config - --fail --silent --show-error --max-time 30 \
+    "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/two-music-production/script-settings" |
+  jq -e 'select(.success == true and (.errors == null or .errors == []))
+    | .result.observability
+    | {enabled, redact_query_string, head_sampling_rate,
+       logs: (.logs | {enabled, invocation_logs, head_sampling_rate}),
+       traces: (.traces | {enabled, head_sampling_rate})}' > public-settings.json
+
+gh run view "$run_id" -R TogetherWeOwn/two-bot-next --job "$job_id" --attempt 1 --log |
+  python3 scripts/music_launch_receipt.py \
+    --run-id "$run_id" --job-id "$job_id" --sha "$music_sha" \
+    --public-settings public-settings.json > music-launch-receipt.json
+```
+
+If `gh run view --log` labels either step `UNKNOWN STEP`, retry with a current
+GitHub CLI. If the labels are still missing, copy the two proof lines from
+their named steps in the job page into the tab-separated format shown in the
+[deploy fixture](../scripts/fixtures/music-launch/deploy.txt) and feed that file
+to the receipt command.
+
+Keep the generated JSON and UTC public settings capture time. The receipt
+command reads local input and emits only the version IDs, source SHA, job link,
+settings and correlation fields.
+
+### Join an expired playback card to Logs and Traces
+
+During the live Music watch, click an expired playback card and record the
+`Ref:` value from the ephemeral refusal. Pass that value as `--card-ref` when
+generating the receipt. The script fills in lookup fields from the supplied
+reference. Record the actual matches from the live watch alongside the receipt.
+
+| Evidence | Field to record |
+| --- | --- |
+| Discord refusal | The 26-character value after `Ref:` |
+| Worker response captured by the signed fixture | The matching `x-request-id` |
+| Public Worker Logs | `event = music_interaction_refused` and `request_id = <Ref>` |
+| Public Worker Traces | Ray ID and sampled trace ID from the matching invocation |
+| Public Worker Logs on relay failure | `event = music_followup_failed` and the same `request_id`, when emitted |
+
+For a Ray-derived reference, remove `RAY0000000` and lowercase the 16 hex
+digits to get the Ray ID. Otherwise use the invocation's Ray ID from the
+matched log. Filter to the public Worker and launch window. At 10% trace
+sampling, repeat with another expired-card press if the first request has no
+trace. Record the reference for the press that appears in both sinks. Retain
+the IDs and UTC window with the receipt. Keep Discord webhook URLs, raw
+interaction payloads and raw span attributes out of the evidence.
+
+### Reproduce with sanitized fixtures
+
+The offline example uses synthetic deploy lines and public settings with the
+`Ref:` from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
+That fixture uses a supplied request ID, so the example emits a null Ray ID.
+CI runs the Python fixture tests in its offline soak evidence check.
+
+```sh
+fixture=scripts/fixtures/music-launch
+python3 scripts/music_launch_receipt.py \
+  --run-id 42 --job-id 43 --sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --public-settings "$fixture/public-settings.json" \
+  --card-ref 01ARZ3NDEKTSV4RRFFQ69G5FAV < "$fixture/deploy.txt"
+python3 scripts/test_music_launch_soak_evidence.py
+```
 
 ## Music start-to-audio
 

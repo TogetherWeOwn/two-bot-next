@@ -101,7 +101,7 @@ async fn malformed_event_elements_and_optionals_never_reach_storage() {
                 &pool,
                 &executor(&mock),
                 "2222",
-                &Mutex::new(()),
+                &ObservationLane::default(),
                 &shutdown,
                 false
             )
@@ -184,7 +184,7 @@ async fn stopped_or_closed_attempts_and_queued_observations_do_no_io() {
                     &pool,
                     &rest,
                     "2222",
-                    &Mutex::new(()),
+                    &ObservationLane::default(),
                     &shutdown,
                     false
                 )
@@ -194,7 +194,7 @@ async fn stopped_or_closed_attempts_and_queued_observations_do_no_io() {
         }
     }
     for kind in [Kind::Counter, Kind::Rank] {
-        let observation = Mutex::new(());
+        let observation = ObservationLane::default();
         let held = observation.lock().await;
         let (stop, shutdown) = watch::channel(false);
         let attempt = run_once(kind, &pool, &rest, "2222", &observation, &shutdown, false);
@@ -260,13 +260,80 @@ async fn mirror(pool: &PgPool) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn rank_rescans_after_an_expired_handoff_or_a_failed_counter_tick() {
+    let Some(db) = fixture().await else {
+        return;
+    };
+    let guild = "2222";
+    for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
+        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
+            .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
+    }
+
+    for (handoff_guild, age, failed_counter) in [
+        (
+            guild,
+            MAX_SHARED_ROSTER_AGE + Duration::from_millis(1),
+            false,
+        ),
+        (guild, Duration::ZERO, true),
+        ("3333", Duration::ZERO, false),
+    ] {
+        let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
+        let rest = executor(&mock);
+        let (_stop, shutdown) = watch::channel(false);
+        let observation = ObservationLane::new(Some(CounterRoster {
+            guild: handoff_guild.to_owned(),
+            started_at: Instant::now() - age,
+            members: Vec::new(),
+        }));
+        if failed_counter {
+            assert_eq!(
+                run_once(
+                    Kind::Counter,
+                    db.pool(),
+                    &rest,
+                    guild,
+                    &observation,
+                    &shutdown,
+                    false
+                )
+                .await,
+                Err(ErrorClass::Rest)
+            );
+        }
+        assert_eq!(
+            run_once(
+                Kind::Rank,
+                db.pool(),
+                &rest,
+                guild,
+                &observation,
+                &shutdown,
+                false
+            )
+            .await,
+            Err(ErrorClass::Rest)
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), if failed_counter { 2 } else { 1 });
+        assert!(requests
+            .iter()
+            .all(|request| request.path.contains("/members?")));
+        mock.shutdown().await;
+    }
+    db.close().await.expect("drop disposable test database");
+}
+
+#[tokio::test]
 async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomic() {
     let Some(db) = fixture().await else {
         return;
     };
     let pool = db.pool();
     let (_stop, shutdown) = watch::channel(false);
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let seed = normalize_events(&[raw_event(&event("3000"), "2222").unwrap()]).unwrap();
     replace_events(pool, "2222", "2026-09-30T12:00:00.123Z", &seed)
         .await
@@ -469,7 +536,7 @@ async fn duplicate_event_ids_never_reach_storage() {
                 &pool,
                 &executor(&mock),
                 "2222",
-                &Mutex::new(()),
+                &ObservationLane::default(),
                 &shutdown,
                 false
             )
@@ -490,7 +557,7 @@ async fn duplicate_event_ids_preserve_full_mirror_and_valid_controls_still_repla
     };
     let pool = db.pool();
     let (_stop, shutdown) = watch::channel(false);
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let seed = normalize_events(&[raw_event(&event("3000"), "2222").unwrap()]).unwrap();
     replace_events(pool, "2222", "2026-09-30T12:00:00.123Z", &seed)
         .await
@@ -606,7 +673,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, members.clone()),
-            ScriptedResponse::json(200, members.clone()),
             ScriptedResponse::json(200, roles.clone()),
             ScriptedResponse::json(200, json!([event("3000")])),
         ],
@@ -614,7 +680,7 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
     )
     .await;
     let (_stop, shutdown) = watch::channel(false);
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     for kind in [Kind::Counter, Kind::Rank, Kind::Events] {
         run_once(
             kind,
@@ -806,7 +872,7 @@ async fn run_events_tick(body: Value) -> (Result<(), ErrorClass>, usize) {
         &pool,
         &executor(&mock),
         "2222",
-        &Mutex::new(()),
+        &ObservationLane::default(),
         &shutdown,
         false,
     )
@@ -930,7 +996,7 @@ async fn stale_tick_returns_ok_and_writes_nothing() {
             pool,
             &executor(&mock),
             "2222",
-            &Mutex::new(()),
+            &ObservationLane::default(),
             &shutdown,
             false
         )

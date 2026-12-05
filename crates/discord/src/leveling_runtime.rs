@@ -1252,6 +1252,18 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// Whether a dispatch can write community facts or awards outside the
+    /// funnel transaction. Treat an unreadable facts state as armed.
+    #[must_use]
+    pub fn has_dispatch_side_effects(&self) -> bool {
+        self.runtime.is_some()
+            || self
+                .facts
+                .0
+                .lock()
+                .map_or(true, |state| state.capture_armed)
+    }
+
     /// Access individual cached objects; coherent guild reads use SharedCache.
     #[must_use]
     pub fn cache(&self) -> &twilight_cache_inmemory::InMemoryCache {

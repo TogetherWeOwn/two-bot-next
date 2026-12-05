@@ -428,20 +428,27 @@ pub struct Playlist {
     pub name: Secret<String>,
 }
 
-/// List the authenticated member's playlists in a guild.
+/// List the authenticated member's playlists under the erasure fence.
 pub async fn playlists(
     pool: &PgPool,
     guild: &str,
     owner: &str,
-) -> Result<Vec<Playlist>, sqlx::Error> {
-    sqlx::query_as(
+    interaction_id: u64,
+) -> Result<Result<Vec<Playlist>, WriteRefusal>, sqlx::Error> {
+    let mut tx = match begin_write(pool, guild, owner, interaction_id, true).await? {
+        Ok(tx) => tx,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let rows = sqlx::query_as(
         "SELECT id, name FROM public.music_playlists
          WHERE guild_id = $1 AND owner_user_id = $2 ORDER BY id",
     )
     .bind(guild)
     .bind(owner)
-    .fetch_all(pool)
-    .await
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Ok(rows))
 }
 
 /// Read ordered recording IDs. Missing and foreign playlists both return `None`.
@@ -538,7 +545,8 @@ pub async fn write_playlist(
     Ok(Ok(changed))
 }
 
-fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
+/// Validate a private playlist name before using it in a write.
+pub fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
     let value = *name.expose();
     if value.chars().take(101).count() > 100
         || !two_bot_core::message_safety::has_message_text(value)

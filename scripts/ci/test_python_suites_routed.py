@@ -232,7 +232,7 @@ class PythonSuiteRoutingTests(unittest.TestCase):
         self.assertIn("test*pipeline_bench*.py", patterns)
         # The full and prose-change routes of the parallel source-level runner.
         self.assertEqual(discover_patterns(workflow_commands(ROOT), "scripts/ci"),
-                         ["test_*.py", "test_*.py"])
+                         ["test_*.py", "test_*.py", "test_coverage_archive.py"])
 
     def test_a_fixture_with_an_unrouted_suite_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

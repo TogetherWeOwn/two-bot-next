@@ -87,12 +87,13 @@ function rustCadenceSeconds(): Map<string, number> {
   const intervals = coreIntervalsMs();
   const pairs: [string, string, Map<string, string>][] = [];
 
-  // website_jobs.rs: `NAMES` zipped with `[Kind::Counter, Kind::Rank, Kind::Events]`.
+  // website_jobs.rs: `NAMES` zipped with the schedule returned at startup.
   const names = /pub const NAMES: \[&str; \d+\] = \[([^\]]*)\];/.exec(websiteJobsRs);
-  const kinds = /\.zip\(\[([^\]]*)\]\)/.exec(websiteJobsRs);
-  assert.ok(names && kinds, "website_jobs.rs: NAMES/zip registration not found");
+  const schedule = /\nfn website_tick_schedules\([\s\S]*?\n\}/.exec(websiteJobsRs);
+  assert.ok(names && schedule && /\.zip\(website_tick_schedules\(/.test(websiteJobsRs),
+    "website_jobs.rs: NAMES/website_tick_schedules registration not found");
   const webNames = [...names[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
-  const webKinds = [...kinds[1]!.matchAll(/Kind::(\w+)/g)].map((m) => m[1]!);
+  const webKinds = [...schedule[0]!.matchAll(/\(\s*Kind::(\w+),/g)].map((m) => m[1]!);
   assert.equal(webNames.length, webKinds.length, "website_jobs.rs: NAMES and kinds differ in length");
   const webArms = cadenceArms(websiteJobsRs, "website_jobs.rs");
   webNames.forEach((name, i) => pairs.push([name, webKinds[i]!, webArms]));

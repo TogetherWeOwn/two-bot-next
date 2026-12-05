@@ -5,7 +5,10 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::sync::{watch, Mutex, OnceCell};
+use tokio::{
+    sync::{watch, Mutex, OnceCell},
+    time::Instant,
+};
 use two_bot_core::{
     backup::guild_config::LIVE_GUILD_ID,
     build_community_snapshot, build_counter_reading,
@@ -77,11 +80,11 @@ impl Kind {
     /// publish, no queue, no error); otherwise the guard is held across the
     /// delegated tick, so overlapping ticks cannot both run. Counter and rank
     /// ticks never take this path.
-    pub async fn run_events_tick(
+    pub(crate) async fn run_events_tick(
         pool: &PgPool,
         rest: &ActionExecutor,
         guild: &str,
-        observation: &Mutex<()>,
+        observation: &ObservationLane,
         shutdown: &watch::Receiver<bool>,
         rank_heal: bool,
         gate: &JobGate,
@@ -125,6 +128,42 @@ fn cadence(kind: Kind) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Share one startup phase so each rank deadline follows a counter deadline.
+/// The short lead lets the counter enter the publication lane first even when
+/// the supervisors are scheduled separately.
+fn website_tick_schedules(
+    roster_sample: u64,
+    events_sample: u64,
+) -> [(Kind, Duration, Duration); 3] {
+    let counter = cadence(Kind::Counter);
+    let rank = cadence(Kind::Rank);
+    let events = cadence(Kind::Events);
+    let jitter_bound = counter.min(rank).min(Duration::from_secs(5));
+    let counter_lead = Duration::from_secs(1).min(jitter_bound / 4);
+    let phase = jobs::startup_jitter(jitter_bound - counter_lead, roster_sample);
+    [
+        (Kind::Counter, counter, phase),
+        (Kind::Rank, rank, phase + counter_lead),
+        (
+            Kind::Events,
+            events,
+            jobs::startup_jitter(events, events_sample),
+        ),
+    ]
+}
+
+/// Maximum time from the first page request to rank's use of the roster. A
+/// delayed or missed tick falls back to its own scan.
+const MAX_SHARED_ROSTER_AGE: Duration = Duration::from_secs(10);
+
+pub(crate) struct CounterRoster {
+    guild: String,
+    started_at: Instant,
+    members: Vec<RosterMember>,
+}
+
+pub(crate) type ObservationLane = Mutex<Option<CounterRoster>>;
+
 /// Shared REST/DB context: website jobs also read `observation`; the community
 /// jobs in [`crate::community_jobs`] reuse the pool, executor and guild but
 /// hold their own lanes.
@@ -133,7 +172,7 @@ pub(crate) struct Context {
     pub(crate) pool: OnceCell<PgPool>,
     pub(crate) rest: ActionExecutor,
     pub(crate) guild: String,
-    observation: Mutex<()>,
+    observation: ObservationLane,
     events_gate: JobGate,
 }
 
@@ -209,7 +248,7 @@ impl Context {
             pool: cell,
             rest,
             guild,
-            observation: Mutex::new(()),
+            observation: ObservationLane::default(),
             events_gate: JobGate::default(),
         }
     }
@@ -304,7 +343,7 @@ pub async fn serve(
                     pool: OnceCell::new(),
                     rest,
                     guild: guild.to_string(),
-                    observation: Mutex::new(()),
+                    observation: ObservationLane::default(),
                     events_gate: JobGate::default(),
                 });
                 // The rank tick is the only website job with a Discord write
@@ -314,19 +353,18 @@ pub async fn serve(
                 // at runtime). A refused identity keeps the old non-nested
                 // refusal and never grants.
                 let rank_heal = activation.rank_heal_permitted();
-                for (name, kind) in NAMES
+                for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
-                    .zip([Kind::Counter, Kind::Rank, Kind::Events])
+                    .zip(website_tick_schedules(rand::random(), rand::random()))
                 {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();
-                    let cadence = cadence(kind);
                     let rank_heal = rank_heal && matches!(kind, Kind::Rank);
                     registered.push(Job {
                         name,
                         cadence,
                         cadence_source: None,
-                        startup_jitter: jobs::startup_jitter(cadence, rand::random()),
+                        startup_jitter,
                         timeout: Duration::from_secs(if matches!(kind, Kind::Counter) {
                             45
                         } else {
@@ -1125,12 +1163,12 @@ async fn heal_rank_ladder(
 /// `rank_heal` is the boot-resolved live-identity fence for the rank ladder
 /// self-heal: only the rank tick consults it, and only a permitted identity
 /// may grant roles. Every other kind ignores it.
-pub async fn run_once(
+pub(crate) async fn run_once(
     kind: Kind,
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
     shutdown: &watch::Receiver<bool>,
     rank_heal: bool,
 ) -> Result<(), ErrorClass> {
@@ -1252,7 +1290,7 @@ async fn snapshot_once(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
     shutdown: &watch::Receiver<bool>,
     rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
@@ -1267,10 +1305,13 @@ async fn snapshot_once(
     // Both kinds publish the denominator. Hold one shared lane from the first
     // observation through commit so a slow rank tick cannot overwrite a newer
     // counter roster. Events use independent tables and do not take this lock.
-    let _observation = observation.lock().await;
+    let mut observation = observation.lock().await;
     if publication_stopped(shutdown) {
         return Ok(());
     }
+    // Either tick removes the previous handoff. A failed, cancelled or
+    // truncated counter tick cannot leave an older roster for rank to use.
+    let previous = observation.take();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1288,7 +1329,18 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    let members = match roster(rest, guild, BOT_FLOOR_MAX_PAGES).await? {
+    let started_at = Instant::now();
+    let scan = match previous {
+        Some(previous)
+            if matches!(kind, Kind::Rank)
+                && previous.guild == guild
+                && started_at - previous.started_at <= MAX_SHARED_ROSTER_AGE =>
+        {
+            RosterScan::Complete(previous.members)
+        }
+        _ => roster(rest, guild, BOT_FLOOR_MAX_PAGES).await?,
+    };
+    let members = match scan {
         RosterScan::Complete(members) => members,
         RosterScan::Truncated => {
             tracing::warn!(
@@ -1312,9 +1364,15 @@ async fn snapshot_once(
         if publication_stopped(shutdown) {
             return Ok(());
         }
-        return write_counter(pool, guild, &now_iso(), count)
+        write_counter(pool, guild, &now_iso(), count)
             .await
-            .map_err(|_| ErrorClass::Database);
+            .map_err(|_| ErrorClass::Database)?;
+        *observation = Some(CounterRoster {
+            guild: guild.to_owned(),
+            started_at,
+            members,
+        });
+        return Ok(());
     }
     let guild_object = get(rest, &format!("/guilds/{guild}")).await?;
     let ladder = rank_config.resolve(guild, &guild_object)?;

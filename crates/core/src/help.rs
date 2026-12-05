@@ -56,7 +56,7 @@ const HELP_GROUPS: &[HelpGroup] = &[
     HelpGroup {
         title: "Discovery",
         requires: None,
-        commands: &["help"],
+        commands: &["help", "next-event"],
         anchor: None,
     },
     HelpGroup {
@@ -1179,12 +1179,12 @@ mod tests {
             .iter()
             .flat_map(|g| g.commands.iter().copied())
             .collect();
-        // 48 non-voice names, including stats, inspection, clone, edit, reopen, welcome-preview, pause/resume,
+        // 49 non-voice names, including stats, next-event, inspection, clone, edit, reopen, welcome-preview, pause/resume,
         // giveaway, lfg-edit, lfg-list, feed-inspect, tempban-list, purge-preview, channel-inspect
         // and moderation-recent, plus 23 additional voice names (voice `kick`
         // shares the Kick group) and one staging-only AutoMod preview.
         // `/templateassistant` stays out until its slice lands.
-        assert_eq!(grouped.len(), 72);
+        assert_eq!(grouped.len(), 73);
         assert!(grouped.contains("automod-preview"));
         for name in [
             "rank",
