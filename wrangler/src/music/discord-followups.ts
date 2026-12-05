@@ -4,11 +4,9 @@ import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 
 /** The only outbound URL containing an interaction token is in the private, untraced Worker. */
-export async function deliverFollowup(application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS): Promise<boolean> {
-  return deliver(application, token, content, delays);
-}
-
-async function deliver(application: string, token: string, content: string, delays: number[], edit = false): Promise<boolean> {
+export async function deliverFollowup(
+  application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS, edit = false,
+): Promise<boolean> {
   if (typeof application !== "string" || !SNOWFLAKE.test(application) || !validInteractionToken(token)
     || typeof content !== "string" || content.length === 0 || content.length > 2_000) return false;
   try {
@@ -36,7 +34,7 @@ export class DiscordFollowups extends WorkerEntrypoint {
   }
 
   editLyrics(application: string, token: string, description: string, initial: boolean): Promise<boolean> {
-    return deliver(application, token, description, initial ? [250, 750] : [], true);
+    return deliverFollowup(application, token, description, initial ? [250, 750] : [], true);
   }
 }
 

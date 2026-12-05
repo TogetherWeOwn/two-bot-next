@@ -465,7 +465,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const key = `${identity}:${user}`;
     if (this.#lyricViews.has(key) || this.#lyricViews.size >= 8) { await edit(LYRICS_UNAVAILABLE); return; }
     this.#lyricViews.add(key);
-    const run = async () => {
+    this.ctx.waitUntil((async () => {
       const bot = this.#bot(identity);
       const room = { guild, identity, channel, epoch: slot.epoch };
       const response = await bot.command(room, user, { action: "status" }, Math.min(slot.expires!, Date.now() + 5_000));
@@ -474,8 +474,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           identity, room.epoch, Date.now(), poolSize(this.env));
         return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
       }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
-    };
-    this.ctx.waitUntil(run().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
+    })().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
   }
 
   async #play(body: Uint8Array): Promise<Response> {

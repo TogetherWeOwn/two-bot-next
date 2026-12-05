@@ -4,8 +4,6 @@ import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 
-export type InteractionEnv = MusicEnv;
-
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite|lyrics)$/;
 const U64_MAX = 2n ** 64n - 1n;
@@ -16,6 +14,8 @@ const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
 const READ_MS = 2_000;
+
+export type InteractionEnv = MusicEnv;
 
 /** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
@@ -57,7 +57,7 @@ export function press(payload: Record<string, any>, identity: number, guild: str
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(
-  request: Request, env: MusicEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  request: Request, env: InteractionEnv, ctx: Pick<ExecutionContext, "waitUntil">,
   requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);

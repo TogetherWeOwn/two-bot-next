@@ -8,7 +8,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
 import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
-import { control, interaction, type Press } from "../src/music/interactions.ts";
+import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
 
@@ -41,7 +41,7 @@ async function endpoint(t: TestContext, outcome: () => ReturnType<MusicBot["pres
       lyricView: async (press: Press, token: string) => { assert.equal(token, TOKEN); presses.push(press); },
     }) },
     DISCORD_FOLLOWUPS: { deliver: async (...args: string[]) => (deliveries.push(args), true) },
-  } as unknown as MusicEnv;
+  } as unknown as InteractionEnv;
   const send = async (payload: unknown, { path = "/interactions/1", time = Date.now(), tamper = false, settle = true } = {}) => {
     const body = typeof payload === "string" ? payload : JSON.stringify(payload);
     const timestamp = String(Math.floor(time / 1000));
