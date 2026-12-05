@@ -64,7 +64,7 @@ export async function boundedBody(
 }
 
 /** Verifies the envelope over the method, exact target, body hash, time and nonce. */
-export async function verifiedNonce(request: Request, secret: string, now: number, scope: "control" | "catalogue" = "control") {
+export async function verifiedNonce(request: Request, secret: string, now: number, scope: "control" | "catalogue" | "callback" = "control") {
   const nonce = request.headers.get("x-music-nonce");
   const nonceBytes = hex(nonce, 16);
   const mac = hex(request.headers.get("x-music-signature"), 32);
@@ -77,7 +77,7 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   if (!body) return;
   const url = new URL(request.url);
   const target = url.pathname + url.search;
-  const data = await envelope(catalogue ? 3 : 1, request.method, catalogue ? url.origin + target : target, body, time, nonceBytes);
+  const data = await envelope(catalogue ? 3 : scope === "callback" ? 2 : 1, request.method, catalogue ? url.origin + target : target, body, time, nonceBytes);
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
 }
@@ -92,7 +92,7 @@ export async function catalogueReceiptMac(secret: string, nonce: string, version
 }
 
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "humans-present" | "favorites-for" | "confirm" | "favorite" | "history", payload: object,
+  secret: string, route: "channel-members" | "humans-present" | "favorites-for" | "confirm" | "favorite" | "history" | "ops-alert", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);
