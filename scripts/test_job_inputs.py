@@ -1090,12 +1090,17 @@ class WorkflowSurfaceTests(unittest.TestCase):
         self.assertIn("schedule:", self.on_block)
         self.assertIn("cron:", self.on_block)
 
-    def test_worker_is_always_run_required_check(self):
-        # `worker check` is required on main: it must never skip at the job
-        # level (a `paths:` filter or job-level selector `if:` would strand
-        # the gate). Fast-pass is per-step so the check always reports.
+    def test_worker_job_requires_cheap_gate_only_on_pull_requests(self):
+        # ci-ok reports failed PR gates. Worker still starts on other
+        # events and uses its per-step fast pass for unaffected changes.
         head = self.text.split("\n  worker:")[1].split("steps:", 1)[0]
-        self.assertIn("always()", head)
+        self.assertIn(
+            "\n    if: >-\n"
+            "      ${{ !cancelled()\n"
+            "      && (github.event_name != 'pull_request' "
+            "|| needs.job-inputs.outputs.pr-gate == 'success') }}\n",
+            head,
+        )
         self.assertNotIn("outputs.worker != 'false'", head,
                          "worker must not skip at the job level")
 
