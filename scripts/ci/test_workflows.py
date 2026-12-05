@@ -75,7 +75,7 @@ JOB_INVENTORY = {
     STAGING_SOAK: {"begin", "voice", "finish"},
     "deploy-production.yml": {"guard", "schema-gate", "roles-gate", "soak", "staging-soak-evidence", "recheck",
                               "promotion-skipped", "production", "release-plan", "release-prepare", "release-apply", "release-recover",
-                              "release-reconcile"},
+                              "release-reconcile", "capture-index"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
     "test-site-sweep.yml": {"sweep", "sweep-db"},
@@ -84,7 +84,7 @@ JOB_INVENTORY = {
                            "staging-use-release"},
     "nightly.yml": {"changes", "pipeline-benchmark", "advisories", "sweep-plan",
                     "sweep-partition", "sweep-guarded", "sweep-docs", "sweep"},
-    "pipeline-benchmark.yml": {"benchmark"},
+    "pipeline-benchmark.yml": {"benchmark", "capture-budget"},
     "mutation.yml": {"rust-mutation", "python-mutation", "worker-mutation"},
     "release.yml": {"sbom-target", "release-sbom", "verify-sbom", "attach-sbom", "verdict"},
     # Daily digest release (docs/releases.md): at most one vYYYY.MDD.P tag a day,
@@ -756,7 +756,8 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
     errors = []
     inputs = (((workflow.get("on") or {}).get("workflow_dispatch") or {}).get("inputs") or {})
     if set(inputs) != {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
-                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social"}:
+                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social",
+                       "enable_statbot_capture", "statbot_budget_run_id"}:
         errors.append(f"{name}: production inputs must contain only the reviewed deploy/restore controls")
     jobs = workflow.get("jobs", {}) or {}
     steps = ((jobs.get("production") or {}).get("steps") or [])
@@ -3358,11 +3359,12 @@ def production_errors(workflow):
         "(needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && "
         "(needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || "
         "(needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && "
-        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == ''))"
+        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && "
+        "(needs.guard.outputs.enable_statbot_capture != 'true' || needs.capture-index.result == 'success')"
     )
     if production.get("environment") != "production" \
             or set(needs) != {"guard", "soak", "recheck", "schema-gate", "roles-gate", "staging-soak-evidence",
-                                "release-plan", "release-prepare", "release-apply"}:
+                                "release-plan", "release-prepare", "release-apply", "capture-index"}:
         errors.append(f"{name}:production: must wait for the guard, the soak, the recheck, "
                       "the schema gate, the roles gate, the staging soak evidence and the protected Environment")
     if production.get("if") != expected_production_if:
@@ -7815,6 +7817,22 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(matches[0], r"-- --(?:include-)?ignored(?: |$)")
                             self.assertNotIn("--ignore-run-fail", matches[0])
 
+    def test_cutover_db_targets_have_no_duplicate_required_lane(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        cutover_targets = (
+            "raid_list_db", "reengagement_list_db", "game_activity_report_db",
+            "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
+        )
+        for job_id, job in jobs.items():
+            if job_id == "coverage-shard":
+                continue
+            for step in job.get("steps", []):
+                for target in cutover_targets:
+                    self.assertNotRegex(
+                        step.get("run", ""), rf"--test\s+{target}\b",
+                        f"{job_id} duplicates the coverage leg for {target}",
+                    )
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
@@ -10490,6 +10508,14 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(production["jobs"]["schema-gate"].get("environment"),
                          "production-migrate-plan")
         self.assertEqual(production["jobs"]["schema-gate"].get("if"), PRODUCTION_GATE_IF)
+
+    def test_statbot_capture_gates_have_separate_trust_boundaries(self):
+        jobs = self.workflows["deploy-production.yml"]["jobs"]
+        self.assertEqual(jobs["capture-index"]["environment"], "production-migrate-plan")
+        self.assertIn("needs.capture-index.result == 'success'", jobs["production"]["if"])
+        budget = self.workflows["pipeline-benchmark.yml"]["jobs"]["capture-budget"]
+        self.assertNotIn("environment", budget)
+        self.assertNotIn("ref", budget["steps"][0]["with"])
 
     def test_production_roles_gate_shape_is_pinned_and_mutations_fail(self):
         import copy

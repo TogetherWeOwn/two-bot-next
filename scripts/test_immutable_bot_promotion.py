@@ -530,7 +530,7 @@ class ImmutablePromotionProducerTests(PromotionFixture):
 
 
 class AdmittedArtifactRenderTests(unittest.TestCase):
-    def render(self, record=None, config=CONFIG, image=PROD_IMAGE):
+    def render(self, record=None, config=CONFIG, image=PROD_IMAGE, extra=()):
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             root = Path(tmp)
             source = root / "wrangler.toml"
@@ -548,11 +548,25 @@ class AdmittedArtifactRenderTests(unittest.TestCase):
                     code = production_deploy.main([
                         "render", "--config", str(source), "--out", str(out), "--sha", SHA,
                         "--run-id", "900", "--attempt", "1", "--deploy-id", EVENT,
-                        "--artifact", str(artifact)])
+                        "--artifact", str(artifact), *extra])
                 except SystemExit as exc:
                     code = exc.code
             rendered = json.loads(out.read_text()) if out.exists() else None
             return code, rendered, output.getvalue()
+
+    def test_capture_requires_execute_and_only_enables_production(self):
+        extra = ("--enable-statbot-capture",)
+        code, result, _ = self.render(extra=extra)
+        self.assertEqual((code, result), (1, None))
+        config = CONFIG.replace("[env.production.vars]", '[env.production.vars]\nTWO_RETENTION_MODE = "execute"')
+        config = config.replace('[env.production.vars]', '[env.production.vars]\nTWO_EVENT_STORE_CAPTURE = "1"')
+        self.assertNotIn("TWO_EVENT_STORE_CAPTURE", self.render(config=config)[1]["env"]["production"]["vars"])
+        code, result, error = self.render(config=config, extra=extra)
+        self.assertEqual(code, 0, error)
+        for flag in production_deploy.CAPTURE_FLAGS:
+            self.assertEqual(result["env"]["production"]["vars"].get(flag),
+                             "1" if flag in production_deploy.MEASURED_CAPTURE_FLAGS else None)
+            self.assertNotIn(flag, result["env"]["staging"]["vars"])
 
     def test_render_uses_staged_module_and_production_digest_without_restamping(self):
         code, rendered, message = self.render()
