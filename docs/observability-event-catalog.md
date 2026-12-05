@@ -266,6 +266,18 @@ source URL, host, header, body or feed id reaches any label.
 | `two_bot_feed_fetches_total{outcome}` | Feed fetch attempts by bounded outcome; `outcome` is `success` (2xx fetch), `invalid_source` (source refused before dialling), `refused_redirect` (redirect refused by policy) or `failure` (every other failure, including non-2xx HTTP). Deliberately unconsumed: the errors sum below carries the same signal with finer reason codes |
 | `two_bot_feed_fetch_errors_total{error_class}` | Failed feed fetches by bounded error class; `error_class` is `invalid_source`, `non_public_address`, `redirect_refused`, `too_large`, `invalid_encoding`, `unsupported_content_type`, `unsupported_encoding`, `resolve`, `transport`, `deadline`, `http_error` (completed non-2xx fetch) or `other`; successes record nothing here. Consumed by `feed_fetch_failures`: tickets on any summed increase between valid samples |
 
+## Game price funnel series
+
+Optloop reads three label-free process counters from the authenticated scrape.
+See the [game price funnel metrics](metrics.md#game-price-funnel) for their
+counting and reset behavior.
+
+| Series | Meaning |
+| --- | --- |
+| `two_bot_game_price_lookups_total` | Completed lookups with a valid title, including local refusals and upstream errors |
+| `two_bot_game_price_cache_hits_total` | Lookups answered from the cache, including cached no-match replies |
+| `two_bot_game_price_link_renders_total` | Successful replies containing the Game Data API quickstart link |
+
 ## Moderation enforcement series
 
 Counters emitted by the moderation enforcement render. Unknown outcomes
