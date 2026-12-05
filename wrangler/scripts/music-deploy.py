@@ -54,6 +54,10 @@ OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
+# Reviewed first-launch exit after the protected staging drain. The digest
+# binds the namespace, application, actor and exact UTC transition timestamp.
+# Other inactive records still need a positive stopped observation.
+FIRST_LAUNCH_INACTIVE_EXIT = "8c677eee4de1fac55ae199ce5bcd0b4952edaf3ba859a0894915b075d46c92d5"
 
 
 class Refused(Exception):
@@ -354,14 +358,20 @@ def evidence_time(value: object) -> datetime:
     raise Refused("Cloudflare staging player evidence has an invalid timestamp")
 
 
-def terminal_time(row: object, actor: str, application: str) -> datetime:
+def terminal_record(row: object, actor: str, application: str, namespace: str) -> tuple[str, datetime]:
     if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
         status = row.get("status")
-        if isinstance(status, dict) and status.get("state") == "stopped":
-            stopped = evidence_time(status.get("updated_at"))
+        state = status.get("state") if isinstance(status, dict) else None
+        if state in ("stopped", "inactive"):
+            updated = evidence_time(status.get("updated_at"))
             started = row.get("started_at")
-            if stopped <= datetime.now(timezone.utc) and (started is None or evidence_time(started) <= stopped):
-                return stopped
+            if updated <= datetime.now(timezone.utc):
+                if state == "stopped" and (started is None or evidence_time(started) <= updated):
+                    return state, updated
+                if state == "inactive" and started is None and row.get("location") is None:
+                    claim = f"{namespace}:{application}:{actor}:{updated.isoformat()}"
+                    if hashlib.sha256(claim.encode()).hexdigest() == FIRST_LAUNCH_INACTIVE_EXIT:
+                        return state, updated
     raise Refused("a staging music player is active or lacks current exit evidence")
 
 
@@ -386,7 +396,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
         actor = row.get("id")
         if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
             raise Refused("Cloudflare staging player instance inventory is malformed")
-        listed[actor] = terminal_time(row, actor, application)
+        listed[actor] = terminal_record(row, actor, application, namespace)
     known.update(listed)
     if not known:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
@@ -394,8 +404,11 @@ def verify_player_exits(namespace: str, application: str) -> None:
         # A direct read covers actors missing from the list and corroborates
         # the listed stop time when both observations are available.
         latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
-        stopped = terminal_time(latest, actor, application)
-        if actor in listed and stopped < listed[actor]:
+        current = terminal_record(latest, actor, application, namespace)
+        previous = listed.get(actor)
+        if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
+            raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
+        if previous and current[1] < previous[1]:
             raise Refused("Cloudflare returned stale staging player exit evidence")
 
 

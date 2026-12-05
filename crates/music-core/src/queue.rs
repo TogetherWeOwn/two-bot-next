@@ -319,6 +319,10 @@ impl Queue {
         self.recent.iter().any(|id| id == recording_mbid)
     }
 
+    pub fn last_played_mbid(&self) -> Option<&str> {
+        self.recent.front().map(String::as_str)
+    }
+
     pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
         if self.autoplay_revision() != Some(revision)
             || self.recently_played(&track.recording_mbid)

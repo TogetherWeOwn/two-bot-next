@@ -395,10 +395,11 @@ The map contains public IDs. Keep the bot token in the credential channel.
 
 Combine the inventories under their application IDs in
 `MUSIC_APPLICATION_EMOJIS`. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
-HTTPS fallback artwork for playback cards. The Worker passes only the selected
-application's inventory to its playback container. A missing inventory uses
-button labels. Active publishers refresh the guild accent on their next
-30-second heartbeat.
+HTTPS fallback artwork for playback cards. If the setting is absent or invalid,
+cards use available track artwork. Tracks without artwork use text and keep the
+same controls. The Worker passes only the selected application's inventory to
+its playback container. A missing inventory uses button labels. Active
+publishers refresh the guild accent on their next 30-second heartbeat.
 
 ### Session leases (Phase 5a.1)
 

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, SETTINGS_ROUTE, type MusicEnv } from "../src/music/guild.ts";
+import { GuildMusic, LEASE_MS, SETTINGS_ROUTE, type MusicEnv } from "../src/music/guild.ts";
 import { MusicControl } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
+import { forwardControl } from "../src/music-bridge.ts";
 
 const GUILD = "100000000000000001";
 const KEY = Buffer.alloc(32, 7);
@@ -27,11 +28,11 @@ function signed(body: string, { target = TARGET, time = NOW, key = KEY } = {}) {
   });
 }
 
-function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, legacyRadio = false) {
+function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000 } = {}) {
   const db = new DatabaseSync(":memory:");
   if (legacyRadio) db.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL); INSERT INTO settings VALUES (1, 1, 'cover')");
   t.after(() => db.close());
-  t.mock.method(Date, "now", () => NOW * 1000);
+  t.mock.method(Date, "now", now);
   const storage = {
     sql: { exec: (query: string, ...args: (string | number | null)[]) => {
       const rows = db.prepare(query).all(...args);
@@ -80,6 +81,95 @@ test("signed play admits one channel lease and passes only track metadata and th
     guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
 });
 
+function playFixture(t: TestContext) {
+  const first = "200000000000000001", second = "200000000000000002", third = "200000000000000003";
+  const recording_mbid = "10000000-0000-4000-8000-000000000001";
+  const member_id = "300000000000000001";
+  let now = NOW * 1000;
+  let enqueueStatus = 204;
+  let stopConfirmed = false;
+  const enqueue = t.mock.fn((_room: { identity: number; epoch: number }) => enqueueStatus);
+  const stop = t.mock.fn((_epoch: number) => stopConfirmed);
+  const music = setup(t, {
+    MUSIC_POOL_SIZE: "2", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
+  }, { now: () => now });
+  const env = (music as unknown as { env: MusicEnv }).env;
+  const control = new MusicControl({} as ExecutionContext, {
+    MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { getByName: () => music },
+  } as never);
+  const metadata = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
+  const play = (channel_id: string, play_next = false, key = KEY) => {
+    const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000 });
+    const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
+    return forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
+  };
+  return { first, second, third, play, enqueue, stop, env, metadata,
+    advance: (ms: number) => { now += ms; },
+    setEnqueueStatus: (status: number) => { enqueueStatus = status; },
+    confirmStop: () => { stopConfirmed = true; },
+  };
+}
+
+test("the signed play relay returns only a fixed capacity outcome for a full pool", async (t) => {
+  const { first, second, third, play, enqueue, stop } = playFixture(t);
+  assert.equal((await play(first)).status, 204);
+  assert.equal((await play(second)).status, 204);
+  assert.equal((await play(third, false, Buffer.alloc(32))).status, 401);
+  for (const next of [false, true]) {
+    const response = await play(third, next);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(await response.text(), '{"kind":"pool_busy"}');
+  }
+  assert.equal(enqueue.mock.callCount(), 2);
+  assert.equal(stop.mock.callCount(), 0);
+  assert.equal((await play(first, true)).status, 204);
+  assert.deepEqual(enqueue.mock.calls[2]!.arguments[0], enqueue.mock.calls[0]!.arguments[0]);
+});
+
+test("the signed play relay preserves lease fences when a slot is stale or draining", async (t) => {
+  const { first, second, third, play, enqueue, stop, env, advance, confirmStop } = playFixture(t);
+  assert.equal((await play(first)).status, 204);
+  advance(1_000);
+  assert.equal((await play(second)).status, 204);
+  env.MUSIC_POOL_SIZE = "1";
+  const draining = await play(second);
+  assert.equal(draining.status, 409);
+  assert.equal(await draining.text(), "");
+  env.MUSIC_POOL_SIZE = "2";
+  advance(LEASE_MS - 1_000);
+  const stale = await play(third);
+  assert.equal(stale.status, 409);
+  assert.equal(await stale.text(), "");
+  assert.deepEqual(stop.mock.calls.map((call) => call.arguments), [[1]]);
+  assert.equal(enqueue.mock.callCount(), 2);
+  confirmStop();
+  advance(60_000);
+  assert.equal((await play(third)).status, 204);
+  assert.deepEqual(enqueue.mock.calls[2]!.arguments[0], { guild: GUILD, channel: third, identity: 1, epoch: 2 });
+});
+
+test("the signed play relay keeps queue conflicts, upstream failures and disabled playback distinct from capacity", async (t) => {
+  const { first, second, third, play, enqueue, env, metadata, setEnqueueStatus } = playFixture(t);
+  assert.equal((await play(first)).status, 204);
+  assert.equal((await play(second)).status, 204);
+  for (const status of [409, 503]) {
+    setEnqueueStatus(status);
+    const response = await play(first, true);
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), "");
+  }
+  metadata.mock.mockImplementationOnce(async () => new Response(null, { status: 429 }));
+  assert.equal((await play(third)).status, 422);
+  metadata.mock.mockImplementationOnce(async () => { throw Error("fixture upstream unavailable"); });
+  assert.equal((await play(third)).status, 503);
+  env.MUSIC_POOL_SIZE = "0";
+  assert.equal((await play(third)).status, 503);
+  assert.equal(enqueue.mock.callCount(), 4);
+});
+
 test("a signed staff change is applied once; unsigned, stale and malformed ones never write", async (t) => {
   const music = setup(t);
   const body = JSON.stringify({ guild_id: GUILD, autoplay: true });
@@ -113,7 +203,7 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
 });
 
 test("signed v2 settings preserve an existing radio preference and reject invalid changes", async (t) => {
-  const music = setup(t, {}, true);
+  const music = setup(t, {}, { legacyRadio: true });
   const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "radio", accent: "cover" };
   assert.deepEqual(await music.settings(), defaults);
   const change = (setting: object) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, ...setting }), { target: SETTINGS_ROUTE }));
@@ -127,6 +217,26 @@ test("signed v2 settings preserve an existing radio preference and reject invali
     { ...defaults, stay_247: true, autoplay_mode: "similar", pause_when_empty: false });
   assert.equal((await music.fetch(signed(JSON.stringify({ guild_id: GUILD, autoplay: true })))).status, 200);
   assert.equal((await music.settings()).autoplay_mode, "radio");
+});
+
+test("similar admission requires the flag, live epoch, mode and current revision", async (t) => {
+  for (const flag of [undefined, "0", "1"]) {
+    const music = setup(t, { MUSIC_POOL_SIZE: "1", MUSIC_SIMILAR_AUTOPLAY: flag });
+    const { identity, epoch } = await music.lease(GUILD, "200000000000000001");
+    const switchMode = (mode: string) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, autoplay_mode: mode }), { target: SETTINGS_ROUTE }));
+    const attempt = "ab".repeat(16);
+    assert.equal((await switchMode("similar")).status, 200);
+    assert.equal(music.autoplayRevision(identity, epoch, "similar"), flag === "1" ? 1 : null);
+    assert.equal(music.autoplayRevision(identity, epoch), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch + 1, 1, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 0, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 1, attempt, "similar"), flag === "1" ? NOW * 1000 + 5000 : null);
+    music.settleAutoplay(identity, epoch, attempt);
+    assert.equal((await switchMode("radio")).status, 200);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 1, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 2, attempt, "similar"), null);
+    assert.equal(music.admitAutoplay(GUILD, identity, epoch, 2, attempt), NOW * 1000 + 5000);
+  }
 });
 
 test("signed playback controls stay on one existing channel and return only bounded song details", async (t) => {

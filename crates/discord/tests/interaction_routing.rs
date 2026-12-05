@@ -388,13 +388,13 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
 fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
-    assert_eq!(COMMAND_PERMISSIONS.len(), 54);
+    assert_eq!(COMMAND_PERMISSIONS.len(), 55);
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(PREFLIGHT_APP_ID);
     router.enable_home_stats(PREFLIGHT_APP_ID);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 49);
+    assert_eq!(commands.len(), 50);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(
@@ -1150,7 +1150,7 @@ async fn followup_requires_a_valid_message_identity_without_retrying() {
 #[tokio::test]
 async fn publish_sends_the_complete_merged_set_once() {
     // Publish-once against the mock double through the real bulk-set
-    // endpoint: one request, all 48 names, no partial view.
+    // endpoint: one request, all 49 names, no partial view.
     let router = InteractionRouter::new(all_on());
     let defs = router
         .publish_set(&[CustomCommand {
@@ -1161,8 +1161,8 @@ async fn publish_sends_the_complete_merged_set_once() {
         .expect("full set assembles");
     assert_eq!(
         defs.len(),
-        48,
-        "7 core + 27 feature + 9 moderation mutations + 4 reads + 1 custom"
+        49,
+        "7 core + 27 feature + 9 moderation mutations + 4 reads + next-event + 1 custom"
     );
     let commands = publish_commands(&defs);
 
@@ -1194,7 +1194,7 @@ async fn publish_sends_the_complete_merged_set_once() {
         .iter()
         .map(|c| c["name"].as_str().expect("command has a name"))
         .collect();
-    assert_eq!(names.len(), 48, "no partial view");
+    assert_eq!(names.len(), 49, "no partial view");
     assert_eq!(
         names.iter().filter(|name| **name == "tempban-list").count(),
         1
@@ -1210,6 +1210,7 @@ async fn publish_sends_the_complete_merged_set_once() {
         "rank",
         "leaderboard",
         "help",
+        "next-event",
         "privacy",
         "reopen",
         "welcome-preview",

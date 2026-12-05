@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Catalogue } from "./index.ts";
 import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
@@ -15,6 +16,8 @@ export { SNOWFLAKE } from "./discord-ids.ts";
 
 export interface MusicEnv extends LyricsEnv {
   DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
+  CATALOGUE: DurableObjectNamespace<Catalogue>;
+  MUSIC_SIMILAR_AUTOPLAY?: string;
   LISTENBRAINZ_TOKEN?: string;
   MUSIC_HISTORY?: string;
   MUSIC_DJ_ROLE_ID?: string;
@@ -71,6 +74,7 @@ async function rateLimited(label: string, response: Response): Promise<never> {
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
 type AutoplayMode = "off" | "similar" | "radio";
+type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
@@ -576,7 +580,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async #play(body: Uint8Array): Promise<Response> {
-    const reply = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+    const headers = { "cache-control": "no-store" };
+    const reply = (status: number) => new Response(null, { status, headers });
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
@@ -590,14 +595,25 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
-    if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
+    const pool = poolSize(this.env);
+    if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
       const metadata = await listenMetadata(this.env, recording);
       const duration = metadata?.durationMs;
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
-      if ("busy" in grant) return reply(409);
+      if ("busy" in grant) {
+        // Confirm capacity after allocation: expired, stopping and draining leases can also deny a grant.
+        const now = Date.now();
+        const { occupied } = this.sql.exec<{ occupied: number }>(
+          `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
+             AND expires > ? AND stopping = 0 AND NOT EXISTS (SELECT 1 FROM slots WHERE channel = ?)`,
+          pool, now, channel).one();
+        // The relay strips 4xx bodies. Only 204 acknowledges an enqueue.
+        if (occupied === pool && expires > now) return Response.json({ kind: "pool_busy" }, { headers });
+        return reply(409);
+      }
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
@@ -712,22 +728,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       autoplay_mode, accent: row.accent };
   }
 
-  autoplayRevision(identity: number, epoch: number): number | null {
-    return this.#autoplayRevision(identity, epoch, Date.now() + 1);
+  autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
+    return this.#autoplayRevision(identity, epoch, Date.now() + 1, mode);
   }
 
-  #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
+  #autoplayRevision(identity: number, epoch: number, expires: number, mode: ActiveAutoplay): number | null {
+    if (mode !== "radio" && (mode !== "similar" || this.env.MUSIC_SIMILAR_AUTOPLAY !== "1")) return null;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
-    // Similar has no candidates until the local catalogue picker is wired.
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING.radio)[0]?.revision ?? null;
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING[mode])[0]?.revision ?? null;
   }
 
-  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, mode: ActiveAutoplay = "radio"): number | null {
     this.#bind(guild);
     const expires = Date.now() + AUTOPLAY_TURN_MS;
     if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
-      || this.#autoplayRevision(identity, epoch, expires) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+      || this.#autoplayRevision(identity, epoch, expires, mode) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
     return expires;
   }

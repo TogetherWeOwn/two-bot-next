@@ -46,7 +46,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         loop_mode: LoopMode::Off,
         resumable: true,
         quality: QUALITY,
-        placeholder: &PLACEHOLDER_IMAGE,
+        placeholder: Some(&PLACEHOLDER_IMAGE),
         emoji: &emoji,
     }
 }

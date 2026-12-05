@@ -256,6 +256,7 @@ class NativeRustToolchainTest(unittest.TestCase):
             "check.yml": {
                 "check": "rustfmt, clippy", "rust-tests": "rustfmt, clippy", "coverage-plan": "",
                 "coverage-shard": "rustfmt, clippy", "ignored-db-stores": "rustfmt, clippy",
+                "coverage-archive-shard": "rustfmt, clippy",
                 "ignored-db-runtime": "rustfmt, clippy", "moderation-db": "clippy",
                 "community-db": "clippy", "fuzz-compile": "rust-src",
             },
