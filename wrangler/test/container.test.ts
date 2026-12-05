@@ -1,6 +1,6 @@
 /**
- * Regression for TOG-10153: SDK 0.3.7 auto-start bypasses start() overrides.
- * Exercise the installed SDK, not a fake Container implementing our assumptions.
+ * Exercise the bot's real lifecycle and SQLite schedules against a fake
+ * workerd Container binding.
  * Runtime storage/TCP are in-memory; all env values are synthetic. No Discord,
  * database, deployed Worker, Docker daemon or secret bindings are contacted.
  * Run: node --import ./test/cloudflare-loader.mjs --test test/container.test.ts
@@ -14,7 +14,6 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import worker, { TwoBotContainer, gatewayComponentReady, type Env } from "../src/index.ts";
-import { Container } from "@cloudflare/containers";
 import { runStagingAutomodProtectedHost } from "../scripts/staging-automod-protected-host.ts";
 import { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 import { runStagingAutomodInstanceHost } from "../scripts/staging-automod-instance-host.ts";
@@ -125,7 +124,7 @@ type StartConfig = {
 
 async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: {
   owner?: unknown; readError?: boolean; stopError?: boolean; unreadableKey?: string; running?: boolean;
-  values?: Map<string, unknown>;
+  values?: Map<string, unknown>; retentionError?: boolean;
 } | Map<string, unknown> = {}, sqlStore?: DatabaseSync) {
   const database = sqlStore ?? new DatabaseSync(":memory:");
   if (!sqlStore) t.after(() => database.close());
@@ -139,6 +138,8 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   const starts: StartConfig[] = [];
   const requests: { pathname: string; port: number }[] = [];
   const alarms: (number | null)[] = [];
+  const retentions: number[] = [];
+  const outbound: [string, Fetcher][] = [];
   const values = options instanceof Map ? options
     : flags.values ?? new Map<string, unknown>([[OWNER_KEY, "owner" in flags ? flags.owner : ACTIVE_OWNER]]);
   const gates: Promise<unknown>[] = [];
@@ -162,7 +163,12 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
       this.running = true;
     },
     // A running container's monitor stays pending until it stops.
-    monitor: () => new Promise<void>(() => {}),
+    monitor: t.mock.fn(() => new Promise<void>(() => {})),
+    async setInactivityTimeout(ms: number) {
+      if (flags.retentionError) throw new Error("synthetic timeout refresh failure");
+      retentions.push(ms);
+    },
+    async interceptOutboundHttp(host: string, handler: Fetcher) { outbound.push([host, handler]); },
     getTcpPort: (port: number) => ({
       async fetch(input: string | Request, init?: RequestInit) {
         const pathname = new URL(typeof input === "string" ? input : input.url).pathname;
@@ -183,9 +189,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
     }),
   };
   const ctx = {
-    // SDK reconstruction obtains a loopback callback even without host rules.
-    // No outbound request is allowed by this local native-runtime fixture.
-    exports: { ContainerProxy: () => ({ fetch: () => { throw new Error("unexpected outbound request"); } }) },
+    exports: { MusicOutbound: { fetch: () => { throw new Error("unexpected outbound request"); } } },
     id: { toString: () => "synthetic-do-id" },
     container: runtime,
     storage: {
@@ -205,7 +209,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
         put: (key: string, value: unknown) => { values.set(key, value); },
         delete: (key: string) => values.delete(key),
       },
-      // Execute the SDK's unmodified schedule SQL in real in-memory SQLite.
+      // Execute production schedule SQL in real in-memory SQLite.
       sql: {
         exec(query: string, ...bindings: (string | number | null)[]) {
           return database.prepare(query).all(...bindings);
@@ -227,7 +231,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   );
   await Promise.all(gates);
   return {
-    bot, runtime, starts, requests, logs, values, ctx, database, alarms,
+    bot, runtime, starts, requests, logs, values, ctx, database, alarms, retentions, outbound,
     setProbeStatus: (status: number) => { probeStatus = status; },
     setProbeResponse: (factory: NonNullable<typeof probeResponse>) => { probeResponse = factory; },
     pending: () => database.prepare("SELECT * FROM container_schedules WHERE callback = 'keepalive'").all(),
@@ -1309,14 +1313,13 @@ test("staging preview extends readiness without extra cold lifecycle activity", 
     new Request(`https://worker.invalid/readyz${query}`, { method, headers: { ...headers, "cf-connecting-ip": "preview-fixture" } });
   const opted = (patch = {}, method = "GET", query = "") =>
     request({ authorization: `Bearer ${CONTROL_TOKEN}`, [PREVIEW_HEADER]: binding, ...patch }, method, query);
-  const renew = t.mock.method(Container.prototype, "renewActivityTimeout");
   const cold = (use: unknown, running: boolean) =>
     harness(t, env, { values: new Map<string, unknown>([[OWNER_KEY, ACTIVE_OWNER], [STAGING_USE_KEY, use]]), running });
   const edge = (h: Awaited<ReturnType<typeof cold>>) => ({ ...env,
     TWO_BOT: { getByName: () => h.bot } }) as unknown as Env;
   const effects = (h: Awaited<ReturnType<typeof cold>>) => ({
     alarms: h.alarms, starts: h.starts.length, stops: h.runtime.destroys, storage: h.values,
-    renewals: renew.mock.calls.filter((call) => call.this === h.bot).length,
+    retentions: h.retentions,
     schedules: h.database.prepare("SELECT callback, time, payload FROM container_schedules ORDER BY callback").all(),
   });
   for (const [use, running] of [[grant, false], [undefined, true]] as const) {
@@ -1328,7 +1331,7 @@ test("staging preview extends readiness without extra cold lifecycle activity", 
     const bodies = await Promise.all([withPreview.text(), normal.text()]);
     await setImmediate();
     assert.equal(withPreview.status, normal.status);
-    assert.ok(ordinary.alarms.some((time) => typeof time === "number"), "pinned SDK writes on cold construction");
+    assert.equal(ordinary.alarms.some((time) => typeof time === "number"), Boolean(use));
     assert.deepEqual(effects(preview), effects(ordinary));
     if (use) {
       assert.equal(ordinary.starts.length, 1);
@@ -1488,6 +1491,10 @@ test("bounded staging: stop tears down the live process without spending its gra
   assert.equal(acquired.status, 200);
   const grant = await acquired.json() as { running: boolean; use: unknown };
   await h.bot.fetch(probeRequest("https://worker.invalid/health")).then((r) => r.arrayBuffer());
+  assert.equal(h.runtime.running, true);
+  h.bot.deleteSchedules("stagingExpiry");
+  await h.bot.alarm();
+  assert.equal((await h.bot.listSchedules("stagingExpiry"))[0]?.time, Math.ceil(window.expiresAt / 1000));
   assert.equal(h.runtime.running, true);
   const failure = t.mock.method(h.runtime, "destroy", async () => { throw new Error("stop failed"); });
   assert.equal((await action()).status, 503);
@@ -1945,7 +1952,7 @@ test("bounded staging: unconfirmed expiry teardown persists a stop-only successo
   t.mock.timers.tick(120_000);
   await fireSdkAlarm(t, h.bot, 15_000);
   assert.equal(h.pending().length, 0);
-  assert.equal((await h.bot.listSchedules("stagingExpiry")).length, 1, "SDK consuming the failed row must not lose stop retry");
+  assert.equal((await h.bot.listSchedules("stagingExpiry")).length, 1, "an unconfirmed stop must keep its retry");
   const failed = h.logs.filter((line) => line.startsWith("{"))
     .map((line) => JSON.parse(line)).find((event) => event.event === "staging_use" && event.outcome === "stop_unconfirmed");
   assert.ok(failed, "provider stop failure is not a successful cleanup receipt");
@@ -2250,7 +2257,7 @@ for (const failure of ["lookup", "insert"] as const) {
   for (const warm of [false, true]) {
     for (const path of ["/health", "/readyz"]) {
       for (const status of path === "/health" ? [200] : [200, 503]) {
-        test(`real SDK ${warm ? "warm" : "cold"} ${path} (${status}) still forwards on keepalive ${failure} failure`, async (t) => {
+        test(`native runtime ${warm ? "warm" : "cold"} ${path} (${status}) still forwards on keepalive ${failure} failure`, async (t) => {
           const h = await harness(t);
           h.setProbeStatus(status);
           if (warm) {
@@ -2703,6 +2710,8 @@ test("public readiness returns a bounded refusal when the upstream body stalls",
   const h = await harness(t);
   const originalTimeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms: number) => originalTimeout(ms === 6000 ? 50 : ms));
+  const guard = setTimeout(() => {}, 1000); // Keep Node alive for the unref'ed AbortSignal timer.
+  t.after(() => clearTimeout(guard));
   let cancelled = false;
   h.setProbeResponse((status, path) => path === "/readyz"
     ? new Response(new ReadableStream({
@@ -3299,6 +3308,8 @@ test("DO /ops/metrics: hung container fetch aborts within the bound (504, generi
   const realTimeout = AbortSignal.timeout;
   const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
     realTimeout(ms === 6000 ? 50 : ms));
+  const guard = setTimeout(() => {}, 1000); // Keep Node alive for the unref'ed AbortSignal timer.
+  t.after(() => clearTimeout(guard));
   t.mock.method(h.bot, "containerFetch", (...args: Parameters<TwoBotContainer["containerFetch"]>) => {
     const init = args[1] as RequestInit | undefined;
     return new Promise<Response>((resolve) => {
@@ -4018,15 +4029,45 @@ function assertAlertRecorded(h: Awaited<ReturnType<typeof senderHarness>>, sende
 }
 
 async function fireSdkAlarm(t: TestContext, bot: TwoBotContainer, advance = 60_000) {
-  const firing = bot.alarm();
-  await setImmediate();
-  // The SDK waits until its next task is due before finishing the alarm.
+  // Fire the native alarm over SDK-format rows before advancing the clock.
+  await bot.alarm();
   t.mock.timers.tick(advance);
-  await firing;
   await setImmediate();
 }
 
-test("real SDK keeps one persistent chain across concurrent health traffic, restart and eviction", async (t) => {
+test("native backstop restores keepalive only for the current owner", async (t) => {
+  const h = await harness(t, WORKER_ENV, { running: true });
+  await h.bot.alarm();
+  assert.equal(h.pending().length, 1);
+  assert.equal(h.starts.length, 0);
+  h.bot.deleteSchedules("keepalive");
+  h.values.delete(OWNER_KEY);
+  await h.bot.alarm();
+  assert.deepEqual(h.pending(), []);
+  assert.equal(h.runtime.running, false);
+});
+
+test("authorized reattachment refreshes Music and keeps the process on timeout refresh failure", async (t) => {
+  const env = {
+    TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    MUSIC_CONTROL: { fetch: async () => new Response(null, { status: 204 }) } as Fetcher,
+  };
+  const first = await harness(t, env, { running: true });
+  await first.bot.onStart();
+  const pending = first.pending();
+  assert.equal(pending.length, 1);
+  const attached = await harness(t, env,
+    { running: true, retentionError: true, values: first.values }, first.database);
+  assert.deepEqual(attached.outbound, [["music.internal", attached.ctx.exports.MusicOutbound]]);
+  assert.equal(attached.runtime.destroys, 0);
+  assert.deepEqual(attached.pending(), pending);
+  assert.ok(attached.logs.some(line => line.includes("container_inactivity_refresh_failed")));
+  const stale = await harness(t, env, { running: true, owner: undefined });
+  assert.deepEqual(stale.outbound, []);
+  assert.equal(stale.runtime.running, false);
+});
+
+test("native runtime keeps one persistent chain across concurrent health traffic, restart and eviction", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
   t.mock.method(globalThis, "fetch", async () => { throw new Error("no external fetch allowed"); });
   const env = { KEEPALIVE_SECONDS: "60" };
@@ -4040,7 +4081,8 @@ test("real SDK keeps one persistent chain across concurrent health traffic, rest
   await Promise.all(Array.from({ length: 5 }, () => first.bot.onStart()));
   assert.deepEqual(first.pending(), [initialTask], "restart must not postpone the pending tick");
 
-  const h = await harness(t, env, first.values, first.database);
+  const h = await harness(t, env, { running: true, values: first.values }, first.database);
+  assert.deepEqual(h.retentions, [30 * 60_000]);
   // Chain continuity is the subject here: serve a healthy quiet scrape so the
   // ticks under test never trip the sustained scrape-loss ticket, while
   // readiness probes still travel the recorded TCP path below.
@@ -4058,6 +4100,9 @@ test("real SDK keeps one persistent chain across concurrent health traffic, rest
     await fireSdkAlarm(t, h.bot);
     assert.equal(h.values.get("two-bot:readiness")?.failures, failures);
     assert.equal(h.pending().length, 1, "exactly one successor per firing");
+    assert.equal(h.alarms.at(-1), Date.now(), "the next invocation is a native alarm");
+    assert.equal(h.starts.length, 0, "the running process stays attached across alarms");
+    assert.equal(h.runtime.monitor.mock.callCount(), 0, "reattachment and alarms leave no lifetime monitor");
     assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, failures);
     const events = h.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
       .filter((event) => event.event !== "container_readyz_unhealthy"
@@ -4074,7 +4119,7 @@ test("real SDK keeps one persistent chain across concurrent health traffic, rest
     ["container_unready_alert", "container_unready_recovery"]);
 });
 
-test("real SDK collapses old duplicate chains and ignores snapshotted stale callbacks", async (t) => {
+test("native runtime collapses old duplicate chains and ignores snapshotted stale callbacks", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
   const h = await harness(t, { KEEPALIVE_SECONDS: "60" });
   for (let i = 0; i < 11; i++) await h.bot.schedule(60, "keepalive", { ...KEEPALIVE, startedAt: i });
@@ -4093,7 +4138,7 @@ test("real SDK collapses old duplicate chains and ignores snapshotted stale call
 
 for (const warm of [false, true]) {
   for (const status of [200, 503]) {
-    test(`real SDK ${warm ? "warm" : "cold"} alarm survives callback-name lookup failure (${status}) and eviction`, async (t) => {
+    test(`native runtime ${warm ? "warm" : "cold"} alarm deduplicates readiness after a successor lookup failure (${status}) and eviction`, async (t) => {
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
       t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
       const env = { ...WORKER_ENV, UNREADY_ALERT_FAILURES: "1" };
@@ -4107,32 +4152,32 @@ for (const warm of [false, true]) {
       }
       const exec = h.ctx.storage.sql.exec;
       t.mock.method(h.ctx.storage.sql, "exec", (query: string, ...bindings: (string | number | null)[]) => {
-        if (/SELECT \* FROM container_schedules WHERE callback =/.test(query)) {
+        if (query.startsWith("SELECT MIN(time)") && h.values.has("two-bot:readiness")) {
           throw new Error(`synthetic lookup failure ${LEGACY_WEBHOOK_URL}`);
         }
         return exec(query, ...bindings);
       });
       t.mock.timers.tick(60_000);
-      // With the old lost-chain bug, the SDK sleeps for its three-minute
-      // lifecycle fallback instead of the next minute tick. Bound either path.
-      await fireSdkAlarm(t, h.bot, 180_000);
+      await assert.rejects(h.bot.alarm(), /container alarm task failed/);
       assert.equal(h.values.get("two-bot:readiness")?.lastStatus, status);
       assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, 1);
-      assert.equal(h.pending().length, 1, "SDK must not delete the last monitoring task on lookup failure");
+      assert.equal(h.pending().length, 1, "keep the retryable task after lookup failure");
       assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
 
       // Resume using only the persisted task: no inbound request or onStart to
       // repair a lost chain, and no in-memory guard survives this eviction.
       const resumed = await harness(t, env, h.values, h.database);
+      resumed.setProbeStatus(status);
+      await fireSdkAlarm(t, resumed.bot);
+      assert.equal(resumed.values.get("two-bot:readiness")?.failures, status === 503 ? 1 : 0);
       resumed.setProbeStatus(200);
       await fireSdkAlarm(t, resumed.bot);
-      assert.equal(resumed.requests.filter((r) => r.pathname === "/readyz").length, 1);
+      assert.equal(resumed.requests.filter((r) => r.pathname === "/readyz").length, 2);
       assert.equal(resumed.values.get("two-bot:readiness")?.failures, 0);
       assert.equal(resumed.pending().length, 1);
       const events = [...h.logs, ...resumed.logs].filter((line) => line.startsWith("{"))
         .map((line) => JSON.parse(line))
-        .filter((event) => event.event !== "container_readyz_unhealthy"
-          && event.event !== "container_keepalive_probe_failed")
+        .filter(({ event }) => event === "container_unready_alert" || event === "container_unready_recovery")
         .map((event) => event.event);
       assert.deepEqual(events, status === 503
         ? ["container_unready_alert", "container_unready_recovery"] : []);
@@ -4141,7 +4186,7 @@ for (const warm of [false, true]) {
 }
 
 for (const futureFirst of [true, false]) {
-  test(`real SDK samples due keepalive with ${futureFirst ? "future-first" : "due-first"} legacy rows`, async (t) => {
+  test(`native runtime samples due keepalive with ${futureFirst ? "future-first" : "due-first"} legacy rows`, async (t) => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
     const h = await harness(t, { KEEPALIVE_SECONDS: "60" });
     for (const delay of futureFirst ? [1200, 60] : [60, 1200]) {
@@ -4195,7 +4240,7 @@ test("health traffic and onStart during an in-flight SDK alarm do not arm anothe
   assert.equal(h.values.get("two-bot:readiness")?.failures, 1);
 });
 
-test("real SDK still has one successor when readiness persistence fails", async (t) => {
+test("native runtime still has one successor when readiness persistence fails", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
   const h = await harness(t, { KEEPALIVE_SECONDS: "60", UNREADY_ALERT_FAILURES: "1" });
   const put = h.ctx.storage.put;
@@ -4207,17 +4252,23 @@ test("real SDK still has one successor when readiness persistence fails", async 
   t.mock.timers.tick(60_000);
   await fireSdkAlarm(t, h.bot);
   assert.equal(h.pending().length, 1);
-  assert.ok(h.logs.some((line) => line.includes("synthetic readiness storage failure")));
+  assert.ok(h.logs.some((line) => line.includes("container_alarm_task_failed")));
+  assert.ok(!h.logs.some((line) => line.includes("synthetic readiness storage failure")));
   assert.ok(!h.logs.some((line) => line.includes("container_unready_alert")));
 });
 
 for (const status of [200, 503]) {
-  test(`real SDK drains nonempty /readyz JSON (${status}) without cancelling the proxy pipe`, async (t) => {
+  test(`native runtime drains nonempty /readyz JSON (${status}) before the alarm ends`, async (t) => {
     const h = await harness(t, { KEEPALIVE_SECONDS: "60", UNREADY_ALERT_FAILURES: "1" });
     h.setProbeStatus(status);
+    let drained = false;
+    const ready = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify({ ready: status === 200 }))); },
+      pull(controller) { drained = true; controller.close(); },
+    }, { highWaterMark: 0 }), { status, headers: { "content-type": "application/json" } });
+    h.setProbeResponse((code, path) => path === "/readyz" ? ready : new Response(null, { status: code }));
     await tickKeepalive(h.bot);
-    await setImmediate();
-    assert.equal(h.bot["inflightRequests"], 0, "proxy pipe must settle cleanly");
+    assert.equal(drained, true, "the native upstream body must be read through EOF");
     assert.equal(h.values.get("two-bot:readiness")?.lastStatus, status);
     assert.equal(h.values.get("two-bot:readiness")?.failures, status === 200 ? 0 : 1);
     assert.ok(!h.logs.some((line) => line.includes("probe_failed")));

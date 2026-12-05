@@ -808,6 +808,14 @@ async fn user_deletion_with_unresolved_guard_stays_pending_without_receipt() {
 /// departed guild completes with a receipt instead of vanishing.
 #[tokio::test]
 async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
+    fn guild_source(table: &str) -> &str {
+        match table {
+            "music_playlist_items" => {
+                "music_playlist_items JOIN music_playlists ON playlist_id = id"
+            }
+            _ => table,
+        }
+    }
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::raw_sql(include_str!("fixtures/member_erasure.sql"))
@@ -891,7 +899,7 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         } else {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {} WHERE guild_id = $1",
-                entry.table
+                guild_source(&entry.table)
             )))
             .bind(FIX_OTHER)
             .fetch_one(pool)
@@ -983,7 +991,7 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         } else {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {} WHERE guild_id = $1",
-                entry.table
+                guild_source(&entry.table)
             )))
             .bind(FIX_GONE)
             .fetch_one(pool)
@@ -1086,6 +1094,7 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else {
+            let table = guild_source(table);
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM {table} WHERE guild_id = $1"
             )))

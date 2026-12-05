@@ -353,7 +353,9 @@ describe("binding presence decides the source", () => {
     const res = await worker.fetch(new Request("https://fixture.invalid/reddit"), env, ctx);
     assert.equal(res.status, 302);
     assert.equal(res.headers.get("location"), `https://discord.gg/${FALLBACK}`);
-    assert.deepEqual(logs, [`invite_redirect_lookup_failed ${JSON.stringify({ slug: "reddit", errorClass: "internal" })}`]);
+    assert.deepEqual(logs, [JSON.stringify({
+      event: "invite_redirect_lookup_failed", slug: "reddit", errorClass: "internal", request_id: res.headers.get("x-request-id"),
+    })]);
     assertNoSecrets(logs.join("\n"));
   });
 });
