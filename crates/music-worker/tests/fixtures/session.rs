@@ -121,7 +121,13 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
     {
         let mut session = shared.lock().unwrap();
         session.published_card = Some((42, session.play));
+        let track = session.queue.current().unwrap().clone();
+        for requester in 2..(MAX_UPCOMING as u64 + 2) {
+            session.queue.add(requester, track.clone(), false).unwrap();
+        }
     }
+    assert_eq!(press("previous", "42").await.unwrap().status(), 409);
+    shared.lock().unwrap().queue.remove(0).unwrap();
     assert_eq!(press("previous", "42").await.unwrap().status(), 204);
     assert_eq!(press("stop", "42").await.unwrap().status(), 412);
     {
