@@ -58,14 +58,12 @@ test("a live caller retries when a caller sharing startup aborts", async t => {
   const start = container.start.bind(container);
   t.mock.method(container, "start", () => {
     start();
-    if (state.placements === 1) {
-      container.running = false;
-      cancelled.abort();
-    }
+    if (state.placements !== 1) return;
+    container.running = false;
+    cancelled.abort();
   });
   const bot = open();
-  const first = assert.rejects(bot.start(undefined, { signal: cancelled.signal }));
-  await Promise.all([first, bot.start()]);
+  await Promise.all([assert.rejects(bot.start(undefined, { signal: cancelled.signal })), bot.start()]);
   assert.equal(state.placements, 2);
   assert.equal((await bot.getState()).status, "running");
 });

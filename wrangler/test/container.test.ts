@@ -140,7 +140,6 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   const alarms: (number | null)[] = [];
   const retentions: number[] = [];
   const outbound: [string, Fetcher][] = [];
-  let monitors = 0;
   const values = options instanceof Map ? options
     : flags.values ?? new Map<string, unknown>([[OWNER_KEY, "owner" in flags ? flags.owner : ACTIVE_OWNER]]);
   const gates: Promise<unknown>[] = [];
@@ -164,10 +163,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
       this.running = true;
     },
     // A running container's monitor stays pending until it stops.
-    monitor: () => {
-      monitors++;
-      return new Promise<void>(() => {});
-    },
+    monitor: t.mock.fn(() => new Promise<void>(() => {})),
     async setInactivityTimeout(ms: number) {
       if (flags.retentionError) throw new Error("synthetic timeout refresh failure");
       retentions.push(ms);
@@ -236,7 +232,6 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   await Promise.all(gates);
   return {
     bot, runtime, starts, requests, logs, values, ctx, database, alarms, retentions, outbound,
-    monitorCalls: () => monitors,
     setProbeStatus: (status: number) => { probeStatus = status; },
     setProbeResponse: (factory: NonNullable<typeof probeResponse>) => { probeResponse = factory; },
     pending: () => database.prepare("SELECT * FROM container_schedules WHERE callback = 'keepalive'").all(),
@@ -1336,8 +1331,7 @@ test("staging preview extends readiness without extra cold lifecycle activity", 
     const bodies = await Promise.all([withPreview.text(), normal.text()]);
     await setImmediate();
     assert.equal(withPreview.status, normal.status);
-    assert.equal(ordinary.alarms.some((time) => typeof time === "number"), Boolean(use),
-      "only the admitted lease persists an alarm");
+    assert.equal(ordinary.alarms.some((time) => typeof time === "number"), Boolean(use));
     assert.deepEqual(effects(preview), effects(ordinary));
     if (use) {
       assert.equal(ordinary.starts.length, 1);
@@ -1498,7 +1492,6 @@ test("bounded staging: stop tears down the live process without spending its gra
   const grant = await acquired.json() as { running: boolean; use: unknown };
   await h.bot.fetch(probeRequest("https://worker.invalid/health")).then((r) => r.arrayBuffer());
   assert.equal(h.runtime.running, true);
-  h.bot.deleteSchedules("keepalive");
   h.bot.deleteSchedules("stagingExpiry");
   await h.bot.alarm();
   assert.equal((await h.bot.listSchedules("stagingExpiry"))[0]?.time, Math.ceil(window.expiresAt / 1000));
@@ -1931,7 +1924,7 @@ test("bounded staging: failed control teardown persists a prompt stop-only retry
     assert.equal(retry.time, Math.ceil((Date.now() + 15_000) / 1000));
     await assert.rejects(h.bot.start(), /shutdown_unconfirmed/);
     t.mock.timers.tick(15_000);
-    await fireContainerAlarm(t, h.bot, 15_000);
+    await fireSdkAlarm(t, h.bot, 15_000);
     assert.equal((await h.bot.listSchedules("stagingExpiry")).length, 1,
       "a failed retry must persist its successor, not wait for the six-hour grant");
     failing = false;
@@ -1957,7 +1950,7 @@ test("bounded staging: unconfirmed expiry teardown persists a stop-only successo
     await destroy();
   });
   t.mock.timers.tick(120_000);
-  await fireContainerAlarm(t, h.bot, 15_000);
+  await fireSdkAlarm(t, h.bot, 15_000);
   assert.equal(h.pending().length, 0);
   assert.equal((await h.bot.listSchedules("stagingExpiry")).length, 1, "an unconfirmed stop must keep its retry");
   const failed = h.logs.filter((line) => line.startsWith("{"))
@@ -2717,6 +2710,8 @@ test("public readiness returns a bounded refusal when the upstream body stalls",
   const h = await harness(t);
   const originalTimeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms: number) => originalTimeout(ms === 6000 ? 50 : ms));
+  const guard = setTimeout(() => {}, 1000); // Keep Node alive for the unref'ed AbortSignal timer.
+  t.after(() => clearTimeout(guard));
   let cancelled = false;
   h.setProbeResponse((status, path) => path === "/readyz"
     ? new Response(new ReadableStream({
@@ -3313,6 +3308,8 @@ test("DO /ops/metrics: hung container fetch aborts within the bound (504, generi
   const realTimeout = AbortSignal.timeout;
   const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
     realTimeout(ms === 6000 ? 50 : ms));
+  const guard = setTimeout(() => {}, 1000); // Keep Node alive for the unref'ed AbortSignal timer.
+  t.after(() => clearTimeout(guard));
   t.mock.method(h.bot, "containerFetch", (...args: Parameters<TwoBotContainer["containerFetch"]>) => {
     const init = args[1] as RequestInit | undefined;
     return new Promise<Response>((resolve) => {
@@ -4031,9 +4028,8 @@ function assertAlertRecorded(h: Awaited<ReturnType<typeof senderHarness>>, sende
   }
 }
 
-async function fireContainerAlarm(t: TestContext, bot: TwoBotContainer, advance = 60_000) {
-  // Await before moving the fake clock. An alarm that waits on its next
-  // deadline would keep the Durable Object billable and fail this test.
+async function fireSdkAlarm(t: TestContext, bot: TwoBotContainer, advance = 60_000) {
+  // Fire the native alarm over SDK-format rows before advancing the clock.
   await bot.alarm();
   t.mock.timers.tick(advance);
   await setImmediate();
@@ -4060,9 +4056,8 @@ test("authorized reattachment refreshes Music and keeps the process on timeout r
   await first.bot.onStart();
   const pending = first.pending();
   assert.equal(pending.length, 1);
-  const attached = await harness(t, env, {
-    running: true, retentionError: true, values: first.values,
-  }, first.database);
+  const attached = await harness(t, env,
+    { running: true, retentionError: true, values: first.values }, first.database);
   assert.deepEqual(attached.outbound, [["music.internal", attached.ctx.exports.MusicOutbound]]);
   assert.equal(attached.runtime.destroys, 0);
   assert.deepEqual(attached.pending(), pending);
@@ -4088,7 +4083,6 @@ test("native runtime keeps one persistent chain across concurrent health traffic
 
   const h = await harness(t, env, { running: true, values: first.values }, first.database);
   assert.deepEqual(h.retentions, [30 * 60_000]);
-  assert.equal(h.monitorCalls(), 0, "reattachment must not pin the Durable Object");
   // Chain continuity is the subject here: serve a healthy quiet scrape so the
   // ticks under test never trip the sustained scrape-loss ticket, while
   // readiness probes still travel the recorded TCP path below.
@@ -4103,12 +4097,12 @@ test("native runtime keeps one persistent chain across concurrent health traffic
   assert.deepEqual(h.pending(), [initialTask], "eviction must reuse the persisted task");
   t.mock.timers.tick(60_000);
   for (let failures = 1; failures <= 3; failures++) {
-    await fireContainerAlarm(t, h.bot);
+    await fireSdkAlarm(t, h.bot);
     assert.equal(h.values.get("two-bot:readiness")?.failures, failures);
     assert.equal(h.pending().length, 1, "exactly one successor per firing");
     assert.equal(h.alarms.at(-1), Date.now(), "the next invocation is a native alarm");
     assert.equal(h.starts.length, 0, "the running process stays attached across alarms");
-    assert.equal(h.monitorCalls(), 0, "a completed probe leaves no lifetime monitor");
+    assert.equal(h.runtime.monitor.mock.callCount(), 0, "reattachment and alarms leave no lifetime monitor");
     assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, failures);
     const events = h.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
       .filter((event) => event.event !== "container_readyz_unhealthy"
@@ -4116,8 +4110,8 @@ test("native runtime keeps one persistent chain across concurrent health traffic
     assert.equal(events.length, failures === 2 ? 1 : failures > 2 ? 1 : 0, "traffic must not accelerate the threshold");
   }
   h.setProbeStatus(200);
-  await fireContainerAlarm(t, h.bot);
-  await fireContainerAlarm(t, h.bot);
+  await fireSdkAlarm(t, h.bot);
+  await fireSdkAlarm(t, h.bot);
   assert.deepEqual(h.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
     .filter((event) => event.event !== "container_readyz_unhealthy"
       && event.event !== "container_keepalive_probe_failed")
@@ -4132,12 +4126,12 @@ test("native runtime collapses old duplicate chains and ignores snapshotted stal
   await h.bot.schedule(3600, "onStop", {});
   assert.equal(h.pending().length, 11);
   t.mock.timers.tick(60_000);
-  await fireContainerAlarm(t, h.bot);
+  await fireSdkAlarm(t, h.bot);
   assert.equal(h.values.get("two-bot:readiness")?.failures, 1);
   assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, 1);
   assert.equal(h.pending().length, 1);
   assert.equal((await h.bot.listSchedules("onStop")).length, 1, "unrelated SDK schedules are preserved");
-  await fireContainerAlarm(t, h.bot);
+  await fireSdkAlarm(t, h.bot);
   assert.equal(h.values.get("two-bot:readiness")?.failures, 2);
   assert.equal(h.pending().length, 1);
 });
@@ -4174,10 +4168,10 @@ for (const warm of [false, true]) {
       // repair a lost chain, and no in-memory guard survives this eviction.
       const resumed = await harness(t, env, h.values, h.database);
       resumed.setProbeStatus(status);
-      await fireContainerAlarm(t, resumed.bot);
+      await fireSdkAlarm(t, resumed.bot);
       assert.equal(resumed.values.get("two-bot:readiness")?.failures, status === 503 ? 1 : 0);
       resumed.setProbeStatus(200);
-      await fireContainerAlarm(t, resumed.bot);
+      await fireSdkAlarm(t, resumed.bot);
       assert.equal(resumed.requests.filter((r) => r.pathname === "/readyz").length, 2);
       assert.equal(resumed.values.get("two-bot:readiness")?.failures, 0);
       assert.equal(resumed.pending().length, 1);
@@ -4200,13 +4194,13 @@ for (const futureFirst of [true, false]) {
     }
     await h.bot.schedule(3600, "onStop", {});
     t.mock.timers.tick(60_000);
-    await fireContainerAlarm(t, h.bot);
+    await fireSdkAlarm(t, h.bot);
     assert.equal(h.values.get("two-bot:readiness")?.failures, 1, "sample at +60s, not the future legacy deadline");
     assert.equal(h.requests.filter((r) => r.pathname === "/readyz").length, 1);
     assert.equal(h.pending().length, 1, "replace both due and future legacy rows with one successor");
     assert.equal(h.pending()[0].time, Date.now() / 1000);
     assert.equal((await h.bot.listSchedules("onStop")).length, 1);
-    await fireContainerAlarm(t, h.bot);
+    await fireSdkAlarm(t, h.bot);
     assert.equal(h.values.get("two-bot:readiness")?.failures, 2);
     assert.equal(h.pending().length, 1);
   });
@@ -4256,7 +4250,7 @@ test("native runtime still has one successor when readiness persistence fails", 
   });
   await h.bot.onStart();
   t.mock.timers.tick(60_000);
-  await fireContainerAlarm(t, h.bot);
+  await fireSdkAlarm(t, h.bot);
   assert.equal(h.pending().length, 1);
   assert.ok(h.logs.some((line) => line.includes("container_alarm_task_failed")));
   assert.ok(!h.logs.some((line) => line.includes("synthetic readiness storage failure")));
@@ -4267,14 +4261,10 @@ for (const status of [200, 503]) {
   test(`native runtime drains nonempty /readyz JSON (${status}) before the alarm ends`, async (t) => {
     const h = await harness(t, { KEEPALIVE_SECONDS: "60", UNREADY_ALERT_FAILURES: "1" });
     h.setProbeStatus(status);
-    const chunks = ['{"ready":', `${status === 200}}`];
     let drained = false;
     const ready = new Response(new ReadableStream({
-      pull(controller) {
-        const chunk = chunks.shift();
-        if (chunk !== undefined) controller.enqueue(new TextEncoder().encode(chunk));
-        else { drained = true; controller.close(); }
-      },
+      start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify({ ready: status === 200 }))); },
+      pull(controller) { drained = true; controller.close(); },
     }, { highWaterMark: 0 }), { status, headers: { "content-type": "application/json" } });
     h.setProbeResponse((code, path) => path === "/readyz" ? ready : new Response(null, { status: code }));
     await tickKeepalive(h.bot);

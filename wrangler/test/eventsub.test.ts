@@ -315,7 +315,7 @@ test("a silent eventsub receiver fails startup instead of reporting ready", asyn
     h.runtime.running = true;
     // Only the health port ever listens; the sidecar cannot reach the receiver.
   });
-  t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
+  const tcp = t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
     fetch: async () => {
       if (port === 8080) return Object.assign(Response.json({ ready: true }), { webSocket: null });
       throw new Error("connection refused");
@@ -323,8 +323,9 @@ test("a silent eventsub receiver fails startup instead of reporting ready", asyn
   }));
   await assert.rejects(
     h.bot.startAndWaitForPorts(8080, { portReadyTimeoutMS: 400, waitInterval: 100 }),
-    /connection refused|port 8092|Failed to verify port/i,
+    /deadline exceeded/,
   );
+  assert.ok(tcp.mock.calls.some(({ arguments: [port] }) => port === EVENTSUB_RECEIVER_PORT));
 });
 
 test("health and eventsub ports listening together pass startup while enabled", async (t) => {
@@ -537,12 +538,18 @@ test("a challenge answer relays as text/plain byte for byte; receiver 4xx verdic
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
   h.serveEventsubReceiver();
-  h.setReceiver(() => new Response(CHALLENGE, { status: 200, headers: { "content-type": "text/plain" } }));
+  let drained = false;
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(CHALLENGE)); },
+    pull(controller) { drained = true; controller.close(); },
+  }, { highWaterMark: 0 });
+  h.setReceiver(() => new Response(body, { status: 200, headers: { "content-type": "text/plain" } }));
   const challenge = await h.call(post());
   assert.equal(challenge.status, 200);
   assert.equal(challenge.headers.get("content-type"), "text/plain");
   assert.equal(await challenge.text(), CHALLENGE);
   assert.equal(challenge.headers.get("cache-control"), "no-store");
+  assert.equal(drained, true, "the native relay must read through EOF");
 
   // The receiver maps bad signatures and stale timestamps to the same
   // unauthorized refusal; deterministic wrong-subscription deliveries ack.
@@ -553,9 +560,6 @@ test("a challenge answer relays as text/plain byte for byte; receiver 4xx verdic
   const refused = await h.call(post());
   assert.equal(refused.status, 401);
   assert.deepEqual((await refused.json() as { error: { code: string } }).error.code, "unauthorized");
-  // The drained happy paths settle the SDK proxy pipe.
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(h.bot["inflightRequests"], 0, "drained relays must release the proxy slot");
 });
 
 test("refused receiver shapes become the fixed 503 envelope without leaking wire bytes", async (t) => {

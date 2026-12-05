@@ -19,9 +19,7 @@ callers. Container startup, health traffic and DO reconstruction reuse the
 pending task without postponing it. Each firing replaces its task (and any old
 duplicate chains) with one successor; stale callbacks from the due-task
 snapshot do not probe or record another sample. Nonempty readiness JSON is
-drained before the alarm returns. The native timeout keeps the gateway
-running between alarms. A three-minute backstop restores missing keepalive
-after checking ownership. Retries count one readiness sample per task.
+drained before the alarm returns. Retries count one readiness sample per task.
 
 A schedule lookup or insertion failure emits the sanitized structured event
 `container_keepalive_arm_failed` without error details. It does not reject
@@ -138,8 +136,7 @@ Worker tests use a simulated native Container with in-memory runtime/KV, real
 in-memory SQLite for schedule persistence, and synthetic probe/webhook responses.
 Fake-clock regressions invoke the actual alarm handler to prove one sample
 per interval through concurrent traffic, startup, eviction and old duplicate
-chains. They never contact
-Discord or deployed Workers, and never use staging/production databases.
+chains. They never contact Discord, deployed Workers or staging/production databases.
 The protected notification-budget acceptance covers a six-notification burst
 with 5.5-second probes/replies, uncooperative fetch, stuck/rejecting cleanup,
 late settlement, fast delivery, no replay, durable logs/state and exactly one
