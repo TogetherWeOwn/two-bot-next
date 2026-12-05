@@ -6748,22 +6748,56 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('service_ip="$(getent ahostsv4 agent-testdb 2>/dev/null | awk \'NR == 1 { print $1; exit }\')" || service_ip=""', run)
         self.assertIn('echo "agent-testdb did not resolve to an IPv4 address"', run)
 
-    def test_lfg_runtime_regressions_receive_disposable_database_url(self):
-        job = self.workflows["check.yml"]["jobs"]["ignored-db-stores"]
-        step = next(
-            step for step in job["steps"]
-            if step.get("name") == "LFG actual-router and mock-Discord regressions"
+    def test_lfg_router_db_regressions_route_through_the_ignored_coverage_sweep(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores_steps = jobs["ignored-db-stores"]["steps"]
+        store_commands = "\n".join(step.get("run", "") for step in stores_steps)
+        self.assertNotRegex(
+            store_commands,
+            r"--test[=\s]+(?:lfg_interactions|lfg_nonce_malformed_history_acceptance)\b",
         )
-        # The fixture guard rejects any URL whose database is not two_bot_test_*.
+        self.assertIn(
+            "cargo test -p two-bot-core --features db --locked lfg_store::"
+            " -- --ignored --test-threads=1",
+            store_commands,
+        )
+
+        coverage = jobs["coverage-shard"]
+        service = coverage["services"]["agent-testdb"]
+        self.assertEqual(service["env"]["POSTGRES_USER"], "agent_test")
+        self.assertEqual(service["env"]["POSTGRES_DB"], "agent_test")
+        self.assertEqual(service["env"]["POSTGRES_HOST_AUTH_METHOD"], "trust")
+        self.assertFalse(service.get("ports"))
+        # Both binaries use the job-private loopback when this alias is set.
+        self.assertEqual(coverage["env"]["TWO_LFG_TESTDB_CI"], "1")
+        steps = coverage["steps"]
+        forward = next(
+            index for index, step in enumerate(steps)
+            if "TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:agent-testdb:5432"
+            in step.get("run", "")
+        )
+        prepare = next(index for index, step in enumerate(steps)
+                       if step.get("id") == "prepare_test_databases")
+        legs = next(index for index, step in enumerate(steps) if step.get("id") == "legs")
+        self.assertLess(forward, prepare)
+        self.assertLess(prepare, legs)
+        self.assertIn("createdb -h agent-testdb -U agent_test two_bot_test_ci",
+                      steps[prepare]["run"])
+        # Durable Select and preview cases instead read the guarded bootstrap URL.
         self.assertEqual(
-            step["env"]["TWO_TEST_DATABASE_URL"],
+            steps[legs]["env"]["TWO_TEST_DATABASE_URL"],
             "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
         )
-        # Main may add more targets to this shared step; pin its LFG target and
-        # serial ignored-test tail without freezing the entire command line.
-        self.assertRegex(
-            step["run"],
-            r"--test lfg_interactions(?: --test \S+)* -- --ignored --test-threads=1",
+        lines = shell_logical_lines(steps[legs]["run"])
+        sweep = lines.index("if selected sweep-ignored; then")
+        [command] = lines[sweep + 1:lines.index("fi", sweep)]
+        self.assertTrue(command.startswith(
+            'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
+            '--features two-bot-core/db --locked --no-fail-fast --no-report '
+            '-- --ignored --test-threads=1'
+        ), command)
+        self.assertNotRegex(
+            "\n".join(lines[:sweep]), r"\b(?:TWO_TEST_DATABASE_URL|TWO_LFG_TESTDB_CI)=",
         )
 
     def test_event_store_acceptance_runs_in_required_disposable_sweep(self):
