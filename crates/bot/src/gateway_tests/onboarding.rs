@@ -161,23 +161,57 @@ async fn gateway_with_heartbeat(resume: bool, heartbeat_interval: u64) -> Gatewa
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn queued_gateway_messages_share_one_durable_checkpoint() {
-    let db = TestDb::exclusive().await;
+async fn queued_gateway_burst_commits_once_and_resumes_from_its_durable_prefix() {
+    let db = TestDb::exclusive_with_pool_max(5).await;
     sqlx::raw_sql(
-        "CREATE TABLE checkpoint_writes (seq bigint);
+        "CREATE TABLE checkpoint_writes (id bigint GENERATED ALWAYS AS IDENTITY, seq bigint);
          CREATE FUNCTION record_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN INSERT INTO checkpoint_writes VALUES (NEW.seq); RETURN NEW; END $$;
-         CREATE TRIGGER record_checkpoint AFTER INSERT OR UPDATE ON gateway_sessions
+         BEGIN
+             INSERT INTO checkpoint_writes (seq) VALUES (NEW.seq);
+             IF NEW.seq = 12 THEN
+                 PERFORM pg_advisory_xact_lock(hashtextextended(TG_TABLE_SCHEMA, 0));
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER record_checkpoint AFTER INSERT OR UPDATE OF seq ON gateway_sessions
          FOR EACH ROW EXECUTE FUNCTION record_checkpoint();",
     )
     .execute(&db.pool)
     .await
     .unwrap();
+    let message = |sequence: u64| {
+        let mut data = super::member_journey::message(
+            &(300 + sequence).to_string(),
+            &format!("12:00:{sequence:02}"),
+        );
+        data["author"]["id"] = json!((7700 + sequence).to_string());
+        json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE","d":data})
+    };
+    let checkpoint_writes = || {
+        sqlx::query_scalar::<_, i64>("SELECT seq FROM checkpoint_writes ORDER BY id")
+            .fetch_all(&db.pool)
+    };
+    let message_members = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT member_id FROM events WHERE event_type = 'first_message' ORDER BY member_id",
+        )
+        .fetch_all(&db.pool)
+    };
     let mut ws = gateway(false).await;
-    let (runner, _) = spawn_runner(&db, &ws.mock.url).await;
-    let result = AssertUnwindSafe(async {
+    let (mut runner, _) = spawn_runner(&db, &ws.mock.url).await;
+    let mut restarted = None;
+    let result = bounded(async {
         assert_eq!(ws.mock.authentication().await["op"], 2);
         wait_sequence(&db.store, 1).await;
+        let mut interruption = db.pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *interruption)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 0))")
+            .execute(&mut *interruption)
+            .await
+            .unwrap();
         let mut lock = db.pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("gateway:{GUILD}:0"))
@@ -185,33 +219,97 @@ async fn queued_gateway_messages_share_one_durable_checkpoint() {
             .await
             .unwrap();
         ws.send(leave(2)).await;
-        for (sequence, id, clock) in [(3, "300", "12:02:00"), (4, "400", "12:03:00")] {
-            ws.send(json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE",
-                "d":super::member_journey::message(id, clock)}))
-                .await;
+        for sequence in 3..=7 {
+            ws.send(message(sequence)).await;
         }
-        // The heartbeat acknowledges reception through both messages while
-        // the earlier non-pairable dispatch still holds the writer.
+        ws.send(leave(8)).await;
+        for sequence in 9..=12 {
+            ws.send(message(sequence)).await;
+        }
+        // The heartbeat proves the whole burst reached reception while the
+        // first leave held the writer. The second leave is a FIFO barrier.
         ws.send(json!({"op":1,"d":null})).await;
         tokio::time::timeout(Duration::from_secs(3), async {
-            while ws.heartbeats.recv().await.expect("gateway heartbeat") != Some(4) {}
+            while ws.heartbeats.recv().await.expect("gateway heartbeat") != Some(12) {}
         })
         .await
         .expect("queued messages must arrive before releasing the checkpoint lock");
         assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
         lock.commit().await.unwrap();
-        wait_sequence(&db.store, 4).await;
-        let sequences: Vec<i64> =
-            sqlx::query_scalar("SELECT seq FROM checkpoint_writes ORDER BY seq")
-                .fetch_all(&db.pool)
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                     AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(sequences, [1, 2, 4]);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second four-event checkpoint is in flight");
+        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 8);
+        assert_eq!(checkpoint_writes().await.unwrap(), [1, 2, 6, 7, 8]);
+        assert_eq!(
+            message_members().await.unwrap(),
+            ["7703", "7704", "7705", "7706", "7707"]
+        );
+        let same_transaction: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM events JOIN checkpoint_writes AS c ON events.xmin = c.xmin
+             WHERE c.seq = 6 AND event_type = 'first_message'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            same_transaction, 4,
+            "four event rows share the cursor transaction"
+        );
+
+        let error = (&mut runner).await.unwrap().unwrap_err();
+        assert!(matches!(error, sqlx::Error::InvalidArgument(message)
+            if message == "gateway checkpoint deadline exceeded"));
+        interruption.rollback().await.unwrap();
+        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 8);
+
+        let mut replay = gateway(true).await;
+        repoint_resume(&db, &replay.mock).await;
+        restarted = Some(spawn_runner(&db, &replay.mock.url).await.0);
+        let auth = replay.mock.authentication().await;
+        assert_eq!(auth["op"], 6);
+        assert_eq!(auth["d"]["session_id"], SESSION);
+        assert_eq!(auth["d"]["seq"], 8);
+        for sequence in 3..=12 {
+            if sequence != 8 {
+                replay.send(message(sequence)).await;
+            }
+        }
+        replay.send(resumed(13)).await;
+        wait_sequence(&db.store, 13).await;
+        assert_eq!(
+            message_members().await.unwrap(),
+            ["7703", "7704", "7705", "7706", "7707", "7709", "7710", "7711", "7712"]
+        );
+        let sequences = checkpoint_writes().await.unwrap();
+        assert_eq!(&sequences[..5], [1, 2, 6, 7, 8]);
+        assert!(sequences[5..].iter().all(|sequence| *sequence > 8));
     })
-    .catch_unwind()
     .await;
-    runner.abort();
-    let _ = runner.await;
+    if !runner.is_finished() {
+        runner.abort();
+        let _ = runner.await;
+    }
+    if let Some(restarted) = restarted {
+        restarted.abort();
+        let _ = restarted.await;
+    }
     db.close().await;
     if let Err(failure) = result {
         std::panic::resume_unwind(failure);

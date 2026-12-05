@@ -523,19 +523,30 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
         },
     };
     let observed = "2026-10-12T00:00:00Z";
+    let group = || {
+        vec![
+            write(session.sequence - 1, "2026-10-13T00:00:00Z"),
+            write(session.sequence, "2026-10-13T00:00:00Z"),
+            write(session.sequence + 1, observed),
+            write(session.sequence + 2, observed),
+        ]
+    };
     assert_eq!(
-        store
-            .commit_funnel_group(vec![
-                write(session.sequence, "2026-10-13T00:00:00Z"),
-                write(session.sequence + 1, observed),
-            ])
-            .await
-            .unwrap(),
-        [DispatchAction::Duplicate, DispatchAction::Apply]
+        store.commit_funnel_group(group()).await.unwrap(),
+        [
+            DispatchAction::Duplicate,
+            DispatchAction::Duplicate,
+            DispatchAction::Apply,
+            DispatchAction::Apply,
+        ]
+    );
+    assert_eq!(
+        store.commit_funnel_group(group()).await.unwrap(),
+        [DispatchAction::Duplicate; 4]
     );
     assert_eq!(
         store.load().await.unwrap().unwrap().sequence,
-        session.sequence + 1
+        session.sequence + 2
     );
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT last_active_at = $1::timestamptz AND first_message_at = $1::timestamptz
@@ -546,6 +557,18 @@ async fn gateway_checkpoint_dedupes_only_within_the_same_session() {
     .fetch_one(db.pool())
     .await
     .unwrap());
+
+    let oversized = (1..=5)
+        .map(|offset| write(session.sequence + offset, observed))
+        .collect();
+    assert!(matches!(
+        store.commit_funnel_group(oversized).await,
+        Err(sqlx::Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        store.load().await.unwrap().unwrap().sequence,
+        session.sequence + 2
+    );
 
     session.sequence = u64::MAX;
     tokio::select! {
