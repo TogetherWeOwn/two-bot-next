@@ -70,7 +70,7 @@ CHECK_RUNNERS = {
 
 
 def expected_runner(workflow, job_id):
-    if (workflow, job_id) == ("sbom.yml", "image"):
+    if workflow == "sbom.yml" and job_id in {"image", "verify"}:
         return SBOM_IMAGE_RUNNER
     if (workflow, job_id) == ("pipeline-benchmark.yml", "benchmark"):
         return BENCHMARK_RUNNER

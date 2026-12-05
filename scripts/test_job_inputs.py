@@ -690,7 +690,9 @@ class GitCandidateSelectionTests(unittest.TestCase):
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
         guide.write_text("original")
-        common = self.commit("common")
+        event_base = self.commit("event base")
+        guide.write_text("main advance shared with topic")
+        prior = self.commit("shared advance after event base")
         self.git("switch", "-qc", "topic")
         guide.write_text("edited")
         head = self.commit("docs change")
@@ -698,25 +700,58 @@ class GitCandidateSelectionTests(unittest.TestCase):
         migration = self.root / "crates/store/migrations/0500_fixture.sql"
         migration.parent.mkdir(parents=True)
         migration.write_text("-- fixture\n")
-        base = self.commit("migration on base")
+        candidate_base = self.commit("migration on candidate base")
         self.git("merge", "-q", "--no-ff", "topic", "-m", "candidate")
         merge = self.git("rev-parse", "HEAD")
-        changed, uncertain = inputs.git_changes(common, merge, self.root)
+        changed, uncertain = inputs.git_changes(prior, merge, self.root)
         self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.DB_COMPAT])
+        # Until the trusted event-base selector can verify a pair, the workflow
+        # falls back to the full plan, which also includes database compatibility.
+        with self.assertRaises(inputs.JobInputsError):
+            inputs.pr_comparison(self.root, event_base, head, merge)
 
-        # Exercise the actual identity check before the build and database work.
-        script = (ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+        # Exercise the actual identity and prior revision checks without building
+        # Rust or running the disposable database.
+        script = ((ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+                  + '\nprintf "%s\\n" "$prior_sha"\n')
         env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
-               "GITHUB_SHA": merge, "PR_BASE_SHA": base, "PR_HEAD_SHA": head}
-        for ref, expected in ((merge, 0), (head, 1)):
-            with self.subTest(ref=ref):
+               "GITHUB_SHA": merge, "PR_BASE_SHA": candidate_base, "PR_HEAD_SHA": head}
+        tree = self.git("rev-parse", f"{merge}^{{tree}}")
+        alternate = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                             "-m", "different candidate with the same parents")
+        advanced = self.git("commit-tree", tree, "-p", candidate_base, "-m", "newer main")
+        octopus = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                           "-p", event_base, "-m", "extra parent")
+        reversed_merge = self.git("commit-tree", tree, "-p", head, "-p", candidate_base,
+                                  "-m", "merge from the other side")
+        ambiguous = self.git("commit-tree", tree, "-p", merge, "-p", reversed_merge,
+                             "-m", "candidate with two merge bases")
+        wrong_candidate = "requires the exact two-parent candidate"
+        invalid_base = "requires the event base to be an ancestor"
+        for case, ref, overrides, failure in (
+            ("exact event base", merge, {}, None),
+            ("base advanced", merge, {"PR_BASE_SHA": event_base}, None),
+            ("wrong checkout", alternate, {}, wrong_candidate),
+            ("wrong head", merge, {"PR_HEAD_SHA": prior}, wrong_candidate),
+            ("unrelated base", merge, {"PR_BASE_SHA": head}, invalid_base),
+            ("rewound base", merge, {"PR_BASE_SHA": advanced}, invalid_base),
+            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, invalid_base),
+            ("non-merge candidate", head, {"GITHUB_SHA": head}, wrong_candidate),
+            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, wrong_candidate),
+            ("multiple merge bases", ambiguous, {"GITHUB_SHA": ambiguous, "PR_HEAD_SHA": reversed_merge},
+             "requires a unique merge base"),
+        ):
+            with self.subTest(case=case):
                 self.git("switch", "-q", "--detach", ref)
                 run = subprocess.run(["bash", "-c", script], cwd=self.root,
-                                     env=env, capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                self.assertEqual(migration.is_file(), expected == 0)
-                if expected:
-                    self.assertIn("checkout does not match the PR event merge", run.stderr)
+                                     env={**env, **overrides}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                if failure:
+                    self.assertIn(failure, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.stdout, f"{prior}\n")
+                    self.assertTrue(migration.is_file())
 
 
 class DocsIndexWiringTests(unittest.TestCase):
