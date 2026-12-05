@@ -92,11 +92,6 @@ GUARDED = [('Channel moderation ignored tests with their guarded URL',
   'cargo test -p two-bot-discord --all-features --test mutation_429_proves_no_effect_channel '
   '--locked -- --include-ignored --test-threads=1',
   "${{ !cancelled() && steps.databases.outcome == 'success' }}"),
- ('Feed store ignored tests with their guarded URL',
-  {'TWO_TEST_DATABASE_URL': 'postgres://agent_test@agent-testdb:5432/agent_test'},
-  'cargo test -p two-bot-core --all-features --test feeds_store --locked -- --include-ignored '
-  '--test-threads=1',
-  "${{ !cancelled() && steps.databases.outcome == 'success' }}"),
  ('Legacy verification ignored tests with their guarded URL',
   {'TWO_TEST_DATABASE_URL': 'postgres://agent_test@agent-testdb:5432/agent_test'},
   'cargo test -p two-bot-cutover --all-features --test legacy_verify_db --locked -- '
@@ -633,6 +628,18 @@ class NightlyPartitionWorkflow(unittest.TestCase):
                 if key.endswith("DATABASE_URL") and "@" in value:
                     self.assertIn("@agent-testdb:5432/", value)
                     self.assertTrue(value.startswith("postgres"), value)
+
+    def test_partition_and_docs_reuse_the_routing_check_from_the_plan(self):
+        routing = "test_nightly_routing.py"
+        self.assertIn(routing, self.all_runs("sweep-plan"))
+        self.assertIn(routing, self.all_runs("sweep-guarded"))
+        for job_id in ("sweep-partition", "sweep-docs"):
+            with self.subTest(job=job_id):
+                job = self.job(job_id)
+                self.assertIn("sweep-plan", job["needs"])
+                download = next(step for step in job["steps"] if step.get("id") == "plan")
+                self.assertEqual(download["with"]["name"], "nightly-plan")
+                self.assertNotIn(routing, self.all_runs(job_id))
 
     def test_guarded_backup_prerequisites(self):
         job = self.job("sweep-guarded")

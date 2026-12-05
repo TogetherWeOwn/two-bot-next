@@ -995,6 +995,12 @@ jobs:
                           green_at_out = str(int(green_at))
                           soak_seconds = max(0, SOAK_SECONDS - int(now - green_at))
 
+          if not skip and needs_staging and takeover == "true":
+              metrics_stamp = "32015a65ab67e2bb62c93f0f73211058a5dc84d4"  # first two_bot_build_info renderer
+              support = api(f"repos/{repo}/compare/{metrics_stamp}...{sha}", "scheduled-events watch support", per_page="1")
+              if support.get("status") not in ("ahead", "identical"):
+                  refuse("stage a newer source with stamped metrics before requesting a production takeover")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"sha={sha}\nmode={mode}\nversion={version}\nrestore_image={image}\n"
                         f"takeover={takeover}\nallow_unstaged={allow_unstaged}\n"
@@ -2107,7 +2113,7 @@ jobs:
           # The guard proved this output is 40 hex; the message ties the
           # Worker version to its commit in `wrangler versions list`. The
           # rendered config carries the build identity the gate checks.
-          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
+          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }} ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
       - name: Remove the paired event-social upload file
         if: always() && env.ENABLE_EVENT_SOCIAL == 'true'
         shell: python3 {0}
@@ -2260,6 +2266,10 @@ jobs:
           set -euo pipefail
           test -n "${OWNERSHIP_EXPECTED_DEPLOYMENT:?takeover needs the recorded new Worker version}"
           node ../tooling/wrangler/scripts/production-ownership-control.mjs status | tee "$RUNNER_TEMP/production-ownership-status.json"
+      - name: Record the start of the production ownership cut
+        id: watch_cut
+        if: env.TAKEOVER == 'true' && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true'
+        run: date '+cut_start=%s' >> "$GITHUB_OUTPUT"
       # Deploy mode only: the rollback step above already fenced, restored
       # and handed ownership to the target version through the same client.
       - name: Take over production ownership at the read epoch
@@ -2595,8 +2605,8 @@ jobs:
           compression-level: 0
       # Post-deploy watch (docs/production-deploy.md, "Post-deploy watch"):
       # the gates above judge minutes; these steps keep judging /health,
-      # /readyz (200, gateway ready, the promoted revision) and the REST 5xx
-      # promotion gate for 30 minutes after an ordinary takeover promotion.
+      # /readyz (200, gateway ready, the promoted revision), the REST 5xx
+      # gate and the first scheduled-events mirror outcome after takeover.
       # They run inside this job, so the deploy-production lane stays held
       # from the deploy to the end of the watch: no newer deploy lands
       # mid-watch. A breach re-reads the serving version and restores the pre-deploy
@@ -2611,11 +2621,15 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          CUT_START: ${{ steps.watch_cut.outputs.cut_start }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/post-deploy-watch"
+          build_deploy_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt"]["build"]["deploy_id"])' \
+            "$RUNNER_TEMP/production-promotion-evidence.json")
           python3 ../tooling/scripts/post_deploy_watch.py --worker-url "$PRODUCTION_WORKER_URL" \
-            --sha "$SHA" --version "$NEW_VERSION" --evidence "$RUNNER_TEMP/post-deploy-watch/watch.json"
+            --sha "$SHA" --version "$NEW_VERSION" --deploy-id "$build_deploy_id" \
+            --cut-start "$CUT_START" --evidence "$RUNNER_TEMP/post-deploy-watch/watch.json"
       - name: Auto-roll back Worker version and container image after a watch breach
         id: watch_rollback
         if: failure() && steps.watch.outputs.verdict == 'breach' && inputs.release_plan_run_id == ''

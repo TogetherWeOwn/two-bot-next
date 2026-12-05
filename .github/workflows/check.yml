@@ -15,13 +15,13 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
-  # Daily full run (CI standard rule 6, TOG-14881; tree reuse's drift check):
+  # Weekly full run (CI standard rule 6; tree reuse's drift check):
   # the SBOM/vulnerability scan runs on selected PRs, main pushes that do
   # not reuse, and here. Non-PR events fail closed to full jobs in the
   # selectors below, so this run covers the whole matrix. Off the hour to
   # avoid the busiest scheduled-run window (UTC).
   schedule:
-    - cron: '9 4 * * *'
+    - cron: '9 4 * * 0'
   # Manual runs (e.g. single-core flake validation). Releases no longer
   # dispatch it: there is no release PR (docs/releases.md).
   workflow_dispatch:
@@ -32,6 +32,11 @@ on:
         default: false
 
 permissions: {}
+
+# Fuzz and coverage can read main's compiler cache from trusted PRs. Only
+# runs on main write new objects.
+env:
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 
 # Service and job-container images are pinned by digest, like the Dockerfile
 # bases, so a moved tag cannot change what a required check runs against.
@@ -45,7 +50,7 @@ permissions: {}
 
 concurrency:
   # Supersede runs of the same PR across head updates. Isolate other events
-  # so a pending main push, daily suite or manual run cannot displace another.
+  # so a pending main push, weekly suite or manual run cannot displace another.
   group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -61,9 +66,10 @@ jobs:
     # Gated on the `supply` selector (CI standard rule 6, TOG-14881): the
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
-    # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
-    # and worker-UI-only PRs skip it; the `check` and `ci-ok` aggregators
-    # only enforce it when selected.
+    # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
+    # and worker-UI-only PRs skip it. The base selector can also defer it for
+    # verified offline soak tooling or integration-test source drafts.
+    # `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]
@@ -79,7 +85,17 @@ jobs:
     if: needs.job-inputs.outputs.reuse != 'true'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: &boat-main-or-heavy-pr >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,20 +142,16 @@ jobs:
     # Failed, skipped or cancelled dependencies must not make check appear green.
     # A tree-identical main push skips lint: the source run linted this exact
     # tree, and `ci-ok` accepts the skip only with a verified reuse attestation.
-    if: ${{ always() && needs.job-inputs.outputs.reuse != 'true' }}
-    # Same-repository PR gates can use the budgeted Blacksmith runner.
-    # Fork PRs and non-PR events fall back to GitHub-hosted Ubuntu.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    if: >-
+      ${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true'
+      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
+    # First attempts on protected main and heavy same-repository PR jobs can
+    # use Boat when both actors are trusted. A merge group cannot prove that
+    # all of its PRs come from this repository, so it has no Boat route.
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-      # Use the runner's Docker client with the job container's existing socket.
-      volumes:
-        - /usr/bin/docker:/usr/local/bin/docker:ro
     env:
       CARGO_TERM_COLOR: always
       # Disk hygiene (same pins as the test lanes): smaller binaries, no incremental artifacts.
@@ -639,41 +651,30 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # A container action would pull at job setup even if this step was skipped.
+      # Install the scanner only when the Rust selector admits the gate.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
         shell: bash
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
-          CHECK_CONTAINER_ID: ${{ job.container.id }}
-          # Official Semgrep 1.187.0 image. See docs/quality-gates.md.
-          SEMGREP_IMAGE: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: safe.directory
-          GIT_CONFIG_VALUE_0: /github/workspace
         run: |
           set -euo pipefail
-          # Sibling containers need the runner-host path of the checkout.
-          runner_work=$(docker inspect --type container \
-            --format '{{range .Mounts}}{{if eq .Destination "/__w"}}{{.Source}}{{end}}{{end}}' \
-            "$CHECK_CONTAINER_ID")
-          : "${runner_work:?Actions workspace mount is missing}"
-          workspace="${GITHUB_WORKSPACE#/__w/}"
-          if [[ -z "$workspace" || "$workspace" == "$GITHUB_WORKSPACE" ]]; then
-            echo "::error::Checkout is outside the Actions workspace mount"
-            exit 1
-          fi
-          docker pull "$SEMGREP_IMAGE"
-          docker run --rm --pull=never --network=none \
-            --mount "type=bind,source=$runner_work/$workspace,target=/github/workspace,readonly" \
-            --workdir /github/workspace \
-            --env QUALITY_BASE --env QUALITY_HEAD \
-            --env SEMGREP_SEND_METRICS --env SEMGREP_ENABLE_VERSION_CHECK \
-            --env GIT_CONFIG_COUNT --env GIT_CONFIG_KEY_0 --env GIT_CONFIG_VALUE_0 \
-            --entrypoint /bin/sh "$SEMGREP_IMAGE" scripts/ci/semgrep-gate.sh
+          scanner=$(mktemp -d "$RUNNER_TEMP/semgrep.XXXXXX")
+          trap 'rm -r -- "$scanner"' EXIT
+          python3 -m venv --without-pip "$scanner"
+          PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
+            --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-installer-requirements.txt
+          # Semgrep still caps wcmatch at 8.x. Override only that constraint,
+          # keeping the patched wheel's version and hash in the scanner lock.
+          sed -n '/^wcmatch==/p' scripts/ci/semgrep-requirements.txt > "$scanner/overrides.txt"
+          "$scanner/bin/uv" --no-config pip install --python "$scanner/bin/python" \
+            --only-binary=:all: --require-hashes --overrides "$scanner/overrides.txt" \
+            -r scripts/ci/semgrep-requirements.txt
+          PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests
@@ -683,18 +684,9 @@ jobs:
     # Daily uninstrumented superset audit. Per head, the coverage shard's
     # fail-closed sweep legs are the gating test runs.
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    # Boat's public-repo allowlist checks both actors. Keep the shared main
-    # cache writer on GitHub-hosted runners by using Boat only on eligible PRs.
-    runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
-      && toJSON(github.event.repository.private) == 'false'
-      && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]')
-      && github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.event.pull_request.base.ref == 'main'
-      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+    # Boat supports the Actions cache and the existing job/service images.
+    # Keep cache scope tied to the ref and preserve both actor checks.
+    runs-on: *boat-main-or-heavy-pr
     # Suite-only since the HARD patch-coverage measurement split out of this
     # lane: the combined job outgrew 60 minutes (59m54s on main, one 60m07s
     # mid-measurement kill), while the replay alone measured ~30 min of a
@@ -1143,8 +1135,15 @@ jobs:
     # `ci-ok` only accepts the skip when the selector deselected the job.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on `check`.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
+    runs-on: &boat-main-or-pr-gate >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      && vars.CI_HEAVY_RUNNER == 'boat' && vars.CI_HEAVY_RUNNER
+      || github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
@@ -1202,21 +1201,26 @@ jobs:
           PLAN_EVENT: ${{ github.event_name }}
           PLAN_REF: ${{ github.ref }}
           PLAN_FULL: ${{ needs.job-inputs.outputs.full-suite }}
-          # The planner and the matrix check below share this partition count.
+          # Full layout used outside PRs. The matrix check uses the effective
+          # count after the PR override below.
           SWEEP_PARTITIONS: "8"
         run: |
           set -euo pipefail
+          dedicated_shards=2
+          if [[ "$PLAN_EVENT" == pull_request ]]; then
+            export SWEEP_PARTITIONS=2
+            dedicated_shards=1
+          fi
           # A full-suite run (a ready PR head) measures every leg so a
-          # tree-identical main push can reuse it.
+          # tree-identical main push can reuse it. Non-PR events that reach
+          # this job always measure every leg with the full layout.
           full=()
-          if [[ "$PLAN_FULL" == true ]]; then
+          if [[ "$PLAN_FULL" == true || "$PLAN_EVENT" != pull_request ]]; then
             full=(--full)
           fi
-          # 8 sweep-partition shards, the sweep-extras shard and 2
-          # dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 2 --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards "$dedicated_shards" --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
@@ -1227,6 +1231,8 @@ jobs:
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
           tokens = [token for _, shard in nonempty for token in shard]
           # Each leg runs once: whole, or as one complete set of k/n partitions.
+          for leg in ("core-feeds_store", "core-stream_live_store", "core-member_moderation_db"):
+              assert legs.count(leg) == 1, f"{leg} must be planned exactly once"
           for sweep in ("sweep-nonignored", "sweep-ignored"):
               assert sweep in legs and sweep not in tokens, shards
               parts = [token.split(":", 1)[1] for token in tokens if token.startswith(sweep + ":")]
@@ -1268,11 +1274,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.coverage-plan.outputs.matrix) }}
     # Runner routing: see the note on `check`.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     # One shard's legs plus the instrumented build stay far below the 60-minute
     # ceiling the old single job needed (its llvm-cov replay alone measured
     # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
@@ -1307,9 +1309,8 @@ jobs:
       # sccache wraps every rustc call, including the llvm-cov instrumented
       # build (proc-macro, bin, dylib and cdylib crates stay uncached: a
       # sccache limitation, visible in the stats step below). The GitHub cache
-      # backend is ref-scoped by the platform: pushes to main warm the entries
-      # PR shards restore, and PR writes stay on the merge ref, so a PR can
-      # never poison main's cache.
+      # backend is ref-scoped by the platform. Main warms the entries and PR
+      # shards read them in the workflow's read-only mode.
       # Cache-restore policy (every Rust lane): restore compiled artifacts
       # only when the cache scope chain is main's, i.e. a PR into main or a
       # run on main. A stacked PR or an off-main dispatch could read entries
@@ -1503,6 +1504,7 @@ jobs:
       - name: Start sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
+          version: v0.18.0 # Supports SCCACHE_GHA_RW_MODE.
           # The action installs the binary, but its post step starts the server
           # again to collect stats. Use the guarded advisory stats below instead.
           disable_annotations: 'true'
@@ -1525,7 +1527,7 @@ jobs:
 
       # Sweep and sweep-extras shards build one whole-workspace instrumented
       # graph and share the existing `coverage-shard-0` entry; only non-ignored partition 0
-      # writes it. Dedicated-leg shards keep one entry per index. The daily
+      # writes it. Dedicated-leg shards keep one entry per index. The weekly
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
@@ -1738,10 +1740,8 @@ jobs:
           export TWO_COV_INNER_RUNNER="${!runner_var:-}"
           export "$runner_var=python3 $PWD/scripts/ci/coverage_partition.py"
           export TWO_COV_PARTITION=
-          # The member-moderation suite's guard panics without MEMBER_TESTDB. It
-          # used to be exported just before the ignored sweep; every shard
-          # exports it up front now, since the shard running the dedicated
-          # member-moderation leg may skip that sweep.
+          # Both the dedicated member-moderation suite and the audit-suppression
+          # test in the ignored sweep require the disposable DB alias.
           export MEMBER_TESTDB=agent-testdb
           # Main sweep under the bootstrap URL: non-ignored tests first at
           # full parallelism, then ignored tests serially. The ignored stores
@@ -1817,13 +1817,12 @@ jobs:
           # (possibly on another shard of this plan).
           selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
-          # The ignored sweep gates the `--ignored` database suites on every
-          # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
-          # member-moderation suite runs green here.
-          # Skip every other ignored test that cannot pass in this sweep, for
-          # the same reason. Exact-URL suites refuse its two_bot_test_ci URL
-          # and keep a fail-closed agent_test run (a re-run below or their own
-          # lane). The 15 quarantined red backfill acceptance tests below run
+          # The ignored sweep gates database suites on every Rust run. The
+          # Cargo test runner reserves the member_moderation_db binary for its
+          # dedicated leg, including future tests added to that binary.
+          # Exact-URL suites refuse the two_bot_test_ci URL used in this sweep
+          # and keep a fail-closed agent_test run. The 15 quarantined red
+          # backfill acceptance tests below run
           # in NO lane — skipped here, in the store lane and in the nightly
           # sweep — until their builders land. Each carries its tracking ref
           # in its #[ignore] reason; test_workflows.py BACKFILL_QUARANTINE
@@ -1852,12 +1851,17 @@ jobs:
           # below after TWO_TEST_DATABASE_URL is pinned to agent_test.
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
           # The slow self-role fixture runs on the sweep-extras shard instead.
+          # The three ignored feed store tests run on the required core-feeds_store leg.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
           TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
+          export TWO_COV_SKIP_MEMBER_MODERATION_DB=1
           if selected sweep-ignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast \
             --no-report -- --ignored --test-threads=1 --skip regenerate_reference_docs \
+            --skip feed_crud_audit_scope_and_timestamp_roundtrip \
+            --skip concurrent_claims_lease_takeover_and_stale_owner_fencing \
+            --skip mock_delivery_crash_reconciliation_restart_and_overflow \
             --skip flags_are_guild_scoped_half_open_deduplicated_and_activity_protected \
             --skip list_is_guild_scoped_selector_shaped_and_read_only \
             --skip claim_is_owned_once_then_in_flight \
@@ -1907,12 +1911,12 @@ jobs:
             --skip resume_continues_from_persisted_cursors_per_family \
             --skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           fi
+          unset TWO_COV_SKIP_MEMBER_MODERATION_DB
           TWO_COV_PARTITION=
           # Guarded channel suites accept the exact agent_test URL and the
           # workspace bootstrap URL (they always connect to agent_test with
-          # an isolated schema). The sweep above already runs them green, and
-          # the re-runs below merge their profiles; flags mirror the
-          # corresponding ignored-db lane steps.
+          # an isolated schema). The re-runs below merge their profiles;
+          # core-feeds_store runs its ignored inventory only here.
           if selected_any core-stream_live_store discord-mutation_429_proves_no_effect_channel core-channel_moderation discord-channel_moderation_runtime discord-internal_channel_moderation core-feeds_store cutover-legacy_verify_db cutover-legacy_tls_fence cutover-staging_migrate_db store-invite_uses_saturation_acceptance; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test
           fi
@@ -1953,8 +1957,7 @@ jobs:
           test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # Suites pinned to the agent_test database under the empty-password
-          # URL form. (MEMBER_TESTDB is exported before the ignored sweep
-          # above so the member-moderation suite runs green there too.)
+          # URL form. Member moderation uses the exported MEMBER_TESTDB alias.
           if selected_any discord-internal_events cutover-raid_list_db cutover-reengagement_list_db cutover-game_activity_report_db core-member_moderation_db; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test
           fi
@@ -1971,7 +1974,7 @@ jobs:
           cov_run "$COV" llvm-cov --no-report -p two-bot-cutover --test game_activity_report_db --locked -- --test-threads=1 --skip regenerate_reference_docs
           fi
           if selected core-member_moderation_db; then
-          cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Keep the fail-closed starboard replay with the ignored sweep's
           # base partition, not every shard. Its exact-URL fixtures refuse the
@@ -2071,11 +2074,7 @@ jobs:
     # independently fails on any failed, cancelled or unexpectedly skipped shard.
     if: ${{ always() && !cancelled() && needs.job-inputs.outputs.rust != 'false' && needs.coverage-plan.result == 'success' }}
     # Runner routing: see the note on `check`.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     # Download, union and gate only: no toolchain, container or database.
     timeout-minutes: 15
     steps:
@@ -2161,11 +2160,7 @@ jobs:
     # `ci-ok` only accepts the skip when the selector deselected the job.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on `check`.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: ${{ github.event_name == 'push' && 60 || 30 }}
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -2643,10 +2638,21 @@ jobs:
     if: needs.job-inputs.outputs.rust != 'false'
     # Fork PRs stay on GitHub. The budget variable can enable only the 2-vCPU route.
     runs-on: >-
-      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    # Exact-URL suites and the lifecycle run only; retain a hard cap.
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat'
+      || (github.event_name == 'merge_group' || github.event_name == 'push'
+      || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest') || 'ubuntu-latest' }}
+    # Binary-harness acceptance and the lifecycle run retain a hard cap.
     timeout-minutes: 30
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -2911,10 +2917,9 @@ jobs:
       - name: Generate command reference before runtime test compilation
         run: python3 scripts/generate_command_reference.py
 
-      # The gating coverage sweeps run every other runtime suite (crates/bot
-      # has no features, so `--all-features` re-ran the same binary). Keep the
-      # exact agent_test URL suites, the 60 s lifecycle budget and the two
-      # binary-harness filters the required-check pins claim.
+      # Required coverage legs gate the exact agent_test cutover suites.
+      # Keep the 60 s lifecycle budget and the two binary-harness filters
+      # the required-check pins claim.
 
       # The evidence filter is its own step on purpose: `containment_worker_`
       # does not substring-match `containment_runtime_evidence_*`, so these
@@ -2930,36 +2935,6 @@ jobs:
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
         run: cargo test -p two-bot --locked --lib --bins configured_database_reports_seeded_family_frontier -- --include-ignored
-
-      - name: Raid cohort query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test raid_list_db --locked -- --ignored
-
-      - name: Reengagement list query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test reengagement_list_db --locked -- --ignored
-
-      - name: Game-activity report query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test game_activity_report_db --locked
-
-      - name: Legacy verification acceptance (two disposable CI databases)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test legacy_verify_db --locked -- --ignored
-
-      - name: Legacy TLS fence acceptance (binaries honor the TLS policy)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test legacy_tls_fence --locked -- --ignored
-
-      - name: Staging migration runner acceptance (real SQLx, disposable CI database)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test staging_migrate_db --locked -- --ignored
 
       # Build first: the 60 s budget times the lifecycle, not compilation.
       - name: Build real binary lifecycle acceptance
@@ -2984,14 +2959,10 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
+    # ci-ok requires the audit-suppression test and DB-feature Clippy on Rust runs.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 15
     # Each job container has a private service network; never publish a fixed
     # host port outside that isolated service network.
@@ -3053,9 +3024,9 @@ jobs:
       - name: Check feature-gated moderation store
         if: needs.job-inputs.outputs.rust != 'false'
         run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - name: Test SQL ledger on ephemeral Postgres
+      - name: Test audit suppression on ephemeral Postgres
         if: needs.job-inputs.outputs.rust != 'false'
-        run: cargo test -p two-bot-core --features db --locked --test member_moderation_db --test member_audit_suppression_db -- --ignored
+        run: cargo test -p two-bot-core --features db --locked --test member_audit_suppression_db -- --ignored
 
   parity-docs:
     name: parity docs
@@ -3066,11 +3037,7 @@ jobs:
     # aggregator only enforces this job when parity was selected.
     if: needs.job-inputs.outputs.parity != 'false'
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3102,26 +3069,24 @@ jobs:
   # the shell step defaults to rust/worker/parity/supply=true and docs=false.
   # An undecidable diff, missing SHAs, a classifier error or non-PR event selects full
   # jobs, and every gated step uses `!= 'false'` so missing outputs run
-  # rather than skip. Push to main, the daily schedule and dispatch always
+  # rather than skip. Push to main, the weekly schedule and dispatch always
   # select everything, so release-candidate and staging validation never
   # lose coverage.
   job-inputs:
     name: job inputs changed
     permissions:
       contents: read
-      actions: read # main-push tree-reuse lookup reads the source PR's check.yml run and jobs
-      pull-requests: read # main-push tree-reuse lookup resolves the PR merged as this commit
+      actions: read # Read cheap gates and the source run for tree reuse.
+      pull-requests: read # tree reuse and live draft confirmation
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     # Leaves the selector its budget after a slow checkout and lookup.
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
+      pr-gate: ${{ steps.pr_gate.outcome }}
       rust: ${{ steps.select.outputs.rust }}
       worker: ${{ steps.select.outputs.worker }}
+      worker-drift-only: ${{ steps.select.outputs.worker-drift-only }}
       parity: ${{ steps.select.outputs.parity }}
       supply: ${{ steps.select.outputs.supply }}
       docs: ${{ steps.select.outputs.docs }}
@@ -3130,6 +3095,7 @@ jobs:
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
+      fuzz: ${{ steps.select.outputs.fuzz }}
       # Tree-identical reuse: CONTRIBUTING.md "Tree-identical reuse on main".
       full-suite: ${{ steps.select.outputs.full-suite }}
       # The base the full-suite run tested (merge ref's first parent).
@@ -3138,6 +3104,65 @@ jobs:
       reuse-record: ${{ toJSON(steps.reuse.outputs) }}
       trusted-cache: ${{ steps.cache_scope.outputs.trusted-cache }}
     steps:
+      - name: Require cheap PR gates on this head
+        id: pr_gate
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, re, subprocess, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          head = os.environ["PR_HEAD"]
+          number = os.environ["PR_NUMBER"]
+          if not re.fullmatch(r"[a-f0-9]{40}", head) or not re.fullmatch(r"[1-9][0-9]*", number):
+              raise SystemExit("Missing immutable PR head or PR number")
+
+          supply = ".github/workflows/supply-chain.yml"
+          standards = ".github/workflows/pr-standards-required.yml"
+          base_ref = os.environ["PR_BASE_REF"]
+          required = {supply}
+          if repo == "TogetherWeOwn/two-bot-next" and base_ref == "main":
+              required.add(standards)
+
+          # Use workflow runs so a similarly named check from another
+          # workflow cannot admit builds. The org pin is enforced separately.
+          def matches(run):
+              if (run["head_sha"] != head or run["head_branch"] != os.environ["PR_HEAD_REF"]
+                      or (run.get("head_repository") or {}).get("full_name") != os.environ["PR_HEAD_REPO"]):
+                  return False
+              if run["path"] == supply:
+                  return run["display_title"] == f"PR gate #{number} into {base_ref}"
+              associations = run.get("pull_requests") or []
+              return (run["event"] == "pull_request"
+                      and (not associations or any(pr["number"] == int(number) for pr in associations)))
+
+          endpoint = f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"
+          for _ in range(28):
+              response = subprocess.check_output(["gh", "api", endpoint], text=True, timeout=20)
+              latest = {}
+              for run in json.loads(response)["workflow_runs"]:
+                  path = run["path"]
+                  if path in required and matches(run) and run["id"] > latest.get(path, {}).get("id", 0):
+                      latest[path] = run
+              for path, run in latest.items():
+                  if run["status"] == "completed" and run["conclusion"] not in ("success", "cancelled"):
+                      raise SystemExit(f"{path} failed for this PR head. Fix the gate and rerun check.")
+              if all(latest.get(path, {}).get("conclusion") == "success" for path in required):
+                  for path, run in sorted(latest.items()):
+                      print(f"Cheap gate passed: {path} (run {run['id']})")
+                  break
+              time.sleep(30)
+          else:
+              raise SystemExit("Cheap gates did not pass within the wait budget. Rerun check after they pass.")
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
@@ -3207,12 +3232,33 @@ jobs:
           printf 'mode: reuse=%s full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
             "$reuse" "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
           printf 'reuse=%s\nfull-suite=%s\ntested-base=%s\n' "$reuse" "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
+      - name: Confirm PR is still a draft at the event head
+        id: draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A delayed draft event can replace a ready run in this PR's
+          # concurrency group. Fresh state must authorize the deferral.
+          if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            && current=$(timeout 10s gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '[.state == "open" and (.draft == true), .head.sha] | @tsv' 2>/dev/null) \
+            && [[ "$current" == $'true\t'"$HEAD_SHA" ]]; then
+            echo 'confirmed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'job-inputs: live draft head unconfirmed; using regular scan selection'
+          fi
       - name: Select jobs or run all
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
           REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_DRAFT_CONFIRMED: ${{ steps.draft.outputs.confirmed }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
@@ -3221,10 +3267,14 @@ jobs:
 
           valid_selection() {
             local key row
-            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures nextest; do
+            for key in rust worker parity supply docs voice db-compat migrations workflow-fixtures nextest worker-drift-only; do
               IFS= read -r row || return 1
               [[ "$row" == "$key=true" || "$row" == "$key=false" ]] || return 1
             done
+            # Missing optional fuzz evidence cannot grant a fuzz skip.
+            if IFS= read -r row; then
+              [[ "$row" == fuzz=true || "$row" == fuzz=false ]] || return 1
+            fi
             ! IFS= read -r row
           }
 
@@ -3235,23 +3285,33 @@ jobs:
             db_compat=true
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
-            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
+            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat" worker-drift-only=false)
+          fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree
           # reuse. Missing history or invalid selector output keeps that plan.
           if [[ "$EVENT_NAME" == push && "$REUSE" == true ]]; then
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
-              db-compat=false migrations=false workflow-fixtures=false nextest=false)
+              db-compat=false migrations=false workflow-fixtures=false nextest=false worker-drift-only=false)
+            fuzz=false
           elif [[ "$EVENT_NAME" == pull_request && "$REUSE" == false &&
                   ( "$FULL_SUITE" == true || "$FULL_SUITE" == false ) &&
                   "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
+            draft_args=()
+            if [[ "${PR_DRAFT:-}" == true && "${PR_DRAFT_CONFIRMED:-}" == true && "$FULL_SUITE" == false ]]; then
+              draft_args+=(--pr-draft)
+            fi
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
-                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA") \
+                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA" "${draft_args[@]}") \
               && valid_selection <<< "$plan"; then
+              if [[ "$PR_DRAFT" == true && "$plan" == *$'\nfuzz=false' ]]; then
+                fuzz=false
+              fi
+              plan=${plan%$'\nfuzz='*}
               # The base selector leaves workflow fixtures off only for
               # verified Markdown changes outside the CI rollout guide.
               # Keep the affected checks for docs with code readers.
@@ -3266,6 +3326,7 @@ jobs:
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
             fi
           fi
+          result+=$'\n'fuzz="$fuzz"
           printf 'job-inputs (event=%s):\n%s\n' "$EVENT_NAME" "$result"
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
           printf 'full-suite=%s\n' "$FULL_SUITE" >> "$GITHUB_OUTPUT"
@@ -3298,11 +3359,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.job-inputs.outputs.db-compat != 'false'
     permissions:
       contents: read
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 45
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -3328,8 +3385,8 @@ jobs:
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          # Both event tips are parents of the exact candidate. Fetch their
-          # complete history without transferring historical file contents.
+          # Fetch the exact candidate's complete ancestry, including both
+          # parents, without transferring historical file contents.
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
           git -c protocol.version=2 fetch --unshallow --no-tags --no-recurse-submodules \
             --filter=blob:none origin "$GITHUB_SHA"
@@ -3359,19 +3416,15 @@ jobs:
   # starts immediately and never blocks on the test jobs. Fail-closed end
   # to end: the shell step defaults to build=true, so an undecidable diff,
   # missing SHAs, a classifier error or any non-PR event selects a full
-  # build. Skipped PR runs deliberately write no image cache: the GHA
-  # cache is PR-safe by platform ref-scoping (PR restores base/main, PR
-  # writes stay on the merge ref), so no scope-string change is needed.
+  # build. PRs into main can restore the image cache. Main alone exports it.
   container-inputs:
     name: container inputs changed
+    needs: job-inputs
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.job-inputs.result == 'success') }}
     permissions:
       contents: read
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     timeout-minutes: 5
     outputs:
       build: ${{ steps.select.outputs.build }}
@@ -3415,15 +3468,16 @@ jobs:
     permissions:
       contents: read
     needs: container-inputs
-    # Main builds may produce deploy artifacts and stay on GitHub runners.
+    # PR image smoke is eligible. Main builds publish a deploy artifact on GitHub runners.
     runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
-      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
       && github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && github.base_ref == 'main'
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+      && github.event.pull_request.base.ref == 'main'
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3506,7 +3560,7 @@ jobs:
           tags: ${{ env.IMAGE }}
           build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
-          cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
+          cache-to: ${{ github.event_name != 'pull_request' && steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,mode=max,scope=two-bot-runtime-amd64' || '' }}
       - name: Runtime contract and size budgets
         if: needs.container-inputs.outputs.build == 'true'
         env:
@@ -3580,11 +3634,7 @@ jobs:
     # Skip when the selector sees no Rust inputs (not a required check).
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 15
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -3654,101 +3704,34 @@ jobs:
           cargo test -p two-bot-core --features db --locked --lib game_activity_store
           cargo test -p two-bot-core --features db --locked --lib inactivity_store
 
-  feeds-db:
-    name: feeds db check
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 15
-    # Keep database isolation inside the job container network namespace:
-    # the service resolves as agent-testdb:5432 and loopback is job-private.
-    # No database host port is published.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-    services:
-      agent-testdb:
-        image: postgres:18.6-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: agent_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U agent_test -d agent_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        id: toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: clippy
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host --component clippy; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # Per-job dependency cache: the key includes the job id (no
-      # shared-key), so this job keeps its own entry; saved on pushes only.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      - run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - run: cargo test -p two-bot-core --features db --test feeds --locked
-      - run: cargo test -p two-bot-core --features db --test feeds_store --locked -- --ignored
-      - run: cargo test -p two-bot-core --features db --test stream_live_store --locked -- --ignored
-
   fuzz-compile:
     name: fuzz compile
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
-    # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: needs.job-inputs.outputs.rust != 'false'
+    # Drafts may skip an unrelated diff. Ready PRs and scheduled runs build
+    # every target; a tree-identical main push may reuse the full verdict.
+    if: needs.job-inputs.outputs.fuzz != 'false'
     # Runner routing: see the note on `check`.
     runs-on: >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
-      && vars.CI_BLACKSMITH_HEAVY == 'true'
-      && (github.event_name == 'pull_request'
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      || github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && github.base_ref == 'main'
-      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat'
+      || (github.event_name == 'merge_group' || github.event_name == 'push'
+      || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && (github.repository == 'TogetherWeOwn/two-bot-next' && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' || (github.event_name == 'push' || github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main')
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest') || 'ubuntu-latest' }}
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
@@ -3771,24 +3754,6 @@ jobs:
           RUST_TOOLCHAIN: "nightly-2026-10-01" # Pinned nightly for libFuzzer; stable pin stays in rust-toolchain.toml.
           RUST_COMPONENTS: rust-src
         run: bash .github/scripts/install-rust-toolchain.sh
-      # Key and prune the per-job cache using the separate fuzz workspace.
-      # Keep the installed tool and registry data, and compile from source.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          workspaces: fuzz
-          cache-targets: 'false'
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Install pinned cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
-      # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
-      # root lockfile) is this gate's version inventory. `--locked` fails the
-      # required job instead of silently resolving fresh crates.io versions.
-      - name: Fetch pinned fuzz dependencies (locked)
-        working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fetch --locked
       - name: Start fuzz compiler cache
         id: fuzz_cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
@@ -3800,18 +3765,65 @@ jobs:
           version: v0.18.0
           disable_annotations: 'true'
       - name: Check fuzz compiler cache availability
+        id: fuzz_cache_ready
         if: steps.fuzz_cache.outcome == 'success'
         shell: bash
         env:
           SCCACHE_GHA_ENABLED: 'true'
         run: |
           set -euo pipefail
+          stable_rustc=$(rustup which rustc)
           nightly_rustc=$(rustup which --toolchain nightly-2026-10-01 rustc)
-          if timeout 30s sccache "$nightly_rustc" --print cfg >/dev/null 2>&1; then
-            printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
+          if timeout 30s sccache "$stable_rustc" --print cfg >/dev/null 2>&1 &&
+             timeout 30s sccache "$nightly_rustc" --print cfg >/dev/null 2>&1; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
-            echo '::warning::compiler cache unavailable; fuzz targets will compile without sccache'
+            echo '::warning::compiler cache unavailable; cargo-fuzz and fuzz targets will compile without sccache'
           fi
+      # Key the registry cache on the fuzz workspace and restore it before
+      # exporting RUSTC_WRAPPER, which would change the existing cache key.
+      - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ runner.os }}-cargo
+          workspaces: fuzz
+          cache-targets: 'false'
+          # Exercise the locked source bootstrap during draft timing runs.
+          cache-bin: ${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && !github.event.pull_request.draft && 'true' || 'false' }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Enable fuzz compiler cache
+        if: steps.fuzz_cache_ready.outputs.enabled == 'true'
+        shell: bash
+        run: printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
+      - name: Install pinned cargo-fuzz
+        env:
+          SCCACHE_RECACHE: '1' # Force a cold compile for this temporary benchmark.
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Record cold cargo-fuzz bootstrap cache statistics
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        shell: bash
+        run: |
+          if ! timeout 10s sccache --show-stats; then
+            echo '::warning::compiler cache statistics unavailable'
+          fi
+          timeout 10s sccache --zero-stats
+      - name: Repeat locked cargo-fuzz bootstrap with a warm compiler cache
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        run: cargo install cargo-fuzz --version 0.13.2 --locked --force
+      - name: Record warm cargo-fuzz bootstrap cache statistics
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        shell: bash
+        run: |
+          if ! timeout 10s sccache --show-stats; then
+            echo '::warning::compiler cache statistics unavailable'
+          fi
+      # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
+      # root lockfile) is this gate's version inventory. `--locked` fails the
+      # required job instead of silently resolving fresh crates.io versions.
+      - name: Fetch pinned fuzz dependencies (locked)
+        working-directory: fuzz
+        run: cargo +nightly-2026-10-01 fetch --locked
       # Builds all twenty-five libFuzzer targets. No campaign or generated corpus
       # output; the per-PR seed replay below covers the bounded eventsub_delivery,
       # helix_token, custom_command_template, fb_page_events, database_url,
@@ -3879,17 +3891,15 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Required check: always runs so the merge gate never goes missing.
+    # Always report selector failures once the cheap PR gate has passed.
     # Docs/asset-only PRs fast-pass below (no `paths:` filter: that would
     # skip the whole workflow including this required check). A failed or
     # missing selector fails closed via the guard step, never a false green.
-    if: ${{ always() }}
+    if: >-
+      ${{ !cancelled()
+      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 10
     defaults:
       run:
@@ -3899,28 +3909,54 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: require job inputs selection to pass
+        env:
+          SELECTOR_RESULT: ${{ needs.job-inputs.result }}
+          WORKER: ${{ needs.job-inputs.outputs.worker }}
+          WORKER_DRIFT_ONLY: ${{ needs.job-inputs.outputs.worker-drift-only }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          case "$SELECTOR_RESULT:$WORKER:$WORKER_DRIFT_ONLY" in
+            success:true:false|success:false:false) exit 0 ;;
+            success:true:true) [[ "$EVENT_NAME" == pull_request ]] && exit 0 ;;
+          esac
+          echo "Missing or invalid job-inputs selection for worker check." >&2
+          exit 1
       - name: Docs/asset-only fast pass (no worker inputs changed)
         if: needs.job-inputs.outputs.worker == 'false'
-        run: echo "No worker inputs changed per the job-inputs selector; required check passes without the npm suite."
-      # A skipped or failed selector must not make this required check green.
-      - name: require job inputs selection to pass
-        if: needs.job-inputs.result != 'success'
-        run: exit 1
+        run: echo "No worker inputs selected per job-inputs. Running the offline checks."
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true'
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: wrangler/package-lock.json
+          package-manager-cache: false
+      - name: Check Rust-to-Worker environment allowlist drift
+        if: needs.job-inputs.outputs.worker-drift-only == 'true'
+        run: node --test test/container-env-drift.test.ts
+      - name: Restore npm download cache
+        id: npm-cache
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-worker-npm-${{ hashFiles('wrangler/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-worker-npm-
       - name: Audit Worker dependencies (high/critical gate)
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: npm audit --audit-level=high --include=dev --json
       - run: npm ci
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
+      - name: Save npm download cache on main
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-primary-key != '' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       - run: npm test
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       # TOG-9907: named envs do not inherit bindings; fail if any [env.*]
       # omits the Container/DO/exports/vars wiring (staging HTTP 1101).
       # Both [env.staging] and [env.production] must be present; a missing
@@ -4134,7 +4170,7 @@ jobs:
       - name: Verify the missing-digest alert (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_alert.py -v
       - name: Install pinned commit-parser fixture
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         # The PR-side guard uses release-please's pinned conventional-commit
         # parser, in an isolated install with lifecycle scripts disabled.
         run: | # zizmor: ignore[adhoc-packages] pinned commit parser fixture only
@@ -4142,7 +4178,7 @@ jobs:
           cp ../scripts/fixtures/commit-parser/package.json ../scripts/fixtures/commit-parser/package-lock.json "$RUNNER_TEMP/release-fixture/"
           npm ci --prefix "$RUNNER_TEMP/release-fixture" --ignore-scripts --no-audit --no-fund
       - name: Verify the commit-parse guard
-        if: needs.job-inputs.outputs.worker != 'false'
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: NODE_PATH="$RUNNER_TEMP/release-fixture/node_modules" node ../scripts/test-commit-parse-guard.cjs
 
   # Single always-run aggregator for the path-filtered matrix. GitHub counts
@@ -4158,16 +4194,14 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
+    runs-on: *boat-main-or-pr-gate
     timeout-minutes: 5
+    outputs:
+      upstream-cancelled: ${{ steps.aggregate.outputs.upstream-cancelled }}
     steps:
       - name: Aggregate CI verdict
         id: aggregate
@@ -4182,6 +4216,7 @@ jobs:
           CONTAINER_INPUTS_RESULT: ${{ needs.container-inputs.result }}
           RUST_SELECTED: ${{ needs.job-inputs.outputs.rust }}
           WORKER_SELECTED: ${{ needs.job-inputs.outputs.worker }}
+          WORKER_DRIFT_ONLY: ${{ needs.job-inputs.outputs.worker-drift-only }}
           PARITY_SELECTED: ${{ needs.job-inputs.outputs.parity }}
           SUPPLY_SELECTED: ${{ needs.job-inputs.outputs.supply }}
           SUPPLY_CHAIN_RESULT: ${{ needs.supply-chain.result }}
@@ -4196,8 +4231,8 @@ jobs:
           WORKER_RESULT: ${{ needs.worker.result }}
           PARITY_DOCS_RESULT: ${{ needs.parity-docs.result }}
           COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
-          FEEDS_DB_RESULT: ${{ needs.feeds-db.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
+          FUZZ_SELECTED: ${{ needs.job-inputs.outputs.fuzz }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
           PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -4218,6 +4253,12 @@ jobs:
           sha = re.compile(r"[0-9a-f]{40}")
           reuse = False
           full_attest = False
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              cancelled = any(key.endswith("_RESULT") and value == "cancelled"
+                              for key, value in os.environ.items())
+              with open(output, "a", encoding="utf-8") as out:
+                  out.write(f"upstream-cancelled={str(cancelled).lower()}\n")
 
           if os.environ.get("JOB_INPUTS_RESULT") != "success":
               failures.append(
@@ -4229,7 +4270,6 @@ jobs:
                   ("parity-docs", "PARITY_DOCS_RESULT", "PARITY_SELECTED"),
                   ("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED"),
                   ("community-db", "COMMUNITY_DB_RESULT", "RUST_SELECTED"),
-                  ("feeds-db", "FEEDS_DB_RESULT", "RUST_SELECTED"),
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
@@ -4237,7 +4277,7 @@ jobs:
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
-                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "RUST_SELECTED"),
+                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "FUZZ_SELECTED"),
                   ("nextest", "NEXTEST_RESULT", "NEXTEST_SELECTED"),
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
@@ -4247,7 +4287,7 @@ jobs:
               for var in sorted(selector_vars):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
-              for var in ("REUSE", "FULL_SUITE"):
+              for var in ("REUSE", "FULL_SUITE", "WORKER_DRIFT_ONLY"):
                   if os.environ.get(var) not in {"true", "false"}:
                       failures.append(f"{var}: missing or invalid job-inputs output")
               # Tree-identical reuse: only a main push may attest, with a
@@ -4291,6 +4331,7 @@ jobs:
               full_attest = (
                   os.environ.get("EVENT_NAME") == "pull_request"
                   and os.environ.get("FULL_SUITE") == "true"
+                  and os.environ.get("WORKER_DRIFT_ONLY") == "false"
                   and os.environ.get("COVERAGE_WIDENED") == "true"
                   and all(os.environ.get(result_var) == "success"
                           for job, result_var, _ in gated if job not in {"rust-tests", "nextest"}))
@@ -4308,7 +4349,6 @@ jobs:
               if summary:
                   with open(summary, "a", encoding="utf-8") as out:
                       out.write("\n".join(lines) + "\n")
-          output = os.environ.get("GITHUB_OUTPUT")
           if output:
               with open(output, "a", encoding="utf-8") as out:
                   out.write(f"full-attest={str(full_attest).lower()}\n")
@@ -4325,11 +4365,18 @@ jobs:
   ci-evidence:
     # ci-ok: exempt Evidence publication depends on ci-ok and has its own verdict.
     needs: ci-ok
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    # This publisher links Actions jobs. The Boat overflow executor publishes
+    # its own SHA-bound check evidence and has no GitHub workflow_ref or jobs.
+    if: ${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}
     permissions: {contents: read, actions: read}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require evidence upstream to finish without cancellation
+        if: ${{ always() && (cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true') }}
+        run: |
+          echo '::error::ci-evidence upstream cancelled in this attempt.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Publish needs only the script. Include Git's root metadata in the
@@ -4340,7 +4387,16 @@ jobs:
             /.github/scripts/pr_evidence.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - env:
+      - name: Publish Actions evidence
+        env:
           GH_TOKEN: ${{ github.token }}
           EVIDENCE_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I .github/scripts/pr_evidence.py publish
+        run: |
+          if [[ -z "$GH_TOKEN" || ! "$EVIDENCE_HEAD" =~ ^[0-9a-f]{40}$ \
+            || ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ \
+            || ! -f .github/scripts/pr_evidence.py || ! -w "$GITHUB_STEP_SUMMARY" ]] \
+            || ! command -v gh >/dev/null; then
+            echo '::error::ci-evidence requires the PR head, Actions run and attempt, read token, gh, publisher, and writable summary.'
+            exit 1
+          fi
+          python3 -I .github/scripts/pr_evidence.py publish

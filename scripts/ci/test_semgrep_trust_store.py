@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import ssl
 import subprocess
 import sys
@@ -18,7 +17,8 @@ FIXTURES = ROOT / "scripts/ci/fixtures"
 CHECK = ROOT / "scripts/ci/check-semgrep-trust-store.py"
 BAD_SHA256 = "86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b"
 GATE = ROOT / "scripts/ci/semgrep-gate.sh"
-SEMGREP_IMAGE = re.compile(r"semgrep/semgrep@sha256:[0-9a-f]{64}")
+LOCK = ROOT / "scripts/ci/semgrep-requirements.txt"
+INSTALLER_LOCK = ROOT / "scripts/ci/semgrep-installer-requirements.txt"
 CHECK_WORKFLOW = ROOT / ".github/workflows/check.yml"
 
 
@@ -112,9 +112,19 @@ class SemgrepTrustStoreTests(unittest.TestCase):
             self.assertFalse(job_step.get("uses", "").startswith("docker://semgrep/semgrep"), job_step)
         self.assertNotIn("uses", step)
         self.assertEqual(step["shell"], "bash")
-        self.assertIn("/usr/bin/docker:/usr/local/bin/docker:ro", lane["container"]["volumes"])
-        self.assertIsNotNone(SEMGREP_IMAGE.fullmatch(step["env"]["SEMGREP_IMAGE"]))
-        self.assertEqual(step["env"]["CHECK_CONTAINER_ID"], "${{ job.container.id }}")
+        self.assertNotIn("volumes", lane["container"])
+        self.assertNotRegex(step["run"], r"\bdocker\b|docker\.sock")
+        self.assertNotRegex(GATE.read_text(), r"\bdocker\b|docker\.sock")
+        requirements = [line for line in LOCK.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(sum(line.startswith("semgrep==1.188.0 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("certifi==2026.11.20 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("opentelemetry-api==1.45.3 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("wcmatch==11.2 ") for line in requirements), 1)
+        for requirement in requirements:
+            self.assertRegex(requirement, r"^[\w.-]+==[\w.]+ --hash=sha256:[a-f0-9]{64}$")
+        installer = [line for line in INSTALLER_LOCK.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(len(installer), 1)
+        self.assertRegex(installer[0], r"^uv==[\d.]+ --hash=sha256:[a-f0-9]{64}$")
         self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")
         self.assertEqual(step["env"]["SEMGREP_ENABLE_VERSION_CHECK"], "0")
         self.assertLessEqual({"QUALITY_BASE", "QUALITY_HEAD"}, set(step["env"]))
@@ -125,7 +135,7 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertTrue(any("scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py'" in s.get("run", "")
                             for s in lane["steps"]))
 
-        # The gate checks the image's installed certifi bundle before scanning.
+        # The gate checks the virtual environment’s certifi bundle before scanning.
         lines = GATE.read_text().splitlines()
         self.assertIn("set -eu", lines)
         trust = lines.index("python3 scripts/ci/check-semgrep-trust-store.py")
@@ -133,65 +143,80 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertLess(trust, scan)
         self.assertEqual(lines[scan + 1].strip(),
                          '--base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD" --semgrep semgrep')
-        self.assertFalse((ROOT / "scripts/ci/semgrep-requirements.txt").exists(),
-                         "the scanner must not return to a repo-tracked pip manifest")
 
-    def test_ci_pulls_before_starting_the_isolated_scanner(self):
+    def test_native_step_propagates_bootstrap_install_and_scan_failures(self):
         workflow = yaml.load(CHECK_WORKFLOW.read_text(), Loader=yaml.BaseLoader)
         step = next(step for step in workflow["jobs"]["check"]["steps"]
                     if step.get("name") == "Semgrep Rust rules (HARD)")
-        calls = self.root / "docker-calls.jsonl"
-        docker = self.root / "docker"
-        docker.write_text(
+        calls = self.root / "calls.jsonl"
+        python = self.root / "python3"
+        python.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
-            "with open(os.environ['DOCKER_CALLS'], 'a') as calls:\n"
+            "from pathlib import Path\n"
+            "if sys.argv[2] == 'venv':\n"
+            "    bin_dir = Path(sys.argv[-1]) / 'bin'\n"
+            "    bin_dir.mkdir()\n"
+            "    (bin_dir / 'uv').symlink_to(Path(__file__).with_name('uv'))\n"
+            "with open(os.environ['CALLS'], 'a') as calls:\n"
             "    print(json.dumps(sys.argv[1:]), file=calls)\n"
-            "if sys.argv[1] == 'inspect':\n"
-            "    print(os.environ['RUNNER_WORK'])\n"
-            "if sys.argv[1] == 'pull':\n"
-            "    sys.exit(int(os.environ['PULL_EXIT']))\n"
-            "if sys.argv[1] == 'run':\n"
-            "    sys.exit(int(os.environ['SCAN_EXIT']))\n"
+            "sys.exit(int(os.environ[sys.argv[2].upper() + '_EXIT']))\n"
         )
-        docker.chmod(0o755)
-        env = {
-            "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
-            "DOCKER_CALLS": str(calls),
-            **step["env"],
-            "CHECK_CONTAINER_ID": "fixture",
-            "QUALITY_BASE": "base",
-            "QUALITY_HEAD": "head",
-        }
-        for runner_work, workspace, pull_exit, scan_exit, outcome, expected in (
-            ("/host work", "/__w/repo/repo", "0", "0", 0, ["inspect", "pull", "run"]),
-            ("/host work", "/__w/repo/repo", "0", "1", 1, ["inspect", "pull", "run"]),
-            ("/host work", "/__w/repo/repo", "1", "0", 1, ["inspect", "pull"]),
-            ("", "/__w/repo/repo", "0", "0", 1, ["inspect"]),
-            ("/host work", "/unexpected/repo", "0", "0", 1, ["inspect"]),
+        python.chmod(0o755)
+        uv = self.root / "uv"
+        uv.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "override = Path(args[args.index('--overrides') + 1]).read_text()\n"
+            "with open(os.environ['CALLS'], 'a') as calls:\n"
+            "    print(json.dumps(['uv', *args, override]), file=calls)\n"
+            "sys.exit(int(os.environ['UV_EXIT']))\n"
+        )
+        uv.chmod(0o755)
+        gate = self.root / "scripts/ci/semgrep-gate.sh"
+        gate.parent.mkdir(parents=True)
+        (gate.parent / LOCK.name).write_text(LOCK.read_text())
+        gate.write_text(
+            "printf '%s\\n' '[\"scan\"]' >> \"$CALLS\"\n"
+            'case "$PATH" in "$RUNNER_TEMP"/semgrep.*/bin:*) ;; *) exit 99;; esac\n'
+            'exit "$SCAN_EXIT"\n'
+        )
+        env = {"PATH": f"{self.root}{os.pathsep}{os.defpath}", "RUNNER_TEMP": str(self.root),
+               "CALLS": str(calls)}
+        for venv, pip, resolver, scan, outcome, expected in (
+            (0, 0, 0, 0, 0, ["venv", "pip", "uv", "scan"]),
+            (1, 0, 0, 0, 1, ["venv"]),
+            (0, 1, 0, 0, 1, ["venv", "pip"]),
+            (0, 0, 1, 0, 1, ["venv", "pip", "uv"]),
+            (0, 0, 0, 1, 1, ["venv", "pip", "uv", "scan"]),
         ):
-            with self.subTest(runner_work=runner_work, workspace=workspace, pull=pull_exit, scan=scan_exit):
+            with self.subTest(venv=venv, pip=pip, resolver=resolver, scan=scan):
                 calls.write_text("")
                 result = subprocess.run(
-                    ["bash", "-c", step["run"]], capture_output=True, text=True, timeout=10,
-                    env={**env, "RUNNER_WORK": runner_work, "GITHUB_WORKSPACE": workspace,
-                         "PULL_EXIT": pull_exit, "SCAN_EXIT": scan_exit},
+                    ["bash", "-c", step["run"]], cwd=self.root, capture_output=True, text=True, timeout=10,
+                    env={**env, "VENV_EXIT": str(venv), "PIP_EXIT": str(pip),
+                         "UV_EXIT": str(resolver), "SCAN_EXIT": str(scan)},
                 )
                 self.assertEqual(result.returncode, outcome, result.stderr)
                 commands = [json.loads(line) for line in calls.read_text().splitlines()]
-                self.assertEqual([cmd[0] for cmd in commands], expected)
-                if "pull" in expected:
-                    self.assertEqual(commands[1], ["pull", env["SEMGREP_IMAGE"]])
-                if "run" in expected:
-                    self.assertEqual(commands[2], [
-                        "run", "--rm", "--pull=never", "--network=none",
-                        "--mount", "type=bind,source=/host work/repo/repo,target=/github/workspace,readonly",
-                        "--workdir", "/github/workspace",
-                        "--env", "QUALITY_BASE", "--env", "QUALITY_HEAD",
-                        "--env", "SEMGREP_SEND_METRICS", "--env", "SEMGREP_ENABLE_VERSION_CHECK",
-                        "--env", "GIT_CONFIG_COUNT", "--env", "GIT_CONFIG_KEY_0", "--env", "GIT_CONFIG_VALUE_0",
-                        "--entrypoint", "/bin/sh", env["SEMGREP_IMAGE"], "scripts/ci/semgrep-gate.sh",
+                self.assertEqual([cmd[1] if cmd[0] == "-m" else cmd[0] for cmd in commands], expected)
+                if "pip" in expected:
+                    self.assertEqual(commands[1], [
+                        "-m", "pip", "--isolated", "--python", commands[0][-1], "install",
+                        "--disable-pip-version-check", "--only-binary=:all:", "--require-hashes",
+                        "-r", str(INSTALLER_LOCK.relative_to(ROOT)),
                     ])
+                if "uv" in expected:
+                    scanner = Path(commands[0][-1])
+                    wcmatch = next(line for line in LOCK.read_text().splitlines() if line.startswith("wcmatch=="))
+                    self.assertEqual(commands[2], [
+                        "uv", "--no-config", "pip", "install", "--python", str(scanner / "bin/python"),
+                        "--only-binary=:all:", "--require-hashes", "--overrides", str(scanner / "overrides.txt"),
+                        "-r", str(LOCK.relative_to(ROOT)), f"{wcmatch}\n",
+                    ])
+                self.assertFalse(list(self.root.glob("semgrep.*")))
 
     def test_gate_fails_closed_without_diff_refs(self):
         env = {k: v for k, v in os.environ.items() if k not in ("QUALITY_BASE", "QUALITY_HEAD")}

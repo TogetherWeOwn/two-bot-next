@@ -83,7 +83,7 @@ configure the container (see [runbook.md](runbook.md#logs-and-keepalive)).
 ## Private welcome preview
 
 Run `/welcome-preview` in the configured server with **Manage Server**. It is
-always discoverable, even when welcome delivery is off, and takes no options.
+always discoverable, even when welcome delivery is off.
 The response is private and starts with **Preview — not a delivery**, the mode,
 and fixture identity. It renders the current welcome body and picker through
 the same renderer as a newcomer join, with the current stored channel overrides
@@ -104,10 +104,18 @@ private retry message without echoing stored values. Fix configuration through
 the existing admin path, then try again. An unconfirmed initial acknowledgement
 is never retried.
 
-This is a **configuration preview**, not a permission probe: it does not fetch
-channels, check current bot posting permissions or prove that a configured
-channel still exists. Use [preflight](preflight.md) for those checks. No live
-Discord or staging/production database test is needed to preview rendering.
+Set **check-delivery** to **True** to show where delivery would post using the
+bot's current access. The check reads the bot's guild, roles, membership and
+configured channels. It reports **postable** with the first eligible
+destination, **unavailable** when delivery is disabled or no destination
+can be used, or **unknown** when settings or Discord evidence cannot be
+verified. The result reflects access at the time of the check. Leaving the
+option off shows the configured destination without querying Discord access.
+
+## Reopen onboarding from #start-here
+
+- After deployment, check pins and search channel history for an older unpinned **Open onboarding** post. If a post exists, pin it. Otherwise run `two-bot commands onboarding-entry CHANNEL_ID --apply` with the [command CLI bindings](command-publish.md). Add `--allow-live-guild` in TWO. Pin the reported message. To roll back, delete the post.
+- For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels) increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
 
 ## Prompt decisions
 

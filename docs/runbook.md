@@ -2392,6 +2392,15 @@ missed events](#alert-gateway-missed-events): scrape the authorized
 `/ops/metrics` path, compare the disconnect and recovery counters, correlate
 recent deploys, and do not restart the container to clear the counter.
 
+For channel activity, compare `two_bot_channel_activity_dropped_rows_total`
+on authenticated `/ops/metrics` scrapes before and after the controlled
+capture smoke. The process starts each series at zero. `queue_full` counts
+rows rejected when the whole dispatch cannot fit, `queue_closed` counts rows
+rejected after the writer exits, and `write_failed` counts rows in batches
+that return an error or time out without a confirmed commit. The only label
+is the fixed `reason`. All three series should stay at zero during the launch
+smoke.
+
 Capture lag has a ticket: [event-store consumer
 lag](#alert-event-store-consumer-lag) watches the label-free
 `two_bot_event_store_consumer_lag_seconds` gauge. Until the periodic
@@ -2475,6 +2484,23 @@ dispatch with `release_fence=true`; a routine push never unparks it. It still mu
 prove readiness, not accept the ownership receipt as a gateway-ready event.
 Production control uses B4's separately reviewed execution sheet/API contract;
 this client rejects production origins. Never roll back to an unfenced wrapper.
+
+### Reconcile ownership after a Worker-only rollout
+
+A Worker-only configuration rollout can leave staging traffic on a new
+version while the prior version still owns the stopped singleton. Confirm
+that the last staging window ended, record its stopped owner and epoch, and
+retain exclusive staging use. Verify the 100%-serving Worker version and
+Container digest through read-only provider inventory.
+
+Dispatch `staging-ownership-reconcile` from protected `main` with that
+serving Worker and digest, prior owner and epoch, and a successful staging plan run ID.
+The workflow checks the stopped owner and the pinned database binding before
+transferring ownership under the staging lifecycle lock. It reads back the new
+epoch and stopped state without starting the container. Run
+`staging-ownership-status` in inventory mode with the plan to refresh the
+full recovery tuple before exact staging qualification. If the handoff does
+not confirm, reconcile the live state before dispatching again.
 
 ## Redeploy and rollback
 

@@ -246,6 +246,10 @@ impl GatewaySessionStore {
         self.resume_policy
     }
 
+    pub fn guild_id(&self) -> &str {
+        &self.guild_id
+    }
+
     /// Borrow the store's pool for serial lifecycle writes that must commit
     /// before the dispatch checkpoint (retention queue/cancel). A failed
     /// lifecycle write holds the cursor exactly like any other pre-commit

@@ -232,21 +232,39 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace("[env.staging.vars]", f"[env.staging.vars]\nTWO_MUSIC = {value}", 1)
                 self.assertTrue(any('must be exactly "1"' in e for e in self.check_config(config)))
 
-    def test_music_control_ships_dark(self):
-        undeclared = BASE.replace('TWO_MUSIC_ENABLED = "0"\n', "", 1)
-        self.assertNotIn("TWO_MUSIC_ENABLED", undeclared)
-        self.assertTrue(any('production must declare TWO_MUSIC_ENABLED = "0"' in e for e in self.check_config(undeclared)))
-        for section in ["env.staging.vars", "env.production.vars"]:
-            dark = undeclared.replace(f"[{section}]", f'[{section}]\nTWO_MUSIC_ENABLED = "0"', 1)
-            if section == "env.staging.vars":
-                dark = dark.replace("[env.production.vars]", '[env.production.vars]\nTWO_MUSIC_ENABLED = "0"', 1)
-            self.assertEqual(self.check_config(dark), [])
-            for value in ['"1"', '"true"', '""', "1"]:
-                with self.subTest(section=section, value=value):
-                    config = undeclared.replace(f"[{section}]", f"[{section}]\nTWO_MUSIC_ENABLED = {value}", 1)
-                    self.assertTrue(any('TWO_MUSIC_ENABLED must be exactly "0"' in e for e in self.check_config(config)))
+    def test_music_control_requires_explicit_production_flag(self):
+        undeclared = "".join(BASE.rsplit('TWO_MUSIC_ENABLED = "1"\n', 1))
+        self.assertTrue(any("production must declare TWO_MUSIC_ENABLED" in e for e in self.check_config(undeclared)))
+        self.assertEqual(self.check_config(BASE), [])
+        self.assertEqual(self.check_config(BASE.replace('TWO_MUSIC_ENABLED = "1"\n', "", 1)), [])
+        self.assertEqual(self.check_config(BASE.replace('TWO_MUSIC_ENABLED = "1"', 'TWO_MUSIC_ENABLED = "0"')), [])
+        for value in ['"true"', '""', "1"]:
+            with self.subTest(value=value):
+                config = BASE.replace('TWO_MUSIC_ENABLED = "1"', f"TWO_MUSIC_ENABLED = {value}")
+                errors = self.check_config(config)
+                for env in ("staging", "production"):
+                    self.assertIn(f"[env.{env}.vars]: invalid TWO_MUSIC_ENABLED for this environment", errors)
+        top_level_on = BASE.replace("[vars]", '[vars]\nTWO_MUSIC_ENABLED = "1"', 1)
+        self.assertTrue(any("invalid TWO_MUSIC_ENABLED" in e for e in self.check_config(top_level_on)))
         config = BASE.replace("[env.staging.vars]", '[env.staging.vars]\nMUSIC_CONTROL_HMAC = "00"', 1)
         self.assertTrue(any("MUSIC_CONTROL_HMAC must be an optional Worker secret" in e for e in self.check_config(config)))
+
+    def test_enabled_music_requires_the_matching_control_entrypoint(self):
+        for env, other in [("staging", "production"), ("production", "staging")]:
+            binding = (
+                f"[[env.{env}.services]]\n"
+                f'binding = "MUSIC_CONTROL"\nservice = "two-music-{env}"\nentrypoint = "MusicControl"\n'
+            )
+            self.assertIn(binding, BASE)
+            for replacement in (
+                "",
+                binding.replace(f"two-music-{env}", f"two-music-{other}"),
+                binding.replace("MusicControl", "MusicCallback"),
+                binding + binding,
+            ):
+                with self.subTest(env=env, replacement=replacement):
+                    config = BASE.replace(binding, replacement)
+                    self.assertIn(f"[env.{env}]: music requires the {env} MusicControl service binding", self.check_config(config))
 
     def test_music_manifest_commits_no_secrets(self):
         music = tomllib.loads((Path(__file__).parent.parent / "music.wrangler.toml").read_text())

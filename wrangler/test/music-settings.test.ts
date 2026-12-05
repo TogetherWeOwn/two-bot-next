@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, type MusicEnv } from "../src/music/guild.ts";
+import { GuildMusic, SETTINGS_ROUTE, type MusicEnv } from "../src/music/guild.ts";
 import { MusicControl } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
 
@@ -27,8 +27,9 @@ function signed(body: string, { target = TARGET, time = NOW, key = KEY } = {}) {
   });
 }
 
-function setup(t: TestContext, overrides: Partial<MusicEnv> = {}) {
+function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, legacyRadio = false) {
   const db = new DatabaseSync(":memory:");
+  if (legacyRadio) db.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL); INSERT INTO settings VALUES (1, 1, 'cover')");
   t.after(() => db.close());
   t.mock.method(Date, "now", () => NOW * 1000);
   const storage = {
@@ -76,7 +77,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal((await music.fetch(play({ ...args, play_next: "yes" }))).status, 400);
   assert.equal((await music.fetch(play({ ...args, play_next: true }))).status, 204);
   assert.deepEqual(calls, [false, true].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
 });
 
 test("a signed staff change is applied once; unsigned, stale and malformed ones never write", async (t) => {
@@ -88,7 +89,7 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   assert.equal((await music.fetch(replay)).status, 401, "a nonce is claimed once");
   const cover = await music.fetch(signed(JSON.stringify({ guild_id: GUILD, accent: "cover" })));
   assert.deepEqual(await cover.json(), { autoplay: true, accent: "cover" });
-  await music.updateSettings(GUILD, { autoplay: false, accent: "state" });
+  await music.updateSettings(GUILD, { autoplay_mode: "off", accent: "state" });
   const refused = [
     [signed(body, { key: Buffer.alloc(32, 8) }), 401],
     [signed(body, { time: NOW - 61 }), 401],
@@ -108,7 +109,24 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   for (const [request, status] of refused) {
     assert.equal((await music.fetch(request)).status, status, `${request.url} ${status}`);
   }
-  assert.deepEqual(await music.settings(), { autoplay: false, accent: "state" });
+  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "state" });
+});
+
+test("signed v2 settings preserve an existing radio preference and reject invalid changes", async (t) => {
+  const music = setup(t, {}, true);
+  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "radio", accent: "cover" };
+  assert.deepEqual(await music.settings(), defaults);
+  const change = (setting: object) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, ...setting }), { target: SETTINGS_ROUTE }));
+  assert.deepEqual(await (await change({ stay_247: true })).json(), { ...defaults, stay_247: true });
+  for (const invalid of [{ stay_247: "on" }, { autoplay_mode: "yes" }, { pause_when_empty: null },
+    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }]) {
+    assert.equal((await change(invalid)).status, 400);
+  }
+  assert.deepEqual(await (await change({ autoplay_mode: "similar" })).json(), { ...defaults, stay_247: true, autoplay_mode: "similar" });
+  assert.deepEqual(await (await change({ pause_when_empty: false })).json(),
+    { ...defaults, stay_247: true, autoplay_mode: "similar", pause_when_empty: false });
+  assert.equal((await music.fetch(signed(JSON.stringify({ guild_id: GUILD, autoplay: true })))).status, 200);
+  assert.equal((await music.settings()).autoplay_mode, "radio");
 });
 
 test("signed playback controls stay on one existing channel and return only bounded song details", async (t) => {
@@ -117,16 +135,19 @@ test("signed playback controls stay on one existing channel and return only boun
   const calls: unknown[] = [];
   const lookups: string[] = [];
   const music = setup(t, {
-    MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture",
+    MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", TWO_MUSIC_LYRICS_ENABLED: "1",
     MUSIC_BOT: { getByName: (name: string) => ({
       command: (...args: unknown[]) => {
         calls.push([name, ...args]);
-        return (args[2] as { action: string }).action === "status" ? Response.json({ current: available[0], upcoming: available, requester: member_id })
+        return (args[2] as { action: string }).action === "status" ? Response.json({ current: available[0], position_ms: 0, upcoming: available, requester: member_id })
           : new Response(null, { status: 204 });
       },
     }) } as never,
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname === `/v1/tracks/${available[0]}/lyrics`) {
+      return Response.json({ track_id: available[0], synced: null, plain: "Fixture lyric", instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" });
+    }
     const mbid = url.pathname.split("/").at(-1)!;
     assert.ok(available.includes(mbid));
     lookups.push(mbid);
@@ -152,9 +173,19 @@ test("signed playback controls stay on one existing channel and return only boun
   const page = await (await music.fetch(request("queue", { page: 3 }))).json();
   assert.deepEqual(page, { kind: "queue", page: 2, pages: 2, songs: [{ mbid: available[5], title: "First", artist: "Artist" }] });
   assert.deepEqual(lookups, [available[0], available[5]]);
+  const lyrics = () => request("lyrics", { page: 1 });
+  assert.equal((await setup(t).fetch(lyrics())).status, 404);
+  assert.deepEqual(await (await music.fetch(lyrics())).json(), { kind: "lyrics", description: "Fixture lyric" });
+  const invoked_at_ms = NOW * 1000 - 100;
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, channel_id: "200000000000000002" }))).status, 404);
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, requester: "300000000000000002" }))).status, 400);
+  assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms, expires_at_ms: NOW * 1000 }))).status, 408);
+  for (const invalid of [undefined, 0, "1800000000000", expires_at_ms]) {
+    assert.equal((await music.fetch(request("remove_mine", { invoked_at_ms: invalid }))).status, 400);
+  }
   const edits = [
     { action: "remove", from: 1 }, { action: "move", from: 6, to: 1 }, { action: "shuffle" }, { action: "loop", mode: "queue" },
-    { action: "seek", seconds: 0 }, { action: "previous" },
+    { action: "seek", seconds: 0 }, { action: "previous" }, { action: "remove_mine", invoked_at_ms },
   ];
   for (const { action, ...fields } of edits) {
     assert.equal((await music.fetch(request(action, fields))).status, 204);
@@ -166,7 +197,7 @@ test("signed playback controls stay on one existing channel and return only boun
     assert.equal((await music.fetch(request("seek", { seconds }))).status, 400);
   }
   const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
-  assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, ...edits]
+  assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, { action: "status" }, ...edits]
     .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
 });
 
@@ -178,10 +209,11 @@ test("the control entrypoint routes settings to the deployment guild's object on
   const control = new MusicControl({} as ExecutionContext, env as never);
   const post = (path: string) => new Request(`https://two-music.internal${path}`, { method: "POST" });
   assert.equal((await control.fetch(post(TARGET))).status, 200);
+  assert.equal((await control.fetch(post(SETTINGS_ROUTE))).status, 200);
   assert.equal((await control.fetch(post(PLAY_ROUTE))).status, 200);
   assert.equal((await control.fetch(post("/internal/search"))).status, 200);
   assert.equal((await control.fetch(new Request(`https://two-music.internal${TARGET}`))).status, 404);
-  assert.deepEqual(seen, [`guild:${GUILD}`, `guild:${GUILD}`, "catalogue:nntune"]);
+  assert.deepEqual(seen, [`guild:${GUILD}`, `guild:${GUILD}`, `guild:${GUILD}`, "catalogue:nntune"]);
   const dark = new MusicControl({} as ExecutionContext, { ...env, MUSIC_GUILD_ID: undefined } as never);
   assert.equal((await dark.fetch(post(TARGET))).status, 503);
 });

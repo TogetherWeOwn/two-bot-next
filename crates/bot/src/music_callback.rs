@@ -29,6 +29,7 @@ use twilight_model::{
 };
 use two_bot::music_commands::SignedMusic;
 use two_bot_core::{internal_actions::NonceCache, ClockGuard, Secret};
+use two_bot_cutover::music_history::{self, HistoryEntry};
 use two_bot_cutover::music_member::{self, Candidate, MusicWrite};
 use two_bot_discord::SharedCache;
 
@@ -39,6 +40,7 @@ const HUMANS: &str = "/internal/music/humans-present";
 const FAVORITES: &str = "/internal/music/favorites-for";
 const FAVORITE: &str = "/internal/music/favorite";
 const CONFIRM: &str = "/internal/music/confirm";
+const HISTORY: &str = "/internal/music/history";
 const MAX_NONCES: usize = 1024;
 const MAX_MEMBERS: usize = 1024;
 // 350 records with a 20-digit user, UUID and 64 hex digits fit the relay's 64 KiB.
@@ -104,6 +106,17 @@ struct Confirmation {
     recording_mbid: String,
     candidate_version: String,
     attempt_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum HistoryAction {
+    Record {
+        play: HistoryEntry,
+        requested_at_ms: Option<i64>,
+    },
+    Recent,
+    Clear,
 }
 
 impl Readback {
@@ -236,6 +249,7 @@ pub(crate) fn router(
         .route(FAVORITES, post(handle))
         .route(FAVORITE, post(handle))
         .route(CONFIRM, post(handle))
+        .route(HISTORY, post(handle))
         .with_state((readback, gateway, pool))
 }
 
@@ -268,6 +282,7 @@ async fn serve(
     let limit = match path {
         FAVORITES => 24 * 1024,
         CONFIRM => 384,
+        HISTORY => 512,
         _ => 256,
     };
     let bytes = tokio::time::timeout(Duration::from_secs(2), to_bytes(body, limit))
@@ -320,6 +335,9 @@ async fn member_data(
     headers: &HeaderMap,
 ) -> Result<Response, StatusCode> {
     use StatusCode as Code;
+    if path == HISTORY {
+        return history(readback.guild, pool, bytes).await;
+    }
     if path == FAVORITE {
         let input: Favorite = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
         let interaction = snowflake(&input.interaction_id).ok_or(Code::BAD_REQUEST)?;
@@ -409,6 +427,50 @@ async fn member_data(
     Ok(Json(json!({"attempt_id": input.attempt_id, "show_name": show_name})).into_response())
 }
 
+async fn history(guild: u64, pool: Option<&PgPool>, bytes: &[u8]) -> Result<Response, StatusCode> {
+    use StatusCode as Code;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        guild_id: String,
+        operation: HistoryAction,
+    }
+    let input: Input = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
+    if snowflake(&input.guild_id) != Some(guild) {
+        return Err(Code::BAD_REQUEST);
+    }
+    let pool = pool.ok_or(Code::SERVICE_UNAVAILABLE)?;
+    let guild = &input.guild_id;
+    let result = match input.operation {
+        HistoryAction::Recent => music_history::recent(pool, guild)
+            .await
+            .map(|rows| Json(rows).into_response()),
+        HistoryAction::Clear => music_history::clear(pool, guild)
+            .await
+            .map(|()| Code::NO_CONTENT.into_response()),
+        HistoryAction::Record {
+            play,
+            requested_at_ms,
+        } => {
+            let valid_time = |millis| (1_420_070_400_000..10_000_000_000_000).contains(&millis);
+            if !recording_mbid(&play.recording_mbid)
+                || !valid_time(play.played_at_us / 1000)
+                || requested_at_ms.is_some_and(|time| !valid_time(time))
+                || !matches!(play.source.as_str(), "queue" | "similar" | "radio")
+                || play.requester_user_id.as_deref().is_some_and(|id| {
+                    snowflake(id).is_none() || play.source != "queue" || requested_at_ms.is_none()
+                })
+            {
+                return Err(Code::BAD_REQUEST);
+            }
+            music_history::record(pool, guild, &play, requested_at_ms)
+                .await
+                .map(|_| Code::NO_CONTENT.into_response())
+        }
+    };
+    result.map_err(|_| Code::SERVICE_UNAVAILABLE)
+}
+
 #[cfg(test)]
 #[path = "../tests/fixtures/music_callback.rs"]
 mod fixture;
@@ -423,6 +485,50 @@ mod tests {
         event::Event,
         payload::incoming::{GuildCreate, UnavailableGuild},
     };
+
+    #[tokio::test]
+    async fn history_callback_requires_the_signed_guild() {
+        let Some(db) = fixture::database().await else {
+            return;
+        };
+        let key = rand::random();
+        let reader = Readback::new(100, key, Arc::default());
+        let app = router(
+            Some(Arc::new(reader)),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(db.pool().clone()),
+        );
+        let now = UNIX_EPOCH.elapsed().unwrap().as_micros();
+        let record = json!({"action":"record","play":{
+            "recording_mbid":fixture::SONG,"played_at_us":now,"source":"radio"
+        }});
+        let mut named_radio = record.clone();
+        named_radio["play"]["requester_user_id"] = json!("200");
+        let recent = json!({"action":"recent"});
+        let clear = json!({"action":"clear"});
+        use StatusCode as Code;
+        for (guild, operation, status, rows) in [
+            ("100", named_radio, Code::BAD_REQUEST, None),
+            ("101", record.clone(), Code::BAD_REQUEST, None),
+            ("100", record, Code::NO_CONTENT, None),
+            ("100", recent.clone(), Code::OK, Some(1)),
+            ("101", recent.clone(), Code::BAD_REQUEST, None),
+            ("101", clear.clone(), Code::BAD_REQUEST, None),
+            ("100", clear, Code::NO_CONTENT, None),
+            ("100", recent, Code::OK, Some(0)),
+        ] {
+            let body = json!({"guild_id":guild,"operation":operation});
+            let request = fixture::signed(HISTORY, body.to_string(), &key, rand::random());
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            if let Some(rows) = rows {
+                let data = fixture::json_response(response).await;
+                assert_eq!(data.as_array().unwrap().len(), rows);
+                assert!(data[0]["requester_user_id"].is_null());
+            }
+        }
+        db.close().await.unwrap();
+    }
 
     #[test]
     fn callback_authentication_binds_direction_body_and_nonce() {

@@ -35,7 +35,10 @@ struct Confirmed {
     display_name: Option<String>,
 }
 
-async fn decode<T: DeserializeOwned>(mut response: reqwest::Response, limit: usize) -> Option<T> {
+pub(super) async fn decode<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<T> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > limit {
@@ -48,7 +51,7 @@ async fn decode<T: DeserializeOwned>(mut response: reqwest::Response, limit: usi
 
 impl Session {
     pub(super) fn autoplay_revision(&self) -> Option<u64> {
-        if self.stopped || self.paused || self.job.is_some() {
+        if self.stopped || self.is_paused() || self.job.is_some() {
             return None;
         }
         self.queue.autoplay_revision()

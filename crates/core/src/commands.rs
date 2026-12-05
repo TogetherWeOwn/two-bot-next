@@ -327,6 +327,10 @@ pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
 pub const MUSIC_SEEK_MAX_SECONDS: i64 = 1200;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
+    music_commands_with_lyrics(false)
+}
+
+pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
         CommandOption::new(name, description, CommandOptionType::SubCommand)
     };
@@ -350,7 +354,7 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             .required()
             .int_range(1, MUSIC_QUEUE_POSITIONS)
     };
-    vec![
+    let mut commands = vec![
         CommandDefinition::new("music", "Play music in your voice channel").options(vec![
             sub("play", "Add a song to the queue").sub_options(vec![song()]),
             sub("play-next", "Put a song first in the queue").sub_options(vec![song()]),
@@ -377,6 +381,7 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             sub("stop", "Stop playback and leave the channel"),
             sub("remove", "Remove an upcoming song")
                 .sub_options(vec![position("from", "Queue position")]),
+            sub("remove-mine", "Remove all your upcoming songs"),
             sub("move", "Move an upcoming song").sub_options(vec![
                 position("from", "Current queue position"),
                 position("to", "New queue position"),
@@ -405,16 +410,20 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 .autocomplete(),
             ]),
             sub("clear-favorites", "Remove every song from your favorites"),
-            sub(
-                "autoplay",
-                "Staff: play members' favorites when the queue ends",
-            )
-            .sub_options(vec![CommandOption::new(
-                "enabled",
-                "Turn favorites autoplay on or off",
-                CommandOptionType::Boolean,
-            )
-            .required()]),
+            sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
+                CommandOption::new("mode", "24/7 mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![choice("On", "on"), choice("Off", "off")]),
+            ]),
+            sub("autoplay", "Staff: choose what plays when the queue ends").sub_options(vec![
+                CommandOption::new("mode", "Autoplay mode", CommandOptionType::String)
+                    .required()
+                    .choices(vec![
+                        choice("Off", "off"),
+                        choice("Similar", "similar"),
+                        choice("Community Radio", "radio"),
+                    ]),
+            ]),
             sub("accent", "Staff: save the card accent preference").sub_options(vec![
                 CommandOption::new(
                     "style",
@@ -428,7 +437,16 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 ]),
             ]),
         ]),
-    ]
+    ];
+    if enabled {
+        commands[0].options.push(
+            sub("lyrics", "Show lyrics for the current song").sub_options(vec![
+                CommandOption::new("page", "Lyrics page", CommandOptionType::Integer)
+                    .int_range(1, MUSIC_QUEUE_PAGES),
+            ]),
+        );
+    }
+    commands
 }
 
 pub fn lobby_beacon_commands() -> Vec<CommandDefinition> {
@@ -583,7 +601,12 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             "welcome-preview",
             "Privately preview the current welcome for a synthetic newcomer. No delivery.",
         )
-        .permissions(PERM_MANAGE_GUILD),
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "check-delivery",
+            "Check where the bot can post the welcome without sending it",
+            CommandOptionType::Boolean,
+        )]),
         // Optional browse selectors only: every call stays scoped to the
         // invoking guild; there is deliberately no guild, member or
         // live-guild override. The page ceiling mirrors
@@ -632,6 +655,21 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             ]),
         ]),
     ]
+}
+
+pub(crate) fn home_stats_command() -> CommandDefinition {
+    let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
+        name: name.to_owned(),
+        value: name.to_ascii_lowercase(),
+    });
+    CommandDefinition::new("stats", "Show this server's recent activity privately.")
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "range",
+            "Activity window (default: week).",
+            CommandOptionType::String,
+        )
+        .choices(choices.into())])
 }
 
 /// Discovery reply entry point, shared by the registry golden fixture.

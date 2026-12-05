@@ -20,8 +20,7 @@
 //! fixtures replace a fake lookup; full-row snapshots catch writes and timestamp
 //! changes. No source changes, skip, new renderer, or test-only runtime adapter.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

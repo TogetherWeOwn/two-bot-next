@@ -232,6 +232,7 @@ pub fn maybe_reconcile_on_boot(
                 );
             }
         }
+        crate::staging_music_fixture_reconcile::reconcile_on_boot(&token, guild).await;
     }))
 }
 
@@ -264,7 +265,10 @@ async fn drain_reconcile_with_timeout(
 /// non-loopback override is refused before any network or token use, so a
 /// misconfigured `DISCORD_API_BASE` can never route the bot token to an
 /// untrusted host (same fence as `HyperTransport`: loopback-only overrides).
-fn client_for(token: &str, proxy_override: Option<&str>) -> Result<TwilightClient, String> {
+pub(super) fn client_for(
+    token: &str,
+    proxy_override: Option<&str>,
+) -> Result<TwilightClient, String> {
     let mut builder = TwilightClient::builder().token(token.to_owned());
     let proxy = proxy_override
         .map(str::to_owned)

@@ -36,6 +36,7 @@ WRANGLER_DIR = ROOT / "wrangler"
 WRANGLER_TOML = WRANGLER_DIR / "wrangler.toml"
 LINES = WORKFLOW.read_text().splitlines()
 REPO = "TogetherWeOwn/two-bot-next"
+METRICS_STAMP = "32015a65ab67e2bb62c93f0f73211058a5dc84d4"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 BUILD_ID = "700-1"
 DEPLOY_ID = "2026.10.21.1+0123456"
@@ -183,6 +184,7 @@ def workflow_job(name, run_id=CI_RUN_ID, attempt=1, check_id=None):
 def green():
     return {
         "compare": {"status": "ahead"},
+        "compare-metrics": {"status": "ahead"},
         "ci-runs": {"total_count": 1, "workflow_runs": [workflow_run()]},
         "ci-run": workflow_run(),
         "ci-jobs": {"total_count": 2, "jobs": [workflow_job(name) for name in ("ci-ok", "worker check")]},
@@ -609,6 +611,55 @@ class StaticGuardTests(unittest.TestCase):
             verify([], paired[:1], [], inactive)
         with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
             verify(paired, [], paired, active, activate=True)
+
+    def test_statbot_capture_binding_gate(self):
+        measured = sorted(event_social.MEASURED_CAPTURE_FLAGS)
+        unmeasured = sorted(event_social.CAPTURE_FLAGS - event_social.MEASURED_CAPTURE_FLAGS)[0]
+        change_refused = "statbot_capture_change_requires_explicit_qualified_deploy_or_rollback"
+        cases = (
+            ("ordinary deploy", [], False, False, VERSION, None, False),
+            ("retain capture", measured, True, False, VERSION, None, False),
+            ("disable capture", measured, False, False, VERSION, change_refused, False),
+            ("partial capture", measured[:1], True, True, VERSION, change_refused, False),
+            ("unmeasured capture", [*measured, unmeasured], True, True, VERSION, change_refused, False),
+            ("unarmed activation", [], True, False, VERSION, "statbot_first_identify_not_armed", False),
+            ("armed activation", [], True, True, VERSION, None, True),
+            ("stale snapshot", [], False, False, OLD_VERSION, "statbot_prior_pair_changed", False),
+            ("missing snapshot", [], False, False, None, "Production binding evidence is unavailable", False),
+        )
+        script = event_social.SCRIPT
+        for name, flags, enable, armed, snapshot, error, fresh in cases:
+            bindings = [{"name": flag, "type": "plain_text", "text": "1"} for flag in flags]
+            resources = {
+                f"{script}/deployments": {"deployments": [{"versions": [
+                    {"version_id": VERSION, "percentage": 100}
+                ]}]},
+                f"{script}/versions/{VERSION}": {"id": VERSION, "resources": {"bindings": bindings}},
+                f"{script}/versions?per_page=1": {"items": [{"id": VERSION}]},
+                f"{script}/secrets": [],
+            }
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if snapshot is not None:
+                    (root / "production-rollback-snapshot.json").write_text(json.dumps({"serving_version": snapshot}))
+                env = {
+                    "RUNNER_TEMP": tmp,
+                    "ENABLE_STATBOT_CAPTURE": str(enable).lower(),
+                    "STATBOT_IDENTIFY_ARMED": str(armed).lower(),
+                }
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(event_social, "Client") as client, \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    client.return_value.api.side_effect = resources.__getitem__
+                    status = event_social.main(env)
+                    if snapshot is None:
+                        client.return_value.api.assert_not_called()
+                if error is None:
+                    self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (0, "false\n", ""))
+                else:
+                    self.assertEqual((status, stdout.getvalue()), (1, ""))
+                    self.assertIn(error, stderr.getvalue())
+                self.assertEqual((root / "statbot-fresh-required").exists(), fresh)
 
     def test_snapshot_and_auto_rollback_share_the_reviewed_script(self):
         snapshot = inline_script(SNAPSHOT_STEP)
@@ -1158,6 +1209,8 @@ class GuardBehaviourTests(unittest.TestCase):
                 raise failed_call()
             if path == f"repos/{REPO}/compare/{downstream}...main":
                 key = "compare"
+            elif path == f"repos/{REPO}/compare/{METRICS_STAMP}...{downstream}":
+                key = "compare-metrics"
             elif (path.startswith(f"repos/{REPO}/compare/{downstream}...")
                     and re.fullmatch(r"[0-9a-f]{40}", path.split("...")[-1])):
                 # Older-than-live check: whether the live revision already
@@ -1169,7 +1222,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 key = query["check_name"]
             elif path == f"repos/{REPO}/actions/workflows/check.yml/runs":
                 self.assertEqual(query["head_sha"], downstream)
-                # Release evidence is main's push run, never the daily schedule.
+                # Release evidence is main's push run, never a scheduled check run.
                 self.assertEqual(query["event"], "push")
                 self.assertNotIn("status", query)
                 self.assertNotIn("branch", query)
@@ -1270,6 +1323,9 @@ class GuardBehaviourTests(unittest.TestCase):
                 line.split("=", 1) for line in (output.read_text().splitlines() if output.exists() else [])
             )
             return code, outputs, summary.read_text() if summary.exists() else "", calls, stdout.getvalue()
+
+    def test_staged_takeover_refuses_source_without_stamped_metrics(self):
+        self.assertRefused(self.guard(**{"compare-metrics": {"status": "behind"}}), "stage a newer source")
 
     def assertRefused(self, result, reason):
         code, outputs, _, _, stdout = result
@@ -1787,7 +1843,7 @@ class GuardBehaviourTests(unittest.TestCase):
                      {"workflow_runs": [workflow_run()]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "head_sha": "f" * 40}]},
                      {"total_count": 1, "workflow_runs": [{**workflow_run(), "run_number": None}]},
-                     # A green daily schedule never stands in for a red main push.
+                     # A green scheduled check run never stands in for a red main push.
                      {"total_count": 2, "workflow_runs": [workflow_run(conclusion="failure"),
                                                           workflow_run(run_id=102, number=2, event="schedule")]}):
             with self.subTest(runs=runs):

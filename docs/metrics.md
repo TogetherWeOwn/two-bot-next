@@ -25,8 +25,11 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_gateway_disconnects_total` | Observed transport losses funnelled through the shard supervisor (reconnect failures, close frames, invalid sessions, cold-resume IDENTIFY). Every disconnect must pair with a later RESUME or fresh READY in the same window; an unpaired disconnect means the gateway never came back |
 | `two_bot_gateway_missed_events_total` | Dispatches Discord assigned but this process never received (sequence gaps inside one session). Any nonzero increase over the watch window fails the zero-missed-events acceptance |
 | `two_bot_gateway_rsvp_refused_total` | RSVP interactions refused at reception because the in-flight RSVP bound (32) was exhausted: no prepare task spawned and nothing entered the serial drain. The dispatch advances with no RSVP completion instead of wedging the funnel, checkpoint or dispatch worker |
+| `two_bot_onboarding_start_opens_total` | Private onboarding pickers successfully delivered from `#start-here`. Label-free process counter |
+| `two_bot_onboarding_start_completions_total` | Delivered game-role applies, clears or reachable session routes from the `#start-here` picker. Label-free process counter |
 | `two_bot_gateway_events_total{event}` | Received dispatches, including replays/duplicates, plus heartbeat ACKs and closes; fixed type allowlist, remainder `other` |
 | `two_bot_presence_capture_total{outcome}` | Presence-update capture decisions on the hot path; `outcome` is `inserted` (first delivery stored a row), `duplicate` (same-key retry absorbed by the dedup key) or `rejected` (refused before the insert). Fixed three series from process start; no user, activity, application or free-text labels. Deliberately unwatched: no production callsite records this family yet (the event-store S3 producer is still cut over), so the rule lands with the producer; see the catalog |
+| `two_bot_channel_activity_dropped_rows_total{reason}` | Discarded channel-activity rows. The three fixed reasons are `queue_full` (the dispatch cannot fit), `queue_closed` (the receiver closed) and `write_failed` (a batch returned an error or timed out without a confirmed commit). All three series start at zero. See the [capture smoke](runbook.md#event-store-capture-gaps-and-lag) |
 | `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. The `automod_sanction_refused` rule tickets on any `sanction_refused` increase (first sample is baseline-only, restarts re-baseline, missing family is no window); the other seven outcomes are policy working as designed and stay quiet |
 | `two_bot_automod_previews_total{result,filter,mode}` | AutoMod preview outcomes. Counts once before callback dispatch, including explicit guild and disabled refusals; a successful audited replay does not count. Audit failures count only as `unavailable`. See the 24 fixed label tuples below |
 | `two_bot_handler_duration_seconds` | Cumulative histogram over nonduplicate dispatch parse/pipeline/durable commit, including failures; seconds |
@@ -601,6 +604,16 @@ as dynamic labels.
 - `two_bot_interaction_ack_seconds` histogram buckets (`le`, seconds):
   `0.05`, `0.1`, `0.15`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
   Both `kind` values (`slash` and `component`) render from process start.
+- `interaction_ack_phases` in authenticated `GET /ops/gateway` uses the same
+  finite bucket boundaries and kinds. It includes `process_incarnation` for
+  pairing with `/ops/metrics`. Each sample has `kind`, `phase`, `count`,
+  `sum_micros`, and `cumulative_counts` aligned with `bucket_upper_bounds_micros`.
+  `receipt_to_callback` ends when the first constructed initial callback request
+  enters the executor's send path. `callback_to_confirmation` includes admission,
+  any retry waits and attempts, and Discord response validation. Each confirmed
+  callback contributes once to both phases. The four histograms start at zero.
+  Empty histograms have no p95. Use the Prometheus total ACK histogram for
+  the 150 ms p95 target.
 
 ### Member command quality
 

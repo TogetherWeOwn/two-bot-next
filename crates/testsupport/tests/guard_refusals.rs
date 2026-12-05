@@ -106,13 +106,20 @@ fn rejects_actual_inherited_configuration_before_connecting() {
         "PGAPPNAME",
     ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["inherited_configuration_child", "--exact"])
+            .args([
+                "suites::guard_refusals::inherited_configuration_child",
+                "--exact",
+            ])
             .env_clear()
             .env("TESTSUPPORT_GUARD_PROBE", "1")
             .env(name, "synthetic-sentinel-never-a-credential")
             .output()
             .expect("run isolated guard probe");
-        assert!(output.status.success(), "guard probe failed for {name}");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "guard probe failed for {name}"
+        );
     }
     guard_database_url(SAFE).unwrap();
 }
@@ -138,7 +145,7 @@ fn loopback_is_refused_with_and_without_ci_flags() {
     for ci in [false, true] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
-            .args(["host_allowlist_child", "--exact"])
+            .args(["suites::guard_refusals::host_allowlist_child", "--exact"])
             .env_clear()
             .env("TESTSUPPORT_HOST_PROBE", "1");
         if ci {
@@ -148,6 +155,10 @@ fn loopback_is_refused_with_and_without_ci_flags() {
                 .env("TWO_LEVELING_TEST_CI", "1");
         }
         let output = child.output().expect("run isolated host allowlist probe");
-        assert!(output.status.success(), "host probe failed (CI={ci})");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "host probe failed (CI={ci})"
+        );
     }
 }

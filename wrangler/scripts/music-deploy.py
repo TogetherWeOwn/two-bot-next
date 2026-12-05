@@ -10,13 +10,15 @@ local claim:
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
-            zero (the three Discord apps are shared)
+            zero with positive exit evidence for every staging player (the
+            three Discord apps are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0
   deploy-followups  upload and verify the private Discord delivery Worker
+  catalogue    compare intended, account and published search fingerprints
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -24,14 +26,22 @@ Run from wrangler/ with Cloudflare credentials in the environment.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import struct
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 
 CONFIG = "music.wrangler.toml"
@@ -39,6 +49,11 @@ FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
 WORKFLOW = ".github/workflows/deploy-music-production.yml"
 POOL = "MUSIC_POOL_SIZE"
 RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
+NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
+OBJECT_ID = re.compile(r"[0-9a-f]{64}")
+UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CATALOGUE_ROUTE = "/release/catalogue"
+MAX_CATALOGUE_IDS = 1_000_000
 
 
 class Refused(Exception):
@@ -51,7 +66,7 @@ def single_version(status: dict) -> str:
     if not isinstance(versions, list) or len(versions) != 1:
         raise Refused("the deployment must serve exactly one version")
     version = versions[0]
-    if version.get("percentage") != 100 or not isinstance(version.get("version_id"), str):
+    if not isinstance(version, dict) or version.get("percentage") != 100 or not isinstance(version.get("version_id"), str):
         raise Refused("the deployment must serve one version at 100%")
     return version["version_id"]
 
@@ -91,16 +106,22 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str) -> Non
 
 def live_pool(version: dict) -> int | None:
     """The served pool size: absent is an empty pool; a secret or bad value is unknown."""
-    bindings = (version.get("resources") or {}).get("bindings")
-    if not isinstance(bindings, list):
+    bindings = version_bindings(version)
+    if bindings is None:
         return None
-    found = [b for b in bindings if isinstance(b, dict) and b.get("name") == POOL]
+    found = [b for b in bindings if b.get("name") == POOL]
     if not found:
         return 0
     text = found[0].get("text")
     if len(found) != 1 or found[0].get("type") != "plain_text" or not isinstance(text, str):
         return None
-    return int(text) if re.fullmatch(r"[0-3]", text) else 0
+    return int(text) if re.fullmatch(r"[0-3]", text) else None
+
+
+def version_bindings(version: dict) -> list[dict] | None:
+    resources = version.get("resources")
+    bindings = resources.get("bindings") if isinstance(resources, dict) else None
+    return bindings if isinstance(bindings, list) and all(isinstance(b, dict) for b in bindings) else None
 
 
 def committed_pool(config: dict, env: str) -> int:
@@ -113,6 +134,14 @@ def require_handoff(production_pool: int, staging_version: dict | None) -> None:
         return
     if staging_version is None or live_pool(staging_version) != 0:
         raise Refused("staging still holds the shared music apps; drain it to MUSIC_POOL_SIZE 0 first")
+    version_id = staging_version.get("id")
+    if not isinstance(version_id, str) or not UUID_ID.fullmatch(version_id):
+        raise Refused("the serving staging version ID is missing")
+    namespace = staging_player_namespace(staging_version)
+    application = staging_player_application(namespace)
+    verify_player_exits(namespace, application)
+    if served("staging").get("id") != version_id:
+        raise Refused("the serving staging version changed during player exit verification")
 
 
 def wrangler(env: str, *args: str, config: str = CONFIG) -> dict:
@@ -132,17 +161,242 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(request: urllib.request.Request):
-    return urllib.request.build_opener(_NoRedirect).open(request, timeout=30)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
 
 
-def settings_request(name: str) -> urllib.request.Request:
+def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Request:
+    body = str(after).encode("ascii")
+    stamp = int(time.time())
+    nonce = secrets.token_bytes(16)
+    target = origin + CATALOGUE_ROUTE
+    message = b"two-music-control-v1\x03"
+    for field in (b"POST", target.encode("ascii")):
+        message += struct.pack(">Q", len(field)) + field
+    message += hashlib.sha256(body).digest() + struct.pack(">Q", stamp) + nonce
+    return urllib.request.Request(target, data=body, method="POST", headers={
+        "x-music-timestamp": str(stamp), "x-music-nonce": nonce.hex(),
+        "x-music-signature": hmac.digest(key, message, "sha256").hex(),
+    })
+
+
+def catalogue_receipt(raw: bytes) -> dict:
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if len(raw) > 1024 or not isinstance(evidence, dict) or set(evidence) != {"account", "search"}:
+            raise ValueError("unexpected evidence")
+        for value in evidence.values():
+            if (not isinstance(value, dict) or set(value) != {"count", "sha256"}
+                    or type(value["count"]) is not int or not 0 <= value["count"] <= MAX_CATALOGUE_IDS
+                    or not isinstance(value["sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"])):
+                raise ValueError("invalid fingerprint")
+    except (ValueError, RecursionError):
+        raise Refused("malformed catalogue evidence") from None
+    return evidence
+
+
+def verify_catalogue(env: str, sha: str, repo: str) -> None:
+    expected = os.environ.get("EXPECTED_CATALOGUE", "")
+    match = re.fullmatch(r"([1-9][0-9]{0,6}):([a-f0-9]{64})", expected)
+    if not match or int(match[1]) > MAX_CATALOGUE_IDS:
+        raise Refused("expected catalogue must be a positive count and lowercase SHA-256 digest")
+    intended = {"count": int(match[1]), "sha256": match[2]}
+    origin = os.environ.get("MUSIC_CATALOGUE_ORIGIN", "")
+    key = os.environ.get("MUSIC_CATALOGUE_HMAC", "")
+    if (len(origin) > 261 or not re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+", origin)
+            or not re.fullmatch(r"[a-f0-9]{64}", key)):
+        raise Refused("catalogue HTTPS origin and release key are required")
+    signing_key = bytes.fromhex(key)
+    version = served(env)
+    version_id = version.get("id")
+    if not isinstance(version_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", version_id):
+        raise Refused("the serving music Worker version is unknown")
+    proven(version, {"staging"} if env == "staging" else {"production", "drain"}, sha, repo)
+
+    after = int(time.time() * 1000)
+    deadline = time.monotonic() + 590
+    while time.monotonic() < deadline:
+        try:
+            request = catalogue_request(origin, signing_key, after)
+            with _open(request) as response:
+                if response.status == 200 and response.headers.get("x-music-version-id") == version_id:
+                    raw = response.read(1025)
+                    nonce = request.get_header("X-music-nonce")
+                    message = f"two-music-catalogue-receipt-v1\n{nonce}\n{version_id}\n".encode("ascii") + raw
+                    mac = response.headers.get("x-music-receipt-mac", "")
+                    if not re.fullmatch(r"[a-f0-9]{64}", mac) or not hmac.compare_digest(
+                            mac, hmac.digest(signing_key, message, "sha256").hex()):
+                        raise Refused("catalogue receipt authentication failed")
+                    evidence = catalogue_receipt(raw)
+                    break
+                if response.status != 202:
+                    raise Refused("catalogue probe could not verify the serving Worker")
+        except (OSError, ValueError, HTTPException):
+            raise Refused("catalogue probe failed") from None
+        time.sleep(3)
+    else:
+        raise Refused("no fresh complete catalogue snapshot before the deadline")
+    if time.monotonic() >= deadline or served(env).get("id") != version_id:
+        raise Refused("catalogue evidence expired or the serving Worker changed")
+    evidence["intended"] = intended
+    report = json.dumps(evidence, sort_keys=True)
+    print(report)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a") as out:
+            out.write(f"```json\n{report}\n```\n")
+    if evidence["account"] != intended or evidence["search"] != intended:
+        raise Refused("catalogue counts or digests differ")
+
+
+def cloudflare_request(path: str) -> urllib.request.Request:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     # A malformed token could echo into a header error; only a plain token is used.
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
-        raise Refused("Cloudflare account and token are required to inspect script settings")
-    return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{name}/settings",
-                                  headers={"Authorization": f"Bearer {token}"})
+        raise Refused("Cloudflare account and token are required for deployment readback")
+    return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}{path}",
+                                  headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"})
+
+
+def settings_request(name: str) -> urllib.request.Request:
+    return cloudflare_request(f"/workers/scripts/{name}/settings")
+
+
+def cloudflare_evidence(path: str) -> dict:
+    limit = 2 << 20
+    failure = "Cloudflare staging player readback is unavailable or malformed"
+    try:
+        with _open(cloudflare_request(path)) as response:
+            body = response.read(limit + 1)
+            if response.status != 200 or len(body) > limit:
+                raise Refused(failure)
+        evidence = json.loads(body)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise Refused(failure) from None
+    except (OSError, ValueError, RecursionError, HTTPException):
+        raise Refused(failure) from None
+    # The Durable Object roster can omit errors or return null on success.
+    if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") not in (None, []):
+        raise Refused(failure)
+    return evidence
+
+
+def evidence_rows(evidence: dict) -> list[dict]:
+    rows = evidence.get("result")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise Refused("Cloudflare staging player inventory is malformed")
+    return rows
+
+
+def inventory(path: str, next_key: str, query_key: str, size_key: str = "per_page") -> list[dict]:
+    page_size = 100
+    rows = []
+    query = {size_key: page_size}
+    seen = set()
+    for _ in range(8):
+        evidence = cloudflare_evidence(f"{path}?{urllib.parse.urlencode(query)}")
+        page = evidence_rows(evidence)
+        info = evidence.get("result_info")
+        if not isinstance(info, dict) or len(page) > page_size:
+            break
+        if query_key == "page_token" and (info.get("page_token") or None) != query.get(query_key):
+            break
+        rows.extend(page)
+        cursor = info.get(next_key)
+        if cursor is None or cursor == "":
+            return rows
+        if not isinstance(cursor, str) or len(cursor) > 1024 or cursor in seen:
+            break
+        seen.add(cursor)
+        query[query_key] = cursor
+    raise Refused("Cloudflare staging player inventory is incomplete")
+
+
+def staging_player_namespace(version: dict) -> str:
+    matches = [b for b in version_bindings(version) or [] if b.get("name") == "MUSIC_BOT"]
+    if len(matches) == 1:
+        binding = matches[0]
+        namespace = binding.get("namespace_id")
+        if (binding.get("type") == "durable_object_namespace" and binding.get("class_name") == "MusicBot"
+                and binding.get("script_name") in (None, "two-music-staging")
+                and binding.get("environment") in (None, "staging")
+                and isinstance(namespace, str) and NAMESPACE_ID.fullmatch(namespace)):
+            return namespace
+    raise Refused("the serving staging version has no unambiguous MusicBot namespace")
+
+
+def staging_player_application(namespace: str) -> str:
+    apps = inventory("/containers/applications", "next_page_token", "page_token")
+    matches = [a for a in apps if isinstance(a.get("durable_objects"), dict)
+               and a["durable_objects"].get("namespace_id") == namespace]
+    if len(matches) == 1:
+        application = matches[0].get("id")
+        if isinstance(application, str) and UUID_ID.fullmatch(application):
+            return application
+    raise Refused("the staging MusicBot container application is missing or ambiguous")
+
+
+def evidence_time(value: object) -> datetime:
+    if isinstance(value, str) and len(value) <= 40:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.utcoffset() == timedelta(0):
+                return parsed
+        except ValueError:
+            pass
+    raise Refused("Cloudflare staging player evidence has an invalid timestamp")
+
+
+def terminal_time(row: object, actor: str, application: str) -> datetime:
+    if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
+        status = row.get("status")
+        if isinstance(status, dict) and status.get("state") == "stopped":
+            stopped = evidence_time(status.get("updated_at"))
+            started = row.get("started_at")
+            if stopped <= datetime.now(timezone.utc) and (started is None or evidence_time(started) <= stopped):
+                return stopped
+    raise Refused("a staging music player is active or lacks current exit evidence")
+
+
+def verify_player_exits(namespace: str, application: str) -> None:
+    # MusicBot persists a fence before launch and keeps it after exit. Its DO
+    # inventory prevents a vanished container record from shrinking the roster.
+    objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
+    known = set()
+    seen = set()
+    for obj in objects:
+        actor = obj.get("id")
+        stored = obj.get("hasStoredData")
+        if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in seen or type(stored) is not bool:
+            raise Refused("Cloudflare staging MusicBot namespace inventory is malformed")
+        seen.add(actor)
+        if stored:
+            known.add(actor)
+
+    path = f"/containers/applications/{application}"
+    listed = {}
+    for row in inventory(f"{path}/instances-v2", "next_page_token", "page_token"):
+        actor = row.get("id")
+        if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
+            raise Refused("Cloudflare staging player instance inventory is malformed")
+        listed[actor] = terminal_time(row, actor, application)
+    known.update(listed)
+    if not known:
+        raise Refused("Cloudflare is missing exit evidence for staging music players")
+    for actor in sorted(known):
+        # A direct read covers actors missing from the list and corroborates
+        # the listed stop time when both observations are available.
+        latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
+        stopped = terminal_time(latest, actor, application)
+        if actor in listed and stopped < listed[actor]:
+            raise Refused("Cloudflare returned stale staging player exit evidence")
 
 
 def production_absent() -> bool:
@@ -170,13 +424,17 @@ def production_absent() -> bool:
 
 def served(env: str, config: str = CONFIG) -> dict:
     version_id = single_version(wrangler(env, "deployments", "status", config=config))
-    return wrangler(env, "versions", "view", version_id, config=config)
+    version = wrangler(env, "versions", "view", version_id, config=config)
+    if version.get("id") != version_id:
+        raise Refused(f"Cloudflare returned a different {env} music Worker version")
+    return version
 
 
-def require_private_telemetry(settings: object) -> None:
-    if not isinstance(settings, dict):
-        raise Refused("Discord delivery script settings are missing")
-    observability = settings.get("observability")
+def require_disabled_observability(observability: object) -> None:
+    # Cloudflare's script-settings endpoint returns an explicit null after
+    # disabling observability. The general settings endpoint omits that field.
+    if observability is None:
+        return
     if not isinstance(observability, dict) or observability.get("enabled") is not False:
         raise Refused("Discord delivery observability must be disabled")
     for sink in ("logs", "traces"):
@@ -186,22 +444,40 @@ def require_private_telemetry(settings: object) -> None:
                 raise Refused(f"Discord delivery {sink} must be disabled")
             if sink == "logs" and config.get("invocation_logs") not in (False, None):
                 raise Refused("Discord delivery invocation logs must be disabled")
-    if settings.get("logpush") or settings.get("tail_consumers") or settings.get("streaming_tail_consumers"):
+
+
+def followups_settings(path: str) -> dict:
+    try:
+        with _open(cloudflare_request(path)) as response:
+            body = response.read(65537)
+            if len(body) > 65536:
+                raise Refused("Discord delivery script settings exceed the readback limit")
+            payload = json.loads(body)
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
+        raise Refused("could not read Discord delivery script settings") from error
+    if (not isinstance(payload, dict) or payload.get("success") is not True
+            or payload.get("errors") not in (None, []) or not isinstance(payload.get("result"), dict)):
+        raise Refused("could not verify Discord delivery script settings")
+    settings = payload["result"]
+    if (settings.get("logpush") is not False
+            or settings.get("tail_consumers") not in (None, [])
+            or settings.get("streaming_tail_consumers") not in (None, [])):
         raise Refused("Discord delivery telemetry exports must be disabled")
+    return settings
 
 
 def verify_followups(env: str, sha: str, message: str) -> None:
     live = served(env, FOLLOWUPS_CONFIG)
     if require_tag(live, sha) != message:
         raise Refused(f"{env} Discord delivery does not serve this run's upload")
-    try:
-        with _open(settings_request(f"two-music-followups-{env}")) as response:
-            payload = json.loads(response.read(65536))
-    except (OSError, ValueError) as error:
-        raise Refused("could not read Discord delivery script settings") from error
-    if not isinstance(payload, dict) or payload.get("success") is not True:
-        raise Refused("could not verify Discord delivery script settings")
-    require_private_telemetry(payload.get("result"))
+    path = f"/workers/scripts/two-music-followups-{env}"
+    script = followups_settings(path + "/script-settings")
+    if "observability" not in script:
+        raise Refused("Discord delivery observability readback is missing")
+    require_disabled_observability(script["observability"])
+    settings = followups_settings(path + "/settings")
+    if "observability" in settings:
+        require_disabled_observability(settings["observability"])
     print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 
@@ -218,7 +494,7 @@ def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -238,7 +514,9 @@ def main(argv: list[str]) -> int:
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "deploy-followups":
+        if args.check == "catalogue":
+            verify_catalogue(args.env, args.sha, args.repo)
+        elif args.check == "deploy-followups":
             if not args.run:
                 raise Refused("deploy-followups requires the current upload message")
             subprocess.run(["npx", "--no-install", "wrangler", "deploy", "--config", FOLLOWUPS_CONFIG,

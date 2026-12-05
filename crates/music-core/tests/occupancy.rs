@@ -1,4 +1,4 @@
-use music_core::occupancy::{Action, End, Occupancy, Presence, Request, RECONCILE};
+use music_core::occupancy::{Action, EmptyMode, End, Occupancy, Presence, Request, RECONCILE};
 use Event::*;
 use Presence::{Empty, Occupied, Unverifiable};
 
@@ -112,6 +112,38 @@ fn a_human_rejoining_during_the_grace_cancels_teardown() {
         (Answer(30_050, req(2), Occupied), RELEASE),
         (Wake(Some(60_000)), NONE),
     ]);
+}
+
+#[test]
+fn pause_mode_parks_after_grace_and_reconciles_until_a_human_returns() {
+    let mut room = Occupancy::start(EPOCH, 0);
+    room.set_empty_mode(EmptyMode::Pause);
+    assert_eq!(room.signal_empty(0), check(1));
+    assert_eq!(room.answer(0, req(1), Empty), HOLD);
+    assert_eq!(room.tick(29_999), NONE);
+    assert_eq!(room.tick(30_000), check(2));
+    assert_eq!(room.answer(30_000, req(2), Empty), Some(Action::Park));
+    assert_eq!(room.tick(60_000), check(3));
+    assert_eq!(room.answer(60_000, req(3), Empty), NONE);
+    assert_eq!(room.tick(90_000), check(4));
+    assert_eq!(room.answer(90_000, req(4), Occupied), RELEASE);
+    assert_eq!(room.tick(120_000), check(5));
+    room.set_empty_mode(EmptyMode::Play);
+    assert_eq!(room.answer(120_000, req(5), Empty), NONE);
+    assert_eq!(room.tick(240_000), UNVERIFIED);
+}
+
+#[test]
+fn disabling_247_ends_an_empty_parked_session() {
+    let mut room = Occupancy::start(EPOCH, 0);
+    room.set_empty_mode(EmptyMode::Pause);
+    assert_eq!(room.signal_empty(0), check(1));
+    assert_eq!(room.answer(0, req(1), Empty), HOLD);
+    assert_eq!(room.tick(30_000), check(2));
+    assert_eq!(room.answer(30_000, req(2), Empty), Some(Action::Park));
+    room.set_empty_mode(EmptyMode::Leave);
+    assert_eq!(room.tick(60_000), check(3));
+    assert_eq!(room.answer(60_000, req(3), Empty), EMPTY);
 }
 
 #[test]

@@ -24,7 +24,7 @@ use std::{
 
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, PgPool};
+use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, Executor as _, PgPool};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
@@ -233,22 +233,30 @@ struct Bot {
 }
 
 impl Bot {
-    fn spawn(db: &TestDb, addr: SocketAddr, gateway: Option<&str>, api: &str, logs: &Logs) -> Self {
+    fn spawn(
+        db: &TestDb,
+        addr: SocketAddr,
+        gateway: Option<&str>,
+        api: &str,
+        logs: &Logs,
+        onboarding_override: Option<(&str, &str)>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_two-bot"));
         command.env_clear();
-        // No gateway override is a strict-boot probe: onboarding must reject.
+        // Keep the coverage harness's per-process profile destination.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        // Give each probe without a mock gateway its own send lane.
         let token = match gateway {
             Some(gateway) => {
                 command.env("DISCORD_GATEWAY_URL", gateway);
                 fixture_token(&db.schema)
             }
-            None => {
-                command.env("TWO_ONBOARDING_MODE", "invalid-probe");
-                // A force-killed probe must not leave the next boot's lane held.
-                fixture_token(&TestDb::new_schema_name())
-            }
+            None => fixture_token(&TestDb::new_schema_name()),
         };
         let mut child = command
+            .envs(onboarding_override)
             .env("LISTEN_ADDR", addr.to_string())
             .env("DISCORD_TOKEN", token)
             .env("GUILD_ID", GUILD)
@@ -286,6 +294,11 @@ impl Bot {
     }
 
     async fn terminate(&mut self) {
+        let status = self.terminate_with_status().await;
+        assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
+    }
+
+    async fn terminate_with_status(&mut self) -> std::process::ExitStatus {
         self.assert_alive();
         let pid = self.child.id().expect("running child PID");
         // Bash's builtin works even in slim test containers without /bin/kill.
@@ -300,8 +313,8 @@ impl Bot {
             .await
             .expect("SIGTERM exit deadline")
             .unwrap();
-        assert!(status.success(), "SIGTERM must exit cleanly, got {status}");
         self.drain().await;
+        status
     }
 
     async fn cleanup(&mut self) -> bool {
@@ -735,20 +748,42 @@ async fn raw_url(db: &TestDb) -> Option<String> {
 }
 
 async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &Logs, saved: &str) {
-    for url in [saved, "wss://remote.invalid"] {
+    let invalid_mode = Some(("TWO_ONBOARDING_MODE", "invalid-probe"));
+    let invalid_gates = ("onboarding_gates_invalid", "onboarding_gates");
+    let cases = [
+        (saved, None, invalid_mode, invalid_gates),
+        ("wss://remote.invalid", None, invalid_mode, invalid_gates),
+        (
+            saved,
+            Some(saved),
+            Some(("DISCORD_GUILD_ID", "1")),
+            ("checkpoint_load_failed", "checkpoint_load"),
+        ),
+    ];
+    for (url, gateway, env, (class, step)) in cases {
+        let both_fail = gateway.is_some();
         logs.lock().await.clear();
         seed_raw(db, url).await;
+        if both_fail {
+            // Hide the checkpoint table in this fixture's isolated schema.
+            db.pool
+                .execute("ALTER TABLE gateway_sessions RENAME TO gateway_sessions_probe")
+                .await
+                .unwrap();
+        }
         let addr = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()
             .local_addr()
             .unwrap();
-        bots.push(Bot::spawn(db, addr, None, api, logs));
+        bots.push(Bot::spawn(db, addr, gateway, api, logs, env));
         let bot = bots.last_mut().unwrap();
+        let class_field = format!("\"error_class\":\"{class}\"");
+        let step_field = format!("\"failed_step\":\"{step}\"");
         timeout(STEP, async {
             while !logs.lock().await.lines().any(|line| {
-                line.contains("\"error_class\":\"onboarding_gates_invalid\"")
-                    && line.contains("\"failed_step\":\"onboarding_gates\"")
+                let expected_class = line.contains(&class_field);
+                expected_class && line.contains(&step_field)
             }) {
                 bot.assert_alive();
                 sleep(Duration::from_millis(10)).await;
@@ -756,8 +791,23 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
         })
         .await
         .expect("positive post-load onboarding failure deadline");
-        assert!(db.store().load().await.unwrap().is_none());
-        assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
+        wait_http(bot, addr, "/healthz", 200).await;
+        let status = bot.terminate_with_status().await;
+        assert_eq!(status.code(), Some(1), "unexpected exit: {status}");
+        if both_fail {
+            assert!(logs
+                .lock()
+                .await
+                .contains("\"startup_phase\":\"onboarding_identity\""));
+            db.pool
+                .execute("ALTER TABLE gateway_sessions_probe RENAME TO gateway_sessions")
+                .await
+                .unwrap();
+            assert_eq!(raw_url(db).await.as_deref(), Some(url));
+        } else {
+            assert!(db.store().load().await.unwrap().is_none());
+            assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
+        }
         assert!(bot.cleanup().await, "probe teardown");
     }
 }
@@ -842,7 +892,14 @@ async fn lifecycle(
         } else {
             decoy.unwrap_or("ws://127.0.0.1:1")
         };
-        bots.push(Bot::spawn(db, addr, Some(gateway), &discord.api, logs));
+        bots.push(Bot::spawn(
+            db,
+            addr,
+            Some(gateway),
+            &discord.api,
+            logs,
+            None,
+        ));
         let bot = bots.last_mut().unwrap();
         let health = wait_http(bot, addr, "/healthz", 200).await;
         assert!(health.contains("\"status\":\"ok\""));
@@ -1283,7 +1340,7 @@ async fn fixture_teardown_releases_processes_sockets_and_schemas_after_each_outc
         ];
         let schema = db.schema.clone();
         let logs = Logs::default();
-        let mut bot = Bot::spawn(&db, addr, Some(&discord.url), &discord.api, &logs);
+        let mut bot = Bot::spawn(&db, addr, Some(&discord.url), &discord.api, &logs, None);
         let phase = Cell::new("health readiness");
         let exercised = AssertUnwindSafe(async {
             timeout(STEP, async {

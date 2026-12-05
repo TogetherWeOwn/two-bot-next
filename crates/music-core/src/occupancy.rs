@@ -26,6 +26,13 @@ pub enum End {
     Unverified,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EmptyMode {
+    Leave,
+    Pause,
+    Play,
+}
+
 /// Names one `humans-present` request. The lease epoch keeps answers from crossing sessions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
@@ -41,6 +48,8 @@ pub enum Action {
     Hold,
     /// Lift the grace pause. A member's own pause still applies.
     Release,
+    /// Keep the voice connection and release the stream after the grace.
+    Park,
     /// Delete the card, send the silence frames, leave and release the lease.
     End(End),
 }
@@ -59,6 +68,8 @@ pub struct Occupancy {
     requests: u64,
     // The final check's time while paused for the grace.
     grace: Option<u64>,
+    parked: bool,
+    mode: EmptyMode,
     ended: bool,
 }
 
@@ -73,8 +84,14 @@ impl Occupancy {
             pending: None,
             requests: 0,
             grace: None,
+            parked: false,
+            mode: EmptyMode::Leave,
             ended: false,
         }
+    }
+
+    pub fn set_empty_mode(&mut self, mode: EmptyMode) {
+        self.mode = mode;
     }
 
     /// two-bot saw the last human leave. A lost signal is caught by the next reconcile. A
@@ -107,20 +124,35 @@ impl Occupancy {
             (Presence::Occupied, _) if signalled => self.check(now),
             // Once the grace is over, only the final check can cancel teardown.
             (Presence::Occupied, Some(deadline)) if sent < deadline && now >= deadline => None,
-            (Presence::Occupied, grace) => {
-                self.grace = None;
-                grace.map(|_| Action::Release)
+            (Presence::Occupied, _) => self.release(),
+            (Presence::Empty, _) if self.mode == EmptyMode::Play => self.release(),
+            (Presence::Empty, _) if self.parked && self.mode == EmptyMode::Leave => {
+                self.end(End::Empty)
             }
+            (Presence::Empty, _) if self.parked => None,
             (Presence::Empty, None) => {
                 self.grace = Some(now.saturating_add(GRACE));
                 Some(Action::Hold)
             }
-            (Presence::Empty, Some(deadline)) if sent >= deadline => self.end(End::Empty),
+            (Presence::Empty, Some(deadline)) if sent >= deadline => {
+                if self.mode == EmptyMode::Leave {
+                    return self.end(End::Empty);
+                }
+                self.grace = None;
+                self.parked = true;
+                Some(Action::Park)
+            }
             (Presence::Unverifiable, Some(deadline)) if sent >= deadline => {
                 self.end(End::Unverified)
             }
             _ => None,
         }
+    }
+
+    fn release(&mut self) -> Option<Action> {
+        let held = self.grace.take().is_some() || self.parked;
+        self.parked = false;
+        held.then_some(Action::Release)
     }
 
     pub fn tick(&mut self, now: u64) -> Option<Action> {

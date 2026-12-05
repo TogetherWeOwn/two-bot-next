@@ -55,7 +55,7 @@ The `supply` output of `scripts/job-inputs.py` (the `job-inputs` job in
 `check.yml`) decides whether the `supply-chain` job runs on a draft, a
 behind pull request or a ready Markdown change eligible for affected checks.
 The full suite includes the scan for other ready, up-to-date PR heads,
-main pushes without verified tree reuse, the daily schedule, and manual
+main pushes without verified tree reuse, the Sunday schedule, and manual
 dispatch. An undecidable diff selects the scan.
 On PRs the scan is selected by Rust sources (`crates/`, `src/`), `sql/`,
 `.cargo/`, `tests/`, and `scripts/`. Each of those selects `rust`, except
@@ -72,9 +72,23 @@ also selected by dependency manifests (`Cargo.toml`, `Cargo.lock`, `deny.toml`,
 and the selectors or their regression suites themselves; any other
 unrecognised path fails closed to full jobs. The only `.github/` files that
 select nothing are `CODEOWNERS`, `dependabot.yml` and the PR template.
-Docs-only and worker-UI-only PRs skip it. The full list lives in
-`scripts/job-inputs.py` (`classify()`/`selection()`), which is authoritative
-when this guide and the selector disagree.
+Docs-only and worker-UI-only PRs skip it. A draft can defer the scan when
+GitHub confirms it is still an open draft at the event head and both Docker
+contexts exclude the changed inputs. Both deferral rules check the event-base
+diff of the scanned head and the common-ancestor diff of the tested merge.
+The integration-test rule also checks the event-base diff of the tested merge.
+Eligible diffs contain only allowlisted offline soak files or top-level Rust
+integration-test sources in the `bot`, `core`, `discord`, and `store` test
+trees. The command-reference generator input, nested helpers, fixtures,
+manifests, deletions, and uncertain changes keep regular selection.
+Integration-test deferral requires the reviewed scanner workflow, which
+inventories the isolated lockfile and the built images. A change to that
+workflow keeps the scan selected until the scanner inputs are reviewed and
+the pinned blob in the selector is updated. `cargo-deny check all` continues
+to run, and the ready-for-review run scans the lockfile and images.
+The full policy lives in
+`scripts/job-inputs.py`, which is authoritative when this guide and the
+selector disagree.
 
 Not every Markdown change deselects the scan: docs whose content is read by
 PR-run code (for example `docs/parity.md`, `docs/cutover.md`,

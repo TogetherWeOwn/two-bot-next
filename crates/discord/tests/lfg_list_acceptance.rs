@@ -1,15 +1,19 @@
 //! Protected, failing-first current-channel discovery contract. Tests only.
 //! The paired implementation consumes this file unchanged. No live Discord.
 #![cfg(feature = "db")]
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use futures_util::{future::BoxFuture, FutureExt};
 use serde_json::{json, Value};
 use std::panic::AssertUnwindSafe;
-use twilight_model::application::interaction::Interaction;
-use two_bot_core::{commands::PERM_MANAGE_EVENTS, RouterGates};
+use twilight_model::{application::interaction::Interaction, guild::Permissions};
+use two_bot_core::{
+    backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID},
+    commands::PERM_MANAGE_EVENTS,
+    lfg_list::PILOT_REFUSAL,
+    InteractionRouter, RouterGates,
+};
 use two_bot_discord::{interactions::InteractionRuntime, ActionExecutor};
 use two_bot_testsupport::TestDatabase;
 
@@ -79,6 +83,42 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, gates: RouterGates) -> Interacti
         1111,
         two_bot_core::ClassifierConfig::default(),
     )
+}
+
+const PILOT_VIEW: Permissions = Permissions::VIEW_CHANNEL.union(Permissions::READ_MESSAGE_HISTORY);
+
+fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest, channel: Option<&str>) -> InteractionRuntime {
+    let app = LIVE_BOT_APPLICATION_ID.parse().expect("live app ID");
+    let mut router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(LIVE_GUILD_ID.parse().expect("live guild ID")),
+        announcements: false,
+        ..gates()
+    });
+    if let Some(channel) = channel {
+        router.enable_lfg_pilot(app, channel);
+    }
+    InteractionRuntime::with_router(
+        router,
+        pool,
+        ActionExecutor::with_proxy("discovery-fixture-token".into(), Some(mock.origin()))
+            .expect("loopback"),
+        app,
+        two_bot_core::ClassifierConfig::default(),
+    )
+}
+
+fn pilot_slash(id: u64, name: &str, channel: &str, permissions: Permissions) -> Value {
+    let event = invocation(id, Some(LIVE_GUILD_ID), channel, None);
+    let mut wire = serde_json::to_value(event).expect("wire");
+    wire["application_id"] = json!(LIVE_BOT_APPLICATION_ID);
+    wire["member"]["permissions"] = json!(permissions.bits().to_string());
+    wire["data"]["name"] = json!(name);
+    wire
+}
+
+async fn invoke_pilot(runtime: &InteractionRuntime, wire: Value) {
+    let event = serde_json::from_value(wire).expect("pilot interaction");
+    assert!(runtime.handle(&event).await.expect("pilot response"));
 }
 
 async fn with_database<F>(case: F)
@@ -729,6 +769,72 @@ async fn closed_pool() -> sqlx::PgPool {
         .expect("guarded lazy test endpoint");
     pool.close().await;
     pool
+}
+
+#[tokio::test]
+async fn regular_member_finds_and_joins_the_original_pilot_post() {
+    with_database(|pool| Box::pin(async move {
+        let mock = MockRest::with_responder(|request| match request.method.as_str() {
+            "PATCH" => ScriptedResponse::json(200, json!({"id": "8000"})),
+            _ => ScriptedResponse::status(204),
+        }).await;
+        let dormant = pilot_runtime(closed_pool().await, &mock, None);
+        let event = serde_json::from_value(pilot_slash(7500, "lfg-find", CHANNEL, PILOT_VIEW)).expect("dormant interaction");
+        assert!(!dormant.router.publish_set(&[]).expect("dormant registry").iter().any(|def| def.name == "lfg-find"));
+        assert!(!dormant.handle(&event).await.expect("dormant interaction stays silent"));
+        assert!(mock.requests().is_empty());
+        let runtime = pilot_runtime(pool.clone(), &mock, Some(CHANNEL));
+        let defs = runtime.router.publish_set(&[]).expect("pilot registry");
+        let find = defs.iter().find(|def| def.name == "lfg-find").expect("member command");
+        assert_eq!(find.default_member_permissions, None);
+        assert!(!defs.iter().any(|def| def.name == "rsvp" || def.name == "lfg-edit"));
+        seed(pool, "pilot", LIVE_GUILD_ID, CHANNEL, Some("8000"), "Pilot raid").await;
+        sqlx::query("INSERT INTO lfg_roles (lfg_id,role_key,label,slots,position) VALUES ('pilot','tank','Tank',2,0)")
+            .execute(pool).await.expect("seed pilot role");
+        seed(pool, "outside", LIVE_GUILD_ID, "5555", Some("9000"), "HIDDEN_OTHER_CHANNEL").await;
+        let before = snapshot(pool).await;
+        invoke_pilot(&runtime, pilot_slash(7501, "lfg-find", CHANNEL, PILOT_VIEW)).await;
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        let reply = body(&requests[0]);
+        assert_eq!(reply["data"]["flags"], 64);
+        assert_eq!(reply["data"]["allowed_mentions"]["parse"], json!([]));
+        let content = reply["data"]["content"].as_str().expect("private list");
+        assert!(content.contains("Pilot raid"));
+        assert!(content.contains(&format!("https://discord.com/channels/{LIVE_GUILD_ID}/{CHANNEL}/8000")));
+        assert!(!content.contains("HIDDEN_OTHER_CHANNEL"));
+        invoke_pilot(&runtime, pilot_slash(7502, "lfg-list", CHANNEL, PILOT_VIEW)).await;
+        assert_eq!(body(mock.requests().last().expect("staff list refusal"))["data"]["content"], two_bot_core::router::MANAGE_EVENTS_REQUIRED);
+        let denied = [("5555", PILOT_VIEW), (CHANNEL, Permissions::READ_MESSAGE_HISTORY), (CHANNEL, Permissions::VIEW_CHANNEL)];
+        for (offset, (channel, permissions)) in denied.into_iter().enumerate() {
+            invoke_pilot(&runtime, pilot_slash(7510 + offset as u64, "lfg-find", channel, permissions)).await;
+            let reply = body(&mock.requests()[offset + 2]);
+            assert_eq!(reply["data"]["content"], PILOT_REFUSAL);
+            assert_eq!(reply["data"]["flags"], 64);
+        }
+        let mut close = pilot_slash(7504, "lfg-close", CHANNEL, PILOT_VIEW | Permissions::MANAGE_EVENTS);
+        close["data"]["options"] = json!([{"type":3,"name":"id","value":"outside"}]);
+        invoke_pilot(&runtime, close).await;
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(body(&requests[5])["data"]["flags"], 64);
+        assert!(requests[6].path.ends_with("/messages/@original"));
+        assert_eq!(body(&requests[6])["content"], "This game post is unavailable.");
+        assert_eq!(before, snapshot(pool).await);
+        let mut join = pilot_slash(7505, "lfg-find", CHANNEL, PILOT_VIEW);
+        join["type"] = json!(3);
+        join["data"] = json!({"custom_id":"two:lfg:pilot", "component_type":3, "values":["tank"]});
+        join["message"] = json!({
+            "id":"8000", "channel_id":CHANNEL, "type":0,
+            "author":{"id": LIVE_BOT_APPLICATION_ID, "username":"bot", "discriminator":"0", "bot":true},
+            "timestamp":"2026-01-01T00:00:00.000000+00:00", "content":"", "attachments":[], "embeds":[],
+            "mention_everyone":false, "mentions":[], "mention_roles":[], "pinned":false, "tts":false
+        });
+        invoke_pilot(&runtime, join).await;
+        let signups = two_bot_core::lfg_store::list_lfg_signups(pool, "pilot").await.expect("saved signup");
+        assert_eq!(signups.first().map(|signup| signup.user_id.as_str()), Some("3333"));
+        mock.shutdown().await;
+    })).await;
 }
 
 #[tokio::test]

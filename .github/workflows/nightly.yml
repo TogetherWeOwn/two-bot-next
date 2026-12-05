@@ -151,10 +151,13 @@ jobs:
           RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
           RUST_COMPONENTS: ""
         run: bash .github/scripts/install-rust-toolchain.sh
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &nightly_cargo_restore
+        name: Restore nightly Cargo cache
+        id: nightly-cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &nightly_cargo_paths |
             ~/.cargo/registry
             ~/.cargo/git
             target
@@ -172,7 +175,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # The ignored feeds_store tests run in check.yml's required coverage.
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -394,6 +398,12 @@ jobs:
           path: nightly-plan.json
           if-no-files-found: error
           retention-days: 7
+      - name: Save nightly Cargo cache on main
+        if: github.ref == 'refs/heads/main' && steps.nightly-cache.outputs.cache-primary-key != '' && steps.nightly-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *nightly_cargo_paths
+          key: ${{ steps.nightly-cache.outputs.cache-primary-key }}
       - name: Report cache size
         if: always()
         shell: bash
@@ -469,25 +479,13 @@ jobs:
           nohup setsid socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:agent-testdb:5432 >/dev/null 2>&1 &
           for i in $(seq 1 30); do pg_isready -q -h 127.0.0.1 -U agent_test -d agent_test && exit 0; sleep 1; done
           exit 1
-      - name: Guarded fixture routing and doc references (offline)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_nightly_routing.py' -v
       - name: Install Rust toolchain
         shell: bash
         env:
           RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
           RUST_COMPONENTS: ""
         run: bash .github/scripts/install-rust-toolchain.sh
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          # Keep lean nightly artifacts separate from the required check job.
-          key: ${{ runner.os }}-nightly-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-nightly-cargo-
+      - *nightly_cargo_restore
       - name: Prepare isolated test databases
         id: databases
         run: |
@@ -498,7 +496,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -596,17 +594,7 @@ jobs:
           RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
           RUST_COMPONENTS: ""
         run: bash .github/scripts/install-rust-toolchain.sh
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          # Keep lean nightly artifacts separate from the required check job.
-          key: ${{ runner.os }}-nightly-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-nightly-cargo-
+      - *nightly_cargo_restore
       - name: Prepare isolated test databases
         id: databases
         run: |
@@ -617,7 +605,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -654,13 +642,6 @@ jobs:
           TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
         run: >-
           cargo test -p two-bot-discord --all-features --test mutation_429_proves_no_effect_channel --locked
-          -- --include-ignored --test-threads=1
-      - name: Feed store ignored tests with their guarded URL
-        if: ${{ !cancelled() && steps.databases.outcome == 'success' }}
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: >-
-          cargo test -p two-bot-core --all-features --test feeds_store --locked
           -- --include-ignored --test-threads=1
       - name: Legacy verification ignored tests with their guarded URL
         if: ${{ !cancelled() && steps.databases.outcome == 'success' }}
@@ -801,25 +782,13 @@ jobs:
           nohup setsid socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:agent-testdb:5432 >/dev/null 2>&1 &
           for i in $(seq 1 30); do pg_isready -q -h 127.0.0.1 -U agent_test -d agent_test && exit 0; sleep 1; done
           exit 1
-      - name: Guarded fixture routing and doc references (offline)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_nightly_routing.py' -v
       - name: Install Rust toolchain
         shell: bash
         env:
           RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
           RUST_COMPONENTS: ""
         run: bash .github/scripts/install-rust-toolchain.sh
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          # Keep lean nightly artifacts separate from the required check job.
-          key: ${{ runner.os }}-nightly-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-nightly-cargo-
+      - *nightly_cargo_restore
       - name: Prepare isolated test databases
         id: databases
         run: |
@@ -830,7 +799,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of

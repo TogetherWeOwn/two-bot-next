@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, SESSION_ROUTE, verifiedNonce } from "./control.ts";
-import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
+import { catalogueReceiptMac, claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, SESSION_ROUTE, verifiedNonce } from "./control.ts";
+import { LEGACY_SETTINGS, SETTINGS_ROUTE, SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction, type InteractionEnv } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
@@ -17,11 +17,15 @@ interface Env extends NntuneEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_GUILD_ID?: string;
   MUSIC_CONTROL_HMAC: string;
+  MUSIC_CATALOGUE_HMAC?: string;
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
 }
 
 const HOUR = 60 * 60 * 1000;
 const RETRY = 60 * 1000;
 const CATALOGUE_PAGE_SIZE = 100;
+const MAX_CATALOGUE_PAGES = 10_000;
+const COVERAGE_WINDOW = 10 * 60 * 1000;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
 
@@ -31,21 +35,38 @@ function route({ url, method }: Request) {
   if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
-  if (target.pathname === "/internal/settings") return "settings";
+  if (target.pathname === LEGACY_SETTINGS || target.pathname === SETTINGS_ROUTE) return "settings";
   if (target.pathname === PLAY_ROUTE) return "play";
   if (target.pathname === SESSION_ROUTE) return "control";
   if (target.pathname === "/internal/autoplay/reserve") return "reserve";
 }
 
+function coverageRequest(request: Request) {
+  const url = new URL(request.url);
+  return request.method === "POST" && url.pathname === "/release/catalogue" && !url.href.includes("?");
+}
+
+async function verifiedCoverage(request: Request, env: Env) {
+  const key = env.MUSIC_CATALOGUE_HMAC;
+  if (!key || key.toLowerCase() === env.MUSIC_CONTROL_HMAC?.toLowerCase()) return;
+  const signed = await verifiedNonce(request, key, Math.floor(Date.now() / 1000), "catalogue");
+  if (signed) return { signed, key };
+}
+
+async function forwardCoverage(request: Request, env: Env) {
+  const proof = await verifiedCoverage(request, env);
+  if (!proof) return new Response(null, { status: 401 });
+  return env.CATALOGUE.getByName("nntune").fetch(new Request(request, { body: proof.signed.body }));
+}
+
 // Internal control routes are reachable only through the MusicControl
-// service-binding entrypoint, never this Worker's public origin, which serves
-// only each identity's signed Interactions Endpoint and, while a staging
-// qualification run holds its key, the keyed /smoke join (staging.ts).
+// service-binding entrypoint. The public release probe uses its own key.
 export default {
-  fetch: (request: Request, env: SmokeEnv & InteractionEnv, ctx: ExecutionContext) =>
-    withRequestId(request, (incoming, requestId) => isSmoke(incoming)
-      ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId)),
-} satisfies ExportedHandler<SmokeEnv & InteractionEnv>;
+  fetch: (request: Request, env: SmokeEnv & InteractionEnv & Env, ctx: ExecutionContext) =>
+    withRequestId(request, (incoming, requestId) => coverageRequest(incoming) && env.MUSIC_CATALOGUE_HMAC
+      ? forwardCoverage(incoming, env)
+      : isSmoke(incoming) ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId), ctx),
+} satisfies ExportedHandler<SmokeEnv & InteractionEnv & Env>;
 
 /** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {
@@ -134,6 +155,23 @@ async function page(env: Env, cursor: string | null) {
   return { rows: items.map(trackRow), next: next as string | null };
 }
 
+async function fingerprint(sql: SqlStorage, table: string) {
+  const { rows } = sql.exec<{ rows: number }>(`SELECT count(*) AS rows FROM ${table}`).one();
+  if (rows > MAX_CATALOGUE_PAGES * CATALOGUE_PAGE_SIZE) throw Error("invalid catalogue evidence");
+  const canonical = new Uint8Array(rows * 37);
+  const ids = sql.exec<{ mbid: string }>(`SELECT DISTINCT lower(mbid) AS mbid FROM ${table} ORDER BY 1`);
+  let count = 0;
+  for (const { mbid } of ids) {
+    if (!MBID.test(mbid)) throw Error("invalid catalogue evidence");
+    const offset = count * 37;
+    utf8.encodeInto(mbid, canonical.subarray(offset, offset + 36));
+    canonical[offset + 36] = 10;
+    count++;
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", canonical.subarray(0, count * 37)));
+  return { count, sha256: Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") };
+}
+
 export class Catalogue extends DurableObject<Env> {
   private readonly sql = this.ctx.storage.sql;
   private syncing = false;
@@ -144,7 +182,20 @@ export class Catalogue extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, published INTEGER, synced INTEGER, cursor TEXT, alerted INTEGER);
       INSERT OR IGNORE INTO state (id, published, synced, cursor, alerted) VALUES (1, 0, 0, NULL, 0);
       CREATE TABLE IF NOT EXISTS cursors (cursor TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS artists (
+        slot INTEGER, mbid TEXT, artist_mbid TEXT NOT NULL, PRIMARY KEY (slot, mbid)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS artists_match ON artists (slot, artist_mbid, mbid);
+      CREATE TABLE IF NOT EXISTS artist_state (id INTEGER PRIMARY KEY, synced INTEGER, cursor TEXT);
+      INSERT OR IGNORE INTO artist_state VALUES (1, NULL, NULL);
+      CREATE TRIGGER IF NOT EXISTS invalidate_artist_checkpoint AFTER UPDATE OF cursor ON state BEGIN
+        UPDATE artist_state SET cursor = NULL,
+          synced = CASE WHEN NEW.synced = OLD.synced AND NEW.published = OLD.published THEN synced END WHERE id = 1;
+      END;
     `);
+    if (!this.sql.exec("SELECT name FROM pragma_table_info('state') WHERE name = 'started'").toArray().length) {
+      this.sql.exec("ALTER TABLE state ADD COLUMN started INTEGER NOT NULL DEFAULT 0");
+    }
     for (const slot of [0, 1]) {
       this.sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS tracks${slot}
         USING fts5(mbid UNINDEXED, release_mbid UNINDEXED, artist_mbid UNINDEXED, title, artist, release, credits,
@@ -154,15 +205,30 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   #state() {
-    return this.sql.exec<{ published: number; synced: number; cursor: string | null; alerted: number }>(
-      "SELECT published, synced, cursor, alerted FROM state WHERE id = 1",
+    return this.sql.exec<{ published: number; synced: number; cursor: string | null; alerted: number; started: number }>(
+      "SELECT published, synced, cursor, alerted, started FROM state WHERE id = 1",
     ).one();
+  }
+
+  /** One indexed lookup against the same publication that serves search. */
+  sameArtist(seed: string) {
+    if (typeof seed !== "string" || !MBID.test(seed)) return null;
+    const { published, synced } = this.#state();
+    const artist = this.sql.exec<{ artist_mbid: string }>(`
+      SELECT artist_mbid FROM artists WHERE slot = ? AND mbid = ?
+        AND (SELECT synced FROM artist_state WHERE id = 1) = ?`, published, seed.toLowerCase(), synced).toArray()[0];
+    if (!artist) return null;
+    const recordings = this.sql.exec<{ mbid: string }>(
+      "SELECT mbid FROM artists WHERE slot = ? AND artist_mbid = ? ORDER BY mbid LIMIT 100",
+      published, artist.artist_mbid).toArray().map(({ mbid }) => mbid);
+    return { artist_mbid: artist.artist_mbid, recordings };
   }
 
   /** An instance field, not a method, so tests can wrap it and RPC cannot call it. */
   protected schedule = (delay: number) => this.ctx.storage.setAlarm(Date.now() + delay);
 
   async fetch(request: Request) {
+    if (coverageRequest(request)) return this.#coverage(request);
     const action = route(request);
     if (action !== "search" && action !== "sync") return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
@@ -189,6 +255,42 @@ export class Catalogue extends DurableObject<Env> {
     return new Response(fitted(results), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
 
+  async #coverage(request: Request) {
+    const proof = await verifiedCoverage(request, this.env);
+    if (!proof || !claimNonce(this.ctx.storage, proof.signed)) return new Response(null, { status: 401 });
+    const { signed, key } = proof;
+    const headers = { "cache-control": "no-store" };
+    const stamp = new TextDecoder().decode(signed.body);
+    const after = Number(stamp);
+    const now = Date.now();
+    if (!/^[1-9]\d{0,15}$/.test(stamp) || !Number.isSafeInteger(after)
+      || after < now - COVERAGE_WINDOW || after > now + RETRY) {
+      return new Response(null, { status: 400, headers });
+    }
+    const { cursor, started, synced, published } = this.#state();
+    if (this.syncing || started < after || synced < started || cursor !== null) {
+      if (started < after && cursor === null && !this.syncing) await this.schedule(0);
+      return new Response(null, { status: 202, headers });
+    }
+    const version = this.env.CF_VERSION_METADATA?.id;
+    if (!version) return new Response(null, { status: 503, headers });
+    try {
+      const slot = published === 0 ? 0 : 1;
+      const account = await fingerprint(this.sql, `ids${slot}`);
+      const search = await fingerprint(this.sql, `tracks${slot}`);
+      const body = JSON.stringify({ account, search });
+      const mac = await catalogueReceiptMac(key, signed.nonce, version, body);
+      const current = this.#state();
+      if (current.synced !== synced || current.started !== started || current.published !== published
+        || Date.now() - after > COVERAGE_WINDOW) return new Response(null, { status: 202, headers });
+      return new Response(body, {
+        headers: { ...headers, "content-type": "application/json", "x-music-version-id": version, "x-music-receipt-mac": mac },
+      });
+    } catch {
+      return new Response(null, { status: 503, headers });
+    }
+  }
+
   async alarm() {
     if (this.syncing) return;
     this.syncing = true;
@@ -200,27 +302,38 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   async #refresh() {
-    const { cursor, published, synced, alerted } = this.#state();
+    const { cursor: pending, published, synced, alerted } = this.#state();
+    // An older Worker can continue a refresh without populating the artist index.
+    const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
+    const cursor = pending === indexed.cursor ? pending : null;
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
     try {
+      if (cursor === null) this.sql.exec("UPDATE state SET started = ? WHERE id = 1", Date.now());
       const { rows, next } = await page(this.env, cursor);
       this.ctx.storage.transactionSync(() => {
         if (cursor === null) {
           this.sql.exec(`DELETE FROM tracks${slot}; DELETE FROM ids${slot}; DELETE FROM cursors`);
+          this.sql.exec("DELETE FROM artists WHERE slot = ?", slot);
         }
         if (next !== null) {
           const { rowid } = this.sql.exec<{ rowid: number }>("INSERT INTO cursors VALUES (?) RETURNING rowid", next).one();
-          if (rowid >= 10_000) throw Error("catalogue page limit exceeded");
+          if (rowid >= MAX_CATALOGUE_PAGES) throw Error("catalogue page limit exceeded");
         }
         for (const row of rows) {
           const fresh = this.sql.exec(`INSERT OR IGNORE INTO ids${slot} VALUES (?) RETURNING mbid`, row[0]!).toArray();
-          if (fresh.length) this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
+          if (fresh.length) {
+            this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
+            if (row[2]) this.sql.exec("INSERT INTO artists VALUES (?, ?, ?)", slot, row[0]!, row[2]);
+          }
         }
         if (next === null) {
-          this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, Date.now());
+          const now = Date.now();
+          this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, now);
+          this.sql.exec("UPDATE artist_state SET synced = ? WHERE id = 1", now);
         } else {
           this.sql.exec("UPDATE state SET cursor = ?", next);
+          this.sql.exec("UPDATE artist_state SET cursor = ? WHERE id = 1", next);
         }
       });
       await this.schedule(next === null ? 6 * HOUR : 1);

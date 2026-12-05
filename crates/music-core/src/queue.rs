@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::seq::SliceRandom;
+use rand::RngExt;
 
 const RECENT_TRACKS: usize = 50;
 
@@ -38,11 +39,14 @@ pub enum AddError {
 struct Entry {
     track: Arc<Track>,
     requester: Option<u64>,
+    priority: bool,
+    requested_at_ms: Option<u64>,
 }
 
 /// Public views expose tracks without their requesters. Drop or stop on session teardown.
 pub struct Queue {
     loop_mode: LoopMode,
+    shuffle_enabled: bool,
     revision: u64,
     limits: Limits,
     upcoming: VecDeque<Entry>,
@@ -62,12 +66,23 @@ impl Queue {
             recent: VecDeque::new(),
             position: Duration::ZERO,
             loop_mode: LoopMode::Off,
+            shuffle_enabled: false,
             revision: 0,
         }
     }
 
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
+        self.add_requested(requester, track, play_next, None)
+    }
+
+    pub fn add_requested(
+        &mut self,
+        requester: u64,
+        track: Track,
+        play_next: bool,
+        requested_at_ms: Option<u64>,
+    ) -> Result<(), AddError> {
         self.check_length(&track)?;
         if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
@@ -75,6 +90,8 @@ impl Queue {
         let entry = Entry {
             track: Arc::new(track),
             requester: Some(requester),
+            priority: play_next,
+            requested_at_ms,
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -100,6 +117,12 @@ impl Queue {
     }
 
     fn push(&mut self, entry: Entry) {
+        if self.shuffle_enabled {
+            let first = self.priority_prefix();
+            let index = rand::rng().random_range(first..=self.upcoming.len());
+            self.upcoming.insert(index, entry);
+            return;
+        }
         if !self.limits.fair {
             self.upcoming.push_back(entry);
             return;
@@ -134,11 +157,26 @@ impl Queue {
         self.current.as_ref().map(|entry| entry.track.as_ref())
     }
 
+    pub fn current_request(&self) -> Option<(u64, Option<u64>)> {
+        let entry = self.current.as_ref()?;
+        Some((entry.requester?, entry.requested_at_ms))
+    }
+
     /// Queue positions are zero-based, excluding the playing track.
     pub fn remove(&mut self, index: usize) -> Option<Track> {
         let entry = self.upcoming.remove(index)?;
         self.bump();
         Some(Arc::unwrap_or_clone(entry.track))
+    }
+
+    /// Remove only this requester's pending entries, keeping the remaining order.
+    pub fn remove_requester(&mut self, requester: u64) {
+        let before = self.upcoming.len();
+        self.upcoming
+            .retain(|entry| entry.requester != Some(requester));
+        if self.upcoming.len() != before {
+            self.bump();
+        }
     }
 
     pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
@@ -153,6 +191,31 @@ impl Queue {
 
     pub fn shuffle(&mut self, rng: &mut impl rand::Rng) {
         self.upcoming.make_contiguous().shuffle(rng);
+        self.bump();
+    }
+
+    fn priority_prefix(&self) -> usize {
+        self.upcoming
+            .iter()
+            .take_while(|entry| entry.priority)
+            .count()
+    }
+
+    pub fn toggle_shuffle(&mut self, rng: &mut impl rand::Rng) {
+        self.shuffle_enabled = !self.shuffle_enabled;
+        if self.shuffle_enabled {
+            let first = self.priority_prefix();
+            self.upcoming.make_contiguous()[first..].shuffle(rng);
+            self.bump();
+        }
+    }
+
+    pub fn shuffle_enabled(&self) -> bool {
+        self.shuffle_enabled
+    }
+
+    pub fn reverse(&mut self) {
+        self.upcoming.make_contiguous().reverse();
         self.bump();
     }
 
@@ -171,6 +234,10 @@ impl Queue {
     pub fn set_loop(&mut self, mode: LoopMode) {
         self.loop_mode = mode;
         self.bump();
+    }
+
+    pub fn loop_mode(&self) -> LoopMode {
+        self.loop_mode
     }
 
     pub fn seek(&mut self, position: Duration) -> bool {
@@ -209,7 +276,10 @@ impl Queue {
                 return Some(self.start(finished));
             }
             if loop_mode == LoopMode::Queue && finished.requester.is_some() {
-                self.push(finished.clone());
+                self.push(Entry {
+                    priority: false,
+                    ..finished.clone()
+                });
             }
             self.previous = Some(finished);
             self.bump();
@@ -234,7 +304,8 @@ impl Queue {
         // A queue loop may already have put this exact entry back in rotation.
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
-        if let Some(interrupted) = self.current.take() {
+        if let Some(mut interrupted) = self.current.take() {
+            interrupted.priority = true;
             self.upcoming.push_front(interrupted);
         }
         Some(self.start(entry))
@@ -256,8 +327,10 @@ impl Queue {
             return None;
         }
         Some(self.start(Entry {
+            priority: false,
             track: Arc::new(track),
             requester: None,
+            requested_at_ms: None,
         }))
     }
 

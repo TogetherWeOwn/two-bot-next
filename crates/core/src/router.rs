@@ -62,6 +62,9 @@ use std::sync::OnceLock;
 use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
@@ -71,7 +74,10 @@ use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
 };
 use super::moderation::{ModerationAction, ModerationGates};
-use super::onboarding::{GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID};
+use super::onboarding::{
+    GAME_PREVIEW_SELECT_ID, GAME_SELECT_ID, SESSION_SELECT_ID, START_GAME_SELECT_ID,
+    START_SESSION_SELECT_ID,
+};
 use super::voice_rooms::voice_commands;
 
 /// Names of the voice command set, computed once: the router consults them on
@@ -158,6 +164,7 @@ pub enum HandlerId {
     WelcomePreview,
     GameMix,
     GamePrice,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -472,16 +479,19 @@ pub enum ComponentOutcome {
 /// prefixes — legacy match order, exact first).
 pub struct InteractionRouter {
     gates: RouterGates,
+    lfg_pilot: Option<(u64, u64)>,
     staging_automod_preview: OnceLock<()>,
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
-    music: OnceLock<()>,
-    /// A saved custom `/music` keeps its name; the built-in waits for it.
-    music_taken: AtomicBool,
+    music: OnceLock<bool>,
+    music_published: AtomicBool,
+    home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
+
+const LFG_PILOT_ORGANIZER_COMMANDS: &[&str] = &["lfg", "lfg-close", "lfg-list"];
 
 impl std::fmt::Debug for InteractionRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -500,11 +510,13 @@ impl InteractionRouter {
     pub fn new(gates: RouterGates) -> Self {
         Self {
             gates,
+            lfg_pilot: None,
             staging_automod_preview: OnceLock::new(),
             mod_preflight_application: None,
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
-            music_taken: AtomicBool::new(false),
+            music_published: AtomicBool::new(false),
+            home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -528,6 +540,25 @@ impl InteractionRouter {
     #[must_use]
     pub fn mod_preflight_application(&self) -> Option<u64> {
         self.mod_preflight_application
+    }
+
+    pub fn enable_lfg_pilot(&mut self, application: u64, channel: &str) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        if crate::lfg_list::canonical_snowflake(channel)
+            && assert_activation_permitted(
+                guild.as_deref(),
+                Some(&application.to_string()),
+                LiveCapability::LfgPilot,
+            )
+            .is_ok()
+        {
+            self.lfg_pilot = channel.parse().ok().map(|id| (application, id));
+        }
+    }
+
+    pub fn lfg_pilot_channel(&self, guild: Option<u64>, application: u64) -> Option<u64> {
+        let (app, channel) = self.lfg_pilot?;
+        (self.guild_ok(guild) && app == application).then_some(channel)
     }
 
     /// Open staging preview publication after attaching the gateway's AutoMod runtime.
@@ -555,14 +586,42 @@ impl InteractionRouter {
     }
 
     /// Publish `/music` and yield it to the bot-crate music handler.
-    pub fn enable_music(&self) {
-        let _ = self.music.set(());
+    pub fn enable_music(&self, lyrics: bool) {
+        let _ = self.music.set(lyrics);
+    }
+
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
+    }
+
+    #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
+    }
+
+    /// A saved custom `/music` can share the name, so confirm the built-in
+    /// definition only after Discord accepts the complete registry.
+    pub fn confirm_music_publication(&self, defs: &[CommandDefinition]) {
+        let published = self.music.get().is_some_and(|&lyrics| {
+            crate::commands::music_commands_with_lyrics(lyrics)
+                .iter()
+                .any(|command| defs.contains(command))
+        });
+        self.music_published.store(published, Release);
     }
 
     #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
-        let taken = self.music_taken.load(Acquire);
-        self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
+        MUSIC_COMMANDS.contains(&name) && self.music_published.load(Acquire)
     }
 
     /// Add /game-price to the optional guild registry.
@@ -670,6 +729,7 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
         ] {
             register(id);
         }
@@ -756,6 +816,15 @@ impl InteractionRouter {
             return if self.guild_ok(ctx.guild_id) {
                 SlashOutcome::Handled {
                     handler: HandlerId::GamePrice,
+                }
+            } else {
+                SlashOutcome::Ignore
+            };
+        }
+        if ctx.name == crate::lfg_list::PILOT_COMMAND {
+            return if self.lfg_pilot.is_some() && self.guild_ok(ctx.guild_id) {
+                SlashOutcome::Handled {
+                    handler: HandlerId::LfgList,
                 }
             } else {
                 SlashOutcome::Ignore
@@ -980,6 +1049,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
+            "stats" if self.home_stats_enabled() => Row {
+                handler: HandlerId::HomeStats,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
             // Scorecard check-in gates `ManageEvents` both in the published
             // definition (`feature_commands.rs`) and at dispatch (`rsvp.rs`
             // `require_manage_events`): Discord picker hiding is not
@@ -1070,7 +1144,9 @@ impl InteractionRouter {
         if !self.guild_ok(guild_id) {
             return Some(SlashOutcome::Ignore);
         }
-        if !row.gate.enabled(&self.gates) {
+        let pilot_enabled =
+            self.lfg_pilot.is_some() && LFG_PILOT_ORGANIZER_COMMANDS.contains(&name);
+        if !(row.gate.enabled(&self.gates) || pilot_enabled) {
             return Some(SlashOutcome::Refuse {
                 refusal: row.gate.refusal().expect("gated row has a refusal"),
             });
@@ -1093,12 +1169,15 @@ impl InteractionRouter {
         if self.lobby_beacon.get().is_some() && custom_id.starts_with("two:beacon:") {
             return ComponentOutcome::Ignore;
         }
-        let handler = if custom_id == GAME_SELECT_ID || custom_id == GAME_PREVIEW_SELECT_ID {
+        let handler = if matches!(
+            custom_id,
+            GAME_SELECT_ID | GAME_PREVIEW_SELECT_ID | START_GAME_SELECT_ID
+        ) {
             if !self.gates.onboarding_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::GamePicker
-        } else if custom_id == SESSION_SELECT_ID {
+        } else if matches!(custom_id, SESSION_SELECT_ID | START_SESSION_SELECT_ID) {
             if !self.gates.session_picker || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
@@ -1112,7 +1191,7 @@ impl InteractionRouter {
             }
             ComponentHandler::Tickets
         } else if let Some(_suffix) = custom_id.strip_prefix(LFG_PREFIX) {
-            if !self.gates.announcements || !self.guild_ok(guild_id) {
+            if !(self.gates.announcements || self.lfg_pilot.is_some()) || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::LfgSignup
@@ -1202,11 +1281,15 @@ impl InteractionRouter {
     /// execute.
     fn reserved_names(&self) -> HashSet<String> {
         let mut reserved = Self::all_builtin_names();
+        reserved.insert(crate::lfg_list::PILOT_COMMAND.to_owned());
         if self.gates.voice {
             reserved.extend(voice_command_names().iter().cloned());
         }
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
+        }
+        if self.home_stats_enabled() {
+            reserved.insert("stats".to_owned());
         }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
@@ -1343,6 +1426,26 @@ impl InteractionRouter {
         if self.gates.announcements {
             extra.push(announcement_commands());
         }
+        if self.lfg_pilot.is_some() {
+            let mut lfg = Vec::new();
+            for definition in announcement_commands() {
+                if definition.name == "lfg-list" {
+                    lfg.push(
+                        CommandDefinition::new(
+                            crate::lfg_list::PILOT_COMMAND,
+                            "Find open games in this channel",
+                        )
+                        .options(definition.options.clone()),
+                    );
+                }
+                if !self.gates.announcements
+                    && LFG_PILOT_ORGANIZER_COMMANDS.contains(&definition.name.as_str())
+                {
+                    lfg.push(definition);
+                }
+            }
+            extra.push(lfg);
+        }
         if self.gates.moderation {
             extra.push(super::moderation::moderation_commands());
         }
@@ -1367,7 +1470,6 @@ impl InteractionRouter {
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
-        self.music_taken.store(music_taken, Release);
         if music_taken {
             reserved.retain(|name| !music(name));
         }
@@ -1389,9 +1491,14 @@ impl InteractionRouter {
             merged.commands.push(automod_preview_definition());
         }
         // `/music` also takes only a spare slot, so it never evicts a custom row.
-        if self.music.get().is_some() && !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT
+        if let Some(&lyrics) = self
+            .music
+            .get()
+            .filter(|_| !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT)
         {
-            merged.commands.extend(crate::commands::music_commands());
+            merged
+                .commands
+                .extend(crate::commands::music_commands_with_lyrics(lyrics));
         }
         if self.game_price_enabled()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
@@ -1409,6 +1516,9 @@ impl InteractionRouter {
                 )
                 .permissions(PERM_MODERATE_MEMBERS),
             );
+        }
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
         }
         Ok(merged)
     }
@@ -2128,7 +2238,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,
@@ -2852,21 +2962,28 @@ mod tests {
     #[test]
     fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
         let router = InteractionRouter::new(all_on());
-        let music = |router: &InteractionRouter| {
-            let set = router.publish_set(&[]).expect("registry");
-            set.into_iter().find(|command| command.name == "music")
-        };
-        assert!(music(&router).is_none());
+        let disabled = router.publish_set(&[]).expect("registry");
+        assert!(disabled.iter().all(|command| command.name != "music"));
+        router.confirm_music_publication(&crate::commands::music_commands());
         assert!(!router.music_owns_command("music"));
-        router.enable_music();
-        let play = &music(&router).expect("published").options[0];
+        router.enable_music(true);
+        let published = router.publish_set(&[]).expect("registry");
+        let options = &published
+            .iter()
+            .find(|command| command.name == "music")
+            .expect("built-in music")
+            .options;
+        let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
+        assert!(options.iter().any(|option| option.name == "lyrics"));
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&published);
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        let builtins = router.publish_set(&[]).expect("registry").len() - 1;
+        let builtins = published.len() - 1;
         let rows = |count: usize| -> Vec<CustomCommand> {
             let row = |i| CustomCommand {
                 name: format!("c{i}"),
@@ -2879,22 +2996,30 @@ mod tests {
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
             .expect("full");
         assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&full);
+        assert!(!router.music_owns_command("music"));
         let spare = router
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
             .expect("spare");
         assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
+        router.confirm_music_publication(&spare);
         // A saved custom `/music` keeps its slot and dispatch, even when full.
         let mut saved = rows(GUILD_COMMAND_LIMIT - builtins);
         saved[0].name = "music".into();
         let kept = router.publish_set(&saved).expect("kept");
         let music_rows: Vec<_> = kept.iter().filter(|c| c.name == "music").collect();
         assert_eq!((kept.len(), music_rows.len()), (GUILD_COMMAND_LIMIT, 1));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&kept);
         assert!(music_rows[0].description == "c" && !router.music_owns_command("music"));
         assert!(!matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        router.publish_set(&[]).expect("freed");
+        let freed = router.publish_set(&[]).expect("freed");
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&freed);
         assert!(router.music_owns_command("music"));
     }
 

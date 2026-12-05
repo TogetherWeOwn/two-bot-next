@@ -3,21 +3,26 @@
 
 Generalizes the merged TOG-12056 container-inputs pattern to the whole
 matrix: PRs that touch only worker UI or unrelated docs skip the ~30-minute
-Rust jobs, and Rust-only PRs skip the worker job. Fail-closed end to end:
+Rust jobs, and affected-only runs for Rust source diffs can use a focused
+Worker drift test. Fail-closed end to end:
 any unrecognized path selects every job, so release-candidate and staging
 validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
-- ``rust``: the ``check`` aggregator's cargo suite plus the coverage,
-  ``community-db`` and ``feeds-db`` jobs.
+- ``rust``: the ``check`` aggregator's cargo suite plus the coverage and
+  ``community-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
+- ``worker-drift-only``: on an affected-only run, use the standalone
+  environment drift test in place of the npm steps. Other Worker checks
+  still follow ``worker``.
 - ``parity``: the ``parity-docs`` job (baseline ancestry + link guard).
 - ``supply``: the ``supply-chain`` SBOM/vulnerability scan. Runs when Rust
   code, dependency manifests, the runtime image inputs, ``.github/**`` or
   the selectors themselves change -- plus every push to main and the weekly
   schedule (fail-closed non-PR default). Docs-only and worker-UI-only PRs
   skip it (CI standard TOG-14877, adopted TOG-14881).
+  Drafts can also defer the scan for verified offline soak tooling edits.
 - ``docs``: informational only, no job gates on it. True when any changed
   path is documentation (``docs/`` or a ``*.md`` outside ``.github/``), so
   the ``docs-only PR skips heavy jobs`` verification has an explicit signal
@@ -30,6 +35,8 @@ Job map (each a pure function of the changed paths):
   own inputs (the nextest profile, the reusable lane or the flake-ledger
   parser). It never follows the full plan: other changes leave it to the
   weekly run, because the coverage sweep already runs the same tests.
+- ``fuzz`` selects the fuzz workspace and its local inputs. The workflow
+  applies this affected-only decision to drafts; ready PRs run the lane.
 
 Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
 - Rust tests read a pinned doc set by content (parity/cutover/commands/
@@ -45,8 +52,9 @@ Coupling notes (verified 2026-10-02, enforced by test_job_inputs.py):
   ANY docs/ change still selects ``worker`` because
   wrangler/test/runbook.test.ts asserts on the docs/ directory listing
   itself.
-- The worker drift test (wrangler/test/container-env.test.ts) reads every
-  ``TWO_*`` name in crates/ and src/, so Rust changes select ``worker``.
+- The Worker drift test (wrangler/test/container-env-drift.test.ts) reads
+  every ``TWO_*`` name in crates/ and src/, so changes there select ``worker``.
+  Rust sources read by other Worker tests also need the full npm suite.
 - The corpus test (crates/core/tests/voice_template_corpus.rs) includes
   tests/voice_templates/corpus.json, and validate.py pins docs/voice-rooms.md:
   both select ``rust``. Coverage and validator assets under
@@ -90,8 +98,10 @@ DB_COMPAT = "db-compat"
 MIGRATIONS = "migrations"
 WORKFLOW_FIXTURES = "workflow-fixtures"
 NEXTEST = "nextest"
+FUZZ = "fuzz"
+WORKER_DRIFT_ONLY = "worker-drift-only"
 OUTPUTS = (RUST, WORKER, PARITY, SUPPLY, DOCS, VOICE, DB_COMPAT, MIGRATIONS, WORKFLOW_FIXTURES,
-           NEXTEST)
+           NEXTEST, WORKER_DRIFT_ONLY, FUZZ)
 ALL_JOBS = frozenset({RUST, WORKER, PARITY, SUPPLY})
 NO_JOBS = frozenset()
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -123,7 +133,7 @@ SELECTOR_EXACT = frozenset({
 })
 
 # Rust sources and their fixtures: the worker drift test
-# (wrangler/test/container-env.test.ts) reads every TWO_* name in crates/
+# (wrangler/test/container-env-drift.test.ts) reads every TWO_* name in crates/
 # AND src/, so Rust changes select the worker job too. The legacy-registry
 # fixture is read by the parity job as well.
 RUST_PREFIXES = (
@@ -133,6 +143,31 @@ RUST_WORKER_PREFIXES = (
     "crates/",
     "src/",
 )
+# Other Worker assertions read these Rust files directly. The alert job
+# catalog also reads constants from every immediate child of crates/core/src.
+WORKER_RUST_INPUTS = frozenset({
+    "crates/bot/src/automod_gateway.rs",
+    "crates/bot/src/backup_cli.rs",
+    "crates/bot/src/command_runtime.rs",
+    "crates/bot/src/community_jobs.rs",
+    "crates/bot/src/community_scorecard_retry.rs",
+    "crates/bot/src/feed_jobs.rs",
+    "crates/bot/src/gateway.rs",
+    "crates/bot/src/gateway_failure.rs",
+    "crates/bot/src/jobs.rs",
+    "crates/bot/src/lfg_jobs.rs",
+    "crates/bot/src/main.rs",
+    "crates/bot/src/member_runtime.rs",
+    "crates/bot/src/restore_drill.rs",
+    "crates/bot/src/self_role_handlers.rs",
+    "crates/bot/src/server.rs",
+    "crates/bot/src/shutdown.rs",
+    "crates/bot/src/voice_snapshot.rs",
+    "crates/bot/src/website_jobs.rs",
+    "crates/core/src/backup/dump_file.rs",
+    "crates/core/src/send_admission/postgres.rs",
+    "crates/discord/src/ratelimit_guard.rs",
+})
 TESTS_PREFIX = "tests/"
 
 # Voice-template fixtures: only the corpus is compiled into Rust tests via
@@ -248,6 +283,19 @@ NEXTEST_INPUTS = frozenset({
     "scripts/ci/flake_ledger.py",
 })
 
+# fuzz/Cargo.toml starts a separate workspace, but its local dependencies
+# inherit the root manifest and embed files from sql/. Exclude only the
+# known unrelated crate trees; the offline fixture checks fuzz/Cargo.lock
+# so a new local dependency cannot silently invalidate these exclusions.
+FUZZ_UNRELATED_CRATES = frozenset({
+    "music-audio", "music-nntune", "music-worker", "music-worker-dave",
+    "testsupport", "voice-probe",
+})
+FUZZ_UNRELATED_PREFIXES = (
+    "docs/", "scripts/", "tests/voice_templates/", "wrangler/",
+    *(f"crates/{crate}/" for crate in sorted(FUZZ_UNRELATED_CRATES)),
+)
+
 # Repo chrome no test suite reads. Source policy such as the Gitleaks
 # configuration and Dependabot settings uses the full default.
 SKIP_EXACT = frozenset({
@@ -282,6 +330,27 @@ IMAGE_ONLY_EXACT = frozenset({
     "Dockerfile",
     ".dockerignore",
 })
+
+# Both Dockerfiles use COPY . . from the repository root. These offline
+# report inputs are excluded by .dockerignore and have no readers in sbom.yml
+# (lockfile, Trivy config/installer, native component metadata and verifiers).
+# Keep these lists in the same order as the final .dockerignore rules.
+SBOM_OFFLINE_PATHS = (
+    "scripts/soak_evidence.py",
+    "scripts/test_soak_evidence.py",
+    "scripts/test_soak_evidence_fields_acceptance.py",
+    "scripts/test_soak_evidence_intake_acceptance.py",
+    "scripts/fixtures/soak_evidence_sample.jsonl",
+    "scripts/fixtures/soak_evidence_sample.summary.json",
+)
+SBOM_TEST_TREES = ("crates/bot/tests", "crates/core/tests", "crates/discord/tests", "crates/store/tests")
+SBOM_TEST_PATH = re.compile(r"(?:" + "|".join(SBOM_TEST_TREES) + r")/[A-Za-z0-9_][A-Za-z0-9_-]*\.rs")
+COMMAND_REFERENCE_SOURCE = "crates/core/tests/reference_docs.rs"
+SBOM_TEST_IGNORE_RULES = tuple(f"{tree}/*.rs" for tree in SBOM_TEST_TREES) + (f"!{COMMAND_REFERENCE_SOURCE}",)
+# Audited scan boundary: the reusable job reads Cargo.lock in isolation,
+# scans the two Docker images, and reads the native Dockerfile for metadata.
+# Re-audit that boundary before updating the blob for scanner changes.
+SBOM_WORKFLOW_BLOB = "9508df905e2667213501d6c1ff4ba6432fd27521"
 
 # deploy/ is image-safe but its readers are unverified: fail closed.
 FAIL_CLOSED_PREFIXES = (
@@ -398,6 +467,7 @@ VOICE_EXACT = frozenset({
     ".github/workflows/deploy-staging.yml",
     ".github/workflows/voice-synthetic.yml",
     "scripts/job-inputs.py",
+    "scripts/staging_voice_smoke.py",
     "scripts/staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic.py",
     "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",
@@ -436,6 +506,21 @@ def db_compat_selected(paths):
     return False
 
 
+def fuzz_selected(changed, uncertain):
+    """Keep the complete lane unless the diff has only known unrelated paths."""
+    if uncertain or not changed:
+        return True
+    for path in changed:
+        parts = Path(path).parts
+        if (parts[-1] in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"}
+                or ".cargo" in parts or path in SELECTOR_EXACT):
+            return True
+        if (path not in SKIP_EXACT and path != "fuzz/README.md"
+                and not path.startswith(FUZZ_UNRELATED_PREFIXES)):
+            return True
+    return False
+
+
 def selection(changed, deleted=()):
     """Map of job -> bool for changed repo-relative paths.
 
@@ -458,11 +543,12 @@ def selection(changed, deleted=()):
     return jobs
 
 
-def git(root, *args):
+def git(root, *args, binary=False):
     try:
         output = subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True,
-            encoding="utf-8", errors="surrogateescape", check=True,
+            ["git", "-C", str(root), *args], capture_output=True, text=not binary, check=True,
+            encoding=None if binary else "utf-8",
+            errors=None if binary else "surrogateescape",
             timeout=GIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as error:
         raise JobInputsError(
@@ -519,14 +605,58 @@ def pr_comparison(root, base, head, merge):
     return prior, merge
 
 
+def offline_sbom_diff(changed, uncertain):
+    return bool(changed) and not uncertain and all(path in SBOM_OFFLINE_PATHS for path in changed)
+
+
+def integration_test_sbom_diff(changed, uncertain):
+    return bool(changed) and not uncertain and all(
+        path != COMMAND_REFERENCE_SOURCE and SBOM_TEST_PATH.fullmatch(path) for path in changed
+    )
+
+
+def draft_can_defer_sbom(root, base, head, merge, changed, uncertain):
+    offline = offline_sbom_diff(changed, uncertain)
+    integration = integration_test_sbom_diff(changed, uncertain)
+    if not (offline or integration):
+        return False
+    # check.yml tests the merge candidate, but sbom.yml inventories the head.
+    # Compare each exact tree against the event base. The ordinary candidate
+    # selection above uses the common ancestor and also has to agree.
+    eligible = offline_sbom_diff if offline else integration_test_sbom_diff
+    if not eligible(*git_changes(base, head, root)):
+        return False
+    if integration and not eligible(*git_changes(base, merge, root)):
+        return False
+    if integration and git(root, "ls-tree", "--full-tree", base, "--", ".github/workflows/sbom.yml") != (
+            f"100644 blob {SBOM_WORKFLOW_BLOB}\t.github/workflows/sbom.yml\n"):
+        return False
+    # A Dockerfile-specific ignore overrides the shared root ignore. Require
+    # the exact final exclusions so subsequent negations cannot override them.
+    ignores = git(root, "ls-tree", "--full-tree", base, "--", ".dockerignore",
+                  "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore")
+    if not re.fullmatch(r"100644 blob [0-9a-f]{40}\t\.dockerignore\n", ignores):
+        return False
+    ignore = git(root, "show", f"{base}:.dockerignore", binary=True)
+    rules = SBOM_TEST_IGNORE_RULES + SBOM_OFFLINE_PATHS if integration else SBOM_OFFLINE_PATHS
+    return ignore.endswith(("\n" + "\n".join(rules) + "\n").encode("ascii"))
+
+
 def workflow_selection(changed, uncertain):
     jobs = selection(changed, uncertain)
     nextest = any(path in NEXTEST_INPUTS for path in (*changed, *uncertain))
+    fuzz = fuzz_selected(changed, uncertain)
     full = (bool(uncertain) or not changed
             or any(classify(path) == ALL_JOBS for path in changed))
     if full:
-        return {job: nextest if job == NEXTEST else job != DOCS or jobs[DOCS] for job in OUTPUTS}
+        return dict.fromkeys(OUTPUTS, True) | {
+            DOCS: jobs[DOCS], NEXTEST: nextest, WORKER_DRIFT_ONLY: False, FUZZ: fuzz,
+        }
 
+    jobs[WORKER_DRIFT_ONLY] = all(
+        path.startswith(RUST_WORKER_PREFIXES) and path.endswith(".rs")
+        and path not in WORKER_RUST_INPUTS and Path(path).parent != Path("crates/core/src")
+        for path in changed)
     jobs[VOICE] = voice_selected(changed)
     jobs[DB_COMPAT] = jobs[MIGRATIONS] = db_compat_selected(changed)
     # test_workflows.py reads this guide. Keep its suite on every code change
@@ -536,6 +666,7 @@ def workflow_selection(changed, uncertain):
         not is_docs(path) or Path(path).suffix != ".md" or path == "docs/ci-speed-rollout.md"
         for path in changed)
     jobs[NEXTEST] = nextest
+    jobs[FUZZ] = fuzz
     return jobs
 
 
@@ -544,16 +675,23 @@ def main(argv=None):
     parser.add_argument("--base-ref", required=True)
     parser.add_argument("--head-ref", required=True)
     parser.add_argument("--merge-ref", help="exact GitHub candidate merge commit")
+    parser.add_argument("--pr-draft", action="store_true", help="allow verified draft-only SBOM deferral")
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout containing the commits")
     parser.add_argument("--job", choices=OUTPUTS,
                         default=None,
                         help="print only this job's selection (default: all)")
     args = parser.parse_args(argv)
+    if args.pr_draft and args.merge_ref is None:
+        parser.error("--pr-draft requires --merge-ref")
     try:
         base, head = args.base_ref, args.head_ref
         if args.merge_ref is not None:
             base, head = pr_comparison(args.root, base, head, args.merge_ref)
-        jobs = workflow_selection(*git_changes(base, head, args.root))
+        changed, uncertain = git_changes(base, head, args.root)
+        jobs = workflow_selection(changed, uncertain)
+        if args.pr_draft and draft_can_defer_sbom(
+                args.root, args.base_ref, args.head_ref, args.merge_ref, changed, uncertain):
+            jobs[SUPPLY] = False
     except subprocess.CalledProcessError as exc:
         # Undecidable diff (shallow clone, missing ref): fail closed.
         print(f"job-inputs: git diff failed ({exc.returncode}); "

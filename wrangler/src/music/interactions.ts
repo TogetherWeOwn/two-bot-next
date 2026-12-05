@@ -1,11 +1,13 @@
 import { boundedBody } from "./control.ts";
 import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
+import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
-import type { DiscordFollowups } from "./discord-followups.ts";
 import { validInteractionToken } from "./discord-ids.ts";
+import type { FollowupOutcome } from "./discord-followups.ts";
+import { type QueueComponents, queueSelection } from "./history.ts";
 
-// Matches music-core card_message::Control::parse; crates/music-core/tests/fixtures/controls.json pins both.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+// Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite|lyrics)$/;
 const U64_MAX = 2n ** 64n - 1n;
 // Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
@@ -15,13 +17,33 @@ const EPHEMERAL = 64;
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
 const READ_MS = 2_000;
 
-export interface InteractionEnv extends MusicEnv {
-  DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
-}
+export type InteractionEnv = MusicEnv;
 
-/** A verified card button press, everything the session needs to apply or refuse it. */
+/** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
+export type PressResult = string | { message: string; components?: QueueComponents } | null;
+
+type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
+
+async function relayOutcome(deliver: () => Promise<FollowupOutcome>): Promise<FollowupOutcome> {
+  try {
+    return await deliver();
+  } catch {
+    // RPC errors can echo input.
+    return "rpc_failure";
+  }
+}
+
+function recordFollowup(ctx: InteractionContext, requestId: string, delivery: "card_reply" | "lyrics_initial", result: unknown) {
+  const outcome = result === "success" || result === "discord_refusal" ? result : "rpc_failure";
+  const fields = { request_id: requestId, delivery, outcome };
+  const event = outcome === "success" ? "music_followup_outcome" : "music_followup_failed";
+  const line = JSON.stringify({ event, ...fields });
+  if (outcome === "success") console.info(line);
+  else console.warn(line);
+  ctx.tracing?.enterSpan("music_followup_outcome", (span) => { span.setAttributes(fields); });
+}
 
 export function control(customId: unknown): { marker: string; revision: string; action: string } | undefined {
   const match = typeof customId === "string" ? CONTROL.exec(customId) : null;
@@ -48,17 +70,19 @@ async function verified(key: Uint8Array, signature: Uint8Array, timestamp: strin
 export function press(payload: Record<string, any>, identity: number, guild: string | undefined, until: number): Press | undefined {
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
-  if (payload.type !== 3 || data?.component_type !== 2 || !control(data.custom_id)) return;
+  const customId = data?.component_type === 2 && control(data.custom_id)
+    ? data.custom_id : queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
+  if (payload.type !== 3 || !customId) return;
   if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(String(channel)) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
   if (!Array.isArray(roles) || roles.length > 250 || !roles.every((role) => SNOWFLAKE.test(role))) return;
   return { id: payload.id, until, identity, guild, channel: channel as string, message: message.id, user: member.user.id,
-    roles: roles as string[], permissions: member.permissions, customId: data.custom_id };
+    roles: roles as string[], permissions: member.permissions, customId };
 }
 
 /** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(
-  request: Request, env: InteractionEnv, ctx: Pick<ExecutionContext, "waitUntil">,
+  request: Request, env: InteractionEnv, ctx: InteractionContext,
   requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
 ): Promise<Response> {
   const route = /^\/interactions\/([1-3])$/.exec(new URL(request.url).pathname);
@@ -87,19 +111,33 @@ export async function interaction(
     return `${content}\n-# Ref: ${requestId}`;
   };
   if (!pressed) return Response.json({ type: 4, data: { content: refusalContent(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  if (control(pressed.customId)?.action === "lyrics") {
+    if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
+      embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
+    ctx.waitUntil((async () => {
+      let outcome: FollowupOutcome | undefined;
+      try {
+        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token);
+      } catch {
+        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, LYRICS_UNAVAILABLE));
+      }
+      if (outcome !== undefined) {
+        recordFollowup(ctx, requestId, "lyrics_initial", outcome);
+      }
+    })());
+    return Response.json({ type: 5, data: { flags: EPHEMERAL } });
+  }
   ctx.waitUntil((async () => {
-    let refusal: string | null;
+    let result: PressResult;
     try {
-      refusal = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
+      result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
     } catch {
-      refusal = UNAVAILABLE;
+      result = UNAVAILABLE;
     }
-    if (!refusal) return;
-    const content = refusalContent(refusal);
-    try {
-      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, content)) return;
-    } catch { /* the binding may be unavailable */ }
-    console.warn(JSON.stringify({ event: "music_followup_failed", request_id: requestId }));
+    if (!result) return;
+    const { message, components } = typeof result === "string" ? { message: refusalContent(result) } : result;
+    const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
+    recordFollowup(ctx, requestId, "card_reply", outcome);
   })());
   return Response.json({ type: 6 });
 }

@@ -20,7 +20,7 @@ high-rate event without a cap row fails the suite.
   guild/member/channel ID, token, query string, body or message content ever
   becomes a label or a log field.
 
-## Cardinality budget: 863 samples
+## Cardinality budget: 868 samples
 
 `GET /metrics` renders this many non-comment samples from process start,
 before any traffic. Adding any series fails the pinned count until this
@@ -33,6 +33,7 @@ table and the test are updated together.
 | `two_bot_gateway_events_total{event}` | 21 | `EVENTS` allowlist |
 | reconnects, resumes, disconnects, missed | 4 | scalar counters |
 | `two_bot_gateway_rsvp_refused_total` | 1 | label-free counter: RSVP interactions refused past the 32 in-flight bound |
+| `two_bot_onboarding_start_opens_total`, `two_bot_onboarding_start_completions_total` | 2 | label-free counters for private picker opens and completed picks from `#start-here` |
 | `two_bot_gateway_latency_seconds` | 1 | gauge, `NaN` until measured |
 | `two_bot_handler_duration_seconds` | 11 | 8 buckets + `+Inf` + sum + count |
 | `two_bot_interaction_ack_seconds{kind}` | 18 | 2 fixed kinds × (6 finite buckets + `+Inf` + sum + count) |
@@ -62,6 +63,7 @@ table and the test are updated together.
 | `two_bot_moderation_enforcements_total{verb,outcome}` | 45 | 9 verbs (`ban`, `tempban`, `kick`, `timeout`, `warn`, `purge`, `slowmode`, `lockdown`, `unlock`) x 5 outcomes (`success`, `refused`, `discord_error`, `storage_error`, `other`) |
 | `two_bot_community_facts_drain_failures_total{reason}` | 3 | `error`, `timeout`, `other` |
 | `two_bot_presence_capture_total{outcome}` | 3 | `inserted`, `duplicate`, `rejected` |
+| `two_bot_channel_activity_dropped_rows_total{reason}` | 3 | `queue_full`, `queue_closed`, `write_failed` |
 | `two_bot_automod_decisions_total{outcome}` | 8 | `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out`, `sanction_refused`; no message text, excerpts or user IDs in labels |
 | `two_bot_automod_previews_total{result,filter,mode}` | 24 | Only the valid [AutoMod preview tuples](metrics.md#label-allowlists-stable); no content or identity labels |
 | `two_bot_audit_delivery_halt` | 1 | label-free gauge: 1 engaged, 0 cleared |
@@ -78,7 +80,7 @@ table and the test are updated together.
 | `two_bot_retention_replay_needed_total` | 1 | label-free counter: skipped retention purges needing Operator replay (one per real guild removal whose purge-queue write hit the schema gap); resets on process restart |
 | `two_bot_ticket_lifecycle_total{event,outcome}` | 22 | per-event subsets (2 `retire` + 3 `abandon` + 13 `purge` + 2 `claim` + 2 `close`): each event renders its success outcomes plus the `query` collapse trapdoor, and `purge` adds the 12 `db_cause` classes; closed vocabulary, no `other` row, no member text, channel names, ticket ids or error strings in labels |
 | `two_bot_ticket_component_drops_total` | 1 | label-free counter: ticket components refused before spawning (runtime or per-member saturated); resets on process restart |
-| `# HELP` / `# TYPE` headers | 99 | 94 types plus HELP for AutoMod decisions, three EventSub reconciliation families, and the REST guard pause gauge |
+| `# HELP` / `# TYPE` headers | 102 | 97 types plus HELP for AutoMod decisions, three EventSub reconciliation families, and the REST guard pause gauge |
 
 ## Per-event caps (gateway metric labels)
 

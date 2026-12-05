@@ -2,11 +2,9 @@ use music_core::card::{render, Status};
 use music_core::card_message::*;
 use std::time::{Duration, Instant};
 
+use super::card::base::*;
 use rand::SeedableRng;
 use serde_json::{json, Value};
-#[path = "fixtures/card_base.rs"]
-mod base;
-use base::*;
 
 fn button(body: &Value, row: usize, index: usize) -> Value {
     let rows = body["components"][0]["components"].as_array().unwrap();

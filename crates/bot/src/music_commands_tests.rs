@@ -53,6 +53,22 @@ impl InteractionReplies for Replies {
     }
 }
 
+impl MusicReplies for Replies {
+    async fn complete_lyrics(&self, interaction: &Interaction, embed: Embed) -> Done {
+        self.complete(
+            interaction,
+            Sent {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    embeds: Some(vec![embed]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    }
+}
+
 impl Replies {
     async fn send(&self, call: &'static str, sent: Sent) -> Done {
         self.1.lock().unwrap().push(call);
@@ -165,6 +181,7 @@ fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
         jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
         busy: Arc::default(),
         owns: music_only(),
+        lyrics: true,
     }
 }
 
@@ -418,6 +435,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         ("pause", "Paused."),
         ("resume", "Resumed."),
         ("stop", stopped),
+        ("remove-mine", "Your pending requests are cleared."),
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
@@ -456,15 +474,16 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
 }
 
 #[tokio::test]
-async fn queue_controls_sign_the_discord_options() {
+async fn music_controls_sign_the_discord_options() {
     let position = |name, value| json!({"name":name,"type":4,"value":value});
     let text_option = |name, value| json!({"name":name,"type":3,"value":value});
-    for (name, options, expected) in [
+    for (name, options, mut expected) in [
         (
             "remove",
             vec![position("from", 6)],
             json!({"action":"remove","from":6}),
         ),
+        ("remove-mine", vec![], json!({"action":"remove_mine"})),
         (
             "move",
             vec![position("to", 1), position("from", 6)],
@@ -474,6 +493,11 @@ async fn queue_controls_sign_the_discord_options() {
             "loop",
             vec![text_option("mode", "queue")],
             json!({"action":"loop","mode":"queue"}),
+        ),
+        (
+            "lyrics",
+            vec![position("page", 2)],
+            json!({"action":"lyrics","page":2}),
         ),
         ("shuffle", vec![], json!({"action":"shuffle"})),
         (
@@ -488,12 +512,43 @@ async fn queue_controls_sign_the_discord_options() {
             json!({"recording_mbid":MBID,"play_next":true}),
         ),
     ] {
-        let (music, served) = serve("204 No Content", String::new()).await;
+        let (status, body) = if name == "lyrics" {
+            (
+                "200 OK",
+                r#"{"kind":"lyrics","description":"Fixture lyric"}"#,
+            )
+        } else {
+            ("204 No Content", "")
+        };
+        let (music, served) = serve(status, body.to_owned()).await;
         let sub = json!({"name": name, "type": 1, "options": options});
-        answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
+        let at = interaction(2, "10", "music", sub);
+        let commands = commands(Arc::new(music));
+        let job = commands.accept(&at, &cache(Some(20))).unwrap();
+        let requested_at_ms = (at.id.get() >> 22) + DISCORD_EPOCH_MS;
+        let MusicCommands { music, replies, .. } = commands;
+        MusicCommands::run(music, Arc::clone(&replies), at.clone(), job).await;
+        if name == "lyrics" {
+            let replies = Arc::into_inner(replies).expect("sole owner");
+            let sent = replies.0.into_inner().unwrap().remove(0);
+            let embed = sent.data.unwrap().embeds.unwrap().remove(0);
+            assert_eq!(*replies.1.lock().unwrap(), ["defer", "complete"]);
+            let (discord, patched) = serve("204 No Content", String::new()).await;
+            let port = discord.origin.rsplit_once(':').unwrap().1.parse().unwrap();
+            let http = RoomHttp::for_loopback_test(port).unwrap();
+            http.complete_lyrics(&at, embed).await.unwrap();
+            let request = patched.await.unwrap();
+            assert!(request.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+            assert!(!request.to_ascii_lowercase().contains("lrclib"));
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let payload: Json = serde_json::from_str(body).unwrap();
+            assert_eq!(payload["embeds"][0]["description"], "Fixture lyric");
+            assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+        }
         let wire = served.await.unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
         let route = if name == "play-next" {
+            expected["requested_at_ms"] = requested_at_ms.into();
             "play"
         } else {
             "control"
@@ -501,8 +556,21 @@ async fn queue_controls_sign_the_discord_options() {
         assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
         assert!(headers.contains("x-music-signature:"));
         let mut body: Json = serde_json::from_str(body).unwrap();
-        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
-            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        let fields = body.as_object_mut().unwrap();
+        for (field, value) in [("guild_id", "10"), ("channel_id", "20"), ("member_id", "7")] {
+            assert_eq!(fields.remove(field), Some(json!(value)));
+        }
+        let expires_at_ms = fields
+            .remove("expires_at_ms")
+            .and_then(|expires| expires.as_u64())
+            .unwrap();
+        if name == "remove-mine" {
+            let invoked_at_ms = fields
+                .remove("invoked_at_ms")
+                .and_then(|invoked| invoked.as_u64())
+                .unwrap();
+            assert_eq!(invoked_at_ms, requested_at_ms);
+            assert!(invoked_at_ms < expires_at_ms);
         }
         assert_eq!(body, expected);
     }
@@ -599,6 +667,7 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
         channel_id: 20,
         member_id: 30,
         roles: vec![40],
+        requested_at_ms: None,
     };
     for (status, expected) in [
         ("204 No Content", Ok(Reply::Done)),
@@ -638,6 +707,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         channel_id: 2,
         member_id: 3,
         roles: Vec::new(),
+        requested_at_ms: None,
     };
     for (control, action, code, body, expected) in [
         (
@@ -972,7 +1042,9 @@ impl MusicControl for Staffed {
     fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
         self.0.lock().unwrap().push((guild_id, setting));
         let saved = Settings {
-            autoplay: true,
+            stay_247: true,
+            pause_when_empty: true,
+            autoplay_mode: AutoplayMode::Radio,
             accent: Accent::Cover,
         };
         Box::pin(async move { Ok(saved) })
@@ -998,56 +1070,119 @@ async fn staff(permissions: Option<&str>, sub: Json) -> (Option<String>, Vec<(u6
 
 #[tokio::test]
 async fn only_manage_server_changes_guild_settings_and_needs_no_voice() {
-    let autoplay = json!({"name": "autoplay", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
-    let accent = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "cover"}]});
-    let saved = "Saved: favorites autoplay on, card accent cover color.";
-    for (permissions, sub, setting) in [
-        ("32", &autoplay, Setting::Autoplay(true)),
-        ("8", &accent, Setting::Accent(Accent::Cover)),
+    let command = |name, option, value| json!({"name": name, "type": 1, "options": [{"name": option, "type": 3, "value": value}]});
+    let radio = command("autoplay", "mode", "radio");
+    let stay = command("247", "mode", "on");
+    for (permissions, sub, setting, saved) in [
+        (
+            "32",
+            radio.clone(),
+            Setting::Autoplay(AutoplayMode::Radio),
+            "Autoplay is set to Community Radio.",
+        ),
+        (
+            "32",
+            command("autoplay", "mode", "similar"),
+            Setting::Autoplay(AutoplayMode::Similar),
+            "Autoplay is set to Similar.",
+        ),
+        (
+            "32",
+            command("autoplay", "mode", "off"),
+            Setting::Autoplay(AutoplayMode::Off),
+            "Autoplay is off.",
+        ),
+        (
+            "32",
+            stay.clone(),
+            Setting::Stay247(true),
+            "24/7 mode is on.",
+        ),
+        (
+            "32",
+            command("247", "mode", "off"),
+            Setting::Stay247(false),
+            "24/7 mode is off.",
+        ),
+        (
+            "8",
+            command("accent", "style", "cover"),
+            Setting::Accent(Accent::Cover),
+            "Card accent is set to cover color.",
+        ),
     ] {
-        let (text, calls) = staff(Some(permissions), sub.clone()).await;
+        let (text, calls) = staff(Some(permissions), sub).await;
         assert_eq!(text.as_deref(), Some(saved));
         assert_eq!(calls, [(10, setting)]);
     }
-    for permissions in [None, Some("0"), Some("16")] {
-        let (text, calls) = staff(permissions, autoplay.clone()).await;
-        assert_eq!(
-            text.as_deref(),
-            Some("Only members with Manage Server can change music settings.")
-        );
-        assert!(calls.is_empty());
+    for sub in [radio, stay] {
+        for permissions in [None, Some("0"), Some("16")] {
+            let (text, calls) = staff(permissions, sub.clone()).await;
+            assert_eq!(
+                text.as_deref(),
+                Some("Only members with Manage Server can change music settings.")
+            );
+            assert!(calls.is_empty());
+        }
     }
     let off_menu = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "red"}]});
     let crossed = json!({"name": "np", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
     let bare = json!({"name": "autoplay", "type": 1});
-    for sub in [off_menu, crossed, bare] {
+    for sub in [
+        off_menu,
+        crossed,
+        bare,
+        command("247", "mode", "radio"),
+        command("autoplay", "mode", "on"),
+    ] {
         assert_eq!(staff(Some("32"), sub).await, (None, Vec::new()));
     }
 }
 
 #[tokio::test]
 async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
-    let (music, served) = serve("200 OK", r#"{"autoplay":false,"accent":"cover"}"#.into()).await;
-    let answer = music.configure(10, Setting::Accent(Accent::Cover)).await;
-    assert_eq!(answer.map(|saved| saved.accent), Ok(Accent::Cover));
-    let request = served.await.unwrap();
-    assert!(request.starts_with("POST /internal/settings HTTP/1.1\r\n"));
-    assert!(request.contains("x-music-signature: "));
-    let (_, body) = request.split_once("\r\n\r\n").unwrap();
-    // The Worker accepts only these exact bytes: guild first, then the one setting.
-    assert_eq!(body, r#"{"guild_id":"10","accent":"cover"}"#);
+    let saved =
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"cover"}"#;
+    for (setting, expected) in [
+        (
+            Setting::Accent(Accent::Cover),
+            r#"{"guild_id":"10","accent":"cover"}"#,
+        ),
+        (
+            Setting::Stay247(true),
+            r#"{"guild_id":"10","stay_247":true}"#,
+        ),
+        (
+            Setting::Autoplay(AutoplayMode::Radio),
+            r#"{"guild_id":"10","autoplay_mode":"radio"}"#,
+        ),
+    ] {
+        let (music, served) = serve("200 OK", saved.into()).await;
+        assert_eq!(
+            music.configure(10, setting).await,
+            serde_json::from_str(saved).map_err(|_| ControlError::Unavailable)
+        );
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/settings/v2 HTTP/1.1\r\n"));
+        assert!(request.contains("x-music-signature: "));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        // The Worker accepts only these exact bytes: guild first, then the one setting.
+        assert_eq!(body, expected);
+    }
     // A positional, repeated, unknown, missing or out-of-range field fails
     // closed, and so does an answer that doesn't show the requested change.
     for body in [
-        r#"[true,"state"]"#,
-        r#"{"autoplay":false,"accent":"state"}"#,
-        r#"{"autoplay":true,"autoplay":true,"accent":"state"}"#,
-        r#"{"autoplay":true,"accent":"red"}"#,
-        r#"{"autoplay":true}"#,
-        r#"{"autoplay":true,"accent":"state","actor":"7"}"#,
+        r#"[true,true,"radio","state"]"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"state"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"state"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"red"}"#,
+        r#"{"autoplay_mode":"radio"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"state","actor":"7"}"#,
     ] {
         let (music, _served) = serve("200 OK", body.into()).await;
-        let answer = music.configure(10, Setting::Autoplay(true)).await;
+        let answer = music
+            .configure(10, Setting::Autoplay(AutoplayMode::Radio))
+            .await;
         assert_eq!(answer, Err(ControlError::Unavailable));
     }
 }

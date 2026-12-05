@@ -4,12 +4,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgPool};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use twilight_model::{
     id::{marker::GenericMarker, Id},
     util::Timestamp,
 };
+use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
 use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
+
+use crate::event_capture::{CaptureHealth, CaptureWriter};
 
 type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
@@ -95,6 +98,8 @@ struct Row {
 pub struct Capture {
     guild: Snowflake,
     sender: mpsc::Sender<Row>,
+    metrics: &'static Metrics,
+    health: CaptureHealth,
 }
 
 impl Capture {
@@ -108,8 +113,29 @@ impl Capture {
         }
         let guild = Snowflake::new_checked(guild)?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let task = tokio::spawn(write_batches(pool, guild.to_string(), receiver));
-        Some((Self { guild, sender }, task))
+        let metrics = metrics::global();
+        let health = CaptureHealth::new();
+        let writer = CaptureWriter(health.clone());
+        let task = tokio::spawn(write_batches(
+            pool,
+            guild.to_string(),
+            receiver,
+            metrics,
+            writer,
+        ));
+        Some((
+            Self {
+                guild,
+                sender,
+                metrics,
+                health,
+            },
+            task,
+        ))
+    }
+
+    pub fn health(&self) -> CaptureHealth {
+        self.health.clone()
     }
 
     /// Returns whether a valid guild-scoped partial edit was recognized, even
@@ -125,12 +151,22 @@ impl Capture {
         let Some(rows) = project(self.guild, kind, text, session, sequence, at_ms) else {
             return false;
         };
-        if let Ok(permits) = self.sender.try_reserve_many(rows.len()) {
-            for (row, permit) in rows.zip(permits) {
-                permit.send(row);
+        match self.sender.try_reserve_many(rows.len()) {
+            Ok(permits) => {
+                for (row, permit) in rows.zip(permits) {
+                    permit.send(row);
+                }
             }
-        } else {
-            two_bot_core::metrics::global().db_error("other");
+            Err(error) => {
+                self.health.invalidate();
+                let reason = match error {
+                    TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
+                    TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
+                };
+                self.metrics
+                    .channel_activity_drop(reason, rows.len() as u64);
+                self.metrics.db_error("other");
+            }
         }
         kind == Kind::MessageUpdate
     }
@@ -208,12 +244,21 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
     })
 }
 
-async fn write_batches(pool: PgPool, guild: String, mut receiver: mpsc::Receiver<Row>) {
+async fn write_batches(
+    pool: PgPool,
+    guild: String,
+    mut receiver: mpsc::Receiver<Row>,
+    metrics: &Metrics,
+    writer: CaptureWriter,
+) {
     let mut rows = Vec::with_capacity(BATCH);
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
         if !matches!(result, Ok(Ok(()))) {
-            two_bot_core::metrics::global().db_error("other");
+            writer.0.invalidate();
+            metrics
+                .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
+            metrics.db_error("other");
         }
         rows.clear();
     }
@@ -288,6 +333,7 @@ mod tests {
     use futures_util::FutureExt;
     use serde_json::{json, Value};
     use std::pin::pin;
+    use std::sync::LazyLock;
     use tokio::time::{advance, Instant};
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
@@ -306,10 +352,18 @@ mod tests {
         json!({"d": data}).to_string()
     }
 
-    fn queue() -> (Capture, mpsc::Receiver<Row>) {
-        let (sender, receiver) = mpsc::channel(QUEUE);
+    fn queue(capacity: usize) -> (Capture, mpsc::Receiver<Row>) {
+        let (sender, receiver) = mpsc::channel(capacity);
         let guild = GUILD.parse().unwrap();
-        (Capture { guild, sender }, receiver)
+        (
+            Capture {
+                guild,
+                sender,
+                metrics: metrics::global(),
+                health: CaptureHealth::new(),
+            },
+            receiver,
+        )
     }
 
     fn enqueue(capture: &Capture, sequences: std::ops::Range<u64>) {
@@ -321,7 +375,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn partial_batch_lingers_from_the_first_row() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -342,7 +396,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn full_batch_flushes_at_the_row_limit() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -359,7 +413,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_flushes_a_partial_batch_without_waiting() {
-        let (capture, mut receiver) = queue();
+        let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
         enqueue(&capture, 0..1);
         let started = Instant::now();
@@ -374,6 +428,64 @@ mod tests {
         assert_eq!(rows.len(), 2);
         rows.clear();
         assert!(!receive_batch(&mut receiver, &mut rows).await);
+    }
+
+    #[tokio::test]
+    async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
+        static DROP_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
+        let (mut capture, receiver) = queue(2);
+        capture.metrics = &DROP_METRICS;
+        enqueue(&capture, 0..1);
+        assert!(capture.health().healthy());
+        let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
+            {"id": "5", "owner_id": USER},
+            {"id": "6", "owner_id": USER}
+        ]}});
+        capture.observe(
+            Kind::ThreadListSync,
+            &thread_sync.to_string(),
+            "session",
+            1,
+            0,
+        );
+        assert_eq!(receiver.len(), 1);
+        assert!(!capture.health().healthy());
+        drop(receiver);
+        enqueue(&capture, 2..3);
+
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        // A healthy Postgres connection with no capture tables rejects the batch.
+        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .unwrap();
+        let (capture, receiver) = queue(QUEUE);
+        enqueue(&capture, 0..3);
+        let writer = CaptureWriter(capture.health());
+        drop(capture);
+        write_batches(
+            db.pool().clone(),
+            GUILD.to_owned(),
+            receiver,
+            &DROP_METRICS,
+            writer,
+        )
+        .await;
+        db.close().await.unwrap();
+
+        let text = DROP_METRICS.render(None);
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("two_bot_channel_activity_dropped_rows_total"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_full\"} 2",
+                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_closed\"} 1",
+                "two_bot_channel_activity_dropped_rows_total{reason=\"write_failed\"} 3",
+            ]
+        );
     }
 
     #[tokio::test]
