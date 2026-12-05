@@ -1288,7 +1288,8 @@ jobs:
     # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
     container:
-      image: &coverage_image rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      &coverage_container
+      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
       &coverage_environment
       CARGO_TERM_COLOR: always
@@ -2091,7 +2092,7 @@ jobs:
     if: needs.job-inputs.outputs.rust == 'true' && !inputs.coverage_archive_baseline
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
-    container: {image: *coverage_image}
+    container: *coverage_container
     env: *coverage_environment
     outputs: {archive-name: &coverage_build_name "coverage-build-${{ github.run_attempt }}", archive-sha256: "${{ steps.build.outputs.sha256 }}"}
     steps:
@@ -2135,11 +2136,12 @@ jobs:
     strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404' && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 55
-    container: {image: *coverage_image, env: *coverage_environment}
+    container:
+      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      env: *coverage_environment
     env: {COVERAGE_BUILD_NAME: "${{ needs.coverage-build.outputs.archive-name }}", ARCHIVE_SHA256: "${{ needs.coverage-build.outputs.archive-sha256 }}"}
     services: *coverage_services
     steps: *coverage_steps
-
   patch-coverage:
     name: patch coverage
     permissions:
