@@ -478,7 +478,7 @@ pub struct InteractionRouter {
     staging_automod_preview: OnceLock<()>,
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
-    music: OnceLock<()>,
+    music: OnceLock<bool>,
     /// A saved custom `/music` keeps its name; the built-in waits for it.
     music_taken: AtomicBool,
     game_price: OnceLock<()>,
@@ -558,8 +558,8 @@ impl InteractionRouter {
     }
 
     /// Publish `/music` and yield it to the bot-crate music handler.
-    pub fn enable_music(&self) {
-        let _ = self.music.set(());
+    pub fn enable_music(&self, lyrics: bool) {
+        let _ = self.music.set(lyrics);
     }
 
     #[must_use]
@@ -1395,9 +1395,14 @@ impl InteractionRouter {
             merged.commands.push(automod_preview_definition());
         }
         // `/music` also takes only a spare slot, so it never evicts a custom row.
-        if self.music.get().is_some() && !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT
+        if let Some(&lyrics) = self
+            .music
+            .get()
+            .filter(|_| !music_taken && merged.commands.len() < GUILD_COMMAND_LIMIT)
         {
-            merged.commands.extend(crate::commands::music_commands());
+            merged
+                .commands
+                .extend(crate::commands::music_commands_with_lyrics(lyrics));
         }
         if self.game_price_enabled()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
@@ -2864,9 +2869,11 @@ mod tests {
         };
         assert!(music(&router).is_none());
         assert!(!router.music_owns_command("music"));
-        router.enable_music();
-        let play = &music(&router).expect("published").options[0];
+        router.enable_music(true);
+        let options = music(&router).expect("published").options;
+        let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
+        assert!(options.iter().any(|option| option.name == "lyrics"));
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),

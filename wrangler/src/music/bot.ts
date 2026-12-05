@@ -3,6 +3,7 @@ import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
+import { lyricsEnabled } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
@@ -181,6 +182,12 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#playerCommand(this, room, member, valid, expires);
   }
 
+  /** Read the clock of the same running lease after a lyrics view was admitted. */
+  async lyricPosition(room: Session, expires: number): Promise<Response> {
+    if (!lyricsEnabled(this.env) || expires > Date.now() + 3_000) return new Response(null, { status: 404 });
+    return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
+  }
+
   static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
@@ -202,10 +209,17 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    return MusicBot.#sendCommand(bot, room, command, expires);
+  }
+
+  static async #sendCommand(bot: MusicBot, room: Session, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
-    if (remaining <= 0) return reject(408);
-    if (!session || !container || !live(session)) return reject(409);
+    if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
+    const container = bot.ctx.container;
+    if (!session || !container?.running || session.phase !== "running" || session.qualification
+      || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
+      || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
     return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
