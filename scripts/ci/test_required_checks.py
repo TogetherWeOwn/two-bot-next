@@ -100,7 +100,7 @@ class RequiredChecksReportTests(unittest.TestCase):
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
                     "parity-docs", "community-db",
-                    "feeds-db", "moderation-db", "fuzz-compile",
+                    "moderation-db", "fuzz-compile",
                     "nextest"):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
@@ -109,7 +109,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
-                       "COMMUNITY_DB_RESULT", "FEEDS_DB_RESULT",
+                       "COMMUNITY_DB_RESULT",
                        "MODERATION_DB_RESULT", "RUST_TESTS_RESULT",
                        "COVERAGE_PLAN_RESULT", "COVERAGE_SHARD_RESULT",
                        "PATCH_COVERAGE_RESULT",
@@ -418,7 +418,7 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     REUSE_SKIPPED = {job: "skipped" for job in (
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
-        "ignored-db-runtime", "self-role-store", "community-db", "feeds-db", "tickets-postgres",
+        "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
         "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
 
@@ -552,7 +552,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         for name in AGGREGATORS:
             self.assertEqual(self.run_aggregator(name, {}), 0, f"{name}: all green")
             for job in sorted(needed):
-                for result in ("failure", "cancelled", "skipped"):
+                for result in ("failure", "cancelled", "skipped", ""):
                     with self.subTest(aggregator=name, job=job, result=result):
                         self.assertEqual(self.run_aggregator(name, {job: result}, selected="true"), 1)
             with self.subTest(aggregator=name, job="job-inputs"):
@@ -587,7 +587,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         # lint still pass. Docs changes continue to select the worker lane.
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
                  "ignored-db-stores", "ignored-db-runtime",
-                 "community-db", "feeds-db", "moderation-db",
+                 "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
         for name in AGGREGATORS:
             with self.subTest(aggregator=name):

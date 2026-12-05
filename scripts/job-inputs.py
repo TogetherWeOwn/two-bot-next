@@ -9,7 +9,7 @@ validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
 - ``rust``: the ``check`` aggregator's cargo suite plus the coverage,
-  ``community-db`` and ``feeds-db`` jobs.
+  and ``community-db`` jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
 - ``parity``: the ``parity-docs`` job (baseline ancestry + link guard).

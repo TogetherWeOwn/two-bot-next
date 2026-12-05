@@ -1226,6 +1226,9 @@ jobs:
           shards = plan["execution"]
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
           tokens = [token for _, shard in nonempty for token in shard]
+          # The two DB suites from the former feeds job gate every Rust candidate.
+          for required in ("core-feeds_store", "core-stream_live_store"):
+              assert legs.count(required) == 1, f"missing or repeated required leg: {required}"
           # Each leg runs once: whole, or as one complete set of k/n partitions.
           for sweep in ("sweep-nonignored", "sweep-ignored"):
               assert sweep in legs and sweep not in tokens, shards
@@ -1869,6 +1872,9 @@ jobs:
             --skip started_claim_is_never_reclaimed_even_when_stale \
             --skip started_send_that_provably_failed_releases_for_the_retry \
             --skip reclaiming_a_missing_key_claims_it_fresh \
+            --skip feed_crud_audit_scope_and_timestamp_roundtrip \
+            --skip concurrent_claims_lease_takeover_and_stale_owner_fencing \
+            --skip mock_delivery_crash_reconciliation_restart_and_overflow \
             --skip database::actions_persist_rows_and_preserve_other_events_and_guilds \
             --skip parity_mismatch_cursor_and_read_only_acceptance \
             --skip legacy_verify_policy_gates_the_real_test_endpoints \
@@ -1908,11 +1914,8 @@ jobs:
             --skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           fi
           TWO_COV_PARTITION=
-          # Guarded channel suites accept the exact agent_test URL and the
-          # workspace bootstrap URL (they always connect to agent_test with
-          # an isolated schema). The sweep above already runs them green, and
-          # the re-runs below merge their profiles; flags mirror the
-          # corresponding ignored-db lane steps.
+          # The dedicated suites use the exact agent_test URL. The feed and
+          # stream stores run their ignored tests here with isolated schemas.
           if selected_any core-stream_live_store discord-mutation_429_proves_no_effect_channel core-channel_moderation discord-channel_moderation_runtime discord-internal_channel_moderation core-feeds_store cutover-legacy_verify_db cutover-legacy_tls_fence cutover-staging_migrate_db store-invite_uses_saturation_acceptance; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test
           fi
@@ -3648,82 +3651,6 @@ jobs:
           cargo test -p two-bot-core --features db --locked --lib game_activity_store
           cargo test -p two-bot-core --features db --locked --lib inactivity_store
 
-  feeds-db:
-    name: feeds db check
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
-      && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    timeout-minutes: 15
-    # Keep database isolation inside the job container network namespace:
-    # the service resolves as agent-testdb:5432 and loopback is job-private.
-    # No database host port is published.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-    services:
-      agent-testdb:
-        image: postgres:18.6-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: agent_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U agent_test -d agent_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        id: toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: clippy
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host --component clippy; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # Per-job dependency cache: the key includes the job id (no
-      # shared-key), so this job keeps its own entry; saved on pushes only.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      - run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - run: cargo test -p two-bot-core --features db --test feeds --locked
-      - run: cargo test -p two-bot-core --features db --test feeds_store --locked -- --ignored
-      - run: cargo test -p two-bot-core --features db --test stream_live_store --locked -- --ignored
-
   fuzz-compile:
     name: fuzz compile
     permissions:
@@ -4152,7 +4079,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, feeds-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4190,7 +4117,6 @@ jobs:
           WORKER_RESULT: ${{ needs.worker.result }}
           PARITY_DOCS_RESULT: ${{ needs.parity-docs.result }}
           COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
-          FEEDS_DB_RESULT: ${{ needs.feeds-db.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
@@ -4223,7 +4149,6 @@ jobs:
                   ("parity-docs", "PARITY_DOCS_RESULT", "PARITY_SELECTED"),
                   ("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED"),
                   ("community-db", "COMMUNITY_DB_RESULT", "RUST_SELECTED"),
-                  ("feeds-db", "FEEDS_DB_RESULT", "RUST_SELECTED"),
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),

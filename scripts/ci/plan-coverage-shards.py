@@ -65,6 +65,9 @@ FULL_LEGS = [
             "--skip started_claim_is_never_reclaimed_even_when_stale "
             "--skip started_send_that_provably_failed_releases_for_the_retry "
             "--skip reclaiming_a_missing_key_claims_it_fresh "
+            "--skip feed_crud_audit_scope_and_timestamp_roundtrip "
+            "--skip concurrent_claims_lease_takeover_and_stale_owner_fencing "
+            "--skip mock_delivery_crash_reconciliation_restart_and_overflow "
             "--skip database::actions_persist_rows_and_preserve_other_events_and_guilds "
             "--skip parity_mismatch_cursor_and_read_only_acceptance "
             "--skip legacy_verify_policy_gates_the_real_test_endpoints "
@@ -245,10 +248,12 @@ FULL_LEGS = [
 ]
 
 SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
-# These guarded cutover inventories used to gate every Rust run in
-# ignored-db-runtime. Keep them required even in focused coverage plans.
+# These guarded inventories used to gate every Rust run in separate jobs.
+# Keep them required even in focused coverage plans.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
+    "core-stream_live_store",
+    "core-feeds_store",
     "cutover-legacy_verify_db",
     "cutover-legacy_tls_fence",
     "cutover-staging_migrate_db",

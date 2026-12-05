@@ -197,8 +197,8 @@ TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test \
 
 DB tests refuse other hosts/users/databases/ports **before connecting**, use only
 unique owned schemas, and drop only those schemas. Ignored by default; the
-`feeds db check` CI job explicitly executes them against its disposable Postgres
-service. No DATABASE_URL fallback, production/staging connection or credentials.
+`core-feeds_store` coverage leg executes them against its disposable Postgres
+service on every Rust-selected `check.yml` run. No DATABASE_URL fallback, production/staging connection or credentials.
 They cover migration coexistence/re-execution, CRUD/guild fencing, timestamp
 round-trip, 16 simultaneous claimants, lease expiry/stale-owner fencing, reopened
 pools, mocked Discord crash reconciliation, and 20+5 overflow across two passes.

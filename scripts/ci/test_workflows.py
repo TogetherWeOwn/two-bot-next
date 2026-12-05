@@ -58,7 +58,7 @@ JOB_INVENTORY = {
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "community-db", "feeds-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -5445,7 +5445,7 @@ def workflow_policy_errors(workflows):
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                   "ignored-db-runtime", "moderation-db",
-                  "community-db", "feeds-db", "fuzz-compile"),
+                  "community-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5934,7 +5934,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                           "ignored-db-runtime", "moderation-db",
-                          "community-db", "feeds-db", "fuzz-compile"),
+                          "community-db", "fuzz-compile"),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6925,9 +6925,20 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store", "core-stream_live_store"]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
+        # A self-consistent planner result may still omit a required suite.
+        for required in plan_legs[2:]:
+            remaining = [leg for leg in plan_legs if leg != required]
+            shards = paired + [remaining[2:]]
+            with tempfile.TemporaryDirectory() as directory, self.subTest(missing=required):
+                Path(directory, "plan.json").write_text(json.dumps({"legs": remaining, "execution": shards}))
+                result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True, text=True,
+                                        env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
+                                                 SWEEP_PARTITIONS="2"), timeout=15)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"missing or repeated required leg: {required}", result.stderr)
         for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
                              (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
                              (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
@@ -6946,6 +6957,7 @@ class WorkflowTests(unittest.TestCase):
                              ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
                              ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
                                ["sweep-extras"]], 1)):
+            shards = [*shards, ["core-stream_live_store"]]
             with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
                     {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
@@ -7466,13 +7478,11 @@ class WorkflowTests(unittest.TestCase):
         # every FAILED line it prints as a flake. Skip exact-URL opt-ins and
         # explicitly quarantined red tests, not passing DB opt-ins in those
         # backfill suites. Names and quarantine markers come from the sources.
-        # Exact-URL suites: a fail-closed run elsewhere still executes them.
-        # The stream go-live ledger suite shares the strict agent_test
-        # guard; its dedicated replay below stays fail-closed.
+        # Exact-URL suites and the feed-store suite run in a dedicated leg.
         refused_suites = (
             "legacy_tls_fence", "legacy_verify_db", "raid_list_db",
             "reengagement_list_db", "staging_migrate_db", "internal_events",
-            "mutation_429_proves_no_effect_channel", "stream_live_store",
+            "mutation_429_proves_no_effect_channel", "stream_live_store", "feeds_store",
         )
         # Red acceptance suites: the store lane skips every one of them too.
         red_suites = (
@@ -7781,9 +7791,9 @@ class WorkflowTests(unittest.TestCase):
         # Execute the real replay block and failure wrapper, but replace Cargo
         # with a fixture that records its arguments and effective target URL.
         # The wrapper now carries the shard-selection helpers, so run it with
-        # a two-leg SHARD_LEGS: only the selected legs execute.
-        targets = ("stream_live_store", "mutation_429_proves_no_effect_channel")
-        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel"
+        # a subset of SHARD_LEGS: only the selected legs execute.
+        targets = ("stream_live_store", "mutation_429_proves_no_effect_channel", "feeds_store")
+        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel core-feeds_store"
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
             stub.write_text(
@@ -7838,6 +7848,23 @@ class WorkflowTests(unittest.TestCase):
                         step.get("run", ""), rf"--test\s+{target}\b",
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
+
+    def test_ignored_feed_store_tests_run_only_in_the_required_coverage_leg(self):
+        nightly = self.workflows["nightly.yml"]["jobs"]
+        nightly_steps = [step for job in nightly.values() for step in job.get("steps", [])]
+        [sweep] = [step["run"] for step in nightly_steps
+                   if step.get("name") == "Full workspace sweep including ignored tests"]
+        ignored = set(ignored_test_names("feeds_store"))
+        self.assertTrue(ignored)
+        self.assertLessEqual(ignored, set(re.findall(r"--skip (\S+)", sweep)))
+        explicit_runs = []
+        for workflow in ("check.yml", "nightly.yml"):
+            for job_id, job in self.workflows[workflow]["jobs"].items():
+                for step in job.get("steps", []):
+                    for command in shell_logical_lines(step.get("run", "")):
+                        if "--test feeds_store " in command and re.search(r"--(?:include-)?ignored\b", command):
+                            explicit_runs.append((workflow, job_id))
+        self.assertEqual(explicit_runs, [("check.yml", "coverage-shard")])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
@@ -12249,7 +12276,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db", "feeds-db",
+            "moderation-db", "community-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():

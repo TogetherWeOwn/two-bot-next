@@ -31,7 +31,7 @@ EXEMPT = {"ci-evidence", "container smoke"}  # outside ci-ok; smoke reruns on ma
 # ci-ok lanes of a full PR run (pinned to check.yml by test_tree_reuse.py).
 REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", "audio receive privacy", "coverage plan",
             "patch coverage", "ignored db (stores)", "ignored db (runtime)", "worker check",
-            "parity docs", "community db", "feeds db check", "moderation db", "fuzz compile",
+            "parity docs", "community db", "moderation db", "fuzz compile",
             "prior revision database compatibility", "PR SBOM dry-run / image scan and SBOM",
             "PR SBOM dry-run / verify SBOM inventories and evidence"}
 # A full plan runs 8 sweep-partition shards, the sweep-extras shard and 2
