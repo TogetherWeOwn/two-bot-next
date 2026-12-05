@@ -828,7 +828,7 @@ async fn regular_member_finds_and_joins_the_original_pilot_post() {
         join["message"] = json!({
             "id":"8000", "channel_id":CHANNEL, "type":0,
             "author":{"id": LIVE_BOT_APPLICATION_ID, "username":"bot", "discriminator":"0", "bot":true},
-            "timestamp":"2026-01-01T00:00:00Z", "content":"", "attachments":[], "embeds":[],
+            "timestamp":"2026-01-01T00:00:00.000000+00:00", "content":"", "attachments":[], "embeds":[],
             "mention_everyone":false, "mentions":[], "mention_roles":[], "pinned":false, "tts":false
         });
         invoke_pilot(&runtime, join).await;
