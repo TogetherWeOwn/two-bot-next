@@ -17,6 +17,8 @@ mod reopen_identity_review_acceptance;
 mod reopen_picker_acceptance;
 #[path = "welcome_preview_acceptance_tests.rs"]
 mod welcome_preview_acceptance;
+#[path = "welcome_preview_delivery_tests.rs"]
+mod welcome_preview_delivery;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -341,6 +343,92 @@ fn component(custom_id: &str, values: &[&str]) -> OnboardingJob {
         "data":{"custom_id":custom_id,"component_type":3,"values":values}
     })).unwrap();
     OnboardingJob::Interaction(Box::new(interaction))
+}
+
+fn start_interaction(custom_id: &str, component_type: u8, author: &str, flags: u64) -> Interaction {
+    let guild = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    serde_json::from_value(json!({
+        "application_id":"999", "authorizing_integration_owners":{"0":guild},
+        "id":"333", "token":"mock-callback", "type":3, "version":1,
+        "guild_id":guild, "attachment_size_limit":10485760,
+        "member":{"user":{"id":"44","username":"member","discriminator":"0"},"roles":[],"deaf":false,"mute":false,"flags":0},
+        "message":{"id":"98","channel_id":"12","type":0,"author":{"id":author,"username":"bot","discriminator":"0","bot":true},
+            "content":"","timestamp":"2026-12-04T00:00:00.000000+00:00","edited_timestamp":null,"tts":false,
+            "mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"flags":flags},
+        "data":{"custom_id":custom_id,"component_type":component_type,"values":if component_type == 3 { json!(["find-players"]) } else { json!([]) }}
+    })).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
+async fn start_entry_opens_and_completes_the_private_picker() {
+    use std::sync::atomic::AtomicBool;
+    use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let guild = TWO_STAGING_GUILD_ID;
+        let pending = Arc::new(AtomicBool::new(true));
+        let discord_pending = Arc::clone(&pending);
+        let mock = MockRest::with_responder(move |request| {
+            let path = request.path.strip_prefix("/api/v10").unwrap();
+            let body = match (request.method.as_str(), path) {
+                ("POST", path) if path.ends_with("/callback") => return ScriptedResponse::status(204),
+                ("PATCH", path) if path.ends_with("/messages/@original") => json!({"id":"98"}),
+                ("GET", path) if path.ends_with("/members/44") =>
+                    json!({"user":{"id":"44"},"roles":[],"pending":discord_pending.load(Ordering::Relaxed)}),
+                ("GET", path) if path.ends_with("/roles") => json!([{"id":guild,"permissions":"1024"}]),
+                ("GET", "/channels/10") => {
+                    discord_pending.fetch_xor(true, Ordering::Relaxed);
+                    json!({"id":"10","guild_id":guild,"type":0,"permission_overwrites":[]})
+                }
+                ("GET", path) if path == format!("/guilds/{guild}") => json!({"id":guild,"owner_id":"888"}),
+                _ => panic!("unexpected start-entry request: {} {path}", request.method),
+            };
+            ScriptedResponse::json(200, body)
+        })
+        .await;
+        ensure_crypto_provider();
+        let executor = ActionExecutor::with_proxy("onboarding-test-only-token".into(), Some(mock.origin())).unwrap();
+        let mut settings = vars("session", false);
+        settings.remove("DISCORD_GUILD_ID");
+        let runtime = OnboardingRuntime::new(db.pool.clone(), executor, &settings, guild.parse().unwrap(), 999).unwrap();
+        let metric = |name| {
+            let output = two_bot_core::metrics::global().render(None);
+            output.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().parse::<u64>().unwrap()
+        };
+        let counts = || (metric("two_bot_onboarding_start_opens_total "), metric("two_bot_onboarding_start_completions_total "));
+        let (opens, completions) = counts();
+        let run = |interaction, at| runtime.handle(OnboardingJob::Interaction(Box::new(interaction)), at);
+        let reply = || serde_json::from_slice::<Value>(&replies(&mock).last().unwrap().body).unwrap();
+        let button = start_interaction(START_BUTTON_ID, 2, "999", 0);
+        let mut foreign = button.clone();
+        foreign.guild_id = Some(twilight_model::id::Id::new(22));
+        for refused in [foreign, start_interaction(START_BUTTON_ID, 2, "55", 0), start_interaction(START_BUTTON_ID, 3, "999", 0), start_interaction(START_SESSION_SELECT_ID, 3, "999", 0)] {
+            assert!(!runtime.accepts_interaction(&refused));
+        }
+        run(button.clone(), NOW).await.unwrap();
+        assert!(reply()["content"].as_str().unwrap().contains("Accept the server rules"));
+        assert_eq!(counts(), (opens, completions));
+        pending.store(false, Ordering::Relaxed);
+        let start = mock.requests().len();
+        run(button, NOW + 1).await.unwrap();
+        let defer: Value = serde_json::from_slice(&mock.requests()[start].body).unwrap();
+        assert_eq!(defer["data"]["flags"], 64);
+        assert_eq!(reply()["components"][0]["components"][0]["custom_id"], START_SESSION_SELECT_ID);
+        assert_eq!(counts(), (opens + 1, completions));
+        run(start_interaction(START_SESSION_SELECT_ID, 3, "999", 64), NOW + 2).await.unwrap();
+        assert!(reply()["content"].as_str().unwrap().contains("Accept the server rules"));
+        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 0);
+        run(start_interaction(START_SESSION_SELECT_ID, 3, "999", 64), NOW + 3).await.unwrap();
+        assert!(reply()["content"].as_str().unwrap().contains("<#10>"));
+        assert_eq!(counts(), (opens + 1, completions + 1));
+        assert!(posts(&mock).is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    result.unwrap();
 }
 
 fn posts(mock: &MockRest) -> Vec<RestRequest> {

@@ -17,6 +17,7 @@ import runpy
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +31,8 @@ CHECK_YML = ROOT / ".github/workflows/check.yml"
 DOCS_PREFIX = inputs.DOCS_PREFIX
 RUST, WORKER, PARITY = inputs.RUST, inputs.WORKER, inputs.PARITY
 SUPPLY, DOCS = inputs.SUPPLY, inputs.DOCS
+WORKER_DRIFT_ONLY = inputs.WORKER_DRIFT_ONLY
+FULL_PLAN_EXCEPTIONS = {inputs.NEXTEST, WORKER_DRIFT_ONLY}
 
 
 def jobs(paths):
@@ -361,6 +364,7 @@ class SelectionTests(unittest.TestCase):
                 printed.assert_any_call("db-compat=false")
                 printed.assert_any_call("migrations=false")
                 printed.assert_any_call("workflow-fixtures=true")
+                printed.assert_any_call("worker-drift-only=false")
 
     def test_cli_job_flag_prints_single_value(self):
         with patch.object(inputs, "git_changes", return_value=(["docs/gateway-recovery.md"], [])):
@@ -379,7 +383,7 @@ class SelectionTests(unittest.TestCase):
             with patch("builtins.print") as printed:
                 self.assertEqual(inputs.main(["--base-ref", "a", "--head-ref", "b"]), 0)
                 for job in inputs.OUTPUTS:
-                    printed.assert_any_call(f"{job}={'false' if job == inputs.NEXTEST else 'true'}")
+                    printed.assert_any_call(f"{job}={'false' if job in FULL_PLAN_EXCEPTIONS else 'true'}")
 
     def test_cli_fails_closed_when_diff_is_undecidable(self):
         with patch.object(inputs, "git_changes",
@@ -395,8 +399,26 @@ class SelectionTests(unittest.TestCase):
                       ["docs/guide.md", "unknown/input.bin"]):
             with self.subTest(paths=paths):
                 selection = inputs.workflow_selection(paths, [])
-                self.assertEqual({job for job, selected in selection.items() if selected} - {DOCS},
-                                 set(inputs.OUTPUTS) - {DOCS, inputs.NEXTEST})
+                self.assertEqual({job for job, selected in selection.items() if selected}
+                                 - {DOCS, inputs.FUZZ},
+                                 set(inputs.OUTPUTS) - {DOCS, inputs.FUZZ} - FULL_PLAN_EXCEPTIONS)
+
+    def test_only_plain_rust_source_diffs_select_worker_drift_only(self):
+        rust = "crates/store/src/web.rs"
+        for paths, uncertain, want_worker, want_drift in (
+            ([rust, "src/lib.rs"], [], True, True),
+            ([rust, "wrangler/src/index.ts"], [], True, False),
+            (["wrangler/src/index.ts"], [], True, False),
+            ([rust, "docs/runbook.md"], [], True, False),
+            ([rust, "crates/bot/src/main.rs"], [], True, False),
+            ([rust, "crates/core/src/new_cadence.rs"], [], True, False),
+            ([rust, "crates/core/Cargo.toml"], [], True, False),
+            ([rust], ["crates/store/src/old.rs"], True, False),
+            (["Dockerfile"], [], False, False),
+        ):
+            with self.subTest(paths=paths, uncertain=uncertain):
+                plan = inputs.workflow_selection(paths, uncertain)
+                self.assertEqual((plan[WORKER], plan[WORKER_DRIFT_ONLY]), (want_worker, want_drift))
 
     def test_nextest_follows_only_its_own_inputs(self):
         # The full plan never drags in the 13-minute nextest lane; a change,
@@ -410,6 +432,13 @@ class SelectionTests(unittest.TestCase):
                       ["scripts/ci/test_workflows.py"], ["docs/guide.md"], ["Cargo.lock"]):
             with self.subTest(paths=paths):
                 self.assertFalse(inputs.workflow_selection(paths, [])[inputs.NEXTEST])
+
+    def test_fuzz_crate_exclusions_are_outside_the_locked_dependency_graph(self):
+        lock = tomllib.loads((ROOT / "fuzz/Cargo.lock").read_text())
+        local_packages = {pkg["name"] for pkg in lock["package"] if "source" not in pkg}
+        for crate in inputs.FUZZ_UNRELATED_CRATES:
+            manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
+            self.assertNotIn(manifest["package"]["name"], local_packages)
 
     def test_docs_keeps_real_consumers_and_sql_keeps_migration_lanes(self):
         docs = inputs.workflow_selection(["docs/production-deploy.md"], [])
@@ -451,6 +480,71 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.git("commit", "-qm", label)
         return self.git("rev-parse", "HEAD")
 
+    def select_jobs(self, base, head, merge, **mode):
+        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        output = self.root / ".git/selector-outputs"
+        output.write_text("")
+        env = {**os.environ, "EVENT_NAME": "pull_request", "PR_DRAFT": "true",
+               "FULL_SUITE": "false", "REUSE": "false", "BASE_SHA": base,
+               "HEAD_SHA": head, "MERGE_SHA": merge, "RUNNER_TEMP": str(self.root),
+               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output), **mode}
+        run = subprocess.run(["bash", "-e", "-c", script], cwd=self.root, env=env,
+                             capture_output=True, text=True, timeout=5)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_fuzz_selection_on_git_candidates(self):
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        source = (ROOT / "scripts/job-inputs.py").read_text()
+        selector.write_text(source)
+        base = self.commit("trusted base selector")
+        for relative, expected in (
+            ("fuzz/fuzz_targets/helix_token.rs", "true"),
+            ("fuzz/corpus/helix_token/seed", "true"),
+            ("fuzz/Cargo.toml", "true"),
+            ("crates/music-audio/Cargo.toml", "true"),
+            ("crates/store/migrations/0001_init.sql", "true"),
+            ("crates/sqlx/src/lib.rs", "true"),
+            ("sql/database_roles.sql", "true"),
+            (".github/scripts/install-rust-toolchain.sh", "true"),
+            ("unknown/new-input", "true"),
+            ("scripts/maintenance.py", "false"),
+            ("crates/music-audio/src/lib.rs", "false"),
+        ):
+            with self.subTest(path=relative):
+                self.git("switch", "-q", "--detach", base)
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n")
+                head = self.commit("change one input")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", head, "-m", "candidate")
+                merge = self.git("rev-parse", "HEAD")
+                self.assertEqual(self.select_jobs(base, head, merge)["fuzz"], expected)
+
+        # Unrelated Rust changes still run the other Rust lanes.
+        self.assertEqual(self.select_jobs(base, head, merge)["rust"], "true")
+        for mode in ({"PR_DRAFT": "false"}, {"PR_DRAFT": ""}, {"EVENT_NAME": "schedule"},
+                     {"EVENT_NAME": "workflow_dispatch"}, {"MERGE_SHA": head}):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.select_jobs(base, head, merge, **mode)["fuzz"], "true")
+        self.assertEqual(self.select_jobs(base, head, merge, EVENT_NAME="push", REUSE="true")["fuzz"], "false")
+
+        self.git("switch", "-q", "--detach", base)
+        selector.write_text(source.replace('if __name__ == "__main__":',
+                                           'OUTPUTS = OUTPUTS[:-1]\n\nif __name__ == "__main__":'))
+        legacy = self.commit("base selector without a fuzz output")
+        (self.root / "guide.md").write_text("unrelated docs\n")
+        head = self.commit("unrelated draft")
+        self.git("switch", "-q", "--detach", legacy)
+        self.git("merge", "-q", "--no-ff", head, "-m", "candidate with old base")
+        plan = self.select_jobs(legacy, head, self.git("rev-parse", "HEAD"))
+        self.assertEqual(plan["fuzz"], "true")
+        self.assertEqual(plan["parity"], "false")
+
     def test_mutation_planner_uses_real_selector(self):
         planner = runpy.run_path(str(ROOT / ".github/scripts/mutation_scope.py"))
         path = self.root / "wrangler/src/fixture.ts"
@@ -486,10 +580,160 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.assertCountEqual(changed, ["other.md", "renamed.md"])
         self.assertCountEqual(uncertain, ["guide.md", "alias.md"])
         plan = inputs.workflow_selection(changed, uncertain)
-        self.assertFalse(plan.pop(inputs.NEXTEST))
+        for key in FULL_PLAN_EXCEPTIONS:
+            self.assertFalse(plan.pop(key))
         self.assertTrue(all(plan.values()))
 
-    def test_ready_markdown_pr_uses_the_event_base_selector(self):
+    def test_supply_deferral_is_draft_only_and_bound_to_both_trees(self):
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        selector.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
+        ignore = self.root / ".dockerignore"
+        ignore.write_bytes((ROOT / ".dockerignore").read_bytes())
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.write_text("# offline tool\n")
+        base = self.commit("reviewed selector and Docker exclusions")
+        offline.write_text("# offline tool edit\n")
+        fixture_path = self.root / "scripts/fixtures/soak_evidence_sample.jsonl"
+        fixture_path.parent.mkdir()
+        fixture_path.write_text("{}\n")
+        head = self.commit("offline tool and fixture change")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", head, "-m", "draft candidate")
+        merge = self.git("rev-parse", "HEAD")
+
+        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        check = selector_job.split("id: draft\n", 1)[1].split("\n      - name:", 1)[0]
+        live_check = textwrap.dedent(check.split("run: |\n", 1)[1])
+        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        output = self.root / ".git/job-inputs-outputs"
+        env = {**os.environ, "REUSE": "false", "RUNNER_TEMP": str(self.root),
+               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
+
+        def confirm(response, status="0", number="17"):
+            output.write_text("")
+            gh = ('gh() { [[ "$1" == api && "$2" == "repos/owner/repo/pulls/17" ]] || return 99; '
+                  'printf "%s\\n" "$RESPONSE"; return "$STATUS"; }\n'
+                  'timeout() { [[ "$1" == 10s ]] || return 99; shift; "$@"; }\n')
+            run = subprocess.run(
+                ["bash", "-e", "-c", gh + live_check], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "PR_NUMBER": number, "HEAD_SHA": head, "GITHUB_REPOSITORY": "owner/repo",
+                     "RESPONSE": response, "STATUS": status})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return output.read_text().removeprefix("confirmed=").strip()
+
+        def plan(candidate_base, candidate_head, draft="true", event="pull_request",
+                 full="false", merge_ref=None, confirmed="true"):
+            output.write_text("")
+            run = subprocess.run(
+                ["bash", "-e", "-c", script], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "EVENT_NAME": event, "PR_DRAFT": draft, "FULL_SUITE": full,
+                     "PR_DRAFT_CONFIRMED": confirmed,
+                     "BASE_SHA": candidate_base, "HEAD_SHA": candidate_head,
+                     "MERGE_SHA": merge_ref or self.git("rev-parse", "HEAD")})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        draft = plan(base, head, confirmed=confirm(f"true\t{head}"))
+        self.assertEqual(draft[SUPPLY], "false")
+        for lane in (RUST, WORKER, PARITY, inputs.WORKFLOW_FIXTURES):
+            self.assertEqual(draft[lane], "true")
+        for draft_value, event, full in (("false", "pull_request", "true"),
+                                         ("false", "pull_request", "false"),
+                                         ("", "pull_request", "false"),
+                                         ("True", "pull_request", "false"),
+                                         ("true", "workflow_dispatch", "true"),
+                                         ("true", "push", "true"),
+                                         ("true", "schedule", "true"),
+                                         ("true", "merge_group", "true")):
+            with self.subTest(draft=draft_value, event=event, full=full):
+                self.assertEqual(plan(base, head, draft_value, event, full)[SUPPLY], "true")
+        self.assertEqual(plan(base, head, merge_ref=head)[SUPPLY], "true")
+        # A late draft event may replace the ready event. A closed or ready
+        # PR, moved head, malformed response or failed lookup still scans.
+        for response, status, number in ((f"false\t{head}", "0", "17"),
+                                         (f"true\t{base}", "0", "17"),
+                                         (f"true {head}", "0", "17"),
+                                         (f"true\t{head}", "124", "17"),
+                                         (f"true\t{head}", "0", "/bad")):
+            with self.subTest(response=response, status=status, number=number):
+                self.assertEqual(plan(base, head, confirmed=confirm(response, status, number))[SUPPLY], "true")
+
+        # A merge candidate can appear offline-only while the separately
+        # inventoried head differs in a runtime input. Test the actual head.
+        self.git("switch", "-q", "--detach", head)
+        (self.root / "Cargo.lock").write_text("# altered source lockfile\n")
+        source_with_lock = self.commit("runtime input on head")
+        merge_with_different_source = self.git(
+            "commit-tree", f"{merge}^{{tree}}", "-p", base, "-p", source_with_lock, "-m", "different source")
+        self.git("switch", "-q", "--detach", merge_with_different_source)
+        self.assertEqual(plan(base, source_with_lock)[SUPPLY], "true")
+
+        for path in ("Dockerfile", "crates/music-worker/Dockerfile", ".dockerignore",
+                     "crates/bot/src/main.rs", "crates/music-worker/native-components.json",
+                     "Cargo.lock", "nested/package-lock.json", ".trivyignore.yaml",
+                     ".github/workflows/sbom.yml", "scripts/install-trivy.sh",
+                     "scripts/script_intake.py", "scripts/validate-sbom.py",
+                     "scripts/fixtures/unknown.json"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "--detach", head)
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("changed\n")
+                mixed = self.commit("offline and other inputs")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", mixed, "-m", "mixed draft candidate")
+                self.assertEqual(plan(base, mixed)[SUPPLY], "true")
+
+        for change in ("delete", "rename", "symlink", "mode", "empty"):
+            with self.subTest(change=change):
+                self.git("switch", "-q", "--detach", base)
+                if change == "delete":
+                    offline.unlink()
+                elif change == "rename":
+                    offline.rename(offline.with_name("test_soak_evidence.py"))
+                elif change == "symlink":
+                    offline.unlink()
+                    offline.symlink_to(selector.name)
+                elif change == "mode":
+                    offline.chmod(0o755)
+                self.git("add", "--", "scripts")
+                self.git("commit", "-qm", change, "--allow-empty")
+                ambiguous = self.git("rev-parse", "HEAD")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", ambiguous, "-m", "ambiguous candidate")
+                self.assertEqual(plan(base, ambiguous)[SUPPLY], "true")
+
+    def test_draft_supply_requires_effective_docker_exclusions(self):
+        ignore_text = (ROOT / ".dockerignore").read_bytes()
+        ignore = self.root / ".dockerignore"
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.parent.mkdir()
+        offline.write_text("# offline tool\n")
+        ignore.write_bytes(ignore_text)
+        start = self.commit("known exclusions")
+        for override in (None, "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore",
+                         "negation", "carriage returns"):
+            with self.subTest(override=override):
+                self.git("switch", "-q", "--detach", start)
+                base = start
+                if override is not None:
+                    if override == "negation":
+                        ignore.write_bytes(ignore_text + b"!scripts/soak_evidence.py\n")
+                    elif override == "carriage returns":
+                        ignore.write_bytes(ignore_text.replace(b"\n", b"\r"))
+                    else:
+                        specific = self.root / override
+                        specific.parent.mkdir(parents=True, exist_ok=True)
+                        specific.write_text(".git\n")
+                    base = self.commit("effective Docker ignore changes")
+                offline.write_text("# offline tool changes\n")
+                head = self.commit("offline edit")
+                self.assertEqual(inputs.draft_can_defer_sbom(
+                    self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
+
+    def test_pr_modes_use_the_event_base_selector_for_narrow_plans(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
         path.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
@@ -503,45 +747,49 @@ class GitCandidateSelectionTests(unittest.TestCase):
         worker.parent.mkdir(parents=True)
         worker.write_text("export const active = true;\n")
         mixed_head = self.commit("worker change")
+        self.git("switch", "-qc", "rust", base)
+        rust = self.root / "crates/store/src/fixture.rs"
+        rust.parent.mkdir(parents=True)
+        rust.write_text("pub const ACTIVE: bool = true;\n")
+        rust_head = self.commit("rust source change")
         self.git("switch", "-q", "main")
         self.git("merge", "-q", "--no-ff", head, "-m", "docs candidate")
         merge = self.git("rev-parse", "HEAD")
         self.git("switch", "-q", "--detach", base)
         self.git("merge", "-q", "--no-ff", mixed_head, "-m", "mixed candidate")
         mixed_merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", rust_head, "-m", "rust candidate")
+        rust_merge = self.git("rev-parse", "HEAD")
 
-        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
-        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
-        script = textwrap.dedent(step.split("run: |\n", 1)[1])
-        output = self.root / "outputs"
-        env = {**os.environ, "EVENT_NAME": "pull_request", "FULL_SUITE": "true", "REUSE": "false",
-               "BASE_SHA": base, "RUNNER_TEMP": str(self.root),
-               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
         # A checkout-local copy cannot decide which suites run.
-        for checkout, candidate, candidate_head, expected in (
-            (merge, merge, head, "false"),
-            (merge, head, head, "true"),
-            (mixed_merge, mixed_merge, mixed_head, "true"),
+        for checkout, candidate, candidate_head, full, expected, drift in (
+            (merge, merge, head, "true", "false", "false"),
+            (merge, head, head, "true", "true", "false"),
+            (mixed_merge, mixed_merge, mixed_head, "true", "true", "false"),
+            (rust_merge, rust_merge, rust_head, "true", "true", "false"),
+            (rust_merge, rust_merge, rust_head, "false", "false", "true"),
+            (rust_merge, rust_head, rust_head, "true", "true", "false"),
         ):
-            with self.subTest(candidate=candidate, head=candidate_head):
+            with self.subTest(candidate=candidate, head=candidate_head, full=full):
                 self.git("switch", "-q", "--detach", checkout)
                 path.write_text("raise SystemExit('checkout selector must not run')\n")
-                output.write_text("")
-                run = subprocess.run(["bash", "-e", "-c", script], cwd=self.root,
-                                     env={**env, "MERGE_SHA": candidate, "HEAD_SHA": candidate_head},
-                                     capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                plan = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(plan.pop("full-suite"), expected, run.stdout)
+                plan = self.select_jobs(base, candidate_head, candidate, FULL_SUITE=full, PR_DRAFT="false")
+                self.assertEqual(plan.pop("full-suite"), expected)
                 self.assertEqual(tuple(plan), inputs.OUTPUTS)
-                for lane in (RUST, WORKER, SUPPLY, inputs.MIGRATIONS, inputs.DB_COMPAT,
-                             inputs.WORKFLOW_FIXTURES):
-                    self.assertEqual(plan[lane], expected, run.stdout)
+                self.assertEqual(plan[inputs.FUZZ], "true")
+                self.assertEqual(plan[WORKER_DRIFT_ONLY], drift, plan)
+                for lane in (RUST, WORKER, SUPPLY, inputs.WORKFLOW_FIXTURES):
+                    self.assertEqual(plan[lane], "true" if drift == "true" else expected, lane)
+                for lane in (inputs.MIGRATIONS, inputs.DB_COMPAT):
+                    self.assertEqual(plan[lane], expected, lane)
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
         guide.write_text("original")
-        common = self.commit("common")
+        event_base = self.commit("event base")
+        guide.write_text("main advance shared with topic")
+        prior = self.commit("shared advance after event base")
         self.git("switch", "-qc", "topic")
         guide.write_text("edited")
         head = self.commit("docs change")
@@ -549,25 +797,59 @@ class GitCandidateSelectionTests(unittest.TestCase):
         migration = self.root / "crates/store/migrations/0500_fixture.sql"
         migration.parent.mkdir(parents=True)
         migration.write_text("-- fixture\n")
-        base = self.commit("migration on base")
+        candidate_base = self.commit("migration on candidate base")
         self.git("merge", "-q", "--no-ff", "topic", "-m", "candidate")
         merge = self.git("rev-parse", "HEAD")
-        changed, uncertain = inputs.git_changes(common, merge, self.root)
+        changed, uncertain = inputs.git_changes(prior, merge, self.root)
         self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.DB_COMPAT])
+        self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.FUZZ])
+        # Until the trusted event-base selector can verify a pair, the workflow
+        # falls back to the full plan, which also includes database compatibility.
+        with self.assertRaises(inputs.JobInputsError):
+            inputs.pr_comparison(self.root, event_base, head, merge)
 
-        # Exercise the actual identity check before the build and database work.
-        script = (ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+        # Exercise the actual identity and prior revision checks without building
+        # Rust or running the disposable database.
+        script = ((ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+                  + '\nprintf "%s\\n" "$prior_sha"\n')
         env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
-               "GITHUB_SHA": merge, "PR_BASE_SHA": base, "PR_HEAD_SHA": head}
-        for ref, expected in ((merge, 0), (head, 1)):
-            with self.subTest(ref=ref):
+               "GITHUB_SHA": merge, "PR_BASE_SHA": candidate_base, "PR_HEAD_SHA": head}
+        tree = self.git("rev-parse", f"{merge}^{{tree}}")
+        alternate = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                             "-m", "different candidate with the same parents")
+        advanced = self.git("commit-tree", tree, "-p", candidate_base, "-m", "newer main")
+        octopus = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                           "-p", event_base, "-m", "extra parent")
+        reversed_merge = self.git("commit-tree", tree, "-p", head, "-p", candidate_base,
+                                  "-m", "merge from the other side")
+        ambiguous = self.git("commit-tree", tree, "-p", merge, "-p", reversed_merge,
+                             "-m", "candidate with two merge bases")
+        wrong_candidate = "requires the exact two-parent candidate"
+        invalid_base = "requires the event base to be an ancestor"
+        for case, ref, overrides, failure in (
+            ("exact event base", merge, {}, None),
+            ("base advanced", merge, {"PR_BASE_SHA": event_base}, None),
+            ("wrong checkout", alternate, {}, wrong_candidate),
+            ("wrong head", merge, {"PR_HEAD_SHA": prior}, wrong_candidate),
+            ("unrelated base", merge, {"PR_BASE_SHA": head}, invalid_base),
+            ("rewound base", merge, {"PR_BASE_SHA": advanced}, invalid_base),
+            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, invalid_base),
+            ("non-merge candidate", head, {"GITHUB_SHA": head}, wrong_candidate),
+            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, wrong_candidate),
+            ("multiple merge bases", ambiguous, {"GITHUB_SHA": ambiguous, "PR_HEAD_SHA": reversed_merge},
+             "requires a unique merge base"),
+        ):
+            with self.subTest(case=case):
                 self.git("switch", "-q", "--detach", ref)
                 run = subprocess.run(["bash", "-c", script], cwd=self.root,
-                                     env=env, capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                self.assertEqual(migration.is_file(), expected == 0)
-                if expected:
-                    self.assertIn("checkout does not match the PR event merge", run.stderr)
+                                     env={**env, **overrides}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                if failure:
+                    self.assertIn(failure, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.stdout, f"{prior}\n")
+                    self.assertTrue(migration.is_file())
 
 
 class DocsIndexWiringTests(unittest.TestCase):
@@ -725,6 +1007,20 @@ class ReaderCoverageTests(unittest.TestCase):
             with self.subTest(doc=literal):
                 self.assertEqual(inputs.classify(literal), {WORKER}, literal)
 
+    def test_wrangler_rust_reads_keep_the_npm_suite(self):
+        readers = set()
+        for test_path in (ROOT / "wrangler/test").rglob("*.ts"):
+            for line in test_path.read_text().splitlines():
+                if not line.lstrip().startswith(("//", "*")):
+                    readers.update(re.findall(
+                        r"""["'`](?:\.\./)*((?:crates|src)/[\w./-]+\.rs)["'`]""", line))
+        self.assertIn("crates/bot/src/server.rs", readers)
+        for path in sorted(readers):
+            with self.subTest(path=path):
+                plan = inputs.workflow_selection([path], [])
+                self.assertTrue(plan[WORKER])
+                self.assertFalse(plan[WORKER_DRIFT_ONLY])
+
     def test_soak_docs_reach_rust(self):
         for literal in ("docs/soak-checklist.json", "docs/soak-checklist.md",
                         "docs/parity.md"):
@@ -794,7 +1090,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
     def test_consumer_jobs_wait_on_selector(self):
         for job in ("check", "rust-tests", "coverage-plan", "coverage-shard",
                     "patch-coverage", "ignored-db-stores",
-                    "ignored-db-runtime", "community-db", "feeds-db",
+                    "ignored-db-runtime", "community-db",
                     "worker", "supply-chain", "ci-ok",
                     "fuzz-compile"):
             head = self.text.split(f"\n  {job}:")[1].split("steps:", 1)[0]
@@ -828,7 +1124,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
                     "parity-docs", "community-db",
-                    "feeds-db", "moderation-db", "fuzz-compile"):
+                    "moderation-db", "fuzz-compile"):
             self.assertIn(job, head)
         body = self.text.split("\n  ci-ok:")[1]
         self.assertIn("SUPPLY_SELECTED", body)
@@ -847,24 +1143,27 @@ class WorkflowSurfaceTests(unittest.TestCase):
         # level (a `paths:` filter or job-level selector `if:` would strand
         # the gate). Fast-pass is per-step so the check always reports.
         head = self.text.split("\n  worker:")[1].split("steps:", 1)[0]
-        self.assertIn("always()", head)
+        # `!cancelled()` (cheap-gates-first, #3210) keeps the job running
+        # after failed or skipped needs, exactly as `always()` did, while
+        # letting a superseded run stop.
+        self.assertTrue("always()" in head or "!cancelled()" in head, head)
         self.assertNotIn("outputs.worker != 'false'", head,
                          "worker must not skip at the job level")
 
     def test_worker_fast_pass_and_selector_guard(self):
-        body = self.text.split("\n  worker:")[1]
+        body = self.job_text(self.text, "worker")
         self.assertIn("Docs/asset-only fast pass", body)
         self.assertIn("needs.job-inputs.outputs.worker == 'false'", body)
         self.assertIn("require job inputs selection to pass", body)
-        self.assertIn("needs.job-inputs.result != 'success'", body)
+        self.assertIn("${{ needs.job-inputs.result }}", body)
 
     def test_worker_heavy_steps_are_gated(self):
-        body = self.text.split("\n  worker:")[1]
-        # setup-node, npm ci/typecheck/test, env bindings, verifications.
+        body = self.job_text(self.text, "worker")
+        # Env bindings and offline verifications keep their Worker-only guard.
         gated = [line for line in body.splitlines()
                  if "needs.job-inputs.outputs.worker != 'false'" in line]
-        self.assertGreaterEqual(len(gated), 10,
-                                "every heavy worker step needs the selector guard")
+        self.assertGreaterEqual(len(gated), 9,
+                                "the offline verifications keep their selector guard")
 
     def test_staging_rollout_suite_stays_unconditional(self):
         # The offline suite pins its worker step with no `if:`
@@ -987,10 +1286,8 @@ class WorkflowSurfaceTests(unittest.TestCase):
         self.assertIn("coverage-shard", merge)
 
     def test_fuzz_compile_lane_skips_at_the_job_level(self):
-        # Compile-only libFuzzer lane follows the same rust selector as the
-        # test lanes; ci-ok only accepts its skip when rust was deselected.
         head = self.job_text(self.text, "fuzz-compile").split("\n    steps:\n", 1)[0]
-        self.assertIn(f"\n    {self.LANE_GUARD}\n", head)
+        self.assertIn("\n    if: needs.job-inputs.outputs.fuzz != 'false'\n", head)
         self.assertIn("job-inputs", head)
         body = self.job_text(self.text, "fuzz-compile")
         self.assertIn("fuzz build", body)
@@ -1046,6 +1343,7 @@ class VoiceSelectionTest(unittest.TestCase):
             "tests/voice_templates/corpus.json",
             "Cargo.lock",
             "scripts/staging_voice_synthetic.py",
+            "scripts/staging_voice_smoke.py",
             "scripts/test_staging_voice_synthetic_dry_run_acceptance.py",
             "scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py",
             "scripts/test_staging_voice_synthetic_owned_room_acceptance.py",

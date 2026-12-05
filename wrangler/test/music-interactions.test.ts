@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
-import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, UNAVAILABLE } from "../src/music/guild.ts";
+import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
@@ -14,6 +15,8 @@ import { REQUEST_ID_HEADER } from "../src/request-id.ts";
 const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["100000000000000001", "200000000000000001", "200000000000000002",
   "300000000000000001", "400000000000000001", "500000000000000001", "600000000000000001", "700000000000000001"];
 const ID = "twm:k3v9q2m7x4c8b1n5z6w0:41:pause";
+const MARKER = ID.split(":")[1]!;
+const LYRICS_ID = ID.replace(":pause", ":lyrics");
 const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
 const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
@@ -27,13 +30,16 @@ test("custom_id decoding matches music-core's Control::parse fixture", () => {
   for (const id of [...fixture.invalid, 42]) assert.equal(control(id), undefined, id);
 });
 
-async function endpoint(t: TestContext, outcome: () => Promise<string | null> = async () => null) {
+async function endpoint(t: TestContext, outcome: () => ReturnType<MusicBot["press"]> = async () => null) {
   const keys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
   const [presses, pending, deliveries] = [[] as Press[], [] as Promise<unknown>[], [] as string[][]];
   const fetch = t.mock.method(globalThis, "fetch", async () => status(503)());
   const env = {
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_APP_1: APP, MUSIC_BOT_PUBKEY_1: hex(await crypto.subtle.exportKey("raw", keys.publicKey)),
-    GUILD_MUSIC: { getByName: (name: string) => ({ press: (press: Press) => (assert.equal(name, GUILD), presses.push(press), outcome()) }) },
+    GUILD_MUSIC: { getByName: (name: string) => ({
+      press: (press: Press) => (assert.equal(name, GUILD), presses.push(press), outcome()),
+      lyricView: async (press: Press, token: string) => { assert.equal(token, TOKEN); presses.push(press); },
+    }) },
     DISCORD_FOLLOWUPS: { deliver: async (...args: string[]) => (deliveries.push(args), true) },
   } as unknown as InteractionEnv;
   const send = async (payload: unknown, { path = "/interactions/1", time = Date.now(), tamper = false, settle = true } = {}) => {
@@ -56,6 +62,19 @@ const click = (overrides: Record<string, unknown> = {}) => ({
 });
 
 const PING = { type: 1, application_id: APP };
+
+test("Lyrics is flag-gated and defers a private reply before the session reads playback", async (t) => {
+  const { send, env, presses } = await endpoint(t);
+  const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
+  const unavailable = (await send(payload)).json;
+  assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
+    embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
+  assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
+  assert.equal(presses.length, 0);
+  env.TWO_MUSIC_LYRICS_ENABLED = "1";
+  assert.deepEqual((await send(payload)).json, { type: 5, data: { flags: 64 } });
+  assert.equal(presses[0]?.customId, LYRICS_ID);
+});
 
 test("only a signed, fresh, prompt request to a pooled identity's endpoint is answered", async (t) => {
   const { send, presses, env } = await endpoint(t);
@@ -91,6 +110,12 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
+  answers.push(204);
+  assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
+  const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;
+  assert.deepEqual([method, url], ["PATCH", `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`]);
+  assert.doesNotMatch(String(body), /lrclib/i);
+  assert.deepEqual(JSON.parse(String(body)), { embeds: [{ description: "Fixture line" }], allowed_mentions: { parse: [] } });
 });
 
 test("Discord relay refuses unsafe path inputs and returns a bounded transport failure", async (t) => {
@@ -106,7 +131,7 @@ test("Discord relay refuses unsafe path inputs and returns a bounded transport f
   assert.equal(calls.mock.callCount(), 1);
 });
 
-test("signed card presses ACK first and hand refusals to RPC without a Worker fetch", async (t) => {
+test("signed card presses ACK first and hand results to RPC without a Worker fetch", async (t) => {
   const log = t.mock.method(console, "warn", () => {});
   let resolve: (value: string | null) => void = () => {};
   const { send, presses, deliveries, pending, fetch } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
@@ -128,6 +153,10 @@ test("signed card presses ACK first and hand refusals to RPC without a Worker fe
   assert.equal(failed.fetch.mock.callCount(), 0);
   refused.env.DISCORD_FOLLOWUPS.deliver = async () => { throw Error(`RPC failed for ${TOKEN}`); };
   await refused.send(click());
+  const saved = await endpoint(t, async () => ({ message: "Saved to your favorites." }));
+  await saved.send(click());
+  assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Saved to your favorites."]]);
+  assert.equal(saved.fetch.mock.callCount(), 0);
   const logged = [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID })];
   assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged, logged,
     [JSON.stringify({ event: "music_followup_failed", request_id: REQUEST_ID })]]);
@@ -187,7 +216,7 @@ test("a foreign or malformed press is refused at once without reaching the sessi
   assert.equal(presses.length, 0);
 });
 
-function guild(t: TestContext, voice: () => Response) {
+function guild(t: TestContext, voice: () => Response, overrides?: Partial<MusicEnv>) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const [forwarded, lookups] = [[] as [number, Press][], [] as [string, string | null][]];
@@ -197,19 +226,60 @@ function guild(t: TestContext, voice: () => Response) {
     return { toArray: () => rows, one: () => rows[0] };
   };
   const env = { MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-1", GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
-    MUSIC_BOT: { getByName: () => ({ press: async (epoch: number, press: Press) => (forwarded.push([epoch, press]), null) }) } } as unknown as MusicEnv;
-  const state = { storage: { sql: { exec }, getAlarm: async () => null, setAlarm: async () => {} }, id: { equals: (other: { name: string }) => other.name === GUILD } };
-  return { music: new GuildMusic(state as unknown as DurableObjectState, env), forwarded, lookups };
+    MUSIC_BOT: { getByName: () => ({ press: async (epoch: number, press: Press) => (forwarded.push([epoch, press]), null) }) },
+    ...overrides } as unknown as MusicEnv;
+  const pending: Promise<unknown>[] = [];
+  const state = { storage: { sql: { exec }, getAlarm: async () => null, setAlarm: async () => {} },
+    id: { equals: (other: { name: string }) => other.name === GUILD }, waitUntil: (p: Promise<unknown>) => pending.push(p) };
+  return { music: new GuildMusic(state as unknown as DurableObjectState, env), forwarded, lookups, pending };
 }
+
+test("GuildMusic follows a live lyrics card, rejects a mismatched message and ignores replay", { timeout: 5_000 }, async (t) => {
+  const track = "01234567-abcd-0000-0000-000000000001";
+  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
+    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const playback = () => Response.json({ current: track, position_ms: 0 });
+  const edits: string[] = [];
+  const firstLine = Promise.withResolvers<void>();
+  const { music, lookups, pending } = guild(t, () => Response.json(lyrics), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
+    MUSIC_BOT: { getByName: () => ({ command: playback, lyricPosition: playback }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: { editLyrics: async (_app: string, _token: string, text: string) => {
+      edits.push(text);
+      if (text === "**Now** Opening") firstLine.resolve();
+      return true;
+    } } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
+  });
+  const press = { ...PRESS, customId: LYRICS_ID };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  await music.lyricView({ ...press, id: "700000000000000002", message: OTHER }, TOKEN);
+  assert.deepEqual(edits, [ENDED]);
+  assert.equal(lookups.length, 0);
+  await music.lyricView(press, TOKEN);
+  await music.lyricView(press, TOKEN);
+  assert.equal(pending.length, 1);
+  await Promise.race([firstLine.promise, ...pending]);
+  assert.deepEqual(edits, [ENDED, "**Now** Opening"]);
+  await music.release(1, 1);
+  await Promise.all(pending);
+  assert.deepEqual(edits, [ENDED, "**Now** Opening", "Playback moved on. Press Lyrics on the card for the current song."]);
+  assert.equal(lookups.length, 1);
+});
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
   let next = 1n; // each press is a new interaction
   const fresh = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), ...change });
-  const voice = { status: 200, channel: CHANNEL, during: () => {} };
+  const voice = { status: 200, channel: CHANNEL, member: USER, during: () => {} };
   const { music, forwarded, lookups } = guild(t, () => (voice.during(), voice.status === 200)
-    ? Response.json({ channel_id: voice.channel }) : status(voice.status)());
+    ? Response.json({ user_id: voice.member, channel_id: voice.channel }) : status(voice.status)());
   assert.equal(await music.press(fresh()), ENDED); // no session yet
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
+  assert.equal(await music.press(fresh()), STALE); // the card has not been posted
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  assert.equal(await music.press(fresh({ message: OTHER })), STALE);
   assert.equal(await music.press(fresh({ channel: OTHER })), ENDED); // a card from another channel
   assert.equal(await music.press(fresh({ identity: 2 })), ENDED);
   assert.equal(lookups.length, 0);
@@ -224,6 +294,9 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
     Object.assign(voice, { status: code, channel });
     assert.equal(await music.press(fresh()), refusal);
   }
+  Object.assign(voice, { status: 200, channel: CHANNEL, member: OTHER });
+  assert.equal(await music.press(fresh()), NOT_LISTENING);
+  voice.member = USER;
   await assert.rejects(music.press(fresh({ guild: "100000000000000002" })), /invalid guild/);
   // The lease lapses while Discord answers the voice lookup: the old process is never reached.
   const time = { now: Date.now() };
@@ -239,7 +312,7 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
 
 function bot(answer: () => Response, phase = "running", running = true, stopped = 0) {
   const sent: Request[] = [];
-  const session = { guild: GUILD, channel: CHANNEL, identity: 1, epoch: 3, key: "ab".repeat(16), phase };
+  const session = { guild: GUILD, channel: CHANNEL, identity: 1, epoch: 3, key: "ab".repeat(16), phase, cardMarker: MARKER };
   const port = { fetch: async (url: string, init: RequestInit) => (sent.push(new Request(url, init)), answer()) };
   const container = { running, getTcpPort: (number: number) => (assert.equal(number, 8080), port) };
   const instance = Object.assign(Object.create(MusicBot.prototype), { stopped, defaultPort: 8080, ctx: { container, storage: { get: async () => session } },
@@ -252,7 +325,7 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   assert.equal(await applied.instance.press(3, PRESS, LIVE), null);
   const [request] = applied.sent;
   assert.deepEqual([request!.url, request!.headers.get("x-music-session")], ["http://music/control", "ab".repeat(16)]);
-  assert.deepEqual(await request!.json(), PRESS);
+  assert.deepEqual(await request!.json(), { action: "card", revision: "41", button: "pause" });
   assert.equal(await applied.instance.press(2, PRESS, LIVE), ENDED);
   // Starting, exited, or a stop of this epoch under way: nothing is sent.
   for (const ended of [bot(status(204), "starting"), bot(status(204), "running", false), bot(status(204), "running", true, 3)]) {
@@ -260,9 +333,75 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
     assert.equal(ended.sent.length, 0);
   }
   assert.equal(await bot(status(204)).instance.press(3, PRESS, Date.now()), ENDED); // the lease lapsed during the hand-off
-  assert.equal(await bot(() => Response.json({ refusal: "dj" })).instance.press(3, PRESS, LIVE), "Only a DJ can do that.");
-  // Only a known code from a small body maps to text; the container's own words never reach the clicker.
+  assert.equal(await bot(status(412)).instance.press(3, PRESS, LIVE), "This card is out of date. Use the newest one.");
+  const previous = { ...PRESS, customId: ID.replace("pause", "previous") };
+  assert.equal(await bot(status(409)).instance.press(3, previous, LIVE), "The previous track is unavailable.");
+  assert.equal(await applied.instance.press(3, { ...PRESS, customId: ID.replace(MARKER, "0".repeat(20)) }, LIVE),
+    "This card is out of date. Use the newest one.");
+  // The container's own error text never reaches the clicker.
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
   ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
+});
+
+test("card buttons use the typed player command and Favorite saves the selected track", async () => {
+  const recording = "10000000-0000-4000-8000-000000000001";
+  const playing = bot(() => Response.json({ recording_mbid: recording }));
+  const key = Buffer.alloc(32, 1);
+  const writes: Request[] = [];
+  Object.assign(playing.instance, { env: {
+    MUSIC_CONTROL_HMAC: key.toString("hex"),
+    TWO_BOT: { fetch: async (request: Request) => {
+      writes.push(request);
+      const { pathname, search } = new URL(request.url);
+      const length = (value: number) => {
+        const bytes = Buffer.alloc(8);
+        bytes.writeBigUInt64BE(BigInt(value));
+        return bytes;
+      };
+      const time = Number(request.headers.get("x-music-timestamp"));
+      assert.ok(Math.abs(Math.floor(Date.now() / 1000) - time) <= 60);
+      const nonce = request.headers.get("x-music-nonce") ?? "";
+      assert.match(nonce, /^[0-9a-f]{32}$/);
+      const mac = createHmac("sha256", key).update("two-music-control-v1\x02");
+      for (const field of [request.method, pathname + search]) mac.update(length(Buffer.byteLength(field))).update(field);
+      const digest = createHash("sha256").update(Buffer.from(await request.clone().arrayBuffer())).digest();
+      mac.update(digest).update(length(time)).update(Buffer.from(nonce, "hex"));
+      assert.equal(request.headers.get("x-music-signature"), mac.digest("hex"));
+      return status(204)();
+    } },
+  } });
+  const favorite = { ...PRESS, customId: ID.replace("pause", "favorite") };
+  assert.deepEqual(await playing.instance.press(3, favorite, LIVE), { message: "Saved to your favorites." });
+  assert.equal(writes.length, 1);
+  assert.equal(new URL(writes[0]!.url).pathname, "/internal/music/favorite");
+  assert.deepEqual(await writes[0]!.json(), {
+    guild_id: GUILD, user_id: USER, recording_mbid: recording, interaction_id: PRESS_ID, action: "add",
+  });
+  assert.deepEqual(await playing.sent[0]!.json(), { action: "card", revision: "41", button: "favorite" });
+  Object.assign(playing.instance.env.TWO_BOT!, { fetch: async () => status(409)() });
+  assert.equal(await playing.instance.press(3, favorite, LIVE), "Couldn't confirm that your favorite was saved.");
+  assert.equal(await bot(status(204)).instance.press(3, favorite, LIVE), UNAVAILABLE);
+});
+
+test("queue replies stay private and validate the player readback", async (t) => {
+  const queue = { ...PRESS, customId: ID.replace("pause", "queue") };
+  const empty = bot(() => Response.json({ count: 0, upcoming: [] }));
+  Object.assign(empty.instance, { env: {} });
+  assert.deepEqual(await empty.instance.press(3, queue, LIVE), { message: "The queue is empty." });
+  const invalid = bot(() => Response.json({ count: 1, upcoming: ["invalid"] }));
+  Object.assign(invalid.instance, { env: {} });
+  assert.equal(await invalid.instance.press(3, queue, LIVE), UNAVAILABLE);
+  const recordings = Array.from({ length: 5 }, (_, i) => `10000000-0000-4000-8000-00000000000${i + 1}`);
+  const full = bot(() => Response.json({ count: 101, upcoming: recordings }));
+  Object.assign(full.instance, { env: { NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture" } });
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    const mbid = url.pathname.split("/").at(-1) ?? "";
+    const index = recordings.indexOf(mbid);
+    assert.notEqual(index, -1);
+    return Response.json({ mbid, title: `*Track ${index + 1}*\nname`, artist: "Artist" });
+  });
+  const reply = await full.instance.press(3, queue, LIVE);
+  assert.deepEqual(reply, { message: ["101 queued", ...recordings.map((_, i) => `${i + 1}. \\*Track ${i + 1}\\* name`),
+    "Use /music queue to see the rest."].join("\n") });
 });

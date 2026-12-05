@@ -1,24 +1,17 @@
 #!/usr/bin/env node
 'use strict';
 
-// release-please parses every commit on main with a strict conventional-commits
-// parser. A message the parser rejects is dropped from the release notes (and
-// from the version bump) with only a debug-level log line, and the run still
-// succeeds. This guard runs the same library code over the same text and
-// fails instead, in two places (docs/releases.md, "Unparseable commits"):
+// This guard checks commit messages with release-please's strict
+// Conventional Commits parser and fails when the parser rejects a message.
 //
 //   pr     the squash commit the PR will become (title + body). Runs in the
 //          required `pr-lint` job, so a body that would be dropped never merges.
-//   range  the commits since the last release tag. Runs in the release
-//          workflow before the release PR is regenerated, so a commit that
-//          reached main anyway (a body edited at merge time) fails the run.
-//          release-please parses the body of the PR that introduced each
-//          commit (a BEGIN_COMMIT_OVERRIDE section replaces the commit
-//          message), so range mode reads those bodies too when GH_REPO is set.
+//   range  the commits since the last release tag. When GH_REPO is set, also
+//          reads the PR bodies for BEGIN_COMMIT_OVERRIDE sections.
 //
-// Needs release-please@17.6.0 resolvable through NODE_PATH, the version the
-// pinned release action bundles. Writes nothing. `pr` mode needs no token;
-// `range` mode reads PR bodies through `gh api` (GH_REPO, GH_TOKEN).
+// Loads the parser pinned in scripts/fixtures/commit-parser through NODE_PATH.
+// `pr` mode needs no token. `range` mode reads PR bodies through `gh api`
+// using GH_REPO and GH_TOKEN.
 
 const fs = require('node:fs');
 const path = require('node:path');

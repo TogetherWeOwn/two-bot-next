@@ -1,27 +1,24 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
-import type { Press } from "./interactions.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
+import { lyricsEnabled } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
 import { nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
-import { playbackReport } from "./listen.ts";
+import { listenMetadata, playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
-const REFUSALS = new Map<unknown, string>([
-  ["stale", "This card is out of date. Use the newest one."],
-  ["dj", "Only a DJ can do that."],
-  ["vote", "Your vote to skip is counted."],
-]);
+const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
 
-type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
+type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true };
 
@@ -91,7 +88,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
-  async launch(session: Session & { qualification?: true }): Promise<void> {
+  async launch(session: Session): Promise<void> {
     if (this.admitting) throw Error("launch already in progress");
     this.admitting = true;
     try { await MusicBot.#launch(this, session); }
@@ -135,7 +132,7 @@ export class MusicBot extends Container<MusicEnv> {
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
         ...nntune,
-        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : {}),
+        ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
     });
     bot.launching = run.catch(() => {});
@@ -185,6 +182,12 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#playerCommand(this, room, member, valid, expires);
   }
 
+  /** Read the clock of the same running lease after a lyrics view was admitted. */
+  async lyricPosition(room: Session, expires: number): Promise<Response> {
+    if (!lyricsEnabled(this.env) || expires > Date.now() + 3_000) return new Response(null, { status: 404 });
+    return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
+  }
+
   static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
@@ -206,10 +209,17 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    return MusicBot.#sendCommand(bot, room, command, expires);
+  }
+
+  static async #sendCommand(bot: MusicBot, room: Session, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
-    if (remaining <= 0) return reject(408);
-    if (!session || !container || !live(session)) return reject(409);
+    if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
+    const container = bot.ctx.container;
+    if (!session || !container?.running || session.phase !== "running" || session.qualification
+      || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
+      || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
     return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
@@ -291,29 +301,62 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /**
-   * Hands a voice-checked press to this epoch's running process. 204 means it applied and
-   * the card edit shows the result; 200 carries a `{refusal}` code to show the clicker.
-   */
-  async press(epoch: number, press: Press, expires: number): Promise<string | null> {
+  /** Hands a voice-checked press to this epoch's running process. */
+  async press(epoch: number, press: Press, expires: number): Promise<PressResult> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
     // A lease that lapsed during the hand-off may not have been reaped yet.
-    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running || Date.now() >= expires) return ENDED;
+    const button = control(press.customId);
+    const deadline = Math.min(expires, Date.now() + 10_000);
+    const remaining = deadline - Date.now();
+    if (session?.epoch !== epoch || session.phase !== "running" || session.qualification || this.stopped >= epoch
+      || !container?.running || remaining <= 0) return ENDED;
+    if (!button || button.marker !== session.cardMarker) return STALE;
+    const signal = AbortSignal.timeout(remaining);
     try {
       // Straight to the running process's port: containerFetch would start a stopped container.
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
-        method: "POST", signal: AbortSignal.timeout(10_000),
-        headers: { "content-type": "application/json", "x-music-session": session.key },
-        body: JSON.stringify(press),
+        method: "POST", signal,
+        headers: { "content-type": "application/json", "x-music-session": session.key, "x-music-command-expires": String(deadline) },
+        body: JSON.stringify({ action: "card", revision: button.revision, button: button.action }),
       });
-      if (response.status === 204) return (await response.body?.cancel(), null);
-      const body = response.status === 200 ? await boundedBody(response, 256) : (await response.body?.cancel(), undefined);
-      // The container names a refusal; only Worker-owned text reaches the clicker.
-      return REFUSALS.get(JSON.parse(new TextDecoder().decode(body))?.refusal) ?? UNAVAILABLE;
+      const read = button.action === "favorite" || button.action === "queue";
+      if (response.status !== 200 || !read) {
+        void response.body?.cancel().catch(() => {});
+        if (response.status === 412) return STALE;
+        if (response.status === 410) return ENDED;
+        if (response.status === 409 && button.action === "previous") return "The previous track is unavailable.";
+        return response.status === 204 && !read ? null : UNAVAILABLE;
+      }
+      const body = await boundedBody(response, 1024, signal);
+      if (!body) return UNAVAILABLE;
+      const result = JSON.parse(new TextDecoder().decode(body));
+      if (button.action === "queue") return await MusicBot.#queueReply(this.env, result, signal);
+      const recording = result?.recording_mbid;
+      const callback = this.env.TWO_BOT;
+      if (typeof recording !== "string" || !RECORDING.test(recording) || !callback || signal.aborted) return UNAVAILABLE;
+      const saved = await readback({ callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" }, "favorite", {
+        guild_id: session.guild, user_id: press.user, recording_mbid: recording, interaction_id: press.id, action: "add",
+      }, signal);
+      void saved.body?.cancel().catch(() => {});
+      return saved.status === 204 ? { message: "Saved to your favorites." } : "Couldn't confirm that your favorite was saved.";
     } catch {
       return UNAVAILABLE;
     }
+  }
+
+  static async #queueReply(env: MusicEnv, result: { count: number; upcoming: unknown }, signal: AbortSignal): Promise<PressResult> {
+    const { count, upcoming } = result;
+    if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(upcoming)
+      || upcoming.length !== Math.min(count, 5) || upcoming.some((id) => typeof id !== "string" || !RECORDING.test(id))) return UNAVAILABLE;
+    if (!count) return { message: "The queue is empty." };
+    const tracks = await Promise.all(upcoming.map(async (id: string, index) => {
+      const track = await listenMetadata(env, id, signal).catch(() => undefined);
+      const title = track?.track.track_name.replace(/\s+/gu, " ").trim().slice(0, 100) || "Unknown track";
+      return `${index + 1}. ${title.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&")}`;
+    }));
+    return signal.aborted ? UNAVAILABLE
+      : { message: [`${count} queued`, ...tracks, ...(count > tracks.length ? ["Use /music queue to see the rest."] : [])].join("\n") };
   }
 
   /** The container supplies a selected candidate bound to its launch. */

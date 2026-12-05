@@ -240,8 +240,8 @@ is not authoritative absence — never repost to "fix" it.
 - Tests and diagnostics never touch staging or production data: DB tests
   run only against disposable test databases
   (`TWO_TEST_DATABASE_URL=...agent_test@agent-testdb...`, ignored by
-  default, executed by the `feeds db check` CI job), and the `two-bot
-  commands diff` / `preflight` surfaces are read-only unless `publish`
+  default, executed by the required `core-feeds_store` coverage leg), and the
+  `two-bot commands diff` / `preflight` surfaces are read-only unless `publish`
   receives an explicit `--apply` (`crates/bot/src/commands_cli.rs:19-30`,
   `crates/bot/src/preflight.rs:32-42`).
 
@@ -359,8 +359,8 @@ Committed tests behind this guide (all offline except where noted):
 - `crates/core/tests/feeds_connector.rs` — pinned-request/body policy
   without sockets.
 - `crates/core/tests/feeds_store.rs` — migration coexistence, fencing
-  (ignored by default; `feeds db check` CI job runs them against its
-  disposable Postgres service).
+  (ignored by default; the required `core-feeds_store` coverage leg runs them
+  against its disposable Postgres service).
 - `crates/bot/src/feed_jobs_tests.rs` — managed-poller journeys on REST
   doubles and disposable databases, plus non-ignored deadline tests.
 - `crates/core/tests/reference_docs.rs` — pins `docs/configuration.md`

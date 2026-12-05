@@ -54,6 +54,9 @@ FULL_LEGS = [
             "cargo llvm-cov --workspace --lib --bins --tests "
             "--features two-bot-core/db --locked --no-fail-fast "
             "--no-report -- --ignored --test-threads=1 --skip regenerate_reference_docs "
+            "--skip feed_crud_audit_scope_and_timestamp_roundtrip "
+            "--skip concurrent_claims_lease_takeover_and_stale_owner_fencing "
+            "--skip mock_delivery_crash_reconciliation_restart_and_overflow "
             "--skip flags_are_guild_scoped_half_open_deduplicated_and_activity_protected "
             "--skip list_is_guild_scoped_selector_shaped_and_read_only "
             "--skip claim_is_owned_once_then_in_flight "
@@ -244,10 +247,21 @@ FULL_LEGS = [
     },
 ]
 
-# Minimal always-on set for docs-only / no-crate changes: both workspace
-# sweeps, which gate every Rust run. Dedicated core/discord/cutover legs stay out so leaf-crate
-# changes select no dedicated legs (acceptance contract).
-ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
+SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
+# Keep the guarded feeds, moderation and cutover inventories required even
+# in focused plans, matching their former standalone runs.
+ALWAYS_ON_LEGS = [
+    *SWEEP_LEGS,
+    "core-feeds_store",
+    "core-stream_live_store",
+    "cutover-legacy_verify_db",
+    "cutover-legacy_tls_fence",
+    "cutover-staging_migrate_db",
+    "cutover-raid_list_db",
+    "cutover-reengagement_list_db",
+    "cutover-game_activity_report_db",
+    "core-member_moderation_db",
+]
 
 # Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min
 # build, so each sweep runs as SWEEP_PARTITIONS libtest partitions
@@ -459,7 +473,7 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
     count = int(partitions)
     if count < 1:
         raise ValueError("sweep partitions must be at least 1")
-    sweeps = [leg for leg in ALWAYS_ON_LEGS if leg in result["legs"]]
+    sweeps = [leg for leg in SWEEP_LEGS if leg in result["legs"]]
     shards = []
     for index in range(count):
         shard = []

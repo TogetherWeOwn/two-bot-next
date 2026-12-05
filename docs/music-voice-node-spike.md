@@ -232,6 +232,22 @@ tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;
 audibility, rekeys and sustained playback still need a person in the channel.
 
+## Phase 12 saturation rehearsal
+
+Dispatch the same workflow with `joins` set to `1`, the first fixture room in
+`channel_id`, and three more TWO Staging voice channel IDs, comma-separated,
+in `saturation_channels`. Seat a DAVE-capable listener in each fixture room.
+The fourth room plays only after reassignment. The armed upload uses the
+three staging Music app tokens and pool 3.
+
+The keyed smoke launches one player in each of the first three rooms before
+requesting their playback receipts together. While those requests are open,
+it checks that the allocator refuses a fourth room and reports all three occupied rooms. After confirming
+the first player's exit, it checks that the fourth room can play with the same
+identity at a higher epoch. Every fixture must send Opus frames with zero 4017
+closes or player media ingress. The workflow overwrites all three tokens and
+verifies pool 0 after the attempt, including on failure.
+
 ## TWO Music control path (Phase 5a)
 
 `/music play` sends a signed recording MBID and the caller's guild, channel
@@ -324,11 +340,13 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   The expiry is the first refused millisecond. Both clocks are the host's: a
   bot clock behind the Worker's by more than the wait fails the search closed,
   and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
-- `/music autoplay` and `/music accent` (Manage Server or Administrator, no
-  voice needed) send `POST /internal/settings` with `{"guild_id", "autoplay"}`
-  or `{"guild_id", "accent": "state"|"cover"}`. The `MUSIC_GUILD_ID` guild's
-  `GuildMusic` verifies it, refuses any other shape or guild with 400, stores
-  no actor and answers the saved settings.
+- `/music 247`, `/music autoplay` and `/music accent` require Manage Server or
+  Administrator and work outside voice. They send `POST /internal/settings/v2`
+  with `guild_id` and one setting. `GuildMusic` verifies the signed change,
+  rejects another guild or an invalid shape with 400, and returns the saved
+  preferences without storing the actor. During a rolling deploy, the legacy
+  settings endpoint still accepts a boolean autoplay switch and maps it to
+  Community Radio or Off.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
@@ -432,8 +450,11 @@ button labels. Active publishers refresh the guild accent on their next
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
   After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
   deploy config must route it to ops before music is enabled.
-- Guild settings: favorites autoplay (default off) and card accent (`state` or
-  `cover`, default `state`). two-bot checks Manage Server first.
+- Guild settings include `stay_247` (off), `pause_when_empty` (on),
+  `autoplay_mode` (`off`, `similar` or `radio`, default `off`), and card accent
+  (`state` or `cover`, default `state`). An existing enabled favorites switch
+  carries over as Community Radio. Similar has no candidates until its local
+  catalogue picker is wired.
 - The Rust card renderer can take that accent choice and NNTune's optional
   `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
   to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord

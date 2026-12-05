@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, SESSION_ROUTE, verifiedNonce } from "./control.ts";
-import { SNOWFLAKE, type GuildMusic } from "./guild.ts";
+import { LEGACY_SETTINGS, SETTINGS_ROUTE, SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction, type InteractionEnv } from "./interactions.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
@@ -31,7 +31,7 @@ function route({ url, method }: Request) {
   if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
-  if (target.pathname === "/internal/settings") return "settings";
+  if (target.pathname === LEGACY_SETTINGS || target.pathname === SETTINGS_ROUTE) return "settings";
   if (target.pathname === PLAY_ROUTE) return "play";
   if (target.pathname === SESSION_ROUTE) return "control";
   if (target.pathname === "/internal/autoplay/reserve") return "reserve";
@@ -144,6 +144,16 @@ export class Catalogue extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, published INTEGER, synced INTEGER, cursor TEXT, alerted INTEGER);
       INSERT OR IGNORE INTO state (id, published, synced, cursor, alerted) VALUES (1, 0, 0, NULL, 0);
       CREATE TABLE IF NOT EXISTS cursors (cursor TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS artists (
+        slot INTEGER, mbid TEXT, artist_mbid TEXT NOT NULL, PRIMARY KEY (slot, mbid)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS artists_match ON artists (slot, artist_mbid, mbid);
+      CREATE TABLE IF NOT EXISTS artist_state (id INTEGER PRIMARY KEY, synced INTEGER, cursor TEXT);
+      INSERT OR IGNORE INTO artist_state VALUES (1, NULL, NULL);
+      CREATE TRIGGER IF NOT EXISTS invalidate_artist_checkpoint AFTER UPDATE OF cursor ON state BEGIN
+        UPDATE artist_state SET cursor = NULL,
+          synced = CASE WHEN NEW.synced = OLD.synced AND NEW.published = OLD.published THEN synced END WHERE id = 1;
+      END;
     `);
     for (const slot of [0, 1]) {
       this.sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS tracks${slot}
@@ -157,6 +167,20 @@ export class Catalogue extends DurableObject<Env> {
     return this.sql.exec<{ published: number; synced: number; cursor: string | null; alerted: number }>(
       "SELECT published, synced, cursor, alerted FROM state WHERE id = 1",
     ).one();
+  }
+
+  /** One indexed lookup against the same publication that serves search. */
+  sameArtist(seed: string) {
+    if (typeof seed !== "string" || !MBID.test(seed)) return null;
+    const { published, synced } = this.#state();
+    const artist = this.sql.exec<{ artist_mbid: string }>(`
+      SELECT artist_mbid FROM artists WHERE slot = ? AND mbid = ?
+        AND (SELECT synced FROM artist_state WHERE id = 1) = ?`, published, seed.toLowerCase(), synced).toArray()[0];
+    if (!artist) return null;
+    const recordings = this.sql.exec<{ mbid: string }>(
+      "SELECT mbid FROM artists WHERE slot = ? AND artist_mbid = ? ORDER BY mbid LIMIT 100",
+      published, artist.artist_mbid).toArray().map(({ mbid }) => mbid);
+    return { artist_mbid: artist.artist_mbid, recordings };
   }
 
   /** An instance field, not a method, so tests can wrap it and RPC cannot call it. */
@@ -200,7 +224,10 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   async #refresh() {
-    const { cursor, published, synced, alerted } = this.#state();
+    const { cursor: pending, published, synced, alerted } = this.#state();
+    // An older Worker can continue a refresh without populating the artist index.
+    const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
+    const cursor = pending === indexed.cursor ? pending : null;
     const slot = published === 0 ? 1 : 0;
     await this.schedule(RETRY);
     try {
@@ -208,6 +235,7 @@ export class Catalogue extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => {
         if (cursor === null) {
           this.sql.exec(`DELETE FROM tracks${slot}; DELETE FROM ids${slot}; DELETE FROM cursors`);
+          this.sql.exec("DELETE FROM artists WHERE slot = ?", slot);
         }
         if (next !== null) {
           const { rowid } = this.sql.exec<{ rowid: number }>("INSERT INTO cursors VALUES (?) RETURNING rowid", next).one();
@@ -215,12 +243,18 @@ export class Catalogue extends DurableObject<Env> {
         }
         for (const row of rows) {
           const fresh = this.sql.exec(`INSERT OR IGNORE INTO ids${slot} VALUES (?) RETURNING mbid`, row[0]!).toArray();
-          if (fresh.length) this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
+          if (fresh.length) {
+            this.sql.exec(`INSERT INTO tracks${slot} VALUES (?, ?, ?, ?, ?, ?, ?)`, ...row);
+            if (row[2]) this.sql.exec("INSERT INTO artists VALUES (?, ?, ?)", slot, row[0]!, row[2]);
+          }
         }
         if (next === null) {
-          this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, Date.now());
+          const now = Date.now();
+          this.sql.exec("UPDATE state SET published = ?, synced = ?, cursor = NULL", slot, now);
+          this.sql.exec("UPDATE artist_state SET synced = ? WHERE id = 1", now);
         } else {
           this.sql.exec("UPDATE state SET cursor = ?", next);
+          this.sql.exec("UPDATE artist_state SET cursor = ? WHERE id = 1", next);
         }
       });
       await this.schedule(next === null ? 6 * HOUR : 1);

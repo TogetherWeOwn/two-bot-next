@@ -12,7 +12,8 @@ use crate::card::{render, Card, Rendered};
 pub const NONCE_TRUST_SECS: u64 = 120;
 const MARKER_CHARS: usize = 20;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Previous,
     Play,

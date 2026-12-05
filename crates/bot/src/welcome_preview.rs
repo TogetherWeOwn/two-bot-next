@@ -9,6 +9,21 @@ use two_bot_core::RouterRefusal;
 // A synthetic, roleless identity, never resolved via Discord or the member store.
 const FIXTURE_MEMBER_ID: u64 = 765_432_109_876_543_210;
 const BANNER_PREFIX: &str = "Preview — not a delivery";
+const DELIVERY_CHECK_BUDGET: Duration = Duration::from_secs(15);
+
+fn check_delivery_requested(interaction: &Interaction) -> Option<bool> {
+    let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+        return None;
+    };
+    match data.options.as_slice() {
+        [] => Some(false),
+        [option] if option.name == "check-delivery" => match option.value {
+            CommandOptionValue::Boolean(value) => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// The onboarding receive-relative ACK owns this slash, including refusals.
 /// Shared command admission must yield before it can issue a busy callback.
@@ -29,6 +44,25 @@ pub(crate) fn is_preview_control(interaction: &Interaction) -> bool {
 }
 
 impl OnboardingRuntime {
+    async fn preview_delivery_status(&self, config: &OnboardingConfig) -> String {
+        match tokio::time::timeout(
+            DELIVERY_CHECK_BUDGET,
+            self.first_postable(config, welcome_channels(config)),
+        )
+        .await
+        {
+            Ok(Ok(Some(channel))) => format!("Delivery check: postable in <#{channel}>."),
+            Ok(Ok(None)) => {
+                "Delivery check: unavailable. The bot cannot post in a configured welcome channel."
+                    .into()
+            }
+            Ok(Err(_)) | Err(_) => {
+                "Delivery check: unknown. The bot could not verify its channel access. Try again."
+                    .into()
+            }
+        }
+    }
+
     fn preview_banner(&self) -> String {
         // Mode is boot-only. Use a fixed label even on configuration failure;
         // no raw deployment/stored values may reach the guidance response.
@@ -76,24 +110,26 @@ impl OnboardingRuntime {
                 .reply(interaction, &RouterRefusal::ManageServerRequired.message())
                 .await;
         }
+        let Some(check_delivery) = check_delivery_requested(interaction) else {
+            return self.preview_guidance(interaction, "Invalid option. Run /welcome-preview with check-delivery set to True or False.").await;
+        };
         let config = match self.config().await {
             Ok(config) => config,
             Err(_) => {
-                return self.preview_guidance(interaction, "[configuration unavailable] No delivery was attempted. Ask a server admin to check the welcome settings, then try again.").await;
+                let status = if check_delivery {
+                    "Delivery check: unknown. "
+                } else {
+                    ""
+                };
+                return self.preview_guidance(interaction, &format!("{status}[configuration unavailable] No delivery was attempted. Ask a server admin to check the welcome settings, then try again.")).await;
             }
         };
-        // This is configured render input, not proof of live channel access.
-        // Resolving bot/member/channel permissions belongs to preflight/delivery.
-        let landing = config.landing_channel_ids.first().map(ToString::to_string);
-        let anchor = config
-            .anchor_channel_id
-            .map(|id| id.to_string())
-            .unwrap_or_default();
+        let candidate = welcome_channels(&config).first().map(ToString::to_string);
         let effect = adjudicate_welcome(
             config.gates.mode,
             FIXTURE_MEMBER_ID,
-            landing.as_deref(),
-            &anchor,
+            candidate.as_deref(),
+            candidate.as_deref().unwrap_or_default(),
             now_ms / 1000,
             SUNDAY_SQUAD,
             config.gates.dry_run,
@@ -105,21 +141,30 @@ impl OnboardingRuntime {
             ..
         } = effect
         else {
-            let guidance = if config.gates.dry_run && config.gates.mode != OnboardingMode::Session {
+            let guidance = if welcome_delivery_disabled(&config) {
                 "[dry run] Welcome delivery is disabled in this mode. No delivery was attempted."
             } else {
                 "[missing landing channel] No welcome destination is configured. Ask a server admin to configure a landing channel, then try again. No delivery was attempted."
             };
-            return self.preview_guidance(interaction, guidance).await;
+            let status = if check_delivery {
+                "Delivery check: unavailable. "
+            } else {
+                ""
+            };
+            return self
+                .preview_guidance(interaction, &format!("{status}{guidance}"))
+                .await;
         };
         // Match the live welcome's configured anchor substitution exactly.
         if config.gates.mode == OnboardingMode::Anchor {
-            content = content.replace(SUNDAY_SQUAD.channel_id, &channel_id);
+            content = replace_anchor_channel(&content, &channel_id);
         }
-        let content = format!(
-            "{}\nConfigured destination: <#{channel_id}>\n{content}",
-            self.preview_banner()
-        );
+        let destination = if check_delivery {
+            self.preview_delivery_status(&config).await
+        } else {
+            format!("Configured destination: <#{channel_id}>")
+        };
+        let content = format!("{}\n{destination}\n{content}", self.preview_banner());
         if text_len(&content) > CONTENT_LIMIT {
             return self.preview_guidance(interaction, "[welcome exceeds preview limit] Ask a server admin to check the welcome settings, then try again. No delivery was attempted.").await;
         }

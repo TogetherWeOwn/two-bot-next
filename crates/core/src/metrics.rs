@@ -667,6 +667,9 @@ const BUCKETS_MICROS: &[u64] = &[
 ];
 const INTERACTION_ACK_BUCKETS_MICROS: &[u64] =
     &[50_000, 100_000, 150_000, 250_000, 1_000_000, 3_000_000];
+const INTERACTION_ACK_PHASES: [&str; 2] = ["receipt_to_callback", "callback_to_confirmation"];
+const INTERACTION_ACK_PHASE_COUNT: usize =
+    InteractionCommandKind::ALL.len() * INTERACTION_ACK_PHASES.len();
 /// Space reserved for component outcome samples in the scrape budget test.
 pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
@@ -687,6 +690,35 @@ impl InteractionCommandKind {
             Self::Component => "component",
         }
     }
+}
+
+/// Bounded ACK phase histograms for the authenticated gateway report.
+#[derive(serde::Serialize)]
+pub struct InteractionAckPhases {
+    pub process_incarnation: [u32; 4],
+    pub bucket_upper_bounds_micros: &'static [u64],
+    pub samples: [InteractionAckPhaseSample; INTERACTION_ACK_PHASE_COUNT],
+}
+
+/// Cumulative finite buckets. The count includes observations above the last bound.
+#[derive(serde::Serialize)]
+pub struct InteractionAckPhaseSample {
+    pub kind: &'static str,
+    pub phase: &'static str,
+    pub count: u64,
+    pub sum_micros: u64,
+    pub cumulative_counts: [u64; INTERACTION_ACK_BUCKETS_MICROS.len()],
+}
+
+fn process_incarnation() -> [u32; 4] {
+    // Fixed numeric limbs avoid unbounded labels and f64 precision loss.
+    static PROCESS_INCARNATION: OnceLock<[u32; 4]> = OnceLock::new();
+    *PROCESS_INCARNATION.get_or_init(|| loop {
+        let parts = rand::random::<[u32; 4]>();
+        if parts != [0; 4] {
+            return parts;
+        }
+    })
 }
 
 fn bounded_index(value: &str, allowed: &[&str]) -> usize {
@@ -814,9 +846,12 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
     interaction_ack: [Histogram; InteractionCommandKind::ALL.len()],
+    interaction_ack_phases:
+        [[Histogram; INTERACTION_ACK_PHASES.len()]; InteractionCommandKind::ALL.len()],
     interaction_outcomes: [BTreeMap<&'static str, [u64; 3]>; InteractionCommandKind::ALL.len()],
     voice_join_to_move: Histogram,
     voice_join_occupancy: [u64; 8],
@@ -1196,6 +1231,15 @@ impl Metrics {
         values.rsvp_refused = values.rsvp_refused.saturating_add(1);
     }
 
+    pub fn onboarding_start(&self, completed: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = &mut values.onboarding_start[usize::from(completed)];
+        *count = count.saturating_add(1);
+    }
+
     /// One fire-and-forget voice command refused by the actor inbox gate.
     /// Accepted sends and closed-channel rollbacks do not count.
     pub fn voice_inbox_overflow_dropped(&self) {
@@ -1231,13 +1275,48 @@ impl Metrics {
             .observe(duration, BUCKETS_MICROS);
     }
 
-    /// Elapsed time from gateway reception to the first confirmed callback.
-    pub fn interaction_ack_latency(&self, kind: InteractionCommandKind, duration: Duration) {
-        self.0
+    /// Record the total and both phases for one confirmed callback in the same scrape snapshot.
+    pub fn interaction_ack_latency(
+        &self,
+        kind: InteractionCommandKind,
+        receipt_to_callback: Duration,
+        callback_to_confirmation: Duration,
+    ) {
+        let mut values = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .interaction_ack[kind as usize]
-            .observe(duration, INTERACTION_ACK_BUCKETS_MICROS);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.interaction_ack[kind as usize].observe(
+            receipt_to_callback.saturating_add(callback_to_confirmation),
+            INTERACTION_ACK_BUCKETS_MICROS,
+        );
+        let [before, after] = &mut values.interaction_ack_phases[kind as usize];
+        before.observe(receipt_to_callback, INTERACTION_ACK_BUCKETS_MICROS);
+        after.observe(callback_to_confirmation, INTERACTION_ACK_BUCKETS_MICROS);
+    }
+
+    /// Read all four phase histograms under the same lock used at confirmation.
+    pub fn interaction_ack_phases(&self) -> InteractionAckPhases {
+        let values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        InteractionAckPhases {
+            process_incarnation: process_incarnation(),
+            bucket_upper_bounds_micros: INTERACTION_ACK_BUCKETS_MICROS,
+            samples: std::array::from_fn(|index| {
+                let kind = index / INTERACTION_ACK_PHASES.len();
+                let phase = index % INTERACTION_ACK_PHASES.len();
+                let histogram = &values.interaction_ack_phases[kind][phase];
+                InteractionAckPhaseSample {
+                    kind: InteractionCommandKind::ALL[kind].label(),
+                    phase: INTERACTION_ACK_PHASES[phase],
+                    count: histogram.count,
+                    sum_micros: histogram.sum_micros,
+                    cumulative_counts: std::array::from_fn(|bucket| histogram.buckets[bucket]),
+                }
+            }),
+        }
     }
 
     /// Record one terminal result and, independently, any missed deadline.
@@ -2054,6 +2133,13 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out = String::with_capacity(16_384);
+        let names = [
+            "two_bot_onboarding_start_opens_total",
+            "two_bot_onboarding_start_completions_total",
+        ];
+        for (name, count) in names.into_iter().zip(values.onboarding_start) {
+            scalar(&mut out, name, "counter", count);
+        }
         for (name, value) in [
             (
                 "two_bot_game_price_lookups_total",
@@ -2070,15 +2156,7 @@ impl Metrics {
         ] {
             scalar(&mut out, name, "counter", value);
         }
-        // Process-lifetime identity, independent of image, clock and PID reuse.
-        // Fixed numeric limbs avoid both unbounded labels and f64 precision loss.
-        static PROCESS_INCARNATION: OnceLock<[u32; 4]> = OnceLock::new();
-        let incarnation = PROCESS_INCARNATION.get_or_init(|| loop {
-            let parts = rand::random::<[u32; 4]>();
-            if parts != [0; 4] {
-                return parts;
-            }
-        });
+        let incarnation = process_incarnation();
         header(
             &mut out,
             "two_bot_process_incarnation",

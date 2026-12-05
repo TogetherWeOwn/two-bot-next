@@ -101,6 +101,18 @@ class AffectedRustTests(unittest.TestCase):
                     check.run_offloaded(Path(temporary), "selected", [])
             run.assert_not_called()
 
+    def test_prepush_defers_only_missing_boat_verdict_after_formatting(self):
+        for error, expected in [(check.BoatUnavailable("no verdict"), 0),
+                                (subprocess.CalledProcessError(check.REMOTE_CHECK_FAILED, "boat"), 1)]:
+            with (self.subTest(error=error),
+                  mock.patch.object(check, "capture", side_effect=["/fixture", "head", '{"packages": []}']),
+                  mock.patch.object(check, "changed_paths", return_value=["crates/leaf/src/lib.rs"]),
+                  mock.patch.object(check, "select_packages", return_value=(["leaf"], [], 2)),
+                  mock.patch.object(check, "run_offloaded", side_effect=error),
+                  mock.patch.object(check.subprocess, "run") as run):
+                self.assertEqual(check.main(["--prepush"]), expected)
+                self.assertEqual(run.call_args.args[0], ["cargo", "fmt", "-p", "leaf", "--", "--check"])
+
     def test_offload_requires_the_selected_commit_and_a_clean_worktree(self):
         for status, head in [("?? scratch.rs", "selected"), ("", "other")]:
             with (
