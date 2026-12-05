@@ -421,11 +421,13 @@ test("card records are capped per lease", async (t) => {
 
 test("guild music settings default to autoplay off and the state accent, and persist validated staff changes", async (t) => {
   const { music, make } = setup(t, discord(() => undefined));
-  assert.deepEqual(await music.settings(), { autoplay: false, accent: "state" });
-  assert.deepEqual(await music.updateSettings(GUILD, { autoplay: true }), { autoplay: true, accent: "state" });
-  assert.deepEqual(await music.updateSettings(GUILD, { accent: "cover" }), { autoplay: true, accent: "cover" });
+  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "state" };
+  assert.deepEqual(await music.settings(), defaults);
+  const radio = { ...defaults, stay_247: true, autoplay_mode: "radio" };
+  assert.deepEqual(await music.updateSettings(GUILD, { stay_247: true, autoplay_mode: "radio" }), radio);
+  assert.deepEqual(await music.updateSettings(GUILD, { accent: "cover" }), { ...radio, accent: "cover" });
   await assert.rejects(music.updateSettings(GUILD, { accent: "red" as "cover" }), /invalid accent/);
-  await assert.rejects(music.updateSettings(GUILD, { autoplay: 1 as unknown as boolean }), /invalid autoplay/);
-  await assert.rejects(music.updateSettings("100000000000000002", { autoplay: false }), /invalid guild/);
-  assert.deepEqual(await make().settings(), { autoplay: true, accent: "cover" });
+  await assert.rejects(music.updateSettings(GUILD, { autoplay_mode: "yes" as "off" }), /invalid autoplay/);
+  await assert.rejects(music.updateSettings("100000000000000002", { stay_247: false }), /invalid guild/);
+  assert.deepEqual(await make().settings(), { ...radio, accent: "cover" });
 });

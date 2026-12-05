@@ -62,8 +62,8 @@ jobs:
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
     # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
-    # and worker-UI-only PRs skip it; the `check` and `ci-ok` aggregators
-    # only enforce it when selected.
+    # and worker-UI-only PRs skip it. The base selector can also defer it for
+    # verified offline soak tooling drafts. `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]
@@ -2646,7 +2646,7 @@ jobs:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
-    # Exact-URL suites and the lifecycle run only; retain a hard cap.
+    # Binary-harness acceptance and the lifecycle run retain a hard cap.
     timeout-minutes: 30
     # Keep database isolation inside the job container network namespace:
     # the service resolves as agent-testdb:5432 and loopback is job-private.
@@ -2911,10 +2911,9 @@ jobs:
       - name: Generate command reference before runtime test compilation
         run: python3 scripts/generate_command_reference.py
 
-      # The gating coverage sweeps run every other runtime suite (crates/bot
-      # has no features, so `--all-features` re-ran the same binary). Keep the
-      # exact agent_test URL suites, the 60 s lifecycle budget and the two
-      # binary-harness filters the required-check pins claim.
+      # Required coverage legs gate the exact agent_test cutover suites.
+      # Keep the 60 s lifecycle budget and the two binary-harness filters
+      # the required-check pins claim.
 
       # The evidence filter is its own step on purpose: `containment_worker_`
       # does not substring-match `containment_runtime_evidence_*`, so these
@@ -2930,36 +2929,6 @@ jobs:
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
         run: cargo test -p two-bot --locked --lib --bins configured_database_reports_seeded_family_frontier -- --include-ignored
-
-      - name: Raid cohort query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test raid_list_db --locked -- --ignored
-
-      - name: Reengagement list query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test reengagement_list_db --locked -- --ignored
-
-      - name: Game-activity report query (CI service container only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test game_activity_report_db --locked
-
-      - name: Legacy verification acceptance (two disposable CI databases)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test legacy_verify_db --locked -- --ignored
-
-      - name: Legacy TLS fence acceptance (binaries honor the TLS policy)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test legacy_tls_fence --locked -- --ignored
-
-      - name: Staging migration runner acceptance (real SQLx, disposable CI database)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-cutover --test staging_migrate_db --locked -- --ignored
 
       # Build first: the 60 s budget times the lifecycle, not compilation.
       - name: Build real binary lifecycle acceptance
@@ -3110,7 +3079,7 @@ jobs:
     permissions:
       contents: read
       actions: read # main-push tree-reuse lookup reads the source PR's check.yml run and jobs
-      pull-requests: read # main-push tree-reuse lookup resolves the PR merged as this commit
+      pull-requests: read # tree reuse and live draft confirmation
     # Runner routing: see the note on the first job above.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
@@ -3207,12 +3176,33 @@ jobs:
           printf 'mode: reuse=%s full-suite=%s tested-base=%s (event=%s draft=%s)\n' \
             "$reuse" "$full_suite" "$tested_base" "$EVENT_NAME" "${PR_DRAFT:-unknown}"
           printf 'reuse=%s\nfull-suite=%s\ntested-base=%s\n' "$reuse" "$full_suite" "$tested_base" >> "$GITHUB_OUTPUT"
+      - name: Confirm PR is still a draft at the event head
+        id: draft
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A delayed draft event can replace a ready run in this PR's
+          # concurrency group. Fresh state must authorize the deferral.
+          if [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            && current=$(timeout 10s gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '[.state == "open" and (.draft == true), .head.sha] | @tsv' 2>/dev/null) \
+            && [[ "$current" == $'true\t'"$HEAD_SHA" ]]; then
+            echo 'confirmed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'job-inputs: live draft head unconfirmed; using regular scan selection'
+          fi
       - name: Select jobs or run all
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
           REUSE: ${{ steps.mode.outputs.reuse }}
           FULL_SUITE: ${{ steps.mode.outputs.full-suite }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_DRAFT_CONFIRMED: ${{ steps.draft.outputs.confirmed }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_SHA: ${{ github.sha }}
@@ -3248,9 +3238,13 @@ jobs:
                   "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             selector=$(mktemp "$RUNNER_TEMP/job-inputs.XXXXXXXX")
             trap 'rm -- "$selector"' EXIT
+            draft_args=()
+            if [[ "${PR_DRAFT:-}" == true && "${PR_DRAFT_CONFIRMED:-}" == true && "$FULL_SUITE" == false ]]; then
+              draft_args+=(--pr-draft)
+            fi
             if git show "$BASE_SHA:scripts/job-inputs.py" > "$selector" \
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
-                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA") \
+                --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA" "${draft_args[@]}") \
               && valid_selection <<< "$plan"; then
               # The base selector leaves workflow fixtures off only for
               # verified Markdown changes outside the CI rollout guide.
@@ -3504,6 +3498,7 @@ jobs:
           load: true
           push: false
           tags: ${{ env.IMAGE }}
+          build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
           cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
       - name: Runtime contract and size budgets
@@ -3534,6 +3529,33 @@ jobs:
             grep -F "exceeds size budget" "$log"
             printf 'PASS: deliberate %s budget violation rejected\n' "$budget"
           done
+      - name: Save tested main runtime image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: deploy-image
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub expression comparisons are case-insensitive.
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then exit 0; fi
+          out="$RUNNER_TEMP/two-bot-runtime"
+          mkdir "$out"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE_ID"
+          docker image save "$IMAGE" | gzip -1 > "$out/image.tar.gz"
+          printf '%s\n' "$IMAGE_ID" > "$out/image-id"
+          echo 'saved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish tested main runtime image
+        if: steps.deploy-image.outputs.saved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: two-bot-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/two-bot-runtime/image.tar.gz
+            ${{ runner.temp }}/two-bot-runtime/image-id
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
       - name: Remove only this run's smoke image
         if: ${{ always() }}
         run: |
