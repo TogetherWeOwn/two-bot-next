@@ -85,8 +85,8 @@
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
-    run_moderation_retention, run_retention, DeletionReceipt, RetentionMode, RetentionReport,
-    V12Cutover,
+    run_moderation_retention, run_retention, DeletionReceipt, ModerationSweep, RetentionMode,
+    RetentionReport, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -1203,7 +1203,7 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
             run_moderation_retention(pool, RetentionMode::Execute, cutover)
                 .await
                 .unwrap(),
-            0,
+            ModerationSweep::default(),
             "moderation expiry must stay inactive for {setting:?}"
         );
     }
@@ -1212,6 +1212,7 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         run_moderation_retention(pool, RetentionMode::DryRun, active)
             .await
             .unwrap()
+            .expired
             > 0
     );
     assert_eq!(
@@ -1244,5 +1245,85 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         };
         assert_eq!(survivors, expected, "{table}");
     }
+    db.close().await.unwrap();
+}
+
+/// Age counts from the later of creation and completion, and a timestamp that
+/// cannot be parsed is counted and skipped without rolling back other expiry.
+#[tokio::test]
+async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "INSERT INTO containment_events (audit_entry_id, guild_id, action, weight, occurred_at, state, reason, created_at)
+         SELECT id, 'g', 'fixture', 1, now()::text, 'observe', 'test', now()::text
+         FROM unnest(ARRAY['recent', 'old', 'bad-cooldown', 'bad-start']) AS id;
+         INSERT INTO containment_incidents (id, guild_id, executor_id, trigger_audit_entry_id, heat, state, started_at, completed_at, cooldown_until)
+         VALUES
+          ('recent', 'g', '1', 'recent', 1, 'contained', (now() - interval '40 months')::text, (now() - interval '1 month')::text, NULL),
+          ('old', 'g', '1', 'old', 1, 'contained', (now() - interval '40 months')::text, (now() - interval '38 months')::text, NULL),
+          ('bad-cooldown', 'g', '1', 'bad-cooldown', 1, 'contained', (now() - interval '40 months')::text, NULL, 'not-a-time'),
+          ('bad-start', 'g', '1', 'bad-start', 1, 'contained', 'garbage', NULL, NULL);
+         INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at, completed_at)
+         VALUES
+          ('job-recent', 'g', '1', now(), 'test', 'done', now() - interval '40 months', now() - interval '1 month'),
+          ('job-old', 'g', '2', now(), 'test', 'done', now() - interval '40 months', now() - interval '38 months'),
+          ('job-open', 'g', '3', now(), 'test', 'cancelled', now() - interval '40 months', NULL);
+         INSERT INTO automod_processed_messages (guild_id, message_id, user_id, processed_at)
+         VALUES
+          ('g', 'old', '1', (now() - interval '40 months')::text),
+          ('g', 'bad', '1', 'garbage'),
+          ('g', 'recent', '1', now()::text);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let active = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
+    let expected = ModerationSweep {
+        expired: 4,
+        unparsable: 3,
+    };
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::DryRun, active)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM containment_incidents").await,
+        4
+    );
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::Execute, active)
+            .await
+            .unwrap(),
+        expected
+    );
+    for (sql, survivors) in [
+        (
+            "SELECT id FROM containment_incidents ORDER BY id",
+            vec!["bad-cooldown", "bad-start", "recent"],
+        ),
+        (
+            "SELECT request_id FROM moderation_scheduled_unbans ORDER BY request_id",
+            vec!["job-recent"],
+        ),
+        (
+            "SELECT message_id FROM automod_processed_messages ORDER BY message_id",
+            vec!["bad", "recent"],
+        ),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        assert_eq!(rows, survivors, "{sql}");
+    }
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::Execute, active)
+            .await
+            .unwrap(),
+        ModerationSweep {
+            expired: 0,
+            unparsable: 3,
+        }
+    );
     db.close().await.unwrap();
 }
