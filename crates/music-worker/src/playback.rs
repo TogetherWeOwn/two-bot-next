@@ -167,11 +167,28 @@ pub fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
     Ok(opus)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AudioQuality {
+    pub bits: Option<u32>,
+    pub sample_rate: u32,
+    pub opus_bitrate: u32,
+}
+
 pub fn encode(
     reader: impl RangeReader + 'static,
     start: Duration,
+    emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    encode_with_quality(reader, start, |_| {}, emit)
+}
+
+pub(crate) fn encode_with_quality(
+    reader: impl RangeReader + 'static,
+    start: Duration,
+    opened: impl FnOnce(AudioQuality),
     mut emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
 ) -> Result<(), Failure> {
+    let opus_bitrate = 96_000;
     let mut playback = Playback::open(reader).map_err(|_| Failure::Audio)?;
     if !start.is_zero() {
         let frame = start.as_nanos() * u128::from(playback.source_rate()) / 1_000_000_000;
@@ -182,7 +199,12 @@ pub fn encode(
         }
         playback.seek(frame).map_err(|_| Failure::Audio)?;
     }
-    let mut encoder = OpusEncoder::new(96_000).map_err(|_| Failure::Audio)?;
+    let mut encoder = OpusEncoder::new(opus_bitrate).map_err(|_| Failure::Audio)?;
+    opened(AudioQuality {
+        bits: playback.source_bits_per_sample(),
+        sample_rate: playback.source_rate(),
+        opus_bitrate,
+    });
     let mut chunk = Vec::new();
     let mut frame = [0.0; FRAME_SAMPLES];
     let mut packet = [0; MAX_PACKET_BYTES];

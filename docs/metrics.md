@@ -601,6 +601,16 @@ as dynamic labels.
 - `two_bot_interaction_ack_seconds` histogram buckets (`le`, seconds):
   `0.05`, `0.1`, `0.15`, `0.25`, `1`, `3`, and `+Inf`, plus `_sum` and `_count`.
   Both `kind` values (`slash` and `component`) render from process start.
+- `interaction_ack_phases` in authenticated `GET /ops/gateway` uses the same
+  finite bucket boundaries and kinds. It includes `process_incarnation` for
+  pairing with `/ops/metrics`. Each sample has `kind`, `phase`, `count`,
+  `sum_micros`, and `cumulative_counts` aligned with `bucket_upper_bounds_micros`.
+  `receipt_to_callback` ends when the first constructed initial callback request
+  enters the executor's send path. `callback_to_confirmation` includes admission,
+  any retry waits and attempts, and Discord response validation. Each confirmed
+  callback contributes once to both phases. The four histograms start at zero.
+  Empty histograms have no p95. Use the Prometheus total ACK histogram for
+  the 150 ms p95 target.
 
 ### Member command quality
 

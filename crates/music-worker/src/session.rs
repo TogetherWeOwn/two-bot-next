@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,6 +17,7 @@ use music_core::card::Status;
 use music_core::card_message::Action;
 use music_core::queue::{Limits, LoopMode, Queue, Track};
 use music_nntune::Client;
+use music_worker::playback::AudioQuality;
 use music_worker::{gateway, stream, voice::Frame, Failure, Stats};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -103,6 +104,7 @@ enum Control {
 struct Job {
     frames: Option<mpsc::Receiver<Vec<u8>>>,
     done: JoinHandle<Result<(), Failure>>,
+    quality: Arc<OnceLock<AudioQuality>>,
 }
 
 struct Session {
@@ -133,6 +135,19 @@ impl Session {
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
             favorites: self.attribution.clone(),
+            upcoming: self
+                .queue
+                .upcoming()
+                .take(music_core::card::UP_NEXT)
+                .cloned()
+                .collect(),
+            shuffle: self.queue.shuffle_enabled(),
+            loop_mode: self.queue.loop_mode(),
+            quality: self
+                .job
+                .as_ref()
+                .filter(|job| job.frames.is_some())
+                .and_then(|job| job.quality.get().copied()),
         }
     }
 
@@ -304,7 +319,11 @@ impl Session {
             Action::Skip if playing => Control::Skip,
             Action::Previous => Control::Previous,
             Action::Stop => Control::Stop,
-            Action::Shuffle => Control::Shuffle,
+            Action::Shuffle => {
+                self.queue.toggle_shuffle(&mut rand::rng());
+                self.activity = Instant::now();
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             Action::Loop => Control::Loop {
                 mode: match self.queue.loop_mode() {
                     LoopMode::Off => LoopMode::Track,
@@ -395,10 +414,17 @@ impl Session {
             let (send, frames) = mpsc::channel(16);
             let client = client.clone();
             let start = self.queue.position().unwrap_or_default();
-            let done = runtime.spawn_blocking(move || stream::track(client, &track, start, send));
+            let quality = Arc::new(OnceLock::new());
+            let observed = quality.clone();
+            let done = runtime.spawn_blocking(move || {
+                stream::track(client, &track, start, send, |format| {
+                    let _ = observed.set(format);
+                })
+            });
             self.job = Some(Job {
                 frames: Some(frames),
                 done,
+                quality,
             });
         }
         Frame::Idle
@@ -485,6 +511,11 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
     session.job = Some(Job {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
+        quality: Arc::new(OnceLock::from(AudioQuality {
+            bits: Some(16),
+            sample_rate: 44_100,
+            opus_bitrate: 96_000,
+        })),
     });
     session.apply(Control::Pause).unwrap();
     assert_eq!(
@@ -492,8 +523,10 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
         Err(StatusCode::CONFLICT)
     );
     assert!(!sender.is_closed());
+    assert!(session.card_view().quality.is_some());
     session.apply(Control::Seek { seconds: 10 }).unwrap();
     assert!(session.paused && sender.is_closed() && session.job.is_some());
+    assert!(session.card_view().quality.is_none());
     assert_eq!(session.queue.position(), Some(Duration::from_secs(10)));
     assert_eq!(session.play, play);
     session.apply(Control::Previous).unwrap();
