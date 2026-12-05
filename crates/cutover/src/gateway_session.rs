@@ -342,7 +342,7 @@ impl GatewaySessionStore {
     /// connection; server-side timeouts bound how long it can hold the row;
     /// COMMIT is sent only before `deadline`. The whole refresh is bound by
     /// `deadline`, and a future dropped or timed out at any point discards its
-    /// connection (see [`DiscardUnlessReleased`]) so a COMMIT SQLx had buffered
+    /// connection (an internal guard detaches it) so a COMMIT SQLx had buffered
     /// is never flushed late. [`TouchError::commit_unknown`] marks a failure
     /// once COMMIT may have reached the server.
     pub async fn touch(
