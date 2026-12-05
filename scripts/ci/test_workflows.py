@@ -55,6 +55,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
@@ -5898,6 +5899,21 @@ class WorkflowTests(unittest.TestCase):
 
     def setUp(self):
         self.workflows = load_workflows()
+
+    def test_codeql_uploads_both_languages_from_main(self):
+        workflow = self.workflows["codeql.yml"]
+        self.assertEqual(set(workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
+                        .issubset(workflow["on"]["push"]["paths"]))
+        job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
+        self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
+        analysis = job["steps"][-1]
+        self.assertTrue(analysis["uses"].startswith("github/codeql-action/analyze@"))
+        self.assertNotIn("if", analysis)
+        self.assertEqual(analysis["with"], {"category": "/language:${{ matrix.language }}"})
 
     def test_release_sbom_readers_checkout_only_their_python_files(self):
         jobs = self.workflows["release.yml"]["jobs"]
@@ -13312,6 +13328,8 @@ for (const optIn of ["false", "true"]) {
                         # Read workflow/job history to debounce alerts and detect
                         # recovery; open, comment on and close the incident issue.
                         expected = {"contents": "read", "actions": "read", "issues": "write"}
+                    elif (name, job_id) == ("codeql.yml", "analyze"):
+                        expected["security-events"] = "write"
                     elif (name, job_id) == ("supply-chain.yml", "pr-lint"):
                         expected["pull-requests"] = "read"
                     elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):
