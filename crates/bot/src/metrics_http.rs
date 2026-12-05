@@ -108,15 +108,20 @@ pub(crate) fn pool_sample() -> Option<(u32, usize, u32)> {
 }
 
 async fn scrape(
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
 ) -> ([(header::HeaderName, &'static str); 2], String) {
-    let sample = pool_sample();
+    let body = if query.as_deref() == Some("view=event-store") {
+        crate::event_store_metrics::exposition()
+    } else {
+        metrics::global().render_with_rest_guard(pool_sample(), guard.snapshot().into())
+    };
     (
         [
             (header::CONTENT_TYPE, metrics::CONTENT_TYPE),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        metrics::global().render_with_rest_guard(sample, guard.snapshot().into()),
+        body,
     )
 }
 
@@ -132,14 +137,13 @@ mod tests {
     use two_bot_discord::ratelimit_guard::{GuardConfig, GuardError, RateLimitGuard};
 
     async fn scrape_text(app: &Router) -> String {
+        scrape_path(app, "/metrics").await
+    }
+
+    async fn scrape_path(app: &Router, path: &str) -> String {
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/metrics")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -155,6 +159,21 @@ mod tests {
                 .to_vec(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scrape_exposes_statbot_zeros_without_capture() {
+        let _sample_guard = crate::event_store_metrics::SAMPLE_TEST_LOCK.lock().await;
+        let app = router();
+        let body = scrape_path(&app, "/metrics?view=event-store").await;
+        assert!(body
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .all(|line| line.ends_with(" 0")));
+        assert!(body.contains("two_bot_event_store_rows_estimate{kind=\"MESSAGE_CREATE\"} 0\n"));
+        assert!(!scrape_text(&app)
+            .await
+            .contains("two_bot_event_store_rows_estimate"));
     }
 
     #[tokio::test(start_paused = true)]

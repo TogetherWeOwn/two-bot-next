@@ -477,6 +477,12 @@ async fn queue_controls_sign_the_discord_options() {
         ),
         ("shuffle", vec![], json!({"action":"shuffle"})),
         (
+            "seek",
+            vec![position("seconds", 10)],
+            json!({"action":"seek","seconds":10}),
+        ),
+        ("previous", vec![], json!({"action":"previous"})),
+        (
             "play-next",
             vec![text_option("song", MBID)],
             json!({"recording_mbid":MBID,"play_next":true}),
