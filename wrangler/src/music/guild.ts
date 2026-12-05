@@ -291,11 +291,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ).length === 1;
     if (!live()) return;
     const { history, recording_mbid } = report;
-    const guild = this.env.MUSIC_GUILD_ID;
-    if (history && guild) {
+    if (history && this.env.MUSIC_GUILD_ID) {
       const { requested_at_ms, ...start } = history;
       const play = { ...start, recording_mbid: recording_mbid.toLowerCase() };
-      const request = historyRequest(this.env, guild, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
+      const request = historyRequest(this.env, this.env.MUSIC_GUILD_ID, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
       await request?.then((response) => response.body?.cancel()).catch(() => {});
     }
     if (!hasListenBrainzToken(this.env) || !live()) return;
@@ -464,8 +463,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const signal = AbortSignal.timeout(remaining);
     const { guild, channel, identity, user } = press, { epoch } = slot, { action } = queue;
     if (action.startsWith("q")) {
-      const response = await this.#command({ guild_id: guild, channel_id: channel, member_id: user, action: "queue",
-        page: Number(action.slice(1)), expires_at_ms: expires });
+      const response = await this.#command(new TextEncoder().encode(JSON.stringify({ guild_id: guild, channel_id: channel,
+        member_id: user, action: "queue", page: Number(action.slice(1)), expires_at_ms: expires })));
       if (!response.ok) return UNAVAILABLE;
       const { songs, page, pages } = await response.json<{ songs: { title: string }[]; page: number; pages: number }>();
       if (!live(epoch) || !card(epoch)) return ENDED;
@@ -550,7 +549,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     } catch { return reply(503); }
   }
 
-  async #command(body: Uint8Array | { guild_id: string; channel_id: string; member_id: string; action: "queue"; page: number; expires_at_ms: number }): Promise<Response> {
+  async #command(body: Uint8Array): Promise<Response> {
     const headers = { "cache-control": "no-store" };
     const reject = (status: number) => new Response(null, { status, headers });
     const show = (lyrics: Lyrics, requested: number) => {
@@ -558,7 +557,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       return Response.json({ kind, description: pages > 1 ? `**Page ${page} of ${pages}**\n${description}` : description }, { headers });
     };
     let data;
-    try { data = body instanceof Uint8Array ? JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)) : body; }
+    try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reject(400); }
     try {
       const { guild_id: guild, channel_id: channel, member_id: member, action, page, expires_at_ms: expires, ...extra } =

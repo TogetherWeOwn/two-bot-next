@@ -56,13 +56,12 @@ export async function canManageQueue(env: MusicEnv, press: Press, signal: AbortS
 export const historyRequest = (env: MusicEnv, guild: string, operation: object, signal: AbortSignal) =>
   callback(env, guild, "history", { operation }, signal);
 
-type HistoryRow = { recording_mbid: string; requester_user_id: string | null; source: "queue" | "similar" | "radio" };
-
 export function trackTitle(title: string) {
   const clipped = Array.from(title.replace(/\s+/gu, " ").trim()).slice(0, 100).join("");
   return clipped.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&") || "Unknown track";
 }
 
+type HistoryRow = { recording_mbid: string; requester_user_id: string | null; source: "queue" | "similar" | "radio" };
 export async function historyPage(env: MusicEnv, guild: string, control: NonNullable<ReturnType<typeof queueControl>>, signal: AbortSignal) {
   const response = await historyRequest(env, guild, { action: "recent" }, signal);
   if (!response?.ok) return;
