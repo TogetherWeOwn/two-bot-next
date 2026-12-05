@@ -789,6 +789,12 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             "guild_id":guild,"user":{"id":id,"username":"fixture-bot","discriminator":"0","bot":true}
         }})
     };
+    let update = |sequence, guild, id| {
+        json!({"op":0,"s":sequence,"t":"GUILD_MEMBER_UPDATE","d":{
+            "guild_id":guild,"user":{"id":id,"username":"fixture-member","discriminator":"0"},
+            "roles":[],"pending":false
+        }})
+    };
     let mut mock = MockGateway::scripted_with_dispatches(
         false,
         false,
@@ -797,8 +803,10 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
         vec![
             add(3, "3333", "81"),
             remove(4, "3333", "82"),
-            add(5, GUILD, "83"),
-            remove(6, GUILD, "84"),
+            update(5, "3333", "85"),
+            add(6, GUILD, "83"),
+            remove(7, GUILD, "84"),
+            update(8, GUILD, "86"),
         ],
     )
     .await;
@@ -811,7 +819,7 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
     .with_subscriber(subscriber)
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
-    wait_sequence(&db.store, 6).await;
+    wait_sequence(&db.store, 8).await;
     wait_connected(&state).await;
     let bots: Vec<(String, String)> =
         sqlx::query_as("SELECT guild_id, member_id FROM members WHERE is_bot ORDER BY member_id")
@@ -825,15 +833,22 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             (GUILD.to_owned(), "84".to_owned()),
         ]
     );
+    let gate_clears: Vec<(String, String)> =
+        sqlx::query_as("SELECT guild_id, member_id FROM events WHERE event_type = 'gate_cleared'")
+            .fetch_all(&db.pool)
+            .await
+            .expect("persisted gate clears");
+    assert_eq!(gate_clears, [(GUILD.to_owned(), "86".to_owned())]);
     let lines = capture.lines();
     let skipped: Vec<_> = lines
         .iter()
         .filter(|line| line["msg"] == "gateway_member_dispatch_skipped")
         .collect();
-    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped.len(), 3);
     for (line, sequence, kind) in [
         (skipped[0], 3, "GUILD_MEMBER_ADD"),
         (skipped[1], 4, "GUILD_MEMBER_REMOVE"),
+        (skipped[2], 5, "GUILD_MEMBER_UPDATE"),
     ] {
         assert_eq!(line["sequence"], sequence);
         assert_eq!(line["dispatch_kind"], kind);

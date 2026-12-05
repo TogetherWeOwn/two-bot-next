@@ -2420,6 +2420,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let event = parsed.map(Event::from).filter(|event| {
                             let (dispatch_kind, guild) = match event {
                                 Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id),
+                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id),
                                 Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id),
                                 _ => return true,
                             };
