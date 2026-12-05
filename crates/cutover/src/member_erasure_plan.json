@@ -1,6 +1,11 @@
 {
   "tables": [
     {
+      "table": "music_play_history",
+      "columns": ["requester_user_id"],
+      "predicate": "guild_id = $1 AND requester_user_id = $2"
+    },
+    {
       "table": "music_favorites",
       "columns": ["member_user_id"],
       "predicate": "guild_id = $1 AND member_user_id = $2"

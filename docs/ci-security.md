@@ -221,7 +221,62 @@ scan and SBOM** to regenerate the handoff and run the verifier, `ci-ok` and
    it and `ci-ok` passed on the pinned head. Record the run, attempt and job
    links and follow the usual protected merge process.
 
-## Recover a failed default CodeQL upload
+## CodeQL on main and pull requests
+
+The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
+scanner inputs change and on the weekly schedule. Maintainers can dispatch it
+on main to refresh the baseline. The `Analyze (rust)` and
+`Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
+Switching off default setup ends its Actions, Python, and C/C++ CodeQL coverage
+on main and pull requests.
+
+The dispatcher sends each ready PR head targeting main to `scan.yml` on the
+protected main branch of `TogetherWeOwn/two-bot-codeql-control`. Its scanner
+checks out the exact head and runs Rust build scripts and procedural macros in
+an isolated sandbox. Once enabled, a separate publisher job verifies the scan
+artifact, uploads both analyses, and posts `Trusted CodeQL` on that same head
+through the `two-ops-codeql-publisher` GitHub App (App ID `6067693`).
+
+To recover a failed scan or cover an open PR whose current head has no run,
+dispatch `scan.yml` on the control repository's main branch with the PR number
+as `pr` and the full current SHA as `head_sha`. Resolve findings through security
+triage. The App check blocks on error-level and high-or-higher security results.
+It honors the reviewed Rust fixture dismissals only while the matching source
+blob is unchanged. GitHub code scanning receives every result.
+
+### Switch from default setup
+
+1. Before applying the change, save the live `protect-main` ruleset, default
+   setup settings, and control publisher state. Record the UTC start time and
+   choose a clean, ready PR with a fixed head and green ordinary required checks.
+2. Add the required `Trusted CodeQL` check to `protect-main`. Read back its
+   context and `integration_id: 6067693`. Verify that both native `CodeQL`
+   rules, their thresholds, and the other required rules remain in force.
+3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
+   rejects advanced CodeQL uploads while default setup is active. Set the
+   control repository variable `CODEQL_PUBLISHER_ENABLED` to `true` and read it
+   back. Dispatch missing runs for ready PRs, including the selected proof PR.
+4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
+   and lists the `/language:rust` and `/language:javascript-typescript`
+   analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check
+   on the same SHA from App `6067693` and that the PR is eligible to merge
+   under both native `CodeQL` rules. Record the full SHA and the control run,
+   analysis, and check links. Roll back if any proof fails or is incomplete
+   after 30 minutes from the start of the switch.
+
+### Restore default setup
+
+1. Disable the control publisher and verify the repository variable is off.
+2. Restore the prior `protect-main` ruleset using the snapshot taken immediately
+   before the switch. Check for unrelated ruleset changes before restoring and
+   preserve them. Read back the live ruleset and verify that the cutover
+   binding is removed and both native `CodeQL` rules still apply.
+3. Re-enable GitHub default setup with the saved settings. Verify it returns
+   `configured` and that a current PR receives and passes the default CodeQL
+   checks on its current head. Record the setting and ruleset readbacks,
+   publisher state, UTC time, and PR check links in the cutover log.
+
+## Recover a failed default CodeQL upload during rollback
 
 Use this maintainer checklist when GitHub's default CodeQL run on a PR has
 completed with a runner or results-upload failure.
@@ -674,54 +729,56 @@ are preserved until those callers migrate.
 
 ## Public-hosted runner contract
 
-Ordinary jobs select `runs-on: ubuntu-latest` explicitly, including the local
-reusable nextest. The runner policy fixtures pin the permitted Boat and
-Blacksmith routes.
+The runner policy fixtures pin the permitted Boat and Blacksmith routes.
+Eligible jobs in `check.yml`, the reusable SBOM workflow and the read-only
+release jobs use Boat when `CI_HEAVY_RUNNER` selects `boat` for a first-attempt
+push, schedule or dispatch on protected `main` in the public repository.
+The switch follows GitHub-hosted queue depth. Each job keeps its existing
+fallback when the switch is off or its trust checks fail.
 
-The `rust-tests` job (`rust tests`) now runs only in the daily scheduled run and on manual dispatch,
-so its Boat route (first attempt of a same-repository PR targeting `main`,
-public repository) is dormant.
-Both the original and triggering actors must
-match Boat's allowlist of `Rick7C2` and `togetherweown[bot]`. The prepaid
-reserve switch selects `boat` while starts fit the allowance. The job accepts
-only that label from `CI_HEAVY_RUNNER` and falls back to `ubuntu-latest` for
-any other value, including an unset variable.
+Both the original and triggering actors must be `Rick7C2`, `togetherweown[bot]`
+or `two-ops-two-bot-next[bot]`, and Boat's public-repository allowlist must also
+authorize them. GitHub retains the original actor on a rerun and may report a
+different triggering actor. Reruns, off-main refs, fork PRs and off-list actors
+use the existing fallback. Merge groups also use their existing fallback
+because the event cannot identify the head repository of each included PR.
+The `rust-tests` job keeps its same-repository PR guard and runs only on the
+weekly schedule and manual dispatch. A Boat limit can delay or refuse an
+assigned job even after the queue switch changes.
 
-Fork PRs, Dependabot, off-list or missing actors, reruns, pushes, queue groups,
-schedules, and manual dispatches use `ubuntu-latest`. GitHub retains the
-original actor on a rerun and may report a different triggering actor.
-Reruns use the hosted route even when both actors are allowlisted. The workflow
-tests pin the job's expression and event set. External pinned reusable workflows
-use their own runner policy. A plan limit can still delay or refuse a job that
-has already been assigned to Boat before the reserve switch changes.
+Heavy `check.yml` jobs, including the reusable Nextest and SBOM image jobs,
+also use Boat for first-attempt PRs from the same repository into `main` when
+both actors are trusted and the switch is on. Other PRs use `ubuntu-latest`
+for these heavy jobs. The lightweight planning, metadata and verdict jobs
+retain their existing PR routes.
 
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
-Blacksmith runner through `CI_BLACKSMITH_2VCPU` for same-repository PRs and
-existing non-PR events. It uses `ubuntu-latest` for forks or whenever the
-variable is unset, set to Ubuntu by the cutoff, or set to an unapproved size.
+Blacksmith runner through `CI_BLACKSMITH_2VCPU` as an existing non-PR fallback.
+It uses `ubuntu-latest` when the variable is unset, set to Ubuntu by the cutoff,
+or set to an unapproved size.
 The cutoff estimates cycle usage and reserves headroom before routing new jobs.
 GitHub merge-group events lack the source repositories of all member PRs.
 Verify queue trust before enabling the merge queue with Blacksmith routing.
 
-The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
-`pr-lint` and `gitleaks` in `supply-chain.yml`, and the required size gate in
-`pr-size.yml` use the same validated 2 vCPU variable on same-repository
+The lightweight `ci-ok` gates and their dependencies in `check.yml`,
+and `pr-lint`, `gitleaks` and the required size gate in `supply-chain.yml`
+use the same validated 2 vCPU variable on same-repository
 `pull_request` events. The size gate also uses it on same-repository
 `pull_request_review` events. These routes use `ubuntu-latest` for forks,
 missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation and the CI SBOM jobs can use this route on same-repository
-PRs into `main` and on `main` pushes, schedules and dispatches. Only
-`check.yml` opts into SBOM runner routing. The SBOM verifier uses the scan
+Fuzz compilation and the CI SBOM jobs can use this route on `main` pushes,
+schedules and dispatches when the Boat route does not apply. Only
+`check.yml` opts into this fallback. The SBOM verifier uses the scan
 job's runner type because the Docker image store determines whether an image ID
-is a config or manifest digest. Both jobs use GitHub runners for release
-inventories. Main image builds and protected staging and production jobs use
-GitHub runners. Container smoke can use Blacksmith on the same-repository
-PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
-`ubuntu-latest`. Delete the repo variable to turn the pilot off while
-preserving the account-wide cutoff.
+is a config or manifest digest. Release attachment, main image builds and
+protected staging and production jobs use GitHub runners. Container smoke
+can use Boat on eligible same-repository PRs. Delete the repo variable to turn
+the Blacksmith pilot off while preserving the account-wide cutoff.
+
+Boat is trusted to build and verify release SBOMs on eligible main runs.
 
 The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
 runs so the committed latency baseline uses the same runner class. A main-branch
@@ -752,10 +809,11 @@ a fresh Linux VM for each job and deletes it when the job ends. It supports job
 and service containers, cache and artifact actions. The `boat` label selects
 4 vCPU, 8 GB RAM and 4 GB swap. The `rust-tests` job keeps its existing pinned
 images, service limits, disk guard and 45-minute timeout. `ci-ok` waits for the
-job and requires success whenever the Rust selector selects it. Only GitHub-hosted
-pushes to `main` can save the shared Rust cache, which the hosted nextest lane
-restores on runs with R2 credentials. GitHub scopes caches written by PR jobs
-to the PR merge ref, outside the main cache scope.
+job and requires success whenever it is scheduled and the Rust selector selects
+it. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
+written by PR jobs to their PR merge refs. Main pushes and dispatches of the
+reusable `nextest` job stay on GitHub-hosted runners and skip the Cargo Actions
+cache restore because they can receive shared R2 cache credentials.
 
 [Blacksmith's 2 vCPU Ubuntu runner](https://docs.blacksmith.sh/blacksmith-runners/overview#x64-runners)
 provides an ephemeral VM with 8 GB of RAM and 80 GB of disk. The runtime database

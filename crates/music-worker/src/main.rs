@@ -1,10 +1,10 @@
-use std::future::Future;
+use std::{future::Future, time::Instant};
 
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
     playback::{listen, play_fixture, Played},
-    Failure, LOG_FILTER,
+    start_to_audio_ms, Failure, LOG_FILTER,
 };
 
 mod now_playing;
@@ -26,11 +26,17 @@ async fn main() -> Result<(), Failure> {
     // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
     let epoch = valid_epoch(&epoch).ok_or(Failure::Config)?;
-    if std::env::var("MUSIC_QUALIFICATION").as_deref() != Ok("1") {
+    let qualification = std::env::var("MUSIC_QUALIFICATION");
+    if !matches!(qualification.as_deref(), Ok("1" | "saturation")) {
         return session::serve(listener, epoch, |name| std::env::var(name).ok()).await;
     }
-    let playback = play_fixture(|key| std::env::var(key).ok());
-    axum::serve(listener, receipt_app(epoch, playback)).await?;
+    let playback = async {
+        let accepted = Instant::now();
+        let played = play_fixture(|key| std::env::var(key).ok()).await;
+        (accepted, played)
+    };
+    let eager = qualification.as_deref() == Ok("1");
+    axum::serve(listener, receipt_app(epoch, playback, eager)).await?;
     Ok(())
 }
 
@@ -59,22 +65,37 @@ fn valid_epoch(raw: &str) -> Option<HeaderValue> {
 /// Serves one playback's receipt. Failures still report their counters.
 fn receipt_app(
     epoch: HeaderValue,
-    playback: impl Future<Output = Played> + Send + 'static,
+    playback: impl Future<Output = (Instant, Played)> + Send + 'static,
+    eager: bool,
 ) -> axum::Router {
-    let playback = playback.inspect(|(result, stats)| {
+    let playback = playback.inspect(|(_, (result, stats))| {
         tracing::info!(
             ?result,
             measured = stats.is_some(),
             "music staging playback finished"
         );
     });
-    let playback = tokio::spawn(playback)
-        .map(|played| played.unwrap_or((Err(Failure::Gateway), None)))
-        .shared();
+    let playback = async move {
+        match tokio::spawn(playback).await {
+            Ok((accepted, (result, stats))) => {
+                let latency = stats
+                    .as_ref()
+                    .and_then(|stats| stats.first_audio_sent_at)
+                    .map(|sent| start_to_audio_ms(accepted, sent));
+                (result, stats, latency)
+            }
+            Err(_) => (Err(Failure::Gateway), None, None),
+        }
+    }
+    .shared();
+    // Saturation starts all three fixtures from their receipt requests, once every container is ready.
+    if eager {
+        tokio::spawn(playback.clone());
+    }
     axum::Router::new().route(
         "/receipt",
         axum::routing::get(move || async move {
-            let (result, stats) = playback.await;
+            let (result, stats, latency) = playback.await;
             let stats = stats.as_ref();
             let status = result.map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK);
             let receipt = serde_json::json!({
@@ -83,6 +104,7 @@ fn receipt_app(
                 "close_4017": stats.map(|stats| stats.close_4017),
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
                 "ssrc": stats.and_then(|stats| stats.ssrc),
+                "start_to_audio_ms": latency,
             });
             (status, [("x-music-epoch", epoch)], axum::Json(receipt))
         }),
@@ -91,9 +113,41 @@ fn receipt_app(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use music_worker::Stats;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn saturation_waits_for_receipt_before_starting_the_fixture() {
+        use tower::ServiceExt;
+
+        let (started, mut observed) = tokio::sync::oneshot::channel();
+        let app = receipt_app(
+            HeaderValue::from_static("7"),
+            async move {
+                started.send(()).unwrap();
+                (Instant::now(), (Ok(55), None))
+            },
+            false,
+        );
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/receipt")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(observed.try_recv(), Ok(()));
+    }
 
     #[tokio::test]
     async fn receipt_reports_counters_for_success_and_failure() {
@@ -104,10 +158,12 @@ mod tests {
         use tower::ServiceExt;
 
         let epoch = HeaderValue::from_static("7");
+        let accepted = Instant::now();
         let counted = Some(Stats {
             close_4017: 1,
             media_datagrams: 2,
             ssrc: Some(12),
+            first_audio_sent_at: Some(accepted + Duration::from_millis(123)),
             ..Stats::default()
         });
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
@@ -120,6 +176,7 @@ mod tests {
                 json!(1),
                 json!(2),
                 json!(12),
+                json!(123),
             ),
             (
                 (Err(Failure::Config), zero),
@@ -127,6 +184,7 @@ mod tests {
                 0,
                 json!(0),
                 json!(0),
+                json!(null),
                 json!(null),
             ),
             (
@@ -136,11 +194,12 @@ mod tests {
                 json!(null),
                 json!(null),
                 json!(null),
+                json!(null),
             ),
         ];
-        for (played, status, frames, closes, media, ssrc) in cases {
+        for (played, status, frames, closes, media, ssrc, latency) in cases {
             let request = Request::get("/receipt").body(Body::empty()).unwrap();
-            let app = receipt_app(epoch.clone(), async move { played });
+            let app = receipt_app(epoch.clone(), async move { (accepted, played) }, false);
             let response = app.oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()["x-music-epoch"], epoch);
@@ -153,6 +212,7 @@ mod tests {
             assert_eq!(receipt.get("close_4017"), Some(&closes));
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
             assert_eq!(receipt.get("ssrc"), Some(&ssrc));
+            assert_eq!(receipt.get("start_to_audio_ms"), Some(&latency));
         }
     }
 

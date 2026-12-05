@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 GATE = Path(__file__).with_name("music_gate.py")
-DELIVERED = {"self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0}
+DELIVERED = {"self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0, "start_to_audio_ms": 100}
 # Failure receipts: before connecting the counters are zero; after, they are null.
-FAILED = {**DELIVERED, "opus_frames_sent": 0}
+FAILED = {**DELIVERED, "opus_frames_sent": 0, "start_to_audio_ms": None}
 UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
 
@@ -26,7 +26,7 @@ def listener_result(ssrcs, **fields):
     return json.dumps({"listener": value}) + "\n"
 
 
-def gate(rows, joins=50, listener=None):
+def summary_for(rows, joins=50, listener=None):
     """`listener` is the result file's raw text; by default a listener that heard every join."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
     if listener is None:
@@ -39,10 +39,54 @@ def gate(rows, joins=50, listener=None):
     summary = json.loads(result.stdout)
     if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
-    return summary["pass"]
+    return summary
+
+
+def gate(rows, joins=50, listener=None):
+    return summary_for(rows, joins, listener)["pass"]
 
 
 class MusicGateTests(unittest.TestCase):
+    def test_saturation_requires_refusal_confirmed_exit_and_reused_slot_with_playback(self):
+        sessions = [{"identity": identity, "epoch": epoch, "receipt": json.dumps({**DELIVERED, "ssrc": 12})}
+                    for identity, epoch in ((1, 5), (2, 8), (3, 2), (1, 6))]
+        answer = {"fourth_refused": True, "exit_confirmed": True, "sessions": sessions}
+        for status, value, passed in [
+            ("200", answer, True), ("502", answer, False),
+            ("200", {**answer, "fourth_refused": False}, False),
+            ("200", {**answer, "exit_confirmed": False}, False),
+            ("200", {**answer, "sessions": sessions[:3] + [{**sessions[3], "epoch": 5}]}, False),
+            ("200", {**answer, "sessions": sessions[:3] + [{**sessions[3], "receipt": "{}"}]}, False),
+        ]:
+            result = subprocess.run([sys.executable, str(GATE), "saturation", status], input=json.dumps(value),
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0 if passed else 1)
+            self.assertIs(json.loads(result.stdout)["pass"], passed)
+
+    def test_start_to_audio_distinguishes_success_failure_and_unmeasured(self):
+        successes = [{**DELIVERED, "start_to_audio_ms": value} for value in reversed(range(49))]
+        verdict = summary_for(lines([*successes, FAILED], dict.fromkeys(range(1, 50), "200")),
+                              listener=listener_result(list(range(1, 50))))
+        self.assertTrue(verdict["pass"])
+        self.assertEqual(verdict["start_to_audio"], {"samples": 49, "failures": 1, "p50_ms": 24, "p95_ms": 46})
+
+        no_audio = summary_for(lines([FAILED]), joins=1, listener=listener_result([]))
+        self.assertEqual(no_audio["start_to_audio"], {"samples": 0, "failures": 1, "p50_ms": None, "p95_ms": None})
+
+        largest = summary_for(lines([{**DELIVERED, "start_to_audio_ms": (1 << 64) - 1}], {1: "200"}), joins=1)
+        self.assertTrue(largest["pass"])
+        self.assertEqual(largest["start_to_audio"]["p95_ms"], (1 << 64) - 1)
+
+        missing = {key: value for key, value in DELIVERED.items() if key != "start_to_audio_ms"}
+        invalid = [missing, {**FAILED, "start_to_audio_ms": 50}]
+        invalid.extend({**DELIVERED, "start_to_audio_ms": value} for value in (None, -1, True, "30", 1.5, 1 << 64))
+        for body in invalid:
+            with self.subTest(body=body):
+                verdict = summary_for(lines([body], {1: "200"}), joins=1)
+                self.assertFalse(verdict["pass"])
+                self.assertEqual(verdict["unmeasured"], 1)
+                self.assertEqual(verdict["start_to_audio"]["failures"], 0)
+
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
         self.assertTrue(gate(lines([DELIVERED] * 50)))
         self.assertTrue(gate(lines([DELIVERED] * 49 + [FAILED])))

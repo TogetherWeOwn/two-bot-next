@@ -2,8 +2,7 @@
 //! Only Discord is replaced by loopback I/O. No future API or fallback implementation.
 #![cfg(feature = "db")]
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};

@@ -175,7 +175,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # The ignored feeds_store tests run in check.yml's required coverage.
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -495,7 +496,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -604,7 +605,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
@@ -641,13 +642,6 @@ jobs:
           TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
         run: >-
           cargo test -p two-bot-discord --all-features --test mutation_429_proves_no_effect_channel --locked
-          -- --include-ignored --test-threads=1
-      - name: Feed store ignored tests with their guarded URL
-        if: ${{ !cancelled() && steps.databases.outcome == 'success' }}
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: >-
-          cargo test -p two-bot-core --all-features --test feeds_store --locked
           -- --include-ignored --test-threads=1
       - name: Legacy verification ignored tests with their guarded URL
         if: ${{ !cancelled() && steps.databases.outcome == 'success' }}
@@ -805,7 +799,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nightly-workspace" "$RUNNER_TEMP/backup-roundtrip" "$RUNNER_TEMP/backup-publication"
       # Serial execution prevents the ignored stores' shared tables/locks from
       # racing. Sticky/onboarding tests are disposable-DB tests, not Discord calls.
-      # Channel moderation, the discord channel-moderation executor, feeds_store,
+      # Channel moderation, the discord channel-moderation executor,
       # legacy_verify_db, raid_list_db, reengagement_list_db, game_activity_report_db, staging_migrate_db
       # and internal_events require agent_test, not the two_bot_test_* bootstrap
       # used by TestDatabase suites. Skip only those tests here, then run ALL of
