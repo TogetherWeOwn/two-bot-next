@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU16, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -49,7 +49,8 @@ pub struct Client {
     access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
     session_id: Option<String>,
-    refused: AtomicBool,
+    /// The status of the first play-path refusal of this key, or zero.
+    refused: AtomicU16,
     http: reqwest::Client,
     #[cfg(any(test, feature = "fixture"))]
     capture: Option<Capture>,
@@ -83,7 +84,7 @@ impl Client {
             access: None,
             key: key.to_owned(),
             session_id: None,
-            refused: AtomicBool::new(false),
+            refused: AtomicU16::new(0),
             http,
             #[cfg(any(test, feature = "fixture"))]
             capture: None,
@@ -130,9 +131,9 @@ impl Client {
         Ok(self)
     }
 
-    /// NNTune refused a play start with this key; no later start can succeed.
-    pub fn refused(&self) -> bool {
-        self.refused.load(Ordering::Relaxed)
+    /// NNTune refused this key on a play, heartbeat or end; no later play can succeed.
+    pub fn refused(&self) -> Option<StatusCode> {
+        StatusCode::from_u16(self.refused.load(Ordering::Relaxed)).ok()
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
@@ -311,10 +312,7 @@ impl Playback {
             payload["play_id"] = json!(play.play_id);
         }
         self.fence(previous.as_ref().map(Play::receipt));
-        let result = self.client.api("/v1/plays", Some(payload)).await;
-        if matches!(result, Err(Error::Refused(_))) {
-            self.client.refused.store(true, Ordering::Relaxed);
-        }
+        let result = self.call("/v1/plays", payload).await;
         // Neither a busy nor a refused start created a play to end.
         if matches!(result, Err(Error::Busy | Error::Refused(_))) && previous.is_none() {
             self.uncertain = None;
@@ -390,9 +388,7 @@ impl Playback {
         if time + TIMEOUT + 1 >= play.expires_at {
             return self.issue(&play.track.clone(), Some(play)).await;
         }
-        let client = &self.client;
-        let receipt = play.receipt();
-        let ack: Value = client.api("/v1/plays/heartbeat", Some(receipt)).await?;
+        let ack: Value = self.call("/v1/plays/heartbeat", play.receipt()).await?;
         let expiry = ack["lease_expires_at"].as_u64().unwrap_or_default();
         let active = ack["lease"] == "active" && ack["lease_epoch"] == play.lease_epoch;
         if !active || !(1..=LEASE_TTL).contains(&expiry.saturating_sub(now())) {
@@ -427,6 +423,17 @@ impl Playback {
         }
     }
 
+    /// Every play-path request records a key refusal on the shared client.
+    async fn call<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, Error> {
+        let result = self.client.api(path, Some(body)).await;
+        if let Err(Error::Refused(status)) = result {
+            let refused = &self.client.refused;
+            let _ =
+                refused.compare_exchange(0, status.as_u16(), Ordering::Relaxed, Ordering::Relaxed);
+        }
+        result
+    }
+
     fn fence(&mut self, receipt: Option<Value>) {
         let window = Duration::from_secs(TIMEOUT + LEASE_TTL);
         self.uncertain = Some((Instant::now() + window, receipt));
@@ -445,7 +452,7 @@ impl Playback {
             let epoch = receipt["lease_epoch"].as_u64().ok_or(Error::Contract)?;
             let path = format!("/v1/plays/{id}/end");
             let body = json!({"session_id": receipt["session_id"], "lease_epoch": epoch});
-            let ack: EndAck = self.client.api(&path, Some(body)).await?;
+            let ack: EndAck = self.call(&path, body).await?;
             if !matches!(ack.lease, EndState::Superseded) && ack.lease_epoch != epoch {
                 return Err(Error::Contract);
             }
