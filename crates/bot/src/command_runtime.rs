@@ -1594,7 +1594,7 @@ impl CommandRuntime {
             .map_err(|_| RegistrySyncError::Publish)?;
         self.interactions
             .router
-            .confirm_game_price_publication(&defs);
+            .confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -1918,6 +1918,7 @@ impl CommandRuntime {
         // first, so an owner-map entry could never execute.
         let owner = match name.as_str() {
             "privacy" => Some(HandlerId::Privacy),
+            two_bot_core::guild_event_tools::COMMAND => Some(HandlerId::EventTools),
             "game-mix" => Some(HandlerId::GameMix),
             "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
                 Some(HandlerId::AutomationAdmin)
@@ -1956,6 +1957,13 @@ impl CommandRuntime {
             return;
         }
         match name.as_str() {
+            two_bot_core::guild_event_tools::COMMAND => {
+                let reply =
+                    crate::guild_event_tools::execute(self.guild_id, &self.pool, interaction)
+                        .await
+                        .unwrap_or_else(str::to_owned);
+                self.finish(interaction, reply).await;
+            }
             "privacy" => {
                 let voice = self
                     .voice_beacons
@@ -3706,6 +3714,11 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
     router
+}
+
+#[cfg(test)]
+pub(crate) fn register_event_tools_for_test(router: &mut InteractionRouter) {
+    router.register(Box::new(SliceHandler(HandlerId::EventTools)));
 }
 
 struct PreviewReceipt {

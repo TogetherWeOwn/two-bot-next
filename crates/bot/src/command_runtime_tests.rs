@@ -12185,7 +12185,7 @@ async fn game_price_slash_edits_its_ephemeral_defer() {
     runtime.enable_game_price(lookup);
     runtime
         .router()
-        .confirm_game_price_publication(&[game_price_command()]);
+        .confirm_optional_command_publication(&[game_price_command()]);
     let title = option("title", CommandOptionValue::String("<@fixture>".into()));
     runtime
         .on_interaction(&slash(GAME_PRICE_COMMAND, Some(CHANNEL), vec![title]))
@@ -14253,4 +14253,71 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
         }
     }
     mock.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
+    use crate::guild_event_tools::execute;
+    use two_bot_core::guild_event_tools::COMMAND;
+    use CommandOptionValue::{Integer, String as Text, SubCommand};
+
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, '4444', '2014-12-01')",
+    )
+    .bind(GUILD_S)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (mock, origin) =
+        MockRest::start_script(vec![RestResponse::status(204), RestResponse::status(200)]).await;
+    let rest = executor_at(origin);
+    let command = |verb, options| {
+        let options = vec![option(verb, SubCommand(options))];
+        let interaction = slash(COMMAND, Some(CHANNEL), options);
+        from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
+    };
+    let slot = || option("slot", Integer(1));
+    let run = async |verb, options| execute(GUILD, &db.pool, &command(verb, options)).await;
+    let mut router = router_with_commands(gates(false, false));
+    crate::command_runtime::register_event_tools_for_test(&mut router);
+    router.confirm_optional_command_publication(&router.publish_set(&[]).unwrap());
+    let runtime = CommandRuntime::new(db.pool.clone(), rest.clone(), router, GUILD, false);
+    let save = command("save", vec![slot(), option("title", Text("Games".into()))]);
+    runtime.on_interaction_with_live(&save, None).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let defer: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(defer["type"], 5);
+    assert_eq!(defer["data"]["flags"], 64);
+    assert_eq!(requests[1].method, "PATCH");
+    assert_eq!(run("show", vec![slot()]).await.unwrap(), "Games");
+    for (minutes, expected) in [(None, 15), (Some(45), 45), (None, 45)] {
+        let options = minutes.map(|value| option("minutes", Integer(value)));
+        let reply = run("reminder", options.into_iter().collect())
+            .await
+            .unwrap();
+        assert!(reply.contains(&format!(" {expected} minutes")));
+    }
+    assert!(run("reminder", vec![option("minutes", Integer(121))])
+        .await
+        .is_err());
+
+    run("delete", vec![slot()]).await.unwrap();
+    assert!(run("show", vec![slot()]).await.is_err());
+    two_bot_cutover::retention::handle_guild_delete(&db.pool, GUILD_S, None)
+        .await
+        .unwrap();
+    assert!(run(
+        "save",
+        vec![slot(), option("title", Text("New event".into()))]
+    )
+    .await
+    .is_err());
+    assert!(run("reminder", vec![option("minutes", Integer(75))])
+        .await
+        .is_err());
+    mock.shutdown().await;
+    db.close().await;
 }
