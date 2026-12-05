@@ -241,8 +241,8 @@ The fourth room plays only after reassignment. The armed upload uses the
 three staging Music app tokens and pool 3.
 
 The keyed smoke launches one player in each of the first three rooms before
-requesting their playback receipts together. It checks that the allocator
-refuses the fourth room and reports all three occupied rooms. After confirming
+requesting their playback receipts together. While those requests are open,
+it checks that the allocator refuses a fourth room and reports all three occupied rooms. After confirming
 the first player's exit, it checks that the fourth room can play with the same
 identity at a higher epoch. Every fixture must send Opus frames with zero 4017
 closes or player media ingress. The workflow overwrites all three tokens and

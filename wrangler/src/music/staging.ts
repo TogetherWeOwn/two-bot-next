@@ -106,13 +106,15 @@ async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflo
     const players = initial.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
     const [first] = players;
     if (!first || new Set(players.map(({ identity }) => identity)).size !== 3) return refuse("launch");
-    const receipts = await Promise.all(players.map((player) => player.receipt()));
-    if (receipts.some((receipt) => receipt?.status !== 200)) return refuse("playback");
     const leases = env.GUILD_MUSIC.getByName(guild);
-    const full = await leases.lease(guild, overflow);
+    const [receipts, full] = await Promise.all([
+      Promise.all(players.map((player) => player.receipt())),
+      leases.lease(guild, overflow),
+    ]);
     if (!("busy" in full) || full.busy.length !== 3 || !rooms.every((room) => full.busy.includes(room))) {
       return refuse("capacity");
     }
+    if (receipts.some((receipt) => receipt?.status !== 200)) return refuse("playback");
     if (!await stop(first)) return refuse("exit");
     const replacement = await seat(overflow);
     if (replacement.identity !== first.identity || replacement.epoch <= first.epoch) return refuse("reassign");

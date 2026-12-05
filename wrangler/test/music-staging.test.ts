@@ -124,10 +124,12 @@ test("three ready players refuse a fourth room until one exit is confirmed", asy
       const firstRooms = rooms.slice(0, 3);
       let released = false;
       let overflow = 0;
+      let receiptsStarted = 0;
       const lease = async (_guild: string, room: string) => {
         if (room !== rooms[3]) return { identity: rooms.indexOf(room) + 1, epoch: 1 };
         overflow++;
         assert.deepEqual([...launched].slice(0, 3).sort(), [1, 2, 3]);
+        assert.equal(receiptsStarted, 3);
         return released ? { identity: 1, epoch: 2 } : { busy: firstRooms };
       };
       const release = async (identity: number, epoch: number) => {
@@ -141,6 +143,7 @@ test("three ready players refuse a fourth room until one exit is confirmed", asy
         },
         receipt: async () => {
           assert.ok(launched.length >= 3);
+          receiptsStarted++;
           return { status: 200, body: "fixture" };
         },
         stopAndConfirm: async () => confirmed,
