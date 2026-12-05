@@ -14343,6 +14343,134 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
     mock.shutdown().await;
 }
 
+/// A `/music` invocation carrying the command ID Discord confirmed.
+fn music_invocation(interaction_id: u64, command_id: u64) -> Interaction {
+    let mut invocation = slash("music", Some(CHANNEL), Vec::new());
+    invocation.id = Id::new(interaction_id);
+    let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut() else {
+        unreachable!();
+    };
+    command.id = Id::new(command_id);
+    invocation
+}
+
+/// A guild receipt with built-in `/music` at `music_id`, or none when retired.
+fn music_receipt(
+    defs: &[two_bot_core::CommandDefinition],
+    music_id: Option<u64>,
+) -> Vec<twilight_model::application::command::Command> {
+    let mut receipt = two_bot_discord::publish_commands(defs);
+    receipt.retain(|command| music_id.is_some() || command.name != "music");
+    for command in &mut receipt {
+        if command.name == "music" {
+            command.id = music_id.map(Id::new);
+        }
+    }
+    receipt
+}
+
+#[tokio::test]
+async fn music_ingress_decision_survives_a_republication() {
+    let gates = gates(true, false);
+    let router = router_with_commands(gates);
+    router.enable_music(false);
+    let defs = router.publish_set(&[]).expect("guild registry");
+    let body = |receipt| RestResponse {
+        body: Some(serde_json::to_string(&receipt).expect("registry receipt")),
+        ..RestResponse::status(200)
+    };
+    // The first receipt confirms `/music` as 9002; the republication reissues
+    // it as 9004, retiring the ID the member already invoked.
+    let (mock, origin) = MockRest::start_script(vec![
+        body(music_receipt(&defs, Some(9002))),
+        body(music_receipt(&defs, Some(9004))),
+    ])
+    .await;
+    let runtime = runtime_without_db(gates, true, origin);
+    runtime.router().enable_music(false);
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("first publication");
+
+    let in_flight = music_invocation(5001, 9002);
+    assert!(runtime.dispatch(&interaction_event(in_flight.clone())));
+    assert!(runtime.music_yielded(&in_flight));
+
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("republication");
+    // The live registry no longer owns the old ID, but the decision made at
+    // ingress still reaches the observer, so the member gets one answer.
+    assert!(!runtime.music_owns_interaction(&in_flight));
+    assert!(runtime.music_yielded(&in_flight));
+    // Nothing is yielded retroactively: a late arrival on the retired ID is not.
+    let late = music_invocation(5002, 9002);
+    assert!(!runtime.yield_to_music(&late));
+    assert!(!runtime.music_yielded(&late));
+    let fresh = music_invocation(5003, 9004);
+    assert!(runtime.yield_to_music(&fresh) && runtime.music_yielded(&fresh));
+    // The shared dispatcher never answered the yielded interaction.
+    assert_eq!(mock.requests().len(), 2);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn music_ingress_decisions_hold_while_the_registry_flips_underneath() {
+    let gates = gates(true, false);
+    let router = router_with_commands(gates);
+    router.enable_music(false);
+    let defs = router.publish_set(&[]).expect("guild registry");
+    let (mock, origin) = MockRest::start_script(vec![RestResponse {
+        body: Some(
+            serde_json::to_string(&music_receipt(&defs, Some(9002))).expect("registry receipt"),
+        ),
+        ..RestResponse::status(200)
+    }])
+    .await;
+    let runtime = runtime_without_db(gates, true, origin);
+    runtime.router().enable_music(false);
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("publication");
+    let identities = runtime.executor().command_identities();
+    let owned = music_receipt(&defs, Some(9002));
+    let retired = music_receipt(&defs, None);
+    let flips = std::sync::atomic::AtomicBool::new(true);
+    let mut decisions = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while flips.load(Ordering::Relaxed) {
+                for receipt in [&retired, &owned] {
+                    identities.replace_guild(1111, GUILD, receipt).unwrap();
+                }
+            }
+            identities.replace_guild(1111, GUILD, &retired).unwrap();
+        });
+        for id in 7000..7200 {
+            let invocation = music_invocation(id, 9002);
+            decisions.push((invocation.clone(), runtime.yield_to_music(&invocation)));
+        }
+        flips.store(false, Ordering::Relaxed);
+    });
+    // Pin both outcomes so the assertion cannot pass vacuously.
+    let (retired_ping, owned_ping) = (music_invocation(7300, 9002), music_invocation(7301, 9002));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    decisions.push((retired_ping.clone(), runtime.yield_to_music(&retired_ping)));
+    identities.replace_guild(1111, GUILD, &owned).unwrap();
+    decisions.push((owned_ping.clone(), runtime.yield_to_music(&owned_ping)));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    assert!(!decisions[decisions.len() - 2].1 && decisions[decisions.len() - 1].1);
+    // The registry ends retired, yet every ingress decision stands unchanged.
+    for (invocation, decision) in &decisions {
+        assert!(!runtime.music_owns_interaction(invocation));
+        assert_eq!(runtime.music_yielded(invocation), *decision);
+    }
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn music_slash_and_autocomplete_require_a_successful_registry_receipt() {
     let gates = gates(true, false);
