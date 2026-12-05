@@ -140,7 +140,7 @@ Local fixtures only:
 ```sh
 python3 scripts/cargo_cache.py run -- test -p two-bot-discord --lib \
   --test ratelimit_guard --test executor_acceptance --test executor_regressions
-# Authorized test-container DB only; the member suite is explicitly run in CI.
+# Authorized test-container DB only; the ignored coverage sweep runs the member suite in CI.
 python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db \
   --test internal_action_store
 python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db \

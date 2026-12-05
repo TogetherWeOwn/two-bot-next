@@ -7685,6 +7685,14 @@ class WorkflowTests(unittest.TestCase):
         )
         # Neither a --test target nor a name filter may re-add the duplicate.
         self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
 
         coverage = jobs["coverage-shard"]
         service = coverage["services"]["agent-testdb"]
@@ -7742,6 +7750,14 @@ class WorkflowTests(unittest.TestCase):
         )
         # Neither a --test target nor a name filter may re-add the duplicate.
         self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
 
         coverage = jobs["coverage-shard"]
         steps = coverage["steps"]
@@ -7773,7 +7789,10 @@ class WorkflowTests(unittest.TestCase):
         )
         plain_skips = skips_after("if selected sweep-nonignored; then", run_prefix)
         # The bot crate enables the discord `db` feature these suites require.
-        self.assertIn('features = ["db"]', (ROOT / "crates/bot/Cargo.toml").read_text())
+        self.assertRegex(
+            (ROOT / "crates/bot/Cargo.toml").read_text(),
+            r'(?m)^two-bot-discord\s*=\s*\{[^\n]*features\s*=\s*\[[^\]]*"db"',
+        )
         executed = 0
         for suite in suites:
             [path] = ROOT.glob(f"crates/*/tests/{suite}.rs")
