@@ -103,6 +103,7 @@
   "TWO_INTERNAL_ROLE_KEYS": "Logical role-key allowlist for internal actions.",
   "TWO_JOIN_RISK_THRESHOLD": "Join-risk threshold for protection decisions.",
   "TWO_JOIN_RISK_WINDOW_SECONDS": "Aggregation window for join-risk decisions.",
+  "TWO_LFG_PILOT_CHANNEL_ID": "One guild text channel for the private TWO LFG discovery pilot.",
   "TWO_MODERATION": "Enable moderation command publication/routing; enabled mode requires Owen ID.",
   "TWO_MODERATION_AUDIT_SECRET": "Authentication secret for moderation audit handoff; never rendered.",
   "TWO_MODERATION_PROTECTED_ROLE_IDS": "Roles moderation may not target; strict comma-separated 17-20 digit snowflakes with no spaces or empty segments (empty segments and leading/trailing commas refused, padding refused); missing or empty means no roles.",

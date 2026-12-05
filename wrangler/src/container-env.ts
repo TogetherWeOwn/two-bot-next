@@ -32,6 +32,7 @@ export const FORWARDED_FLAGS = [
   ...EVENT_STORE_CAPTURE_FLAGS,
   // Feature gates read at gateway boot (FeatureGates, ModerationGates).
   "TWO_ANNOUNCEMENTS",
+  "TWO_LFG_PILOT_CHANNEL_ID",
   "TWO_AUTOMATIONS",
   "TWO_TEXT_COMMANDS",
   "TWO_FEED_POLL_SECONDS",

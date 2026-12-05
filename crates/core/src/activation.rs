@@ -12,6 +12,7 @@ use crate::backup::guild_config::{
 pub enum LiveCapability {
     SelfRoles,
     Announcements,
+    LfgPilot,
     Automations,
     Automod,
     Moderation,
@@ -25,9 +26,10 @@ pub enum LiveCapability {
 }
 
 impl LiveCapability {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SelfRoles,
         Self::Announcements,
+        Self::LfgPilot,
         Self::Automations,
         Self::Automod,
         Self::Moderation,
@@ -41,6 +43,7 @@ impl LiveCapability {
         match self {
             Self::SelfRoles => "self_roles",
             Self::Announcements => "announcements",
+            Self::LfgPilot => "lfg_pilot",
             Self::Automations => "automations",
             Self::Automod => "automod",
             Self::Moderation => "moderation",
@@ -51,9 +54,10 @@ impl LiveCapability {
     }
 }
 
+use LiveCapability::{LfgPilot, ModPreflight, SelfRoles};
+
 /// Widening live activation requires a reviewed change to this one allowlist.
-pub const LIVE_CLEARED_CAPABILITIES: &[LiveCapability] =
-    &[LiveCapability::SelfRoles, LiveCapability::ModPreflight];
+pub const LIVE_CLEARED_CAPABILITIES: &[LiveCapability] = &[SelfRoles, ModPreflight, LfgPilot];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationEnvironment {
@@ -145,8 +149,7 @@ mod tests {
                     } else if guild == Some(STAGING_GUILD) && app == Some(STAGING_APP) {
                         Ok(ActivationEnvironment::Staging)
                     } else if guild == Some(LIVE_GUILD) && app == Some(LIVE_APP) {
-                        use LiveCapability::{ModPreflight, SelfRoles};
-                        if matches!(capability, SelfRoles | ModPreflight) {
+                        if matches!(capability, SelfRoles | ModPreflight | LfgPilot) {
                             Ok(ActivationEnvironment::Live)
                         } else {
                             Err(ActivationRefusal::NotClearedForLive)
@@ -166,8 +169,10 @@ mod tests {
 
     #[test]
     fn activation_shipped_clearance_excludes_moderation_writes() {
-        use LiveCapability::{ModPreflight, SelfRoles};
-        assert_eq!(LIVE_CLEARED_CAPABILITIES, &[SelfRoles, ModPreflight]);
+        assert_eq!(
+            LIVE_CLEARED_CAPABILITIES,
+            &[SelfRoles, ModPreflight, LfgPilot]
+        );
     }
 
     #[test]

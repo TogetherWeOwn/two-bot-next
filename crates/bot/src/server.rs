@@ -740,6 +740,7 @@ mod tests {
             "fixture-header-secret",
             "fixture-encoded-token",
         ];
+        const METRICS_URI: &str = "/metrics?token=fixture-query-secret";
         let cases: [(&str, StatusCode); 17] = [
             (
                 "/readyz?token=fixture-query-secret",
@@ -778,7 +779,7 @@ mod tests {
                 StatusCode::NOT_FOUND,
             ),
             ("/Health", StatusCode::NOT_FOUND),
-            ("/metrics?token=fixture-query-secret", StatusCode::OK),
+            (METRICS_URI, StatusCode::OK),
             // The backfill progress route is signed: a bare read refuses without
             // leaking whether any key exists. The open `/ops/backfill`
             // roll-up stays unauthenticated (see `ops_http`).
@@ -806,7 +807,12 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(response.status(), expected, "request status changed");
-                    let _ = axum::body::to_bytes(response.into_body(), 65536)
+                    let body_limit = if uri == METRICS_URI {
+                        crate::metrics_http::MAX_TEST_SCRAPE_BYTES
+                    } else {
+                        65_536
+                    };
+                    let _ = axum::body::to_bytes(response.into_body(), body_limit)
                         .await
                         .unwrap();
                 }
