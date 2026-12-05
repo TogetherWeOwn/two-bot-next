@@ -430,12 +430,14 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
                 sub("rename", "Rename a playlist")
                     .sub_options(vec![playlist_id(), playlist_name()]),
                 sub("delete", "Delete a playlist").sub_options(vec![playlist_id()]),
+                sub("play", "Queue a playlist from the start").sub_options(vec![playlist_id()]),
             ]),
-            group("add", "Save music to a private playlist").sub_options(vec![sub(
-                "song",
-                "Save the current song",
-            )
-            .sub_options(vec![playlist_name()])]),
+            group("add", "Save music to a private playlist").sub_options(vec![
+                sub("song", "Save the current song").sub_options(vec![playlist_name()]),
+                sub("queue", "Save the current song and the queue")
+                    .sub_options(vec![playlist_name()]),
+                sub("history", "Save the server's recent plays").sub_options(vec![playlist_name()]),
+            ]),
             sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
                 CommandOption::new("mode", "24/7 mode", CommandOptionType::String)
                     .required()

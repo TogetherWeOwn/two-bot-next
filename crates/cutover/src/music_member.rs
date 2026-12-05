@@ -451,14 +451,20 @@ pub async fn playlists(
     Ok(Ok(rows))
 }
 
-/// Read ordered recording IDs. Missing and foreign playlists both return `None`.
+/// Read ordered recording IDs under the erasure fence. Missing and foreign
+/// playlists both return `None`.
 pub async fn playlist_tracks(
     pool: &PgPool,
     guild: &str,
     owner: &str,
+    interaction_id: u64,
     id: i64,
-) -> Result<Option<Vec<String>>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<Result<Option<Vec<String>>, WriteRefusal>, sqlx::Error> {
+    let mut tx = match begin_write(pool, guild, owner, interaction_id, true).await? {
+        Ok(tx) => tx,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let tracks = sqlx::query_scalar(
         "WITH tracks AS (SELECT recording_mbid, position FROM public.music_playlist_items
                          WHERE playlist_id = $3)
          SELECT ARRAY(SELECT recording_mbid::text FROM tracks ORDER BY position)
@@ -467,8 +473,10 @@ pub async fn playlist_tracks(
     .bind(guild)
     .bind(owner)
     .bind(id)
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Ok(tracks))
 }
 
 pub enum PlaylistWrite<'a> {
