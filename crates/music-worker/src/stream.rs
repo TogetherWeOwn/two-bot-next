@@ -10,7 +10,7 @@ use tokio::{
 use two_bot_music_audio::RangeReader;
 
 use crate::{
-    playback::{encode, AudioQuality},
+    playback::{encode_with_quality, AudioQuality},
     Failure,
 };
 
@@ -77,7 +77,7 @@ pub fn track(
             bytes,
             total,
         };
-        encode(ranges, start, opened, |packet| {
+        encode_with_quality(ranges, start, opened, |packet| {
             runtime.block_on(async {
                 let permit = loop {
                     maintain().await.map_err(|_| Failure::Audio)?;

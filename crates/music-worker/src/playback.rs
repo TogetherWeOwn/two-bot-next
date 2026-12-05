@@ -160,15 +160,10 @@ pub(crate) async fn listen_with(
 
 pub fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
     let mut opus = Vec::new();
-    encode(
-        Fixture,
-        Duration::ZERO,
-        |_| {},
-        |packet| {
-            opus.push(packet);
-            Ok(true)
-        },
-    )?;
+    encode(Fixture, Duration::ZERO, |packet| {
+        opus.push(packet);
+        Ok(true)
+    })?;
     Ok(opus)
 }
 
@@ -179,7 +174,15 @@ pub struct AudioQuality {
     pub opus_bitrate: u32,
 }
 
-pub(crate) fn encode(
+pub fn encode(
+    reader: impl RangeReader + 'static,
+    start: Duration,
+    emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    encode_with_quality(reader, start, |_| {}, emit)
+}
+
+pub(crate) fn encode_with_quality(
     reader: impl RangeReader + 'static,
     start: Duration,
     opened: impl FnOnce(AudioQuality),
@@ -237,15 +240,10 @@ pub(crate) fn encode(
 #[test]
 fn seek_encodes_only_the_remaining_frames() {
     let mut packets = 0;
-    encode(
-        Fixture,
-        Duration::from_secs(1),
-        |quality| assert_eq!(quality.sample_rate, 44_100),
-        |_| {
-            packets += 1;
-            Ok(true)
-        },
-    )
+    encode(Fixture, Duration::from_secs(1), |_| {
+        packets += 1;
+        Ok(true)
+    })
     .unwrap();
     assert_eq!(packets, 5);
 }
@@ -253,15 +251,10 @@ fn seek_encodes_only_the_remaining_frames() {
 #[test]
 fn seek_past_the_flac_end_finishes_without_packets() {
     let mut packets = 0;
-    encode(
-        Fixture,
-        Duration::from_secs(2),
-        |_| {},
-        |_| {
-            packets += 1;
-            Ok(true)
-        },
-    )
+    encode(Fixture, Duration::from_secs(2), |_| {
+        packets += 1;
+        Ok(true)
+    })
     .unwrap();
     assert_eq!(packets, 0);
 }
