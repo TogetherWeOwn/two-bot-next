@@ -1451,7 +1451,8 @@ export class TwoBotContainer extends Container<Env> {
         }
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
-          return this.proxyOpsBody("http://c/metrics", OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
+          const metrics = url.search === "?view=event-store" ? "http://c/metrics?view=event-store" : "http://c/metrics";
+          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
         }
         // The summary roll-up serves the scrape bearer and the dashboard page
         // alike. Readiness is meaningful data for the dashboard, so the

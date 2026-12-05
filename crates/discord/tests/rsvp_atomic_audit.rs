@@ -147,6 +147,9 @@ fn last_edit_content(mock: &MockRest, kind: EmbedKind) -> String {
     );
     let body: Value = serde_json::from_slice(&edit.body).unwrap();
     assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+    if kind == EmbedKind::Danger {
+        assert!(body["components"].is_null());
+    }
     attendance_reply::deferred_text(&body, kind).to_owned()
 }
 

@@ -898,17 +898,9 @@ async fn toggle_paused_trigger_remains_owned_and_existing_replacement_semantics_
 #[tokio::test]
 async fn toggle_at_capacity_can_resume_existing_definition_but_cannot_add_another() {
     let f = Fixture::new(false).await;
-    // Independent pin: customs fill the guild ceiling around the live
-    // publishable set (70 published; 4 more squatted but unpublished). The
-    // fixture already stores `faq` and `other`; peers fill the rest of the
-    // budget. Disabled rows count toward storage, not just picker entries.
-    let reserved = reserved_command_names();
-    assert_eq!(
-        reserved.len(),
-        74,
-        "74 reserved names pin the oracle: 70 published +4 held"
-    );
-    let capacity = max_custom_commands(publishable_builtin_names().len());
+    let published = publishable_builtin_names().len();
+    assert_eq!(published, EXPECTED_BUILTINS_WITH_VOICE);
+    let capacity = EXPECTED_GUILD_LIMIT - published;
     for index in 2..capacity {
         seed(
             f.db.pool(),

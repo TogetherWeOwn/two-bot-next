@@ -52,20 +52,43 @@ fn lookup(search: Answer) -> (PriceLookup, Arc<AtomicUsize>) {
     )
 }
 
+fn assert_funnel(metrics: &Metrics, lookups: u64, cache_hits: u64, link_renders: u64) {
+    let text = metrics.render(None);
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("two_bot_game_price_"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            format!("two_bot_game_price_lookups_total {lookups}"),
+            format!("two_bot_game_price_cache_hits_total {cache_hits}"),
+            format!("two_bot_game_price_link_renders_total {link_renders}"),
+        ]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn success_is_attributed_and_cached() {
     let (lookup, calls) = lookup(Ok(GAME.into()));
-    let reply = lookup.reply(" Portal 2 ").await;
+    let metrics = Metrics::default();
+    assert_funnel(&metrics, 0, 0, 0);
+    let reply = lookup.reply(" Portal 2 ", &metrics).await;
     assert!(reply.contains("$9.99 at [Steam](https://store.steampowered.com/app/620/)"));
     assert!(reply.contains("$1.95 at [GOG](https://www.gog.com/en/game/portal_2)"));
     assert!(reply.contains("[View on IGDB.com](https://www.igdb.com/games/portal-2)"));
-    assert!(reply.contains("utm_source=discord&utm_campaign=game_price"));
+    let quickstart = "[Together We Own Game Data API quickstart](https://game-data-api-production.5150.workers.dev/docs?utm_campaign=discord_game_price#quick-start)";
+    assert_eq!(reply.lines().last(), Some(quickstart));
+    assert_eq!(reply.matches(quickstart).count(), 1);
     assert!(!reply.contains("IGDB metadata"));
-    assert_eq!(lookup.reply("Portal 2").await, reply);
+    assert_funnel(&metrics, 1, 0, 1);
+    assert_eq!(lookup.reply("Portal 2", &metrics).await, reply);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_funnel(&metrics, 2, 1, 2);
     tokio::time::advance(TTL).await;
-    assert_eq!(lookup.reply("Portal 2").await, reply);
+    assert_eq!(lookup.reply("Portal 2", &metrics).await, reply);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_funnel(&metrics, 3, 1, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -77,30 +100,38 @@ async fn lookup_errors_and_input_do_not_leak_data() {
         (Ok("invalid JSON".into()), Failure::Unavailable, 2),
     ] {
         let (lookup, calls) = lookup(search);
-        lookup.reply("Portal 2 <@fixture>").await;
-        lookup.reply(&"0".repeat(17)).await;
+        let metrics = Metrics::default();
+        lookup.reply("Portal 2 <@fixture>", &metrics).await;
+        lookup.reply(&"0".repeat(17), &metrics).await;
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_funnel(&metrics, 0, 0, 0);
         for _ in 0..2 {
-            assert_eq!(lookup.reply("Portal 2").await, error.message());
+            assert_eq!(lookup.reply("Portal 2", &metrics).await, error.message());
             tokio::time::advance(MISS_INTERVAL).await;
         }
         assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+        assert_funnel(&metrics, 2, u64::from(error == Failure::NotFound), 0);
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn miss_budget_preserves_cache_hits() {
     let (lookup, calls) = lookup(Ok(GAME.into()));
-    assert_eq!(lookup.reply("Ｐortal 2").await, Failure::NotFound.message());
-    tokio::time::advance(MISS_INTERVAL).await;
-    let expected = lookup.reply("Portal 2").await;
-    assert!(expected.contains("$9.99"));
-    assert_eq!(lookup.reply("Portal 2").await, expected);
+    let metrics = Metrics::default();
     assert_eq!(
-        lookup.reply("Another game").await,
+        lookup.reply("Ｐortal 2", &metrics).await,
+        Failure::NotFound.message()
+    );
+    tokio::time::advance(MISS_INTERVAL).await;
+    let expected = lookup.reply("Portal 2", &metrics).await;
+    assert!(expected.contains("$9.99"));
+    assert_eq!(lookup.reply("Portal 2", &metrics).await, expected);
+    assert_eq!(
+        lookup.reply("Another game", &metrics).await,
         Failure::Limited.message()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_funnel(&metrics, 4, 1, 2);
 }
 
 #[test]
