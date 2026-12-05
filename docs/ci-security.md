@@ -718,6 +718,8 @@ the same-repository PRs. Forks, stacked PRs, merge queue runs and any closed cut
 `ubuntu-latest`. Delete the repo variable to turn the pilot off while preserving
 the account-wide cutoff.
 
+Boat is trusted to build and verify release SBOMs on eligible main runs.
+
 The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
 runs so the committed latency baseline uses the same runner class. A main-branch
 dispatch with `blacksmith_probe=true` collects timings on Blacksmith when both

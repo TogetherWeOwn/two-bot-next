@@ -46,6 +46,7 @@ def jobs(text):
 def violations(text, workflow_name=None):
     """Reject indirect or nonstandard runners, including dormant routing."""
     problems = []
+    runner_anchors = {}
     runner_keys = 0
     for job, lines in jobs(text).items():
         keys = {
@@ -72,10 +73,20 @@ def violations(text, workflow_name=None):
         runner_keys += 1
         expected = expected_runner(workflow_name, job)
         actual = keys.get("runs-on")
-        if actual == ">-" and expected != PUBLIC_RUNNER:
-            folded = re.search(r"(?m)^    runs-on: >-\n((?:^      \S[^\n]*\n)+)", "\n".join(lines) + "\n")
+        alias = re.fullmatch(r"\*([\w-]+)", actual or "")
+        if alias:
+            actual = runner_anchors.get(alias[1])
+        elif actual and actual.endswith(">-") and expected != PUBLIC_RUNNER:
+            folded = re.search(
+                r"(?m)^    runs-on: (?:&([\w-]+) )?>-\n((?:^      \S[^\n]*\n)+)",
+                "\n".join(lines) + "\n",
+            )
             if folded:
-                actual = " ".join(line[6:] for line in folded[1].splitlines())
+                actual = " ".join(line[6:] for line in folded[2].splitlines())
+                if folded[1]:
+                    if folded[1] in runner_anchors:
+                        problems.append(f"{job}: duplicate runner anchor {folded[1]!r}")
+                    runner_anchors[folded[1]] = actual
         if actual != expected:
             problems.append(f"{job}: runs-on is {actual!r}, expected {expected!r}")
     # Catch a runs-on hidden anywhere else (nested, flow style, odd indent).
@@ -134,6 +145,13 @@ class CheckerMutationTests(unittest.TestCase):
 
     def test_canonical_job_passes(self):
         self.assertEqual(violations(workflow("build", PUBLIC_RUNNER)), [])
+
+    def test_runner_alias_must_resolve_to_the_job_specific_pin(self):
+        source = workflow("check", "&gate >-\n      " + with_boat_main(PR_GATE_RUNNER),
+                          "  ci-ok:\n    runs-on: *gate\n    steps:\n      - run: true\n")
+        self.assertEqual(violations(source, "check.yml"), [])
+        self.assertTrue(violations(source.replace("*gate", "*missing"), "check.yml"))
+        self.assertTrue(violations(source.replace("ci-ok:", "build:"), "check.yml"))
 
     def test_reusable_workflow_call_needs_no_runner(self):
         text = workflow("build", PUBLIC_RUNNER, "  bench:\n    uses: ./.github/workflows/b.yml\n")
