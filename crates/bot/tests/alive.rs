@@ -35,7 +35,7 @@ use tokio::{
 };
 use tokio_websockets::{Message, ServerBuilder};
 use two_bot_core::database_tls::TlsPolicy;
-use two_bot_core::send_admission::{PgSendAdmission, SendAdmission as _};
+use two_bot_core::send_admission::{AdmissionPermit, PgSendAdmission, SendAdmission as _};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 
 const STEP: Duration = Duration::from_secs(5);
@@ -647,6 +647,31 @@ async fn wait_http(bot: &mut Bot, addr: SocketAddr, path: &str, code: u16) -> St
     .unwrap_or_else(|_| panic!("{path} did not return {code} before deadline"))
 }
 
+/// Hold the child's own Discord send lane so nothing can be in flight when
+/// SIGTERM lands. SIGTERM cancels an in-flight governed read, and a cancelled
+/// permit has no drop-release: the lane stays occupied until its 60 s lease
+/// lapses, the next boot's registry sync waits on it, and its gateway connect
+/// misses the `STEP` deadline. Several jobs read through that lane at random
+/// startup offsets (the scheduled-events mirror, the presence probe), so no
+/// observed request can prove the lane quiet. Claiming it ourselves is by
+/// construction: an in-flight exchange completes normally before the claim
+/// succeeds, and any later child send is refused before it reaches the wire.
+async fn claim_child_send_lane(db: &TestDb) -> AdmissionPermit {
+    let admission = PgSendAdmission::new(db.pool.clone(), &fixture_token(&db.schema))
+        .expect("child send admission configuration");
+    timeout(STEP, async {
+        loop {
+            if let Ok(permit) = admission.admit().await {
+                return permit;
+            }
+            // Bounded 10 ms backoff under the outer STEP deadline.
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child send lane never became free before deadline")
+}
+
 async fn checkpoint(db: &TestDb, seq: u64) {
     timeout(STEP, async {
         loop {
@@ -1065,7 +1090,13 @@ async fn lifecycle(
         }
         bot.assert_alive();
         assert_ready_correlation(&logs.lock().await);
+        // Hold the child's send lane across SIGTERM (see the helper): no
+        // governed read can be cancelled in flight and strand the lane.
+        let lane = claim_child_send_lane(db).await;
         bot.terminate().await;
+        lane.complete(None)
+            .await
+            .expect("release the held child send lane");
         assert_attendance_capture_dormant(db).await;
         let rebound = TcpListener::bind(addr)
             .await
