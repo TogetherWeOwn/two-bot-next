@@ -50,9 +50,19 @@ jobs:
     name: rust nextest
     permissions:
       contents: read
-    # Runner routing: explicit standard GitHub-hosted ubuntu-latest; this is
-    # a public repository.
-    runs-on: ubuntu-latest
+    # The caller only supplies shared R2 credentials on main, which stays hosted.
+    runs-on: >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next'
+      && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]'
+      || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]'
+      || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main'
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 45
     # Same job-container and disposable Postgres service as the `rust-tests`
     # lane in check.yml: the lib/bins run below needs the CI test database.

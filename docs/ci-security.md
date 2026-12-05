@@ -746,15 +746,21 @@ The `rust-tests` job keeps its same-repository PR guard and runs only on the
 weekly schedule and manual dispatch. A Boat limit can delay or refuse an
 assigned job even after the queue switch changes.
 
+Heavy `check.yml` jobs, including the reusable Nextest and SBOM image jobs,
+also use Boat for first-attempt PRs from the same repository into `main` when
+both actors are trusted and the switch is on. Other PRs use `ubuntu-latest`
+for these heavy jobs. The lightweight planning, metadata and verdict jobs
+retain their existing PR routes.
+
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
-Blacksmith runner through `CI_BLACKSMITH_2VCPU` for same-repository PRs and
-existing non-PR events. It uses `ubuntu-latest` for forks or whenever the
-variable is unset, set to Ubuntu by the cutoff, or set to an unapproved size.
+Blacksmith runner through `CI_BLACKSMITH_2VCPU` as an existing non-PR fallback.
+It uses `ubuntu-latest` when the variable is unset, set to Ubuntu by the cutoff,
+or set to an unapproved size.
 The cutoff estimates cycle usage and reserves headroom before routing new jobs.
 GitHub merge-group events lack the source repositories of all member PRs.
 Verify queue trust before enabling the merge queue with Blacksmith routing.
 
-The other directly hosted `ci-ok` gates and their dependencies in `check.yml`,
+The lightweight `ci-ok` gates and their dependencies in `check.yml`,
 and `pr-lint`, `gitleaks` and the required size gate in `supply-chain.yml`
 use the same validated 2 vCPU variable on same-repository
 `pull_request` events. The size gate also uses it on same-repository
@@ -763,16 +769,14 @@ missing or unapproved labels, and events outside those PR triggers.
 
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation and the CI SBOM jobs can use this route on same-repository
-PRs into `main` and on `main` pushes, schedules and dispatches. Only
+Fuzz compilation and the CI SBOM jobs can use this route on `main` pushes,
+schedules and dispatches when the Boat route does not apply. Only
 `check.yml` opts into this fallback. The SBOM verifier uses the scan
 job's runner type because the Docker image store determines whether an image ID
 is a config or manifest digest. Release attachment, main image builds and
-protected staging and production jobs use
-GitHub runners. Container smoke can use Blacksmith on the same-repository
-PRs. Forks, stacked PRs, merge queue runs and any closed cutoff use
-`ubuntu-latest`. Delete the repo variable to turn the pilot off while
-preserving the account-wide cutoff.
+protected staging and production jobs use GitHub runners. Container smoke
+can use Boat on eligible same-repository PRs. Delete the repo variable to turn
+the Blacksmith pilot off while preserving the account-wide cutoff.
 
 Boat is trusted to build and verify release SBOMs on eligible main runs.
 
