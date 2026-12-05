@@ -22,7 +22,7 @@ BUILD_ARGS = ["--workspace", "--lib", "--bins", "--tests", "--features",
               "two-bot-core/db", "--locked", "--no-fail-fast", "--no-report"]
 RUN_ENV = {"CARGO_LLVM_COV", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH",
            "LD_LIBRARY_PATH", "LLVM_PROFILE_FILE", "OUT_DIR"}
-MAX_BYTES = 12 * 1024**3
+MAX_BYTES = 48 * 1024**3
 
 
 def identity():
@@ -104,7 +104,7 @@ def unpack(archive, digest):
         raise ValueError("coverage archive digest differs from the build job output")
     TARGET.mkdir(parents=True, exist_ok=False)
     with tarfile.open(archive, "r|gz") as tar:
-        remaining = MAX_BYTES
+        remaining = min(MAX_BYTES, shutil.disk_usage(TARGET).free - 2 * 1024**3)
         for item in tar:
             path = Path(item.name)
             dest = TARGET / path
