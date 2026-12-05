@@ -7,6 +7,8 @@ tooling skip the ~15-minute amd64 release build. CI selects the full build
 for an undecidable diff, an unrecognized path, or a non-PR event. Selection
 neither deploys staging nor proves that an image is eligible for deployment.
 Rust sources of the standalone Music player crates can also skip the build.
+Fuzz target and seed-only PRs can skip when the tested Docker context excludes
+both trees and the diff contains only regular files in those trees.
 
 The dependency-layer file list is not duplicated here: every Dockerfile
 COPY source parsed by ``dockerfile_dependency_sources`` must satisfy
@@ -24,6 +26,7 @@ cache, reducing one-shot cache bloat.
 """
 
 import argparse
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -57,6 +60,12 @@ EXACT_IMAGE_INPUTS = frozenset({
 # Their manifests still feed the Dockerfile's workspace-wide cargo fetch.
 PLAYER_SOURCE_CRATES = ("music-audio", "music-nntune", "music-worker", "music-worker-dave")
 PLAYER_SOURCE_PREFIXES = tuple(f"crates/{crate}/src/" for crate in PLAYER_SOURCE_CRATES)
+
+# These .dockerignore rules exclude both directories from the source copy.
+FUZZ_TARGETS, FUZZ_CORPUS = "fuzz/fuzz_targets", "fuzz/corpus"
+FUZZ_CONTEXT_RULES = f"\n{FUZZ_TARGETS}\n{FUZZ_CORPUS}\n".encode("ascii")
+FUZZ_CONTEXT_PREFIXES = (f"{FUZZ_TARGETS}/", f"{FUZZ_CORPUS}/")
+FUZZ_PATH_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 # Directory prefixes whose contents can change the image. Workflow edits
 # change what the image gate means, so they re-validate the image rather
@@ -143,7 +152,7 @@ def is_image_input(path):
     while path.startswith("./"):
         path = path[2:]
     path = path.lstrip("/")
-    if path in EXACT_IMAGE_INPUTS:
+    if path in EXACT_IMAGE_INPUTS or path.startswith(FUZZ_CONTEXT_PREFIXES):
         return True
     if path.startswith(IMAGE_INPUT_PREFIXES):
         return True
@@ -176,16 +185,62 @@ def needs_image_build(changed):
     return any(is_image_input(path) for path in changed)
 
 
+def is_fuzz_source_or_seed(path):
+    """Match repo-relative Rust targets or files below a named target corpus."""
+    directory, _, filename = path.rpartition("/")
+    if not all(FUZZ_PATH_COMPONENT.fullmatch(part) for part in path.split("/")):
+        return False
+    return (path.startswith(f"{FUZZ_TARGETS}/") and filename.endswith(".rs")
+            or directory.startswith(f"{FUZZ_CORPUS}/"))
+
+
+def can_skip_fuzz_image_build(base_ref, changed, root=ROOT):
+    """Confirm the exclusions and file identities on the tested checkout."""
+    ignore = root / ".dockerignore"
+    override = root / "Dockerfile.dockerignore"
+    if (override.exists() or override.is_symlink() or ignore.is_symlink()
+            or not ignore.is_file()):
+        return False
+    # The SBOM guard owns the final exclusions. Later exclusions are safe,
+    # but a negated pattern could put a fuzz input back into the context.
+    _, exclusions, following = ignore.read_bytes().rpartition(FUZZ_CONTEXT_RULES)
+    if not exclusions or any(line.strip().startswith(b"!") for line in following.splitlines()):
+        return False
+
+    # check.yml checks out the merge candidate. Its diff must match the PR's
+    # base-to-head paths, including both sides of any rename. Raw records
+    # distinguish ordinary files from symlinks, gitlinks and mode changes.
+    raw = git_diff(root, "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+                   f"{base_ref}..HEAD", "--")
+    rows = raw.split("\0")
+    if rows[-1] or len(rows) % 2 == 0 or sorted(rows[1:-1:2]) != sorted(changed):
+        return False
+    allowed = {
+        (":000000", "100644", "A"),
+        (":100644", "100644", "M"),
+        (":100644", "000000", "D"),
+    }
+    for header in rows[0:-1:2]:
+        fields = header.split()
+        if len(fields) != 5 or (fields[0], fields[1], fields[-1]) not in allowed:
+            return False
+    return True
+
+
 def changed_files(base_ref, head_ref, root=ROOT):
     """Repo-relative paths changed between two refs (two-dot diff).
 
     --no-renames: with rename detection ``git mv src/x.rs docs/x.md`` lists
     only the new path, and an image input would be classified as docs.
     """
+    output = git_diff(root, "--name-only", "--no-renames", f"{base_ref}..{head_ref}")
+    return [line for line in output.splitlines() if line.strip()]
+
+
+def git_diff(root, *args):
     try:
         output = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-only", "--no-renames",
-             f"{base_ref}..{head_ref}"],
+            ["git", "-C", str(root), "diff", *args],
             capture_output=True, text=True, check=True,
             timeout=GIT_TIMEOUT_SECONDS,
         )
@@ -200,7 +255,7 @@ def changed_files(base_ref, head_ref, root=ROOT):
             "container-inputs: git diff spawn failed "
             f"({error}); next: re-run the selector on a runner with git "
             "installed") from error
-    return [line for line in output.stdout.splitlines() if line.strip()]
+    return output.stdout
 
 
 def main(argv=None):
@@ -210,6 +265,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         changed = changed_files(args.base_ref, args.head_ref)
+        if changed and all(is_fuzz_source_or_seed(path) for path in changed):
+            build = not can_skip_fuzz_image_build(args.base_ref, changed)
+        else:
+            build = needs_image_build(changed)
     except subprocess.CalledProcessError as exc:
         # Undecidable diff (shallow clone, missing ref): fail closed.
         print(f"container-inputs: git diff failed ({exc.returncode}); "
@@ -220,7 +279,7 @@ def main(argv=None):
         # Undecidable diff (stalled or unspawnable git): fail closed.
         print(f"{exc}; selecting a full build", flush=True)
         return 2
-    print("true" if needs_image_build(changed) else "false")
+    print("true" if build else "false")
     return 0
 
 

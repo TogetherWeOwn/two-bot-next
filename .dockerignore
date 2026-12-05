@@ -7,6 +7,11 @@
 **/.env
 **/.env.*
 
+# The root release build excludes fuzz target code and seed data. Keep these
+# rules in sync with scripts/container-inputs.py and above the final SBOM block.
+fuzz/fuzz_targets
+fuzz/corpus
+
 # Offline soak-report inputs. Keep these final exclusions in sync with the
 # draft SBOM allowlist in scripts/job-inputs.py for both image build contexts.
 scripts/soak_evidence.py
