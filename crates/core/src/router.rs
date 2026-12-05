@@ -1646,11 +1646,7 @@ mod tests {
         };
         assert!(!publishes(&router));
         router.register(Box::new(Stub(HandlerId::EventTools)));
-        assert!(!router
-            .publish_set(&[])
-            .unwrap()
-            .iter()
-            .any(|def| def.name == name));
+        assert!(!publishes(&router));
         router.enable_event_tools();
         assert!(publishes(&router));
         for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
