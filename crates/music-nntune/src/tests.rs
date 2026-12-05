@@ -301,6 +301,7 @@ fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
         retry_after(&headers, response_date),
         Some(Duration::from_secs(u64::MAX))
     );
+}
 
 type Reply = Result<(u16, String), Error>;
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
