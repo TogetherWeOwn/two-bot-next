@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 from unittest import mock
@@ -21,12 +22,12 @@ class MusicLaunchReceiptTest(unittest.TestCase):
     deploy_log = (fixtures / "deploy.txt").read_text(encoding="utf-8")
     public_settings = fixtures / "public-settings.json"
 
-    def run_receipt(self, log=deploy_log, card_ref="01ARZ3NDEKTSV4RRFFQ69G5FAV"):
+    def run_receipt(self, log=deploy_log, card_ref="01ARZ3NDEKTSV4RRFFQ69G5FAV", settings=public_settings):
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch("sys.stdin", io.StringIO(log)), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = receipt.main([
                 "--run-id", "42", "--job-id", "43", "--sha", SHA,
-                "--public-settings", str(self.public_settings), "--card-ref", card_ref,
+                "--public-settings", str(settings), "--card-ref", card_ref,
             ])
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -85,6 +86,16 @@ class MusicLaunchReceiptTest(unittest.TestCase):
         code, stdout, stderr = self.run_receipt(card_ref="synthetic-sensitive-input")
         self.assertEqual((code, stdout), (1, ""))
         self.assertNotIn("synthetic-sensitive-input", stderr)
+
+    def test_receipt_refuses_duplicate_or_oversized_settings(self):
+        raw = self.public_settings.read_bytes()
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "settings.json"
+            for malformed in (b'{"enabled":false,' + raw[1:], raw + b" " * 65536):
+                path.write_bytes(malformed)
+                code, stdout, stderr = self.run_receipt(settings=path)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("Music receipt refused", stderr)
 
 
 if __name__ == "__main__":

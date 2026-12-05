@@ -7,9 +7,12 @@ import re
 import sys
 from pathlib import Path
 
+from script_intake import decode_json, read_with_overflow
+
 
 VERSION = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 SHA = r"[a-f0-9]{40}"
+MAX_SETTINGS_BYTES = 65536
 PUBLIC = "two-music-production"
 RELAY = "two-music-followups-production"
 PROOF_LINES = {
@@ -92,7 +95,11 @@ def main(argv=None):
         ):
             raise InvalidEvidence("expected a full source SHA and numeric Actions run and job IDs")
         versions = load_versions(sys.stdin, args.sha)
-        public_settings = project_settings(json.loads(args.public_settings.read_text(encoding="utf-8")), PUBLIC_SETTINGS)
+        with args.public_settings.open("rb") as settings:
+            raw_settings = read_with_overflow(settings, MAX_SETTINGS_BYTES)
+        if len(raw_settings) > MAX_SETTINGS_BYTES:
+            raise InvalidEvidence("public Worker observability readback exceeds the size limit")
+        public_settings = project_settings(decode_json(raw_settings.decode("utf-8")), PUBLIC_SETTINGS)
         correlation = correlation_fields(args.card_ref)
     except InvalidEvidence as error:
         print(f"Music receipt refused: {error}", file=sys.stderr)
