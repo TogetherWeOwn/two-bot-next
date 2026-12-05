@@ -20,19 +20,27 @@ def stopped_owner(state, worker, owner, epoch):
             "stopped_ownership_unproved")
 
 
+def require_recovery_database(state, fingerprint):
+    require(state.get("runtimeDatabaseFingerprint") == fingerprint
+            and state.get("runtimeDatabaseStartupGuard") is True, "recovery_database_unverified")
+
+
 def reconcile(worker, owner, image, epoch, fingerprint, actor, sample, status, takeover):
     before = sample()
     require(before["worker"]["version_id"] == worker, "serving_worker_mismatch")
     require(before["container"]["image_digest"] == image, "serving_image_mismatch")
     current = status(fingerprint)
     stopped_owner(current, worker, owner, epoch)
-    require(current.get("runtimeDatabaseFingerprint") == fingerprint
-            and current.get("runtimeDatabaseStartupGuard") is True, "recovery_database_unverified")
+    require_recovery_database(current, fingerprint)
     require(sample() == before, "provider_state_drift")
 
+    # The exact takeover endpoint requires a fenced owner. This transition
+    # uses the active owner's epoch under the shared staging-lifecycle lock.
     stopped_owner(takeover({"action": "takeover", "actor": actor, "expectedEpoch": epoch}),
                   worker, worker, epoch + 1)
-    stopped_owner(status(fingerprint), worker, worker, epoch + 1)
+    confirmed = status(fingerprint)
+    stopped_owner(confirmed, worker, worker, epoch + 1)
+    require_recovery_database(confirmed, fingerprint)
     require(sample() == before, "provider_state_drift")
     return {"worker_version": worker, "previous_owner": owner, "epoch": epoch + 1,
             "image_digest": image, "running": False, "source_sha": before["worker"]["source_sha"]}

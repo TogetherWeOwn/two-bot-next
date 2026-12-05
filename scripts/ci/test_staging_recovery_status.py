@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -118,7 +118,7 @@ class StagingRecoveryStatusTests(unittest.TestCase):
         self.assertEqual(receipt, {"worker_version": worker, "previous_owner": previous,
                                   "epoch": 8, "image_digest": image,
                                   "running": False, "source_sha": SOURCE})
-        self.assertEqual(read.call_count, 2)
+        self.assertEqual(read.call_args_list, [call(FINGERPRINT), call(FINGERPRINT)])
 
         for invalid in (
             {"running": True}, {"deploymentId": previous}, {"runtimeDatabaseStartupGuard": False},
@@ -143,6 +143,20 @@ class StagingRecoveryStatusTests(unittest.TestCase):
             reconcile(worker, previous, "sha256:" + "a" * 64, 7, FINGERPRINT, actor,
                       Mock(return_value=provider), Mock(return_value=current), takeover)
         takeover.assert_not_called()
+
+        with self.assertRaisesRegex(status.GateError, "provider_state_drift"):
+            reconcile(worker, previous, image, 7, FINGERPRINT, actor,
+                      Mock(side_effect=[provider, provider, {**provider, "container": "changed"}]),
+                      Mock(side_effect=[current, confirmed]), takeover)
+        takeover.assert_called_once()
+
+        for invalid in ({"runtimeDatabaseFingerprint": None}, {"runtimeDatabaseStartupGuard": False}):
+            with self.subTest(readback=invalid):
+                takeover.reset_mock()
+                with self.assertRaisesRegex(status.GateError, "recovery_database_unverified"):
+                    reconcile(worker, previous, image, 7, FINGERPRINT, actor, Mock(return_value=provider),
+                              Mock(side_effect=[current, {**confirmed, **invalid}]), takeover)
+                takeover.assert_called_once()
 
     def setUp(self):
         self.plan = status.plan_projection(plan_fixture())
