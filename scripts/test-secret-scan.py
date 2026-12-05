@@ -11,10 +11,10 @@ Guards:
   `edited` for the co-hosted pr-lint job (a title/body edit must re-run
   the convention check). Readiness and size-exception changes refresh the
   combined gate.
-- gitleaks is never skipped by an edit or a failed pr-lint. An `edited` run
-  shares the concurrency group, so it can cancel the synchronize run's scan;
-  a skipped gitleaks would then pass the required check with the head never
-  scanned. Only `!cancelled()` may gate the job.
+- gitleaks can start alongside pr-lint and runs on every admitted event.
+  An `edited` run shares the concurrency group, so it can cancel the
+  synchronize run's scan. The edit must scan the head itself, even when
+  lint fails. Only `!cancelled()` may gate the job.
 - push to main is untouched: every main commit still gets a scan.
 - workflow_dispatch is untouched: release-please PRs opened with
   GITHUB_TOKEN trigger no workflows, so the release dispatch in
@@ -81,16 +81,16 @@ class SecretScanSurfaceTests(unittest.TestCase):
         job_block, indent = section_lines(self.text, "pr-lint:", 2)
         self.assertFalse(any(line.startswith(" " * (indent + 2) + "if:") for line in job_block))
 
-    def test_gitleaks_never_skipped_by_edit_or_failed_lint(self):
+    def test_gitleaks_can_start_in_parallel_on_every_admitted_event(self):
         # An `edited` run can cancel the synchronize run's scan (same
         # concurrency group), and a skipped job passes a required check, so
-        # the edit run must rescan. `needs: pr-lint` alone would also skip
-        # the scan whenever pr-lint fails, including on a main push.
+        # the edit run must rescan even when pr-lint fails.
         job_block, _ = section_lines(self.text, "gitleaks:", 2)
         keys = [line.strip() for line in job_block
                 if len(line) - len(line.lstrip()) == 4 and not line.strip().startswith("#")]
         self.assertFalse(any("edited" in key or "event.action" in key for key in keys))
-        self.assertIn("needs: pr-lint", keys)
+        self.assertFalse(any(key.startswith("needs:") for key in keys),
+                         "gitleaks must be eligible to start independently of the other jobs")
         if_lines = [key for key in keys if key.startswith("if:")]
         self.assertEqual(if_lines, ["if: ${{ !cancelled() }}"])
 
