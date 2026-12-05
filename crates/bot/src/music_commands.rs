@@ -147,17 +147,17 @@ impl PlaylistCommand {
         let value = |name| {
             options
                 .iter()
-                .find(|opt| opt.name == name)
-                .map(|opt| &opt.value)
+                .find_map(|opt| (opt.name == name).then_some(&opt.value))
         };
         let name = || {
             let Value::String(name) = value("name")? else {
                 return None;
             };
-            let valid = music_member::playlist_name(&Secret::new(name.as_str()))
-                .map(|name| Secret::new(name.to_owned()))
-                .map_err(|_| "Use a visible playlist name of up to 100 characters.");
-            Some(valid)
+            Some(
+                music_member::playlist_name(&Secret::new(name.as_str()))
+                    .map(|name| Secret::new(name.to_owned()))
+                    .map_err(|_| "Use a visible playlist name of up to 100 characters."),
+            )
         };
         let id = || {
             let Value::String(id) = value("id")? else {
@@ -390,14 +390,11 @@ impl MusicControl for SignedMusic {
             let recording;
             let (write, saved, refused) = match &command {
                 PlaylistCommand::List(page) => {
-                    let rows = tokio::time::timeout(
-                        TIMEOUT,
-                        music_member::playlists(pool, &guild, &member),
+                    let rows = playlist_store(
+                        "list",
+                        music_member::playlists(pool, &guild, &member, interaction),
                     )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or(ControlError::Unavailable)?;
+                    .await?;
                     return Ok(playlist_page(&rows, *page));
                 }
                 PlaylistCommand::Rename(id, name) => (
@@ -423,15 +420,11 @@ impl MusicControl for SignedMusic {
                     )
                 }
             };
-            let result = tokio::time::timeout(
-                TIMEOUT,
+            let result = playlist_store(
+                "write",
                 music_member::write_playlist(pool, &guild, &member, interaction, write),
             )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(Result::ok)
-            .ok_or(ControlError::Unavailable)?;
+            .await?;
             Ok(if result { saved } else { refused }.into())
         })
     }
@@ -1000,6 +993,19 @@ fn playlist_page(rows: &[music_member::Playlist], requested: usize) -> String {
         let _ = write!(text, "\n`{}` · {}", row.id, escape(row.name.expose()));
     }
     text
+}
+
+async fn playlist_store<T>(
+    operation: &'static str,
+    query: impl Future<Output = Result<Result<T, music_member::WriteRefusal>, sqlx::Error>>,
+) -> Result<T, ControlError> {
+    let failure = match tokio::time::timeout(TIMEOUT, query).await {
+        Ok(Ok(result)) => return result.map_err(|_| ControlError::Unavailable),
+        Ok(Err(_)) => "database error",
+        Err(_) => "timeout",
+    };
+    tracing::warn!(operation, failure, "private playlist store request failed");
+    Err(ControlError::Unavailable)
 }
 
 fn choice(song: Song) -> Option<CommandOptionChoice> {

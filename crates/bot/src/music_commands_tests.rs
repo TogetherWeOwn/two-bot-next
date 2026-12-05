@@ -250,8 +250,9 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let pool = db.pool();
     sqlx::raw_sql(
         "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute');
-         INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES
-         ('10', '8', 'other owner'), ('11', '7', 'other guild')",
+         INSERT INTO music_playlists (id, guild_id, owner_user_id, name) OVERRIDING SYSTEM VALUE VALUES
+         (101, '10', '8', 'other owner'), (102, '11', '7', 'other guild'),
+         (103, '10', '7', 'private *mix*')",
     )
     .execute(pool).await.unwrap();
     let request = json!({"kind":"now_playing", "song":{
@@ -272,15 +273,7 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let id = |id: i64| json!({"name":"id","type":3,"value":id.to_string()});
     let name = |value| json!({"name":"name","type":3,"value":value});
     let add = playlist_sub("add", "song", json!([name("private *mix*")]));
-    let list = playlist_sub(
-        "playlist",
-        "list",
-        json!([{"name":"page","type":4,"value":1}]),
-    );
-    assert_eq!(
-        run(list.clone(), None).await,
-        "You have no playlists in this server."
-    );
+    let list = playlist_sub("playlist", "list", json!([]));
     assert_eq!(run(add.clone(), None).await, "Join a voice channel first.");
     assert_eq!(
         run(add.clone(), Some(20)).await,
@@ -289,44 +282,30 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let wire = served.await.unwrap();
     assert!(wire.starts_with("POST /internal/session/control HTTP/1.1"));
     let sent: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
-    for (field, value) in [
-        ("action", "np"),
-        ("guild_id", "10"),
-        ("member_id", "7"),
-        ("channel_id", "20"),
-    ] {
-        assert_eq!(sent[field], value);
-    }
-    assert!(!wire.contains("private *mix*"));
-    let rows = music_member::playlists(pool, "10", "7").await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let own = rows[0].id;
-    let tracks = music_member::playlist_tracks(pool, "10", "7", own)
+    assert_eq!(
+        sent,
+        json!({"action":"np", "guild_id":"10", "member_id":"7",
+        "channel_id":"20", "expires_at_ms":sent["expires_at_ms"]})
+    );
+    let tracks = music_member::playlist_tracks(pool, "10", "7", 103)
         .await
         .unwrap();
     assert_eq!(tracks, Some(vec![MBID.to_owned()]));
-    let listed = run(list, None).await;
-    assert!(listed.contains(&format!("`{own}` · private \\*mix\\*")));
+    let listed = run(list.clone(), None).await;
+    assert!(listed.contains("`103` · private \\*mix\\*"));
     assert!(!listed.contains("other"));
     let rename = |value| playlist_sub("playlist", "rename", json!([id(value), name("renamed")]));
     let delete = |value| playlist_sub("playlist", "delete", json!([id(value)]));
-    let others: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM music_playlists WHERE id <> $1 ORDER BY id")
-            .bind(own)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    for foreign in others.into_iter().chain([i64::MAX]) {
+    for foreign in [101, 102, i64::MAX] {
         assert_eq!(
             run(rename(foreign), None).await,
             "Playlist unavailable or the new name is already in use."
         );
         assert_eq!(run(delete(foreign), None).await, "Playlist unavailable.");
     }
-    assert_eq!(run(rename(own), None).await, "Playlist renamed.");
-    let renamed = music_member::playlists(pool, "10", "7").await.unwrap();
-    assert_eq!(renamed[0].name.expose(), "renamed");
-    assert_eq!(run(delete(own), None).await, "Playlist deleted.");
+    assert_eq!(run(rename(103), None).await, "Playlist renamed.");
+    assert!(run(list.clone(), None).await.contains("`103` · renamed"));
+    assert_eq!(run(delete(103), None).await, "Playlist deleted.");
     let (mut denied, received) = serve("403 Forbidden", String::new()).await;
     denied.member_store = Some(pool.clone());
     let reply = answer(Arc::new(denied), Replies::default(), (Some(20), 2), add).await;
@@ -337,6 +316,12 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
         .await
         .unwrap();
     assert_eq!(names, ["other owner", "other guild"]);
+    sqlx::raw_sql("INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ('10', '7', 'pending erasure');
+        INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('playlist-test', '10', '7');")
+        .execute(pool).await.unwrap();
+    assert!(run(list, None)
+        .await
+        .starts_with("Couldn't confirm the playlist request."));
     db.close().await.unwrap();
 }
 

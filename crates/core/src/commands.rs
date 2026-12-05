@@ -338,22 +338,14 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
     let group = |name, description| {
         CommandOption::new(name, description, CommandOptionType::SubCommandGroup)
     };
-    let playlist_name = || {
-        CommandOption::new("name", "Private playlist name", CommandOptionType::String)
+    let playlist_text = |name, description, max| {
+        CommandOption::new(name, description, CommandOptionType::String)
             .required()
             .min_length(1)
-            .max_length(100)
+            .max_length(max)
     };
-    let playlist_id = || {
-        CommandOption::new(
-            "id",
-            "ID shown by /music playlist list",
-            CommandOptionType::String,
-        )
-        .required()
-        .min_length(1)
-        .max_length(19)
-    };
+    let playlist_name = || playlist_text("name", "Private playlist name", 100);
+    let playlist_id = || playlist_text("id", "ID from playlist list", 19);
     let choice = |name: &str, value: &str| CommandChoice {
         name: name.into(),
         value: value.into(),
@@ -440,7 +432,7 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
             ]),
             group("add", "Save music to a private playlist").sub_options(vec![sub(
                 "song",
-                "Save the current song, creating the playlist if needed",
+                "Save the current song",
             )
             .sub_options(vec![playlist_name()])]),
             sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
