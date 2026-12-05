@@ -55,7 +55,8 @@ jobs:
           cargo build -p two-bot --example pipeline_capture_bench --locked
           bench=target/debug/examples/pipeline_capture_bench
           "$bench" > "$RUNNER_TEMP/capture-off.json"
-          TWO_EVENT_STORE_CAPTURE=1 TWO_EVENT_STORE_CHANNEL_ACTIVITY=1 TWO_VOICE_PRESENCE_CAPTURE=1 \
+          TWO_EVENT_STORE_CAPTURE=1 TWO_EVENT_STORE_CHANNEL_ACTIVITY=1 TWO_EVENT_STORE_LIFECYCLE=1 \
+          TWO_VOICE_PRESENCE_CAPTURE=1 \
             "$bench" > "$RUNNER_TEMP/capture-on.json"
           python3 scripts/ci/statbot_capture_gate.py budget \
             "$RUNNER_TEMP/capture-off.json" "$RUNNER_TEMP/capture-on.json" >> "$GITHUB_STEP_SUMMARY"
