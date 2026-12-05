@@ -3338,10 +3338,10 @@ def production_errors(workflow):
         errors.append(f"{name}: production must run on dispatch, staging completion or schedule only")
     else:
         run_trigger = (on.get("workflow_run") or {})
-        if (run_trigger.get("workflows") != ["deploy-staging", "check"]
+        if (run_trigger.get("workflows") != ["deploy-staging"]
                 or run_trigger.get("types") != ["completed"]
                 or run_trigger.get("branches") != ["main"]):
-            errors.append(f"{name}: workflow_run must be a completed deploy-staging or check run on main only")
+            errors.append(f"{name}: workflow_run must be a completed deploy-staging run on main only")
         if not isinstance(on.get("schedule"), list) or not on.get("schedule"):
             errors.append(f"{name}: schedule must carry the daily backstop")
     jobs = workflow.get("jobs", {})
@@ -5542,7 +5542,7 @@ class ProductionStatusTests(unittest.TestCase):
 class ProductionPromotionSkipTests(unittest.TestCase):
     SHA = "0123456789abcdef0123456789abcdef01234567"
     GUARD_REASONS = (
-        "staging-not-green", "staging-pending", "ci-not-green", "ci-not-push",
+        "staging-not-green",
         "ci-pending", "live", "older-than-live", "held until 2999-01-01T00:00:00+00:00",
     )
     RECHECK_REASONS = (
@@ -5711,11 +5711,8 @@ class ProductionPromotionSkipTests(unittest.TestCase):
         cases = (
             ({"event": "workflow_run", "sha": "", "run_sha": self.SHA,
               "run_conclusion": "success", "run_path": ".github/workflows/deploy-staging.yml",
-              "run_event": "push", "ci-runs": {"total_count": 1, "workflow_runs": [pending]},
+              "ci-runs": {"total_count": 1, "workflow_runs": [pending]},
               "ci-run": pending}, self.SHA, "ci-pending"),
-            ({"event": "workflow_run", "sha": "", "run_sha": "d" * 40,
-              "run_conclusion": "success", "run_path": ".github/workflows/check.yml",
-              "run_event": "push"}, "d" * 40, "staging-pending"),
             ({"event": "schedule", "sha": "", "hold": "2999-01-01T00:00:00Z"},
              self.SHA, "held until 2999-01-01T00:00:00+00:00"),
         )
@@ -5796,9 +5793,9 @@ class ProductionPromotionSkipTests(unittest.TestCase):
                 self.assertEqual(str(receipt["run_id"]), run_id)
                 self.assertEqual(str(receipt["run_attempt"]), attempt)
 
-    def test_both_completed_notifications_remain_main_only(self):
+    def test_only_completed_main_staging_runs_notify_production(self):
         self.assertEqual(self.workflow["on"]["workflow_run"], {
-            "workflows": ["deploy-staging", "check"], "types": ["completed"], "branches": ["main"],
+            "workflows": ["deploy-staging"], "types": ["completed"], "branches": ["main"],
         })
 
     def test_early_skips_run_even_when_recheck_was_skipped(self):
@@ -13511,8 +13508,11 @@ for (const optIn of ["false", "true"]) {
     def test_pipeline_benchmark_keeps_focused_pr_coverage(self):
         workflow = self.workflows["pipeline-benchmark.yml"]
         paths = workflow["on"]["pull_request"]["paths"]
-        self.assertIn("Cargo.lock", paths)
+        self.assertNotIn("Cargo.lock", paths)
+        self.assertIn("crates/discord/src/pipeline.rs", paths)
+        self.assertIn("crates/cutover/src/gateway_funnel_commit.rs", paths)
         self.assertIn("scripts/*pipeline_bench*", paths)
+        self.assertIn("workflow_dispatch", workflow["on"])
         self.assertIn("workflow_call", workflow["on"])
 
     def test_nextest_container_pins_disposable_database_service_address(self):
