@@ -60,12 +60,12 @@ test("each display fetches fresh lyrics even when NNTune sends cache headers", a
   }
 });
 
-test("a timed preview revalidates its own stale lyrics and removes them on takedown", async (t) => {
+test("a timed preview throttles stale and no-cache revalidation and removes lyrics on takedown", async (t) => {
   let now = Date.parse("2026-12-05T00:00:00Z");
   t.mock.method(Date, "now", () => now);
   const replies = [
     Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "private, max-age=86400", age: "86398" } }),
-    new Response(null, { status: 304, headers: { "cache-control": "private, max-age=1" } }),
+    new Response(null, { status: 304, headers: { "cache-control": "private, no-cache" } }),
     Response.json({ error: "lyrics_removed" }, { status: 404 }),
   ];
   const calls: [number, string | null][] = [];
@@ -79,9 +79,24 @@ test("a timed preview revalidates its own stale lyrics and removes them on taked
   await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => current, async (text) => {
     edits.push(text);
     return true;
-  }, start + 10_000, async (ms) => { now += ms; });
-  assert.deepEqual(calls, [[start, null], [start + 3_000, '"fixture"'], [start + 4_500, '"fixture"']]);
+  }, start + 35_000, async (ms) => { now += ms; });
+  assert.deepEqual(calls, [[start, null], [start + 15_000, '"fixture"'], [start + 30_000, '"fixture"']]);
   assert.deepEqual(edits, ["**Now** First line\n**Next** Second line", NO_LYRICS]);
+});
+
+test("a track change during a plain load or timed refresh never displays those lyrics", async () => {
+  const lyrics = { kind: "found" as const, synced: fixture.synced, plain: fixture.plain };
+  for (const timed of [false, true]) {
+    const initial = { track: ID, positionMs: 1_000 };
+    let current = initial;
+    const moved = () => { current = { ...initial, track: track(2) }; return { lyrics }; };
+    const edits: string[] = [];
+    await followLyrics(initial, async () => timed ? { lyrics, refresh: { after: 0, read: async () => moved() } }
+      : { lyrics: { ...moved().lyrics, synced: [] } }, async () => current,
+    async (text) => (edits.push(text), true), Date.now() + 5_000, async () => {});
+    assert.equal(edits.length, timed ? 2 : 1);
+    assert.equal(edits.at(-1), "Playback moved on. Press Lyrics on the card for the current song.");
+  }
 });
 
 test("no-store and weak validators disable conditional refresh", async (t) => {
@@ -118,6 +133,7 @@ test("429 delays further requests for the binding until Retry-After expires", as
 });
 
 test("missing and instrumental lyrics differ from HTTP and contract failures", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   const responses = [
     Response.json({ error: "lyrics_not_found" }, { status: 404 }),
     Response.json({ error: "lyrics_removed" }, { status: 404 }),
@@ -138,14 +154,17 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
   t.mock.method(globalThis, "fetch", async () => responses.shift() ?? Promise.reject(Error("transport")));
   for (let i = 0; i < 4; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [NO_LYRICS]);
   for (let i = 0; i < 12; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [LYRICS_UNAVAILABLE]);
+  assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [
+    ["music_lyrics_http_error", 503], ["music_lyrics_http_error", 304], ...Array(9).fill(["music_lyrics_response_unavailable"]),
+  ]);
 });
 
 test("synced previews follow position, and full pages preserve plain or synced-only text", async (t) => {
   const bodies = [fixture, { ...fixture, plain: null }, { ...fixture, synced: null },
     { ...fixture, synced: null, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
   t.mock.method(globalThis, "fetch", async () => Response.json(bodies.shift()));
-  const synced = await fetchLyrics(env, ID);
-  assert.deepEqual(playbackPosition({ current: ID, position_ms: 999 }), { track: ID, positionMs: 999 });
+  const synced = await fetchLyrics(env, ID.toUpperCase());
+  assert.deepEqual(playbackPosition({ current: ID.toUpperCase(), position_ms: 999 }), { track: ID, positionMs: 999 });
   assert.equal(playbackPosition({ current: null, position_ms: null }), null);
   assert.throws(() => playbackPosition({ current: ID, position_ms: -1 }), /invalid playback position/);
   assert.equal(lyricPreview(synced, 999), "**Next** First line");

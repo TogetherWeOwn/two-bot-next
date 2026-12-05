@@ -1,7 +1,7 @@
 import { boundedBody } from "./control.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
-const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 // Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
@@ -19,7 +19,7 @@ export type LyricsEnv = NntuneEnv & { TWO_MUSIC_LYRICS_ENABLED?: string };
 export type PlaybackPosition = { track: string; positionMs: number };
 const NONE = { kind: "none" } as const;
 const UNAVAILABLE = { kind: "unavailable" } as const;
-// Share only the cooldown time across displays using this NNTune binding.
+// Retry-After is shared by displays on this binding within the current isolate.
 const retryUntil = new WeakMap<LyricsEnv, number>();
 
 export function lyricsEnabled(env: Pick<LyricsEnv, "TWO_MUSIC_LYRICS_ENABLED">): boolean {
@@ -32,7 +32,7 @@ export function playbackPosition(status: unknown): PlaybackPosition | null {
   if (current === null && positionMs === null) return null;
   if (typeof current !== "string" || !TRACK_ID.test(current) || typeof positionMs !== "number"
     || !Number.isSafeInteger(positionMs) || positionMs < 0) throw Error("invalid playback position");
-  return { track: current, positionMs };
+  return { track: current.toLowerCase(), positionMs };
 }
 
 function decode(data: unknown, track: string): Lyrics {
@@ -72,25 +72,28 @@ function cachePolicy(headers: Headers, previous?: CachedLyrics) {
   const seconds = Number(maxAge?.[1] ?? maxAge?.[2] ?? "0");
   const now = Date.now();
   const age = Math.max(0, Number(headers.get("age")) || 0, (now - Date.parse(headers.get("date") ?? "")) / 1_000 || 0);
-  const after = now + (directives.has("no-cache") ? 0 : Math.max(0, Math.min(seconds, 86_400) - age) * 1_000);
+  const freshness = directives.has("no-cache") ? 0 : Math.min(seconds, 86_400) - age;
+  const after = now + Math.max(15, freshness) * 1_000;
   return { policy, tag, after };
 }
 
 /** Revalidate only within the display that owns the response. */
 export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<DisplayLyrics> {
+  const id = track.toLowerCase();
   const read = async (previous?: CachedLyrics): Promise<DisplayLyrics> => {
-    if (!lyricsEnabled(env) || !TRACK_ID.test(track) || Date.now() < (retryUntil.get(env) ?? 0)) return { lyrics: UNAVAILABLE };
+    if (!lyricsEnabled(env) || !TRACK_ID.test(id) || Date.now() < (retryUntil.get(env) ?? 0)) return { lyrics: UNAVAILABLE };
     try {
       const { base, headers } = nntuneApi(env);
       if (previous) headers["if-none-match"] = previous.tag;
       const signal = AbortSignal.timeout(4_000);
-      const response = await fetch(new URL(`/v1/tracks/${track}/lyrics`, base), {
+      const response = await fetch(new URL(`/v1/tracks/${id}/lyrics`, base), {
         headers, redirect: "manual", cache: "no-store", signal,
       });
       const validated = response.status === 304 ? previous : undefined;
       if (!validated && response.status !== 200 && response.status !== 404) {
         void response.body?.cancel().catch(() => {});
         if (response.status === 429) cooldown(env, response.headers.get("retry-after"));
+        else console.warn("music_lyrics_http_error", response.status);
         return { lyrics: UNAVAILABLE };
       }
       let lyrics = validated?.lyrics;
@@ -98,19 +101,21 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         const bytes = await boundedBody(response, MAX_BODY_BYTES, signal);
         if (!bytes) {
           void response.body?.cancel().catch(() => {});
-          return { lyrics: UNAVAILABLE };
+          throw Error("lyrics body unavailable");
         }
         const data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
         if (response.status === 404) {
-          return { lyrics: data?.error === "lyrics_not_found" || data?.error === "lyrics_removed" ? NONE : UNAVAILABLE };
+          if (data?.error === "lyrics_not_found" || data?.error === "lyrics_removed") return { lyrics: NONE };
+          throw Error("invalid lyrics error response");
         }
-        lyrics = decode(data, track);
+        lyrics = decode(data, id);
       }
       const cache = cachePolicy(response.headers, validated);
       return cache
         ? { lyrics, refresh: { after: cache.after, read: () => read({ lyrics, ...cache }) } }
         : { lyrics };
     } catch {
+      console.warn("music_lyrics_response_unavailable");
       return { lyrics: UNAVAILABLE };
     }
   };
@@ -188,17 +193,19 @@ export async function followLyrics(
 ): Promise<void> {
   if (!initial) return void await edit(NO_LYRICS, true);
   let display = await load(initial.track);
-  const { lyrics } = display;
-  if (lyrics.kind !== "found" || !lyrics.synced.length) return void await edit(lyricPreview(lyrics, initial.positionMs), true);
   let shown: string | undefined;
   while (Date.now() < until) {
-    const current = await read();
-    const ended = current?.track !== initial.track;
-    if (!ended && shown !== undefined && display.refresh && Date.now() >= display.refresh.after) display = await display.refresh.read();
-    const text = ended ? "Playback moved on. Press Lyrics on the card for the current song."
-      : lyricPreview(display.lyrics, current.positionMs);
+    let current = await read();
+    if (current?.track === initial.track && shown !== undefined && display.refresh && Date.now() >= display.refresh.after) {
+      display = await display.refresh.read();
+      current = await read();
+    }
+    if (Date.now() >= until) return;
+    const positionMs = current?.track === initial.track ? current.positionMs : undefined;
+    const text = positionMs === undefined ? "Playback moved on. Press Lyrics on the card for the current song."
+      : lyricPreview(display.lyrics, positionMs);
     if (text !== shown && !await edit(text, shown === undefined)) return;
-    if (ended || display.lyrics.kind !== "found" || !display.lyrics.synced.length) return;
+    if (positionMs === undefined || display.lyrics.kind !== "found" || !display.lyrics.synced.length) return;
     shown = text;
     await wait(1_500);
   }
