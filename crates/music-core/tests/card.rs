@@ -1,7 +1,7 @@
 use music_core::card::*;
 use serde_json::{json, Value};
 #[path = "fixtures/card_base.rs"]
-mod base;
+pub(super) mod base;
 #[path = "fixtures/card_data.rs"]
 mod data;
 use base::*;

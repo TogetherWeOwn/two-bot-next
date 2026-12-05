@@ -6,18 +6,28 @@ export LC_ALL=C
 [[ $PR_HEAD_SHA =~ ^[0-9a-f]{40}$ && $PR_BASE_SHA =~ ^[0-9a-f]{40}$ ]]
 [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
 candidate_tree=$PWD
-# The selector evaluated this merge, including changes from the event base.
-if [[ $(git rev-list --parents -n 1 HEAD --) != "$GITHUB_SHA $PR_BASE_SHA $PR_HEAD_SHA" ]]; then
-  printf '%s\n' 'Database proof checkout does not match the PR event merge. Push the branch to refresh the candidate.' >&2
+# GitHub can build the exact candidate after main advances past the event base.
+candidate_parents=$(git rev-list --parents -n 1 HEAD --)
+read -r candidate_sha candidate_base candidate_head extra <<< "$candidate_parents"
+if [[ $candidate_sha != "$GITHUB_SHA" || ! $candidate_base =~ ^[0-9a-f]{40}$ ||
+      $candidate_head != "$PR_HEAD_SHA" || -n $extra ]]; then
+  printf '%s\n' 'Database proof requires the exact two-parent candidate with the PR head as its second parent.' >&2
   exit 1
 fi
-prior_sha=$(git merge-base --all "$PR_BASE_SHA" "$PR_HEAD_SHA")
-[[ $prior_sha =~ ^[0-9a-f]{40}$ ]]
+if ! git merge-base --is-ancestor "$PR_BASE_SHA" "$candidate_base"; then
+  printf '%s\n' 'Database proof requires the event base to be an ancestor of the candidate first parent.' >&2
+  exit 1
+fi
+if ! prior_sha=$(git merge-base --all "$candidate_base" "$candidate_head") ||
+   [[ ! $prior_sha =~ ^[0-9a-f]{40}$ ]]; then
+  printf '%s\n' 'Database proof requires a unique merge base for the candidate parents.' >&2
+  exit 1
+fi
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/db-compat.XXXXXXXX")
 prior_tree=$scratch/prior
 git worktree add --detach "$prior_tree" "$prior_sha"
-printf 'Candidate merge %s, PR head %s, event base %s, merge base %s\n' \
-  "$GITHUB_SHA" "$PR_HEAD_SHA" "$PR_BASE_SHA" "$prior_sha"
+printf 'Candidate merge %s, PR head %s, candidate base %s, event base %s, merge base %s\n' \
+  "$candidate_sha" "$candidate_head" "$candidate_base" "$PR_BASE_SHA" "$prior_sha"
 [[ $(git -C "$prior_tree" rev-parse HEAD) == "$prior_sha" ]]
 
 adapter_source() {
@@ -241,7 +251,8 @@ cat "$scratch/revoked.log"
 grep -Fx 'missing table privilege: two_bot_runtime/public.scheduled_messages/UPDATE' "$scratch/revoked.log"
 {
   printf '### Database rollback compatibility\n\n'
-  printf 'Candidate %s upgraded from merge base %s (event base %s).\n\n' "$PR_HEAD_SHA" "$prior_sha" "$PR_BASE_SHA"
+  printf 'Candidate merge %s upgraded from merge base %s.\n' "$candidate_sha" "$prior_sha"
+  printf 'Candidate base %s, event base %s, PR head %s.\n\n' "$candidate_base" "$PR_BASE_SHA" "$candidate_head"
   printf 'Prior verifier, restore and DB smoke passed on the exact schema and with an added nullable column and explicitly granted table.\n'
   printf 'Revoking runtime UPDATE on scheduled_messages produced the expected prior verifier finding.\n'
 } >> "${GITHUB_STEP_SUMMARY:?}"

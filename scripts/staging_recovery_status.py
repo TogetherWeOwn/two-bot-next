@@ -55,23 +55,23 @@ def status_control_path(path):
     return path in (WORKFLOW, PLAN_WORKFLOW, "scripts") or (path.startswith("scripts/") and not test_only)
 
 
-def verify_dispatch(env, api=github):
+def verify_dispatch(env, api=github, *, workflow=WORKFLOW):
     sha = env.get("GITHUB_SHA")
     run_id = env.get("GITHUB_RUN_ID")
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REPOSITORY_ID") == str(REPOSITORY_ID)
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_REF_PROTECTED") == "true"
             and matches(SHA, sha) and env.get("GITHUB_WORKFLOW_SHA") == sha and matches(RUN_ID, run_id)
-            and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/{WORKFLOW}@refs/heads/main",
+            and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/{workflow}@refs/heads/main",
             "untrusted_status_dispatch")
     run = mapping(api(f"actions/runs/{run_id}"))
     # GitHub may report the workflow with or without its main ref suffix.
-    main_paths = (WORKFLOW, f"{WORKFLOW}@main", f"{WORKFLOW}@refs/heads/main")
+    main_paths = (workflow, f"{workflow}@main", f"{workflow}@refs/heads/main")
     require(number(run.get("id")) == int(run_id) and number(run.get("run_attempt")) == 1
             and run.get("path") in main_paths and run.get("head_sha") == sha
             and all(number(mapping(run.get(key)).get("id")) == REPOSITORY_ID
                     for key in ("repository", "head_repository")), "untrusted_status_dispatch")
-    run_identity(run, WORKFLOW, "workflow_dispatch")
+    run_identity(run, workflow, "workflow_dispatch")
 
     head = mapping(api("branches/main"))
     tip = mapping(head.get("commit")).get("sha")
@@ -96,7 +96,8 @@ def verify_dispatch(env, api=github):
             require(isinstance(previous, str) and previous, "status_main_unproved")
         else:
             require(previous is None, "status_main_unproved")
-        require(not status_control_path(path) and (previous is None or not status_control_path(previous)),
+        require(path != workflow and not status_control_path(path)
+                and (previous is None or (previous != workflow and not status_control_path(previous))),
                 "status_dispatch_superseded")
 
 
@@ -250,17 +251,21 @@ def provider_sample(client, account):
                           "image_digest": image.removeprefix(prefix)}}
 
 
-def read_ownership(token, expected_fingerprint, *, opener=None, deferred=False):
+def read_ownership(token, expected_fingerprint, *, opener=None, deferred=False, takeover=None):
     endpoint = ORIGIN + "/internal/ownership"
     if expected_fingerprint is not None:
         require(matches(HEX64, expected_fingerprint), "invalid_plan_fingerprint")
         endpoint += "?runtime_db_fingerprint=" + expected_fingerprint
     headers = {"Authorization": f"Bearer {token}", "Cache-Control": "no-cache", "User-Agent": USER_AGENT}
-    request = Request(endpoint, headers=headers)
+    if takeover is not None:
+        headers["Content-Type"] = "application/json"
+    body = json.dumps(takeover).encode() if takeover is not None else None
+    request = Request(endpoint, headers=headers, data=body)
+    failure = "ownership_get_failed" if takeover is None else "ownership_takeover_unconfirmed"
     opener = opener or no_redirect_opener(use_proxy=False)
     try:
         with opener.open(request, timeout=15) as response:
-            require(response.status == 200, "ownership_get_failed")
+            require(response.status == 200, failure)
             body = read_with_overflow(response, MAX_OWNER)
     except HTTPError as error:
         with error:
@@ -268,9 +273,9 @@ def read_ownership(token, expected_fingerprint, *, opener=None, deferred=False):
                 body = read_with_overflow(error, MAX_OWNER)
                 if len(body) <= MAX_OWNER and mapping(decode(body)).get("reason") == "deployment_mismatch":
                     raise GateError("ownership_deployment_mismatch") from None
-        raise GateError("ownership_get_failed") from None
+        raise GateError(failure) from None
     except (URLError, TimeoutError, OSError):
-        raise GateError("ownership_get_failed") from None
+        raise GateError(failure) from None
     require(len(body) <= MAX_OWNER, "ownership_response_too_large")
     return mapping(decode(body))
 

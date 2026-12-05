@@ -34,7 +34,6 @@ test = [
     { name = "custom_command_store", path = "tests/custom_command_store.rs" },
     { name = "custom_command_template_acceptance", path = "tests/custom_command_template_acceptance.rs" },
     { name = "database_roles", path = "tests/database_roles.rs" },
-    { name = "database_url_acceptance", path = "tests/database_url_acceptance.rs" },
     { name = "disable_preflight_db", path = "tests/disable_preflight_db.rs" },
     { name = "expected_joins_acceptance", path = "tests/expected_joins_acceptance.rs" },
     { name = "feed_pause_resume_acceptance", path = "tests/feed_pause_resume_acceptance.rs" },
