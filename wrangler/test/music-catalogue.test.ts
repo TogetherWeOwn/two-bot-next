@@ -76,6 +76,13 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-legacy-page": return Response.json(this.sql.exec("UPDATE state SET cursor = cursor").toArray());
             case "/fixture-legacy-publish": return Response.json(this.sql.exec("UPDATE state SET published = 1 - published, cursor = NULL").toArray());
             case "/fixture-probes": return Response.json(this.probes);
+            case "/fixture-state": return Response.json(this.sql.exec("SELECT cursor, synced, alerted FROM state").one());
+            case "/fixture-age": // the last publication is a day and an hour old, and no alert has fired
+              return Response.json(this.sql.exec("UPDATE state SET synced = synced - 90000000, alerted = 0").toArray());
+            case "/fixture-corrupt-cursor": // a stored cursor no NNTune page could have produced
+              this.sql.exec("UPDATE state SET cursor = 'bad cursor'");
+              this.sql.exec("UPDATE artist_state SET cursor = 'bad cursor'");
+              return Response.json(this.sql.exec("INSERT OR IGNORE INTO cursors VALUES ('bad cursor')").toArray());
             case "/release/catalogue":
               this.probes++;
               return super.fetch(request);
@@ -111,6 +118,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   });
   const calls: string[] = [];
   let redirect = false;
+  let failWith: number | undefined; // one upstream refusal with this status
   let holdPage: (() => Promise<void>) | undefined;
   const newGate = () => ({ entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() });
   let gate = newGate();
@@ -151,6 +159,11 @@ test("signed local search publishes complete cursor snapshots and sends only pag
       assert.deepEqual(sent.sort(), expected.sort());
       assert.equal(await request.text(), "");
       if (redirect) return Response.redirect("https://musicbrainz.org/", 302);
+      if (failWith !== undefined) {
+        const status = failWith;
+        failWith = undefined;
+        return new Response(null, { status });
+      }
       await holdPage?.();
       const page = pages.shift();
       return page ? Response.json(page) : new Response(null, { status: 503 });
@@ -351,6 +364,68 @@ test("signed local search publishes complete cursor snapshots and sends only pag
     assert.equal((await mf.dispatchFetch(coverageUrl, proof(after, coverageUrl, secret ?? coverageKey))).status, status);
     assert.equal(await fixture("probes"), arrivals);
   }
+  // A late-page outage keeps the staged pages and resumes at the committed
+  // cursor, across a Durable Object reload, while search serves the last publication.
+  const tracksUrl = `${origin}/v1/tracks?limit=100`;
+  const track = (n: number, title: string) => ({ ...fixtures.last.items[0], mbid: `10000000-0000-4000-8000-00000000010${n}`, title });
+  const scan = [
+    { items: [track(1, "Storm One")], next_cursor: "c-one" },
+    { items: [track(2, "Storm Two")], next_cursor: "c-two" },
+    { items: [track(3, "Storm Three")], next_cursor: null },
+  ];
+  const titles = async (q: string) => (await (await search(q)).json() as { title: string }[]).map((row) => row.title).sort();
+  const state = () => fixture("state") as Promise<{ cursor: string | null; synced: number; alerted: number }>;
+  const lastPublication = await titles("rain");
+  assert.deepEqual(lastPublication, ["Rain Again"]);
+  const { synced: publishedAt } = await state();
+  pages = scan.slice(0, 2);
+  assert.equal(await step(), 1);
+  assert.equal(await step(), 1);
+  const late = calls.length;
+  assert.equal(await step(), 60_000); // 503 on the third page
+  assert.equal((await state()).cursor, "c-two");
+  await mf.setOptions(options("\n// reload mid-refresh after an upstream outage"));
+  failWith = 429;
+  assert.equal(await step(), 60_000);
+  assert.deepEqual(await state(), { cursor: "c-two", synced: publishedAt, alerted: 0 });
+  assert.deepEqual(await titles("storm"), []); // staged pages stay unpublished
+  assert.deepEqual(await titles("rain"), lastPublication);
+  pages = scan.slice(2);
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.deepEqual(calls.slice(late), Array(3).fill(`${tracksUrl}&cursor=c-two`));
+  // The final page publishes every staged page at once.
+  assert.deepEqual(await titles("storm"), ["Storm One", "Storm Three", "Storm Two"]);
+  assert.deepEqual(await titles("rain"), []);
+  assert.equal((await state()).cursor, null);
+  // NNTune refusing a cursor, a page repeating its cursor, or a malformed
+  // stored cursor restarts the scan from the first page.
+  pages = [scan[0]];
+  assert.equal(await step(), 1);
+  failWith = 400;
+  const refused = calls.length;
+  assert.equal(await step(), 60_000);
+  assert.equal((await state()).cursor, null);
+  pages = [scan[0], scan[0]];
+  assert.equal(await step(), 1);
+  assert.equal(await step(), 60_000); // c-one again
+  assert.equal((await state()).cursor, null);
+  await fixture("corrupt-cursor");
+  pages = [scan[0]];
+  assert.equal(await step(), 1);
+  assert.deepEqual(calls.slice(refused), [`${tracksUrl}&cursor=c-one`, tracksUrl, `${tracksUrl}&cursor=c-one`, tracksUrl]);
+  assert.deepEqual(await titles("storm"), ["Storm One", "Storm Three", "Storm Two"]);
+  // A refresh stuck on an outage still raises the 24-hour stale alert once per six hours.
+  await fixture("age");
+  assert.equal(await step(), 60_000);
+  const stale = await state();
+  assert.equal(stale.cursor, "c-one");
+  assert.ok(stale.alerted > 0, "the stale alert fired");
+  assert.equal(await step(), 60_000);
+  assert.equal((await state()).alerted, stale.alerted);
+  pages = scan.slice(1);
+  assert.equal(await step(), 1);
+  assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.equal((await state()).cursor, null);
   // A half-set Access pair is a configuration error: no NNTune call is made.
   access = { NNTUNE_ACCESS_CLIENT_ID: pair.NNTUNE_ACCESS_CLIENT_ID };
   await mf.setOptions(options("\n// reload with half an Access pair"));
