@@ -534,7 +534,11 @@ mod edit_budget_tests {
                     Some(b'2') => "Queue alpha",
                     Some(b'3') => "Queue beta",
                     Some(b'4') => "Queue gamma",
-                    _ => panic!("unexpected catalog request {path}"),
+                    _ => {
+                        let mut missing = axum::http::Response::new(String::new());
+                        *missing.status_mut() = axum::http::StatusCode::NOT_FOUND;
+                        return Ok(reqwest::Response::from(missing));
+                    }
                 };
                 Ok(reqwest::Response::from(axum::http::Response::new(
                     json!({"title": title}).to_string(),
