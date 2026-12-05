@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import yaml
 
-from runner_policy import HEAVY_BLACKSMITH_RUNNER, PR_GATE_RUNNER
+from runner_policy import expected_runner
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED = {"ci-ok", "gitleaks", "pr-lint"}
@@ -143,7 +143,7 @@ class RequiredChecksReportTests(unittest.TestCase):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
         self.assertNotIn("container", agg["needs"])
-        self.assertEqual(agg["runs-on"], PR_GATE_RUNNER)
+        self.assertEqual(agg["runs-on"], expected_runner("check.yml", "ci-ok"))
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
@@ -170,7 +170,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
         self.assertEqual(job.get("if"), "needs.job-inputs.outputs.fuzz != 'false'")
-        self.assertEqual(job.get("runs-on"), HEAVY_BLACKSMITH_RUNNER)
+        self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "fuzz-compile"))
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
