@@ -259,7 +259,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
-    "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
+    "deploy-music-staging.yml": "335e4d5d22d73ebef1911fb5a8a5d1dee5cc4b169f2011e46fefbd8952c2b283",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -10144,6 +10144,11 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('player_2=disarmed', deploys[0]["run"])
         self.assertIn('music_gate.py saturation "$status"', deploys[0]["run"])
         self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["MUSIC_BOT_TOKEN_3"])
+        saturation = deploys[0]["run"]
+        self.assertIn("secrets.MUSIC_STAGING_RESERVED01_TOKEN", deploys[0]["env"]["POOL3_RESERVED01_TOKEN"])
+        self.assertIn("secrets.MUSIC_STAGING_MAIN_LISTENER_TOKEN", deploys[0]["env"]["POOL3_MAIN_LISTENER_TOKEN"])
+        self.assertLess(saturation.index('start_pool_listener "$main_listener_token"'), saturation.index("/smoke?receive=2"))
+        self.assertIn('"${rooms[1]}" "$scratch/listener-2" < "$scratch/receipt"', saturation)
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]

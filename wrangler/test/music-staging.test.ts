@@ -117,7 +117,7 @@ test("a slow cold start keeps its lease renewed until the stop", async () => {
 test("three ready players refuse a fourth room until one exit is confirmed", async () => {
   Object.defineProperty(crypto.subtle, "timingSafeEqual", { configurable: true, value: timingSafeEqual });
   try {
-    for (const confirmed of [false, true]) {
+    for (const [confirmed, twoReceivers] of [[false, false], [true, false], [true, true]]) {
       const rooms = Array.from({ length: 4 }, (_, i) => `20000000000000000${i + 1}`);
       const live = env({});
       const launched: number[] = [];
@@ -129,7 +129,7 @@ test("three ready players refuse a fourth room until one exit is confirmed", asy
         if (room !== rooms[3]) return { identity: rooms.indexOf(room) + 1, epoch: 1 };
         overflow++;
         assert.deepEqual([...launched].slice(0, 3).sort(), [1, 2, 3]);
-        assert.equal(receiptsStarted, 3);
+        assert.equal(receiptsStarted, twoReceivers ? 2 : 3);
         return released ? { identity: 1, epoch: 2 } : { busy: firstRooms };
       };
       const release = async (identity: number, epoch: number) => {
@@ -149,13 +149,16 @@ test("three ready players refuse a fourth room until one exit is confirmed", asy
         stopAndConfirm: async () => confirmed,
       }) });
       Object.assign(live.value, { MUSIC_POOL_SIZE: "3", MUSIC_SMOKE_CHANNEL_ID: rooms.join(",") });
-      const verdict = await smoke(post(), live.value);
+      const verdict = await smoke(post(KEY, twoReceivers ? "/smoke?receive=2" : "/smoke"), live.value);
       assert.equal(verdict.status, confirmed ? 200 : 502);
       assert.equal(overflow, confirmed ? 2 : 1);
       assert.deepEqual(launched, confirmed ? [1, 2, 3, 1] : [1, 2, 3]);
       if (confirmed) {
-        const { sessions } = await verdict.json<{ sessions: { epoch: number }[] }>();
+        const { sessions } = await verdict.json<{ sessions: { epoch: number; room: string; receipt?: string }[] }>();
         assert.deepEqual(sessions.map(({ epoch }) => epoch), [1, 1, 1, 2]);
+        assert.deepEqual(sessions.map(({ room }) => room), rooms);
+        assert.deepEqual(sessions.map(({ receipt }) => receipt),
+          twoReceivers ? ["fixture", "fixture", undefined, undefined] : Array(4).fill("fixture"));
       } else {
         assert.deepEqual(await verdict.json(), { phase: "exit" });
       }

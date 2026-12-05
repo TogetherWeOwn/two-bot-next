@@ -46,7 +46,9 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
     if (extra.length !== 3 || !second || !third || !fourth || new Set([channel, ...extra]).size !== 4 || poolSize(env) !== 3) {
       return new Response(null, { status: 503 });
     }
-    return saturation(env, guild, [channel, second, third], fourth);
+    const receive = new URL(request.url).searchParams.get("receive");
+    if (receive !== null && receive !== "2") return new Response(null, { status: 503 });
+    return saturation(env, guild, [channel, second, third], fourth, receive === "2");
   }
   const player = await start(env, guild, channel, true);
   if ("busy" in player) return new Response(null, { status: 409 });
@@ -87,7 +89,7 @@ async function start(env: SmokeEnv, guild: string, channel: string, qualificatio
 
 type Player = Exclude<Awaited<ReturnType<typeof start>>, { busy: string[] }>;
 
-async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflow: string): Promise<Response> {
+async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflow: string, twoReceivers: boolean): Promise<Response> {
   const live = new Set<Player>();
   const refuse = (phase: string) => Response.json({ phase }, { status: 502 });
   const seat = async (channel: string) => {
@@ -102,13 +104,25 @@ async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflo
     return confirmed;
   };
   try {
-    const initial = await Promise.allSettled(rooms.map(seat));
-    const players = initial.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    // Reserve in room order for a staffed run so the runner can target S1 and S2
+    // before playback. The receipt gate also checks the actual slot and room.
+    let players: Player[] = [];
+    if (twoReceivers) {
+      try {
+        for (const room of rooms) players.push(await seat(room));
+      } catch {
+        return refuse("launch");
+      }
+    } else {
+      const initial = await Promise.allSettled(rooms.map(seat));
+      players = initial.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    }
     const [first] = players;
     if (!first || new Set(players.map(({ identity }) => identity)).size !== 3) return refuse("launch");
+    if (twoReceivers && players.some(({ identity }, i) => identity !== i + 1)) return refuse("room allocation");
     const leases = env.GUILD_MUSIC.getByName(guild);
     const [receipts, full] = await Promise.all([
-      Promise.all(players.map((player) => player.receipt())),
+      Promise.all((twoReceivers ? players.slice(0, 2) : players).map((player) => player.receipt())),
       leases.lease(guild, overflow),
     ]);
     if (!("busy" in full) || full.busy.length !== 3 || !rooms.every((room) => full.busy.includes(room))) {
@@ -118,14 +132,14 @@ async function saturation(env: SmokeEnv, guild: string, rooms: string[], overflo
     if (!await stop(first)) return refuse("exit");
     const replacement = await seat(overflow);
     if (replacement.identity !== first.identity || replacement.epoch <= first.epoch) return refuse("reassign");
-    const replay = await replacement.receipt();
-    if (replay?.status !== 200) return refuse("replacement playback");
+    const replay = twoReceivers ? null : await replacement.receipt();
+    if (!twoReceivers && replay?.status !== 200) return refuse("replacement playback");
     const stopped = await Promise.allSettled([...live].map(stop));
     if (!stopped.every((result) => result.status === "fulfilled" && result.value)) return refuse("cleanup");
-    const measured = [...receipts, replay];
+    const assignedRooms = [...rooms, overflow];
     return Response.json({ fourth_refused: true, exit_confirmed: true,
       sessions: [...players, replacement].map(({ identity, epoch }, i) => ({
-        identity, epoch, receipt: measured[i]?.body,
+        identity, epoch, room: assignedRooms[i], receipt: (i === players.length ? replay : receipts[i])?.body,
       })),
     });
   } finally {

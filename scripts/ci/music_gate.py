@@ -5,6 +5,7 @@ Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measu
 sent and heard on the same joins, zero 4017 and player ingress, and a listener that
 stayed without a 4017."""
 import json
+import re
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -56,11 +57,8 @@ def receipt(line: dict) -> dict | None:
     return body
 
 
-def heard(text: str, joins: int) -> tuple[dict, set[int] | None]:
+def heard(value: dict, joins: int) -> tuple[dict, set[int] | None]:
     """One bounded result. Its SSRCs stay private to the join matcher."""
-    line = strict(text)
-    value = line.get("listener") if line else None
-    value = value if isinstance(value, dict) else {}
     ssrcs = value.get("heard_ssrcs")
     total = value.get("joins_heard")
     if (not count(total) or not isinstance(ssrcs, list) or not len(ssrcs) == total <= joins
@@ -107,7 +105,39 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     return out
 
 
-def saturation(status: str, raw: str) -> dict:
+def read_listener(file: str) -> dict:
+    try:
+        with Path(file).open("rb") as source:
+            data = source.read(LISTENER_LIMIT + 1)
+        line = strict(data.decode("utf-8")) if len(data) <= LISTENER_LIMIT else None
+    except (OSError, UnicodeDecodeError):
+        return {}
+    value = line.get("listener") if line else None
+    return value if isinstance(value, dict) else {}
+
+
+def played_fixture(value: dict | None) -> bool:
+    return (value is not None and value["self_deaf"] and value["opus_frames_sent"] > 0
+            and value["close_4017"] == 0 and value["media_datagrams"] == 0)
+
+
+def saturation_receivers(sessions: list, receipts: list, listeners: list[tuple[str, dict]]) -> list[dict]:
+    results = []
+    rooms = [room for room, _ in listeners]
+    distinct_rooms = len(set(rooms)) == 2 and all(re.fullmatch(r"[1-9][0-9]{16,19}", room) for room in rooms)
+    for slot, ((room, value), session, sent) in enumerate(zip(listeners, sessions, receipts), 1):
+        listener, sources = heard(value, 1)
+        datagrams = value.get("media_datagrams")
+        matched = (distinct_rooms and session.get("room") == room and session.get("identity") == slot
+                   and sent is not None and played_fixture(sent) and sources == {sent["ssrc"]} and listener["ok"] is True
+                   and listener["close_4017"] == 0 and count(datagrams) and datagrams > 0)
+        results.append({"room": room, "player_slot": slot,
+                        "media_datagrams": datagrams if count(datagrams) else None,
+                        "close_4017": listener["close_4017"], "matched": matched})
+    return results
+
+
+def saturation(status: str, raw: str, listeners: list[tuple[str, dict]] | None = None) -> dict:
     answer = strict(raw) or {}
     sessions = answer.get("sessions")
     if not isinstance(sessions, list) or len(sessions) != 4 or not all(isinstance(s, dict) for s in sessions):
@@ -118,34 +148,36 @@ def saturation(status: str, raw: str) -> dict:
               and identities[3] == identities[0] and all(count(e) and e > 0 for e in epochs) and epochs[3] > epochs[0])
     receipts = [receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})})
                 for s in sessions]
-    played = sum(r is not None and r["self_deaf"] and r["opus_frames_sent"] > 0
-                 and r["close_4017"] == 0 and r["media_datagrams"] == 0 for r in receipts)
+    played = sum(map(played_fixture, receipts))
     refused = answer.get("fourth_refused") is True
     exited = answer.get("exit_confirmed") is True
-    return {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
-            "sessions_played": played, "pass": status == "200" and refused and exited and reused and played == 4}
+    passed = status == "200" and refused and exited and reused
+    result = {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
+              "sessions_played": played, "pass": passed and played == 4}
+    if listeners is not None:
+        receivers = saturation_receivers(sessions, receipts, listeners)
+        matched = sum(result["matched"] for result in receivers)
+        result.update(receive_scope=2, listeners=receivers, listeners_matched=matched)
+        result["pass"] = passed and played == 2 and matched == 2
+    return result
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "saturation":
+    if len(sys.argv) in (3, 7) and sys.argv[1] == "saturation":
         data = sys.stdin.buffer.read(8193)
         try:
             raw = data.decode("utf-8") if len(data) <= 8192 else ""
         except UnicodeDecodeError:
             raw = ""
-        report = saturation(sys.argv[2], raw)
+        listeners = [(room, read_listener(file)) for room, file in zip(sys.argv[3::2], sys.argv[4::2])]
+        report = saturation(sys.argv[2], raw, listeners or None)
         print(json.dumps(report))
         sys.exit(0 if report["pass"] else 1)
     joins = int(sys.argv[1]) if len(sys.argv) == 3 and sys.argv[1].isdigit() else 0
     if not 1 <= joins <= 50:
         sys.exit("joins must be 1 to 50")
     lines = [decode_json(line) for line in sys.stdin if line.strip()]
-    try:
-        with Path(sys.argv[2]).open("rb") as file:
-            data = file.read(LISTENER_LIMIT + 1)
-        listener = data.decode("utf-8") if len(data) <= LISTENER_LIMIT else ""
-    except (OSError, UnicodeDecodeError):
-        listener = ""
+    listener = read_listener(sys.argv[2])
     summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(listener, joins))
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)
