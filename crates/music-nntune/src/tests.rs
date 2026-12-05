@@ -305,7 +305,7 @@ fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
 #[tokio::test]
 async fn play_start_refusal_is_distinct_from_busy_and_server_errors() {
     for (status, expected) in [
-        (401, Error::Refused(StatusCode::UNAUTHORIZED)),
+        (401_u16, Error::Refused(StatusCode::UNAUTHORIZED)),
         (403, Error::Refused(StatusCode::FORBIDDEN)),
         (429, Error::Busy),
         (503, Error::Status(StatusCode::SERVICE_UNAVAILABLE)),
