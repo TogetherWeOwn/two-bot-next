@@ -204,7 +204,8 @@ mod tests {
         let off = FeatureGates::from_map(&std::collections::HashMap::new()).unwrap();
         assert_eq!(staging().constrain_features(off), off);
         // The fixtures are the identities the fence itself recognizes.
-        let live_allowed = [LiveCapability::SelfRoles, LiveCapability::ModPreflight];
+        use LiveCapability::{LfgPilot, ModPreflight, SelfRoles};
+        let live_allowed = [SelfRoles, ModPreflight, LfgPilot];
         for capability in LiveCapability::ALL {
             assert!(staging().permitted(capability));
             let actual = live().permitted(capability);

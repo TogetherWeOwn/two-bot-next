@@ -1,9 +1,11 @@
-// Only the workerd superclass boundary is substituted. Container startup,
-// option precedence, port checks and proxying use @cloudflare/containers itself.
+// Only the workerd superclass and native Container boundary are substituted.
 export class DurableObject {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    if (ctx?.container && !ctx.container.setInactivityTimeout) {
+      ctx.container.setInactivityTimeout = async () => {};
+    }
   }
 }
 
