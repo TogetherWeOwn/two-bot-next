@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     num::NonZeroU64,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,9 +17,12 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::card::Status;
-use music_core::card_message::Action;
 use music_core::queue::{Limits, LoopMode, Queue, Track};
+use music_core::{
+    card::Status,
+    card_message::Action,
+    occupancy::{Action as OccupancyAction, EmptyMode, Occupancy, Presence},
+};
 use music_nntune::Client;
 use music_worker::playback::AudioQuality;
 use music_worker::{
@@ -117,11 +121,21 @@ struct Job {
     quality: Arc<OnceLock<AudioQuality>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomStatus {
+    presence: Presence,
+    stay_247: bool,
+    pause_when_empty: bool,
+}
+
 struct Session {
     queue: Queue,
     pick: Option<Pick>,
     attribution: Option<Option<String>>,
     paused: bool,
+    room_hold: bool,
+    stay_247: bool,
     stopped: bool,
     activity: Instant,
     started_at: SystemTime,
@@ -134,9 +148,23 @@ struct Session {
 }
 
 impl Session {
+    fn is_paused(&self) -> bool {
+        self.paused || self.room_hold
+    }
+
+    fn occupancy(&mut self, action: OccupancyAction) {
+        match action {
+            OccupancyAction::Hold => self.room_hold = true,
+            OccupancyAction::Release => self.room_hold = false,
+            OccupancyAction::Park => self.discard_frames(),
+            OccupancyAction::End(_) => self.stop(),
+            OccupancyAction::Check(_) => {}
+        }
+    }
+
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
-        let status = match (self.stopped || track.is_none(), self.paused) {
+        let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
             (false, true) => Status::Paused,
             (false, false) => Status::Playing,
@@ -172,6 +200,8 @@ impl Session {
                 fair: true,
             }),
             paused: false,
+            room_hold: false,
+            stay_247: false,
             pick: None,
             attribution: None,
             stopped: false,
@@ -400,21 +430,28 @@ impl Session {
     }
 
     fn discard_frames(&mut self) {
+        // Closing the reader ends the play lease. Frame waits for cleanup
+        // before it can open another stream at the queue position.
         if let Some(job) = &mut self.job {
             job.frames = None;
         }
     }
 
     fn frame(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) -> Frame {
-        if self.stopped || self.activity.elapsed() >= IDLE {
+        let idle = self.activity.elapsed() >= IDLE;
+        if self.stopped || (!self.stay_247 && idle) {
             self.stop();
             return Frame::End;
+        }
+        let paused = self.is_paused();
+        if paused && idle {
+            self.discard_frames();
         }
         if let Some(job) = &mut self.job {
             let packet = job
                 .frames
                 .as_mut()
-                .filter(|_| !self.paused)
+                .filter(|_| !paused)
                 .and_then(|frames| frames.try_recv().ok());
             if let Some(packet) = packet {
                 self.activity = Instant::now();
@@ -442,7 +479,7 @@ impl Session {
             }
             self.job = None;
         }
-        if self.paused {
+        if paused {
             return Frame::Idle;
         }
         if let Some(track) = self.queue.current().cloned() {
@@ -736,6 +773,49 @@ impl Shared {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
+    async fn reconcile_room<F>(&self, lease: u64, mut check_room: impl FnMut() -> F)
+    where
+        F: Future<Output = Option<RoomStatus>> + Send,
+    {
+        let start = TurnDeadline::now();
+        let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut room = Occupancy::start(lease, 0);
+        let mut action = room.signal_empty(0);
+        loop {
+            match action.take() {
+                Some(OccupancyAction::Check(check)) => {
+                    let mut presence = Presence::Unverifiable;
+                    if let Some(status) = check_room().await {
+                        let Ok(mut session) = self.lock() else { return };
+                        if session.stay_247 != status.stay_247 {
+                            session.activity = Instant::now();
+                            session.stay_247 = status.stay_247;
+                        }
+                        room.set_empty_mode(match (status.stay_247, status.pause_when_empty) {
+                            (false, _) => EmptyMode::Leave,
+                            (true, true) => EmptyMode::Pause,
+                            (true, false) => EmptyMode::Play,
+                        });
+                        presence = status.presence;
+                    }
+                    action = room.answer(now(), check, presence);
+                    continue;
+                }
+                Some(action) => {
+                    let Ok(mut session) = self.lock() else { return };
+                    session.occupancy(action);
+                    if session.autoplay_revision().is_some() {
+                        self.autoplay_ready.notify_one();
+                    }
+                }
+                None => {}
+            }
+            let Some(wake) = room.next_wake() else { return };
+            tokio::time::sleep_until(start + Duration::from_millis(wake)).await;
+            action = room.tick(now());
+        }
+    }
+
     fn playback_frame(
         &self,
         client: &Arc<Client>,
@@ -834,7 +914,7 @@ async fn control(
         return Ok(Json(json!({
             "current": session.queue.current().map(|track| &track.recording_mbid),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
-            "paused": session.paused,
+            "paused": session.is_paused(),
             "queue_revision": session.queue.autoplay_revision(),
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
         })).into_response());
@@ -873,6 +953,11 @@ pub async fn serve(
     };
     let guild = id("MUSIC_GUILD_ID")?;
     let channel = id("MUSIC_CHANNEL_ID")?;
+    let lease = epoch
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or(Failure::Config)?;
     let token = Secret::new(required("MUSIC_DISCORD_TOKEN")?);
     let mut credential =
         HeaderValue::from_str(&required("MUSIC_HEARTBEAT_KEY")?).map_err(|_| Failure::Config)?;
@@ -966,6 +1051,16 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        let occupancy = shared.reconcile_room(lease, || {
+            let request = http
+                .post("https://music.internal/occupancy")
+                .header(SESSION, shared.key.expose().clone())
+                .header("x-music-epoch", epoch.clone());
+            async move {
+                let response = request.send().await.ok()?.error_for_status().ok()?;
+                autoplay::decode(response, 256).await
+            }
+        });
         let autoplay = tokio::spawn(shared.clone().run_autoplay(client.clone()));
         let publisher = cards.clone().map(|config| {
             let shared = shared.clone();
@@ -1033,7 +1128,7 @@ pub async fn serve(
         });
         tokio::select! {
             result = &mut voice => tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended"),
-            () = &mut beats => {
+            () = async { tokio::select! { () = &mut beats => {}, () = occupancy => {} } } => {
                 if let Ok(mut session) = shared.session.lock() { session.stop(); }
                 let _ = voice.await;
             }
@@ -1109,4 +1204,43 @@ async fn stop_ends_playback_and_idle_listener() {
     assert_eq!(status, 204);
     assert!(result.is_ok());
     assert!(fixture::failed_stream_leaves_no_job().await);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parked_play_releases_the_slot_and_resumes_at_its_saved_position() {
+    let (mut session, client, ended) = fixture::player();
+    session.stay_247 = true;
+    assert!(matches!(
+        fixture::next_frame(&mut session, &client).await,
+        Frame::Audio(_)
+    ));
+    let position = session.queue.position().unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    session.occupancy(OccupancyAction::Hold);
+    session.activity = Instant::now() - IDLE;
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    session.occupancy(OccupancyAction::Park);
+    assert_eq!(fixture::join_stream(&mut session, &ended).await, 1);
+    assert_eq!(session.queue.position(), Some(position));
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    assert!(session.job.is_none());
+
+    session.apply(Control::Pause).unwrap();
+    session.occupancy(OccupancyAction::Release);
+    assert!(session.is_paused());
+    session.apply(Control::Resume).unwrap();
+    assert!(matches!(
+        fixture::next_frame(&mut session, &client).await,
+        Frame::Audio(_)
+    ));
+    assert_eq!(
+        session.queue.position(),
+        Some(position + Duration::from_millis(20))
+    );
+    session.apply(Control::Pause).unwrap();
+    session.activity = Instant::now() - IDLE;
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    assert_eq!(fixture::join_stream(&mut session, &ended).await, 2);
+    assert!(session.queue.current().is_some());
 }
