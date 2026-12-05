@@ -163,7 +163,7 @@ import { applyStagingFaultInjection } from "./staging-fault.ts";
 import { parseRelease, releaseTag, workerVersionTag } from "./error-events.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
 import { REQUEST_ID_HEADER, ensureRequestId } from "./request-id.ts";
-import { withRequestId } from "./worker-request-id.ts";
+import { requestErrorText, withRequestId } from "./worker-request-id.ts";
 import { handleMcp, MCP_AUDIT_READ_HEADER } from "./mcp.ts";
 import {
   DASHBOARD_CLIENT_ID_HEADER,
@@ -1527,6 +1527,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           let upstream: Response;
           try {
             upstream = await deadlineFetch(this.containerFetch(`http://c${OPS_SUMMARY_PATH}`, {
+              headers: { [REQUEST_ID_HEADER]: ensureRequestId(request.headers.get(REQUEST_ID_HEADER)) },
               signal: fetchSignal,
             }), fetchSignal);
           } catch {
@@ -3238,6 +3239,7 @@ const worker = {
         // stamp it here like the health/readyz forward above.
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         try {
           return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
         } catch (error) { return refused(error); }
@@ -3298,14 +3300,22 @@ const worker = {
     // the 302 via waitUntil — the visitor never waits on the database, and a
     // failed write costs a click, never a member. Record failures are logged
     // with slug only (never visitor data — see redirect.ts privacy note).
+    const redirectResponse = (status: number, headers: Record<string, string>, message: string) => {
+      let body: string | null = message;
+      // Signed POSTs can fall through here when their feature is disabled.
+      // Keep those machine response bodies stable across requests.
+      if (status >= 400 && (request.method === "GET" || request.method === "HEAD")) {
+        headers["cache-control"] = "no-store";
+        body = request.method === "HEAD" ? null : requestErrorText(message, requestId);
+      }
+      return new Response(body, { status, headers });
+    };
     // Workers have no Node listen-port setting. Validate redirect configuration
     // before serving campaigns or the redirect probe, without logging values.
     const invalidConfig = (errorClass: string) => {
-      console.error(`invite_redirect_invalid_config ${JSON.stringify({ errorClass })}`);
-      return new Response("redirect service misconfigured\n", {
-        status: 503,
-        headers: withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30" }),
-      });
+      console.error(JSON.stringify({ event: "invite_redirect_invalid_config", errorClass, request_id: requestId }));
+      return redirectResponse(503, withSecurityHeaders({ "content-type": "text/plain", "retry-after": "30" }),
+        "redirect service misconfigured\n");
     };
     if (!isValidFallback(env.REDIRECT_FALLBACK_CODE)) return invalidConfig("invalid_fallback");
     let store: RedirectStore;
@@ -3326,7 +3336,7 @@ const worker = {
         lookup: (slug) => store.lookup(slug),
         recordClick: (click: RedirectClick) => store.recordClick(click),
         onError: (msg, detail) =>
-          console.error(`${msg} ${JSON.stringify(detail)}`),
+          console.error(JSON.stringify({ event: msg, ...detail, request_id: requestId })),
         throttle: (key) => clickBuckets.take(key),
         missCache: missCacheFor(env),
       },
@@ -3336,20 +3346,17 @@ const worker = {
       ctx.waitUntil(
         store.recordClick(click).catch((err: unknown) =>
           console.error(
-            `invite_click_record_failed ${JSON.stringify({ campaign: click.campaign, errorClass: redirectErrorClass(err) })}`,
+            JSON.stringify({ event: "invite_click_record_failed", campaign: click.campaign, errorClass: redirectErrorClass(err), request_id: requestId }),
           ),
         ),
       );
     }
-    return new Response(result.body, {
-      status: result.status,
-      headers: result.headers,
-    });
+    return redirectResponse(result.status, result.headers, result.body);
   },
 };
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId));
+    return withRequestId(request, (incoming, requestId) => worker.fetch(incoming, env, ctx, requestId), ctx);
   },
 };
