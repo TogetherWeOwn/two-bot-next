@@ -17,7 +17,7 @@ const FENCE = "fence";
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
 
-type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true };
+type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true };
 
@@ -87,7 +87,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Starts the container for a newly granted lease, passing only that identity's token. */
-  async launch(session: Session & { qualification?: true }): Promise<void> {
+  async launch(session: Session): Promise<void> {
     if (this.admitting) throw Error("launch already in progress");
     this.admitting = true;
     try { await MusicBot.#launch(this, session); }
@@ -131,7 +131,7 @@ export class MusicBot extends Container<MusicEnv> {
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
         ...nntune,
-        ...(session.qualification === true ? { MUSIC_QUALIFICATION: "1" } : {}),
+        ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
     });
     bot.launching = run.catch(() => {});

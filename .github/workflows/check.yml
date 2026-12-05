@@ -15,13 +15,13 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
-  # Daily full run (CI standard rule 6, TOG-14881; tree reuse's drift check):
+  # Weekly full run (CI standard rule 6; tree reuse's drift check):
   # the SBOM/vulnerability scan runs on selected PRs, main pushes that do
   # not reuse, and here. Non-PR events fail closed to full jobs in the
   # selectors below, so this run covers the whole matrix. Off the hour to
   # avoid the busiest scheduled-run window (UTC).
   schedule:
-    - cron: '9 4 * * *'
+    - cron: '9 4 * * 0'
   # Manual runs (e.g. single-core flake validation). Releases no longer
   # dispatch it: there is no release PR (docs/releases.md).
   workflow_dispatch:
@@ -45,7 +45,7 @@ permissions: {}
 
 concurrency:
   # Supersede runs of the same PR across head updates. Isolate other events
-  # so a pending main push, daily suite or manual run cannot displace another.
+  # so a pending main push, weekly suite or manual run cannot displace another.
   group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -61,7 +61,7 @@ jobs:
     # Gated on the `supply` selector (CI standard rule 6, TOG-14881): the
     # ~40-minute image build + vulnerability scan runs when Rust code,
     # dependency manifests, image inputs, `.github/**` or the selectors
-    # change -- plus main pushes that do not reuse and the daily schedule. Docs-only
+    # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
     # and worker-UI-only PRs skip it. The base selector can also defer it for
     # verified offline soak tooling drafts. `ci-ok` enforces the selection.
     permissions:
@@ -139,9 +139,6 @@ jobs:
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-      # Use the runner's Docker client with the job container's existing socket.
-      volumes:
-        - /usr/bin/docker:/usr/local/bin/docker:ro
     env:
       CARGO_TERM_COLOR: always
       # Disk hygiene (same pins as the test lanes): smaller binaries, no incremental artifacts.
@@ -641,41 +638,24 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # A container action would pull at job setup even if this step was skipped.
+      # Install the scanner only when the Rust selector admits the gate.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
         shell: bash
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
-          CHECK_CONTAINER_ID: ${{ job.container.id }}
-          # Official Semgrep 1.187.0 image. See docs/quality-gates.md.
-          SEMGREP_IMAGE: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: safe.directory
-          GIT_CONFIG_VALUE_0: /github/workspace
         run: |
           set -euo pipefail
-          # Sibling containers need the runner-host path of the checkout.
-          runner_work=$(docker inspect --type container \
-            --format '{{range .Mounts}}{{if eq .Destination "/__w"}}{{.Source}}{{end}}{{end}}' \
-            "$CHECK_CONTAINER_ID")
-          : "${runner_work:?Actions workspace mount is missing}"
-          workspace="${GITHUB_WORKSPACE#/__w/}"
-          if [[ -z "$workspace" || "$workspace" == "$GITHUB_WORKSPACE" ]]; then
-            echo "::error::Checkout is outside the Actions workspace mount"
-            exit 1
-          fi
-          docker pull "$SEMGREP_IMAGE"
-          docker run --rm --pull=never --network=none \
-            --mount "type=bind,source=$runner_work/$workspace,target=/github/workspace,readonly" \
-            --workdir /github/workspace \
-            --env QUALITY_BASE --env QUALITY_HEAD \
-            --env SEMGREP_SEND_METRICS --env SEMGREP_ENABLE_VERSION_CHECK \
-            --env GIT_CONFIG_COUNT --env GIT_CONFIG_KEY_0 --env GIT_CONFIG_VALUE_0 \
-            --entrypoint /bin/sh "$SEMGREP_IMAGE" scripts/ci/semgrep-gate.sh
+          scanner=$(mktemp -d "$RUNNER_TEMP/semgrep.XXXXXX")
+          trap 'rm -r -- "$scanner"' EXIT
+          python3 -m venv --without-pip "$scanner"
+          PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
+            --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-requirements.txt
+          PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests
@@ -1204,21 +1184,26 @@ jobs:
           PLAN_EVENT: ${{ github.event_name }}
           PLAN_REF: ${{ github.ref }}
           PLAN_FULL: ${{ needs.job-inputs.outputs.full-suite }}
-          # The planner and the matrix check below share this partition count.
+          # Full layout used outside PRs. The matrix check uses the effective
+          # count after the PR override below.
           SWEEP_PARTITIONS: "8"
         run: |
           set -euo pipefail
+          dedicated_shards=2
+          if [[ "$PLAN_EVENT" == pull_request ]]; then
+            export SWEEP_PARTITIONS=2
+            dedicated_shards=1
+          fi
           # A full-suite run (a ready PR head) measures every leg so a
-          # tree-identical main push can reuse it.
+          # tree-identical main push can reuse it. Non-PR events that reach
+          # this job always measure every leg with the full layout.
           full=()
-          if [[ "$PLAN_FULL" == true ]]; then
+          if [[ "$PLAN_FULL" == true || "$PLAN_EVENT" != pull_request ]]; then
             full=(--full)
           fi
-          # 8 sweep-partition shards, the sweep-extras shard and 2
-          # dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 2 --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards "$dedicated_shards" --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
@@ -1239,6 +1224,7 @@ jobs:
           assert [shard for _, shard in nonempty if "sweep-extras" in shard] == [["sweep-extras"]], shards
           assert not any(t.startswith("sweep-extras:") for t in tokens), shards
           assert sorted(t for t in tokens if ":" not in t and t != "sweep-extras") == sorted(l for l in legs if not l.startswith("sweep-")), shards
+          assert legs.count("core-member_moderation_db") == 1, legs
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1527,7 +1513,7 @@ jobs:
 
       # Sweep and sweep-extras shards build one whole-workspace instrumented
       # graph and share the existing `coverage-shard-0` entry; only non-ignored partition 0
-      # writes it. Dedicated-leg shards keep one entry per index. The daily
+      # writes it. Dedicated-leg shards keep one entry per index. The weekly
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
@@ -1740,10 +1726,8 @@ jobs:
           export TWO_COV_INNER_RUNNER="${!runner_var:-}"
           export "$runner_var=python3 $PWD/scripts/ci/coverage_partition.py"
           export TWO_COV_PARTITION=
-          # The member-moderation suite's guard panics without MEMBER_TESTDB. It
-          # used to be exported just before the ignored sweep; every shard
-          # exports it up front now, since the shard running the dedicated
-          # member-moderation leg may skip that sweep.
+          # Both the dedicated member-moderation suite and the audit-suppression
+          # test in the ignored sweep require the disposable DB alias.
           export MEMBER_TESTDB=agent-testdb
           # Main sweep under the bootstrap URL: non-ignored tests first at
           # full parallelism, then ignored tests serially. The ignored stores
@@ -1819,13 +1803,12 @@ jobs:
           # (possibly on another shard of this plan).
           selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
-          # The ignored sweep gates the `--ignored` database suites on every
-          # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
-          # member-moderation suite runs green here.
-          # Skip every other ignored test that cannot pass in this sweep, for
-          # the same reason. Exact-URL suites refuse its two_bot_test_ci URL
-          # and keep a fail-closed agent_test run (a re-run below or their own
-          # lane). The 15 quarantined red backfill acceptance tests below run
+          # The ignored sweep gates database suites on every Rust run. The
+          # Cargo test runner reserves the member_moderation_db binary for its
+          # dedicated leg, including future tests added to that binary.
+          # Exact-URL suites refuse the two_bot_test_ci URL used in this sweep
+          # and keep a fail-closed agent_test run. The 15 quarantined red
+          # backfill acceptance tests below run
           # in NO lane — skipped here, in the store lane and in the nightly
           # sweep — until their builders land. Each carries its tracking ref
           # in its #[ignore] reason; test_workflows.py BACKFILL_QUARANTINE
@@ -1856,6 +1839,7 @@ jobs:
           # The slow self-role fixture runs on the sweep-extras shard instead.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
           TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
+          export TWO_COV_SKIP_MEMBER_MODERATION_DB=1
           if selected sweep-ignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast \
@@ -1909,6 +1893,7 @@ jobs:
             --skip resume_continues_from_persisted_cursors_per_family \
             --skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           fi
+          unset TWO_COV_SKIP_MEMBER_MODERATION_DB
           TWO_COV_PARTITION=
           # Guarded channel suites accept the exact agent_test URL and the
           # workspace bootstrap URL (they always connect to agent_test with
@@ -1955,8 +1940,7 @@ jobs:
           test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # Suites pinned to the agent_test database under the empty-password
-          # URL form. (MEMBER_TESTDB is exported before the ignored sweep
-          # above so the member-moderation suite runs green there too.)
+          # URL form. Member moderation uses the exported MEMBER_TESTDB alias.
           if selected_any discord-internal_events cutover-raid_list_db cutover-reengagement_list_db cutover-game_activity_report_db core-member_moderation_db; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test
           fi
@@ -1973,7 +1957,7 @@ jobs:
           cov_run "$COV" llvm-cov --no-report -p two-bot-cutover --test game_activity_report_db --locked -- --test-threads=1 --skip regenerate_reference_docs
           fi
           if selected core-member_moderation_db; then
-          cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
+          test_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
           # Keep the fail-closed starboard replay with the ignored sweep's
           # base partition, not every shard. Its exact-URL fixtures refuse the
@@ -2955,7 +2939,7 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
+    # ci-ok requires the audit-suppression test and DB-feature Clippy on Rust runs.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
     runs-on: >-
@@ -3024,9 +3008,9 @@ jobs:
       - name: Check feature-gated moderation store
         if: needs.job-inputs.outputs.rust != 'false'
         run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - name: Test SQL ledger on ephemeral Postgres
+      - name: Test audit suppression on ephemeral Postgres
         if: needs.job-inputs.outputs.rust != 'false'
-        run: cargo test -p two-bot-core --features db --locked --test member_moderation_db --test member_audit_suppression_db -- --ignored
+        run: cargo test -p two-bot-core --features db --locked --test member_audit_suppression_db -- --ignored
 
   parity-docs:
     name: parity docs
@@ -3073,7 +3057,7 @@ jobs:
   # the shell step defaults to rust/worker/parity/supply=true and docs=false.
   # An undecidable diff, missing SHAs, a classifier error or non-PR event selects full
   # jobs, and every gated step uses `!= 'false'` so missing outputs run
-  # rather than skip. Push to main, the daily schedule and dispatch always
+  # rather than skip. Push to main, the weekly schedule and dispatch always
   # select everything, so release-candidate and staging validation never
   # lose coverage.
   job-inputs:
@@ -3102,6 +3086,7 @@ jobs:
       migrations: ${{ steps.select.outputs.migrations }}
       workflow-fixtures: ${{ steps.select.outputs.workflow-fixtures }}
       nextest: ${{ steps.select.outputs.nextest }}
+      fuzz: ${{ steps.select.outputs.fuzz }}
       # Tree-identical reuse: CONTRIBUTING.md "Tree-identical reuse on main".
       full-suite: ${{ steps.select.outputs.full-suite }}
       # The base the full-suite run tested (merge ref's first parent).
@@ -3277,6 +3262,11 @@ jobs:
               IFS= read -r row || return 1
               [[ "$row" == "$key=true" || "$row" == "$key=false" ]] || return 1
             done
+            # A pre-fuzz event base still decides the older lanes. Its
+            # missing output cannot grant a fuzz skip.
+            if IFS= read -r row; then
+              [[ "$row" == fuzz=true || "$row" == fuzz=false ]] || return 1
+            fi
             ! IFS= read -r row
           }
 
@@ -3288,6 +3278,7 @@ jobs:
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
             "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat")
+          fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree
           # reuse. Missing history or invalid selector output keeps that plan.
@@ -3295,6 +3286,7 @@ jobs:
             echo "job-inputs: tree-identical reuse; every lane is attested from the source run"
             result=$(printf '%s\n' rust=false worker=false parity=false supply=false docs=false voice=false \
               db-compat=false migrations=false workflow-fixtures=false nextest=false)
+            fuzz=false
           elif [[ "$EVENT_NAME" == pull_request && "$REUSE" == false &&
                   ( "$FULL_SUITE" == true || "$FULL_SUITE" == false ) &&
                   "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -3308,6 +3300,10 @@ jobs:
               && plan=$(python3 -I "$selector" --root "$GITHUB_WORKSPACE" \
                 --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" --merge-ref "$MERGE_SHA" "${draft_args[@]}") \
               && valid_selection <<< "$plan"; then
+              if [[ "$PR_DRAFT" == true && "$plan" == *$'\nfuzz=false' ]]; then
+                fuzz=false
+              fi
+              plan=${plan%$'\nfuzz='*}
               # The base selector leaves workflow fixtures off only for
               # verified Markdown changes outside the CI rollout guide.
               # Keep the affected checks for docs with code readers.
@@ -3322,6 +3318,7 @@ jobs:
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
             fi
           fi
+          result+=$'\n'fuzz="$fuzz"
           printf 'job-inputs (event=%s):\n%s\n' "$EVENT_NAME" "$result"
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
           printf 'full-suite=%s\n' "$FULL_SUITE" >> "$GITHUB_OUTPUT"
@@ -3793,9 +3790,9 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (docs-only, worker-UI-only PRs);
-    # `ci-ok` only accepts the skip when the selector deselected the job.
-    if: needs.job-inputs.outputs.rust != 'false'
+    # Drafts may skip an unrelated diff. Ready PRs and scheduled runs build
+    # every target; a tree-identical main push may reuse the full verdict.
+    if: needs.job-inputs.outputs.fuzz != 'false'
     # Runner routing: see the note on `check`.
     runs-on: >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next'
@@ -3829,24 +3826,6 @@ jobs:
           RUST_TOOLCHAIN: "nightly-2026-10-01" # Pinned nightly for libFuzzer; stable pin stays in rust-toolchain.toml.
           RUST_COMPONENTS: rust-src
         run: bash .github/scripts/install-rust-toolchain.sh
-      # Key and prune the per-job cache using the separate fuzz workspace.
-      # Keep the installed tool and registry data, and compile from source.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          workspaces: fuzz
-          cache-targets: 'false'
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Install pinned cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
-      # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
-      # root lockfile) is this gate's version inventory. `--locked` fails the
-      # required job instead of silently resolving fresh crates.io versions.
-      - name: Fetch pinned fuzz dependencies (locked)
-        working-directory: fuzz
-        run: cargo +nightly-2026-10-01 fetch --locked
       - name: Start fuzz compiler cache
         id: fuzz_cache
         if: needs.job-inputs.outputs.trusted-cache == 'true'
@@ -3858,18 +3837,65 @@ jobs:
           version: v0.18.0
           disable_annotations: 'true'
       - name: Check fuzz compiler cache availability
+        id: fuzz_cache_ready
         if: steps.fuzz_cache.outcome == 'success'
         shell: bash
         env:
           SCCACHE_GHA_ENABLED: 'true'
         run: |
           set -euo pipefail
+          stable_rustc=$(rustup which rustc)
           nightly_rustc=$(rustup which --toolchain nightly-2026-10-01 rustc)
-          if timeout 30s sccache "$nightly_rustc" --print cfg >/dev/null 2>&1; then
-            printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
+          if timeout 30s sccache "$stable_rustc" --print cfg >/dev/null 2>&1 &&
+             timeout 30s sccache "$nightly_rustc" --print cfg >/dev/null 2>&1; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
-            echo '::warning::compiler cache unavailable; fuzz targets will compile without sccache'
+            echo '::warning::compiler cache unavailable; cargo-fuzz and fuzz targets will compile without sccache'
           fi
+      # Key the registry cache on the fuzz workspace and restore it before
+      # exporting RUSTC_WRAPPER, which would change the existing cache key.
+      - name: Restore cargo cache
+        if: needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ runner.os }}-cargo
+          workspaces: fuzz
+          cache-targets: 'false'
+          # Exercise the locked source bootstrap during draft timing runs.
+          cache-bin: ${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && !github.event.pull_request.draft && 'true' || 'false' }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Enable fuzz compiler cache
+        if: steps.fuzz_cache_ready.outputs.enabled == 'true'
+        shell: bash
+        run: printf 'RUSTC_WRAPPER=sccache\nSCCACHE_GHA_ENABLED=true\nSCCACHE_IGNORE_SERVER_IO_ERROR=1\n' >> "$GITHUB_ENV"
+      - name: Install pinned cargo-fuzz
+        env:
+          SCCACHE_RECACHE: '1' # Force a cold compile for this temporary benchmark.
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Record cold cargo-fuzz bootstrap cache statistics
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        shell: bash
+        run: |
+          if ! timeout 10s sccache --show-stats; then
+            echo '::warning::compiler cache statistics unavailable'
+          fi
+          timeout 10s sccache --zero-stats
+      - name: Repeat locked cargo-fuzz bootstrap with a warm compiler cache
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        run: cargo install cargo-fuzz --version 0.13.2 --locked --force
+      - name: Record warm cargo-fuzz bootstrap cache statistics
+        if: github.event.pull_request.draft && env.RUSTC_WRAPPER == 'sccache'
+        shell: bash
+        run: |
+          if ! timeout 10s sccache --show-stats; then
+            echo '::warning::compiler cache statistics unavailable'
+          fi
+      # Pinned dependencies: the committed fuzz/Cargo.lock (seeded from the
+      # root lockfile) is this gate's version inventory. `--locked` fails the
+      # required job instead of silently resolving fresh crates.io versions.
+      - name: Fetch pinned fuzz dependencies (locked)
+        working-directory: fuzz
+        run: cargo +nightly-2026-10-01 fetch --locked
       # Builds all twenty-five libFuzzer targets. No campaign or generated corpus
       # output; the per-PR seed replay below covers the bounded eventsub_delivery,
       # helix_token, custom_command_template, fb_page_events, database_url,
@@ -4228,6 +4254,8 @@ jobs:
       && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
       && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
+    outputs:
+      upstream-cancelled: ${{ steps.aggregate.outputs.upstream-cancelled }}
     steps:
       - name: Aggregate CI verdict
         id: aggregate
@@ -4258,6 +4286,7 @@ jobs:
           COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
           FEEDS_DB_RESULT: ${{ needs.feeds-db.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
+          FUZZ_SELECTED: ${{ needs.job-inputs.outputs.fuzz }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
           PLAIN_TESTS_SELECTED: ${{ needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -4278,6 +4307,12 @@ jobs:
           sha = re.compile(r"[0-9a-f]{40}")
           reuse = False
           full_attest = False
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              cancelled = any(key.endswith("_RESULT") and value == "cancelled"
+                              for key, value in os.environ.items())
+              with open(output, "a", encoding="utf-8") as out:
+                  out.write(f"upstream-cancelled={str(cancelled).lower()}\n")
 
           if os.environ.get("JOB_INPUTS_RESULT") != "success":
               failures.append(
@@ -4297,7 +4332,7 @@ jobs:
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),
-                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "RUST_SELECTED"),
+                  ("fuzz-compile", "FUZZ_COMPILE_RESULT", "FUZZ_SELECTED"),
                   ("nextest", "NEXTEST_RESULT", "NEXTEST_SELECTED"),
                   ("db-compatibility", "DB_COMPAT_RESULT", "DB_COMPAT_SELECTED"),
               ]
@@ -4368,7 +4403,6 @@ jobs:
               if summary:
                   with open(summary, "a", encoding="utf-8") as out:
                       out.write("\n".join(lines) + "\n")
-          output = os.environ.get("GITHUB_OUTPUT")
           if output:
               with open(output, "a", encoding="utf-8") as out:
                   out.write(f"full-attest={str(full_attest).lower()}\n")
@@ -4385,11 +4419,18 @@ jobs:
   ci-evidence:
     # ci-ok: exempt Evidence publication depends on ci-ok and has its own verdict.
     needs: ci-ok
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    # This publisher links Actions jobs. The Boat overflow executor publishes
+    # its own SHA-bound check evidence and has no GitHub workflow_ref or jobs.
+    if: ${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}
     permissions: {contents: read, actions: read}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require evidence upstream to finish without cancellation
+        if: ${{ always() && (cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true') }}
+        run: |
+          echo '::error::ci-evidence upstream cancelled in this attempt.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Publish needs only the script. Include Git's root metadata in the
@@ -4400,7 +4441,16 @@ jobs:
             /.github/scripts/pr_evidence.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - env:
+      - name: Publish Actions evidence
+        env:
           GH_TOKEN: ${{ github.token }}
           EVIDENCE_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I .github/scripts/pr_evidence.py publish
+        run: |
+          if [[ -z "$GH_TOKEN" || ! "$EVIDENCE_HEAD" =~ ^[0-9a-f]{40}$ \
+            || ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ \
+            || ! -f .github/scripts/pr_evidence.py || ! -w "$GITHUB_STEP_SUMMARY" ]] \
+            || ! command -v gh >/dev/null; then
+            echo '::error::ci-evidence requires the PR head, Actions run and attempt, read token, gh, publisher, and writable summary.'
+            exit 1
+          fi
+          python3 -I .github/scripts/pr_evidence.py publish

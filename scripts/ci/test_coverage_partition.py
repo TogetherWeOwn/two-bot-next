@@ -1,6 +1,7 @@
 """Offline contracts for the coverage partition runner, planner layout and legs step."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +26,7 @@ def load(name, path):
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
 planner = load("plan_coverage_shards", "scripts/ci/plan-coverage-shards.py")
 merge = load("merge_coverage_shards", "scripts/ci/merge-coverage-shards.py")
+tree_reuse = load("tree_reuse", "scripts/ci/tree_reuse.py")
 
 # A libtest stand-in: --list (FAKE_SILENT_LIST drops the summary), --exact, --ignored, substring
 # --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
@@ -168,6 +170,32 @@ class RunnerExecutionTests(unittest.TestCase):
         self.assertEqual(self.run_runner("0/2", fake_exit="101").returncode, 101)
         self.assertEqual(self.run_runner("", fake_exit="101").returncode, 101)
 
+    def test_only_ignored_sweep_defers_member_moderation_binary(self):
+        build = self.binary.parent / "build"
+        fixture_path = Path("b16cc71a11f8fffd/out/member_moderation_db-b16cc71a11f8fffd")
+        moderation = build / "two-bot-core" / fixture_path
+        moderation.parent.mkdir(parents=True)
+        self.binary.rename(moderation)
+        self.binary = moderation
+        with unittest.mock.patch.dict(os.environ, {"TWO_COV_SKIP_MEMBER_MODERATION_DB": "1"}):
+            for partition in ("", "0/2", "1/2"):
+                result = self.run_runner(partition, "--ignored")
+                self.assertEqual((result.returncode, self.ran()), (0, []), result.stderr)
+                self.assertIn("reserved for a dedicated coverage leg", result.stdout)
+            self.assertEqual(self.run_runner("0/1").returncode, 0)
+            self.assertIn("a::one", self.ran())
+            other_crate = build / "two-bot-store" / fixture_path
+            other_crate.parent.mkdir(parents=True)
+            audit = moderation.with_name("member_audit_suppression_db-b16cc71a11f8fffd")
+            for other in (other_crate, audit):
+                os.link(moderation, other)
+                self.binary = other
+                self.assertEqual(self.run_runner("0/1", "--ignored").returncode, 0)
+                self.assertEqual(self.ran(), ["db::slow", "db::slower"])
+        self.binary = moderation
+        self.assertEqual(self.run_runner("", "--ignored").returncode, 0)
+        self.assertEqual(self.ran(), ["db::slow", "db::slower"])
+
     def test_malformed_partition_or_missing_inventory_fails_closed_without_running(self):
         for partition, inventory in (("2/2", "inventory.tsv"), ("0/2", "")):
             result = self.run_runner(partition, inventory=inventory)
@@ -195,6 +223,42 @@ class RunnerExecutionTests(unittest.TestCase):
 
 
 class PlannerExecutionTests(unittest.TestCase):
+    def test_workflow_groups_the_full_inventory_by_event(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/check.yml").read_text())
+        [step] = [step for step in workflow["jobs"]["coverage-plan"]["steps"]
+                  if step.get("id") == "plan"]
+        full_legs = [leg["id"] for leg in planner.FULL_LEGS]
+        dedicated = [leg for leg in full_legs if leg not in planner.SWEEP_LEGS]
+        for event in ("pull_request", "push", "merge_group", "workflow_dispatch", "schedule"):
+            is_pr = event == "pull_request"
+            partitions = 2 if is_pr else 8
+            with tempfile.TemporaryDirectory() as temp, self.subTest(event=event):
+                root = Path(temp)
+                (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+                output = root / "outputs"
+                env = dict(os.environ, PLAN_EVENT=event, PLAN_FULL=str(is_pr).lower(),
+                           PLAN_BASE="HEAD", PLAN_HEAD="HEAD", PLAN_REF="refs/heads/main",
+                           SWEEP_PARTITIONS=step["env"]["SWEEP_PARTITIONS"], GITHUB_OUTPUT=str(output))
+                proc = subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                shards = json.loads(outputs["matrix"])["include"]
+                expected = [
+                    f"sweep-nonignored:{index}/{partitions} sweep-ignored:{partitions - 1 - index}/{partitions}"
+                    for index in range(partitions)
+                ] + ["sweep-extras"]
+                groups = [dedicated] if is_pr else [dedicated[::2], dedicated[1::2]]
+                expected.extend(" ".join(group) for group in groups)
+                self.assertEqual(shards, [{"shard_index": i, "legs": legs}
+                                          for i, legs in enumerate(expected)])
+                self.assertEqual(outputs["widened"], "true")
+                self.assertEqual(outputs["legs"].split(), full_legs)
+                self.assertEqual(int(outputs["expected-shards"]), 4 if is_pr else 11)
+                if is_pr:
+                    self.assertEqual(len(shards), tree_reuse.PR_SHARDS)
+                merge.check_leg_tokens(entry["legs"] for entry in shards)
+
     def test_full_plan_splits_both_sweeps_into_paired_partitions(self):
         result = planner._full_plan(2, "test")
         shards = planner.execution_shards(result, 6)
@@ -266,6 +330,7 @@ class LegsStepTests(unittest.TestCase):
                         'echo "${TWO_COV_PARTITION-unset}|'
                         '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"\n'
                         'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
+                        'if [ "${TWO_COV_SKIP_MEMBER_MODERATION_DB:-}" = 1 ]; then echo skip-moderation; fi\n'
                         '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
             for name, body in stubs.items():
@@ -312,6 +377,26 @@ class LegsStepTests(unittest.TestCase):
                         f"database=postgres://agent_test{password}@agent-testdb:5432/agent_test",
                     ])
                     self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+
+    def test_member_moderation_leg_runs_once_and_fails_shard_on_error(self):
+        legs = "sweep-ignored:1/2 core-member_moderation_db"
+        command = (
+            "llvm-cov --no-report -p two-bot-core --features db --locked "
+            "--test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs"
+        )
+        for failure in ("", "member_moderation_db"):
+            with self.subTest(failure=failure):
+                run, calls = self.run_step(legs, FAIL_TARGET=failure)
+                self.assertEqual([(part, args) for part, _, args in calls if part == ""], [("", command)])
+                self.assertEqual(run.stdout.splitlines(), [
+                    f"database={self.bootstrap_url}",
+                    "skip-moderation",
+                    "database=postgres://agent_test:@agent-testdb:5432/agent_test",
+                ])
+                self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+                if failure:
+                    self.assertIn("tests failed in a gating coverage run", run.stderr)
+                    self.assertIn("gating coverage tests failed", run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")

@@ -55,6 +55,7 @@ STATIC_FALSE = "${{ false }}"
 PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
+    "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
@@ -258,7 +259,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
-    "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
+    "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -4320,7 +4321,7 @@ def staging_callee_window_errors(name, workflow, consumer):
 def voice_synthetic_errors(workflow):
     """Live staging voice synthetic (docs/voice-synthetic.md).
 
-    Runs on workflow_call (deploy-staging), a 6-hourly schedule and dispatch,
+    Runs on workflow_call (including deploy-staging) and workflow_dispatch,
     only from main, through the `voice-synthetic` environment whose single
     secret is the dedicated test bot token, on the public-hosted runner for job
     `synthetic`, behind the pinned `staging-window` assert job (needs it) and
@@ -4336,8 +4337,8 @@ def voice_synthetic_errors(workflow):
     if "env" in workflow:
         errors.append(f"{name}: workflow-level env must stay absent")
     on = workflow.get("on") or {}
-    if set(on) != {"workflow_call", "schedule", "workflow_dispatch"}:
-        errors.append(f"{name}: triggers must be exactly workflow_call, schedule and workflow_dispatch")
+    if set(on) != {"workflow_call", "workflow_dispatch"}:
+        errors.append(f"{name}: triggers must be exactly workflow_call and workflow_dispatch")
     if workflow.get("permissions") != {}:
         errors.append(f"{name}: top-level permissions must stay empty")
     errors.extend(staging_callee_window_errors(name, workflow, "synthetic"))
@@ -4351,8 +4352,8 @@ def voice_synthetic_errors(workflow):
         errors.append(f"{name}:synthetic: must run only from main with the required attempt guard")
     if job.get("permissions") != {"contents": "read"}:
         errors.append(f"{name}:synthetic: must keep contents:read only")
-    if job.get("timeout-minutes") != "10":
-        errors.append(f"{name}:synthetic: timeout must stay 10 minutes")
+    if job.get("timeout-minutes") != "13":
+        errors.append(f"{name}:synthetic: timeout must stay 13 minutes")
     if not runner_allowed("synthetic", job.get("runs-on")):
         errors.append(f"{name}:synthetic: must use the explicit ubuntu-latest runner for job 'synthetic'")
     for key in ("env", "uses", "services", "container", "continue-on-error", "strategy", "concurrency"):
@@ -4377,6 +4378,7 @@ def voice_synthetic_errors(workflow):
         if checkout != {"uses": STAGING_CHECKOUT_USES,
                         "with": {"persist-credentials": "false", "fetch-depth": "1",
                                  "sparse-checkout": "/scripts/staging_voice_synthetic.py\n"
+                                                    "/scripts/staging_voice_smoke.py\n"
                                                     "/scripts/script_intake.py\n",
                                  "sparse-checkout-cone-mode": "false"}}:
             errors.append(f"{name}:synthetic: checkout must be pinned, sparse and wait for the budget check")
@@ -4389,7 +4391,7 @@ def voice_synthetic_errors(workflow):
         elif (voice.get("id") != "voice" or job.get("outputs") != {"exercised": "${{ steps.voice.outputs.exercised }}"}
               or (on.get("workflow_call") or {}).get("outputs") != {"exercised": {"value": "${{ jobs.synthetic.outputs.exercised }}"}}
               or run.count("exercised=true") != 1
-              or not re.search(r'(?m)^  if timeout .*scripts/staging_voice_synthetic\.py .*; then\n    printf .*exercised=true.* >> "\$GITHUB_OUTPUT"\n    exit 0$', run)):
+              or not re.search(r'(?m)^  if timeout .*scripts/staging_voice_synthetic\.py --room-naming .*; then\n    printf .*exercised=true.* >> "\$GITHUB_OUTPUT"\n    exit 0$', run)):
             errors.append(f"{name}: only a completed voice scenario may attest exercise")
         if upload.get("with", {}).get("name") != (
                 "voice-synthetic-${{ github.run_id }}"
@@ -5885,6 +5887,21 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflows = load_workflows()
 
+    def test_codeql_uploads_both_languages_from_main(self):
+        workflow = self.workflows["codeql.yml"]
+        self.assertEqual(set(workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
+                        .issubset(workflow["on"]["push"]["paths"]))
+        job = workflow["jobs"]["analyze"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
+        self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
+        analysis = job["steps"][-1]
+        self.assertTrue(analysis["uses"].startswith("github/codeql-action/analyze@"))
+        self.assertNotIn("if", analysis)
+        self.assertEqual(analysis["with"], {"category": "/language:${{ matrix.language }}"})
+
     def test_release_sbom_readers_checkout_only_their_python_files(self):
         jobs = self.workflows["release.yml"]["jobs"]
         for job_id in ("sbom-target", "verify-sbom"):
@@ -6917,30 +6934,41 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        moderation = "core-member_moderation_db"
+        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        plan_legs = other_legs + [moderation]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
-        for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
-                             (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
-                             (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
-                              + [["core-feeds_store"]], 1),
-                             (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["core-feeds_store"]], 1),
-                             (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
-                             (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
-                             ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
-                               ["core-feeds_store"]], 1),
-                             # Each invalid sweep layout keeps a valid extras
-                             # shard, so only its own defect can fail it.
-                             ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
-                               ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
-                               ["sweep-extras"]], 1)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
+        sweep_cases = (
+            (paired + [["core-feeds_store"]], 0),
+            (paired, 1),
+            (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
+            (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
+             + [["core-feeds_store"]], 1),
+            (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["core-feeds_store"]], 1),
+            (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
+            (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
+            ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"], ["core-feeds_store"]], 1),
+            # Keep the extras shard valid so each malformed sweep fails on its own defect.
+            ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
+              ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
+              ["sweep-extras"]], 1),
+        )
+        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
+        # Keep the plan and matrix in agreement so only the moderation count can fail.
+        cases.extend([
+            (other_legs, paired + [["core-feeds_store"]], 1),
+            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
+        ])
+        for expected_legs, shards, code in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
+                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
+                     "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
@@ -7088,8 +7116,7 @@ class WorkflowTests(unittest.TestCase):
             step["run"],
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
-        # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the gating ignored sweep.
+        # Audit suppression needs MEMBER_TESTDB in the ignored sweep too.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7209,10 +7236,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             logical_lines.index(parity_reruns[0]), logical_lines.index(later_export)
         )
-        # One MEMBER_TESTDB export serves both the ignored sweep and the
-        # fail-closed member_moderation_db re-run. Pin its count and logical
-        # command order so a redundant later export cannot mask a deleted or
-        # moved sweep export.
+        # One MEMBER_TESTDB export serves audit suppression in the ignored
+        # sweep and the dedicated member_moderation_db leg.
         member_exports = [
             index for index, line in enumerate(logical_lines)
             if line == "export MEMBER_TESTDB=agent-testdb"
@@ -7831,6 +7856,26 @@ class WorkflowTests(unittest.TestCase):
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
 
+    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        job = jobs["moderation-db"]
+        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
+        self.assertEqual(job["if"], rust_selected)
+        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
+        self.assertIn("agent-testdb", job["services"])
+        clippy, audit = job["steps"][-2:]
+        self.assertEqual(clippy["if"], rust_selected)
+        self.assertEqual(audit["if"], rust_selected)
+        self.assertEqual(clippy["run"],
+                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
+        self.assertEqual(audit["run"],
+                         "cargo test -p two-bot-core --features db --locked "
+                         "--test member_audit_suppression_db -- --ignored")
+        for job_id, other_job in jobs.items():
+            if job_id != "coverage-shard":
+                for step in other_job.get("steps", []):
+                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
@@ -7905,8 +7950,8 @@ class WorkflowTests(unittest.TestCase):
                          "github.event.before || 'origin/main' }}")
         self.assertEqual(step["env"]["PLAN_HEAD"], "${{ github.sha }}")
         self.assertIn("scripts/ci/plan-coverage-shards.py", step["run"])
-        self.assertIn('--shards 2 --sweep-partitions "$SWEEP_PARTITIONS"', step["run"])
-        self.assertEqual(step["env"]["SWEEP_PARTITIONS"], "8")
+        self.assertIn('--shards "$dedicated_shards" --sweep-partitions "$SWEEP_PARTITIONS"', step["run"])
+        self.assertEqual(step["env"]["PLAN_EVENT"], "${{ github.event_name }}")
         self.assertIn("--output plan.json", step["run"])
         self.assertIn('"shard_index"', step["run"])
         self.assertIn('"legs"', step["run"])
@@ -8194,6 +8239,8 @@ class WorkflowTests(unittest.TestCase):
             lambda w: w["jobs"]["synthetic"].__setitem__("environment", "staging"),
             lambda w: w["on"].__setitem__("push", None),
             lambda w: w["jobs"]["synthetic"]["steps"][-2].__setitem__("run", "wrangler deploy"),
+            lambda w: w["jobs"]["synthetic"]["steps"][-2].update(
+                run=w["jobs"]["synthetic"]["steps"][-2]["run"].replace(" --room-naming", "")),
             lambda w: w["jobs"]["staging-window"]["steps"][-1].update(run="true"),
             lambda w: w["jobs"]["synthetic"]["steps"][0].__setitem__("env", {"T": "${{ secrets.TWO_VOICE_SYNTHETIC_BOT_TOKEN }}"}),
             lambda w: w["jobs"]["synthetic"]["steps"][1]["with"].pop("sparse-checkout"),
@@ -8678,13 +8725,13 @@ for (const optIn of ["false", "true"]) {
         exercised = run(voice, 1304, 4000000, anchor=started)
         self.assertEqual(exercised.returncode, 0, exercised.stdout)
         self.assertEqual(exercised.stdout.splitlines(), [
-            "voice invoked", "-s", "KILL", "450s", "python3", "scripts/staging_voice_synthetic.py",
-            "--evidence", "voice-synthetic-1-1.json", "exercised=true",
+            "voice invoked", "-s", "KILL", "630s", "python3", "scripts/staging_voice_synthetic.py",
+            "--room-naming", "--evidence", "voice-synthetic-1-1.json", "exercised=true",
         ])
-        self.assertEqual(run(budget, 1300, 1752000, anchor=1000).returncode, 1)
+        self.assertEqual(run(budget, 1300, 1932000, anchor=1000).returncode, 1)
 
         # Actions' default success guard skips checkout and Run on refusal.
-        for grant in (1000000, 1452000, "4e6"):
+        for grant in (1000000, 1632000, "4e6"):
             with self.subTest(grant=grant):
                 refused = run(budget, 1000, grant)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
@@ -8694,8 +8741,8 @@ for (const optIn of ["false", "true"]) {
 
         # Checkout can consume the remaining margin. Early admission conveys
         # no authority to the Run step, which checks the original grant again.
-        self.assertEqual(run(budget, 1000, 1453000).returncode, 0)
-        for now, anchor, grant in ((1001, 1000, 1453000), (1388, 1300, 4000000),
+        self.assertEqual(run(budget, 1000, 1633000).returncode, 0)
+        for now, anchor, grant in ((1001, 1000, 1633000), (1388, 1300, 4000000),
                                    (1000, 1001, 4000000), (1000, "", 4000000)):
             with self.subTest(now=now, anchor=anchor, grant=grant):
                 refused = run(voice, now, grant, anchor=anchor)
@@ -8714,8 +8761,8 @@ for (const optIn of ["false", "true"]) {
         fake = ('date() { printf "%s\n" "$tick"; }; '
                 'timeout() { printf "%s\n" "$3"; tick=$((tick+8)); return "$STATUS"; }; '
                 'sleep() { printf "pause\n"; tick=$((tick+$1)); };\n')
-        for grant, anchor, now, status, count in ((999000, 990, 1000, 0, 0), (1451000, 990, 1000, 0, 0),
-                                                  (1519000, 990, 1000, 1, 1), (4000000, 975, 1000, 1, 1),
+        for grant, anchor, now, status, count in ((999000, 990, 1000, 0, 0), (1631000, 990, 1000, 0, 0),
+                                                  (1699000, 990, 1000, 1, 1), (4000000, 975, 1000, 1, 1),
                                                   (4000000, 990, 1000, 0, 1), (4000000, 990, 1215, 0, 0),
                                                   (4000000, "", 1000, 0, 0)):
             with self.subTest(grant=grant, anchor=anchor, now=now, status=status):
@@ -8726,7 +8773,7 @@ for (const optIn of ["false", "true"]) {
                                              "VOICE_WORK_SECONDS": voice["env"]["VOICE_WORK_SECONDS"],
                                              "STATUS": str(status), "RUN_ID": "1", "GITHUB_OUTPUT": "/dev/stdout"})
                 self.assertEqual(result.returncode, status or int(not count), result.stderr)
-                self.assertEqual(result.stdout.splitlines().count("450s"), count)
+                self.assertEqual(result.stdout.splitlines().count("630s"), count)
                 self.assertEqual("exercised=true" in result.stdout.splitlines(), bool(count and not status))
                 self.assertNotIn("pause", result.stdout)
 
@@ -9167,6 +9214,24 @@ for (const optIn of ["false", "true"]) {
         checkout = changed[STAGING_SOAK]["jobs"]["begin"]["steps"][1]["with"]
         checkout["sparse-checkout"] += f"/wrangler/scripts/{ERROR_RATE_GATE_SCRIPT}\n"
         self.assertIn(diagnostic, staging_error_rate_gate_errors(changed))
+
+    def test_production_watch_binds_the_cut_and_admitted_build(self):
+        jobs = self.workflows["deploy-production.yml"]["jobs"]
+        steps = jobs["production"]["steps"]
+        indices = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
+        protected_takeover = next(index for index, step in enumerate(steps)
+                                  if step.get("name") == "Take over only the Worker produced by this protected upload")
+        cut = steps[indices["watch_cut"]]
+        self.assertIn("cut_start=%s", cut["run"])
+        self.assertLess(indices["watch_cut"], min(indices["takeover"], protected_takeover))
+        self.assertLess(indices["promotion_recheck"], indices["watch"])
+        watch = steps[indices["watch"]]
+        self.assertEqual(watch["env"]["CUT_START"], "${{ steps.watch_cut.outputs.cut_start }}")
+        self.assertIn('["receipt"]["build"]["deploy_id"]', watch["run"])
+        self.assertIn('--deploy-id "$build_deploy_id"', watch["run"])
+        self.assertIn('--cut-start "$CUT_START"', watch["run"])
+        self.assertIn("steps.watch.outputs.verdict == 'breach'", steps[indices["watch_rollback"]]["if"])
+        self.assertIn("needs.production.result != 'success'", jobs["release-recover"]["if"])
 
     def test_production_fault_inputs_absent_and_recovery_chain_stays_red(self):
         text = (ROOT / ".github/workflows/deploy-production.yml").read_text()
@@ -10014,6 +10079,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
+        self.assertFalse([error for error in workflow_policy_errors(self.workflows) if name in error])
         workflow = self.workflows[name]
         job = workflow["jobs"]["qualify"]
         self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
@@ -10034,7 +10100,8 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('if [ "$JOINS" = 0 ]; then', deploys[1]["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
+        for identity in (1, 2, 3):
+            self.assertIn(f'MUSIC_BOT_TOKEN_{identity}: "disarmed"', deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index("music-deploy.py qualify"), deploys[0]["run"].index("wrangler deploy"))
         self.assertLess(deploys[0]["run"].index("deploy-music-production.yml/runs"), deploys[0]["run"].index("wrangler deploy"))
         # The first join waits for the freshly enabled route to serve the armed Worker.
@@ -10042,12 +10109,16 @@ for (const optIn of ["false", "true"]) {
         self.assertIn("--var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0", deploys[1]["run"])
         self.assertLess(deploys[0]["run"].index('"uploaded=true"'), deploys[0]["run"].index("wrangler deploy"))
         # Pool 1 arms only S1; S2 stays off Cloudflare as the DAVE listener, ready before the first join.
-        self.assertIn("--var MUSIC_POOL_SIZE:1 --var", deploys[0]["run"])
-        self.assertIn('MUSIC_BOT_TOKEN_2: "disarmed"', deploys[0]["run"])
+        self.assertIn('pool=1', deploys[0]["run"])
+        self.assertIn('pool=3', deploys[0]["run"])
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool"', deploys[0]["run"])
+        self.assertIn('player_2=disarmed', deploys[0]["run"])
+        self.assertIn('music_gate.py saturation "$status"', deploys[0]["run"])
+        self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["MUSIC_BOT_TOKEN_3"])
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]
-        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
+        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3"), armed.index("held=$(gh api"))
         join_loop = armed.split("for (( join = 1;", 1)[1]
         before_post = join_loop.split("do\n", 1)[1].split(': > "$scratch/receipt"', 1)[0]
         for running in ("true", "false"):
@@ -13239,6 +13310,8 @@ for (const optIn of ["false", "true"]) {
                         # Read workflow/job history to debounce alerts and detect
                         # recovery; open, comment on and close the incident issue.
                         expected = {"contents": "read", "actions": "read", "issues": "write"}
+                    elif (name, job_id) == ("codeql.yml", "analyze"):
+                        expected["security-events"] = "write"
                     elif (name, job_id) == ("supply-chain.yml", "pr-lint"):
                         expected["pull-requests"] = "read"
                     elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):

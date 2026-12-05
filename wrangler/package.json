@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prepare": "test -n \"$CI\" || python3 ../scripts/prepush --install",
     "typecheck": "tsc --noEmit",
     "test": "node --import ./test/cloudflare-loader.mjs --test test/*.test.ts",
     "test:smoke": "node --import ./test/cloudflare-loader.mjs --test test/smoke-checker.test.ts test/smoke-bounded-intake-acceptance.test.ts test/smoke-builder-pins.test.ts",
