@@ -24,7 +24,10 @@ import urllib.request
 
 API = "https://api.cloudflare.com/client/v4"
 STAGING_WORKERS = ("two-bot-next-staging", "two-music-staging", "two-music-followups-staging")
-PRODUCTION_WORKERS = ("two-bot-next-production", "two-music-production", "two-music-followups-production")
+PRODUCTION_WORKERS = (
+    "two-bot-next-production", "two-music-production", "two-music-followups-production",
+    "two-web-next-production", "two-go-links",
+)
 # An upload without the required metadata part: authorization is checked first,
 # so only an unauthorized caller sees 403, and an authorized one cannot deploy.
 NEVER_VALID_UPLOAD = (
@@ -65,6 +68,19 @@ def probe(account: str, token: str, name: str, write: bool) -> int:
     return _status(request)
 
 
+def containers_read_status(account: str, token: str) -> int:
+    """Known residual: Containers permissions are account-wide, not per application.
+
+    Reported for the record and never a failure, so a scoped-down future token
+    shows up as a 403 here.
+    """
+    request = urllib.request.Request(
+        f"{API}/accounts/{account}/containers/applications",
+        headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"},
+    )
+    return _status(request)
+
+
 def check(account: str, token: str, status=None) -> list[str]:
     """Failures, empty when the token is confined to the staging Workers."""
     status = status or probe
@@ -89,10 +105,14 @@ def main() -> int:
         return 1
     try:
         failures = check(account, token)
+        containers = containers_read_status(account, token)
     except Refused as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
-    report = {"staging": list(STAGING_WORKERS), "production_denied": list(PRODUCTION_WORKERS), "failures": failures}
+    report = {
+        "staging": list(STAGING_WORKERS), "production_denied": list(PRODUCTION_WORKERS), "failures": failures,
+        "residual_containers_applications_read": containers,
+    }
     print(json.dumps(report, sort_keys=True))
     for failure in failures:
         print(f"::error::{failure}", file=sys.stderr)

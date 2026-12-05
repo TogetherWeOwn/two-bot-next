@@ -5093,14 +5093,20 @@ def cloudflare_environment_errors(workflows):
             # #3051: the staging Environment holds a token scoped to the staging
             # Workers (STAGING_CLOUDFLARE_API_TOKEN) and a read-only production
             # metadata probe; the account-wide deploy token never reaches staging.
-            if environment == "staging" and "secrets.CLOUDFLARE_API_TOKEN" in text:
+            # GitHub resolves secret names case-insensitively, and `secrets[...]` or
+            # `toJSON(secrets)` reach any secret without naming it, so match on the
+            # lowered text and reject dynamic access outright.
+            text = text.lower()
+            if "secrets[" in text or "tojson(secrets" in text:
+                errors.append(f"{name}:{job_id}: dynamic secret access hides which secret a job reads")
+            if environment == "staging" and "secrets.cloudflare_api_token" in text:
                 errors.append(f"{name}:{job_id}: staging jobs must use STAGING_CLOUDFLARE_API_TOKEN, "
                               "never the production deploy token")
-            if environment != "staging" and any(secret in text for secret in STAGING_ONLY_CLOUDFLARE_SECRETS):
+            if environment != "staging" and any(secret.lower() in text for secret in STAGING_ONLY_CLOUDFLARE_SECRETS):
                 errors.append(f"{name}:{job_id}: the staging Cloudflare tokens are readable only "
                               "from the staging environment")
-            if "secrets.CLOUDFLARE_API_TOKEN" not in text \
-                    and "secrets.CLOUDFLARE_ACCOUNT_ID" not in text:
+            if "secrets.cloudflare_api_token" not in text \
+                    and "secrets.cloudflare_account_id" not in text:
                 continue
             if environment not in CLOUDFLARE_ENVIRONMENTS:
                 errors.append(f"{name}:{job_id}: Cloudflare secrets are Environment-scoped; "
@@ -9585,6 +9591,15 @@ for (const optIn of ["false", "true"]) {
             "staging reads the account-wide deploy token": lambda w:
                 w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.CLOUDFLARE_API_TOKEN }}"),
+            "staging reads the deploy token by a lowercase name": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets.cloudflare_api_token }}"),
+            "staging reads the deploy token by index": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets['CLOUDFLARE_API_TOKEN'] }}"),
+            "staging dumps every secret": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ toJSON(secrets) }}"),
             "production reads the staging-scoped token": lambda w:
                 w["deploy-production.yml"]["jobs"]["production"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}"),

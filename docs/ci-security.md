@@ -367,11 +367,17 @@ environment-scoped with no repository-level fallback:
   Worker permission is scoped per script (Individual Workers Editor) to
   `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
   plus account-level Containers and Cloudchamber access for the staging rollout.
-  Cloudflare answers 403 for any production Worker, read or write. The
+  Cloudflare answers 403 for any production Worker script, read or write.
+  Residual risk: Containers and Cloudchamber permissions are account-wide, so
+  this token can still list (and, by the same grant, change) the production
+  container application, which receives `DATABASE_URL` and `DISCORD_TOKEN`.
+  Cloudflare has no per-application scope for them; closing it needs a separate
+  staging account and is tracked in its own issue. The
   `qualify` check that proves `two-music-production` was never uploaded uses
   `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
   Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
-  is the live negative test (production must answer 403, staging 200); run it
+  is the live negative test (production Workers must answer 403, staging 200;
+  it also reports the container read status as the residual); run it
   with the staging token after any re-scope. A new staging Worker script is
   not covered until the token's policy lists it. The offline regression
   rejects a staging job that reads `CLOUDFLARE_API_TOKEN` and any other job

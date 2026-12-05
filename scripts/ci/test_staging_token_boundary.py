@@ -65,6 +65,17 @@ class BoundaryTest(unittest.TestCase):
         self.assertEqual(seen, [("GET", f"{base}/settings", f"Bearer {TOKEN}"),
                                 ("POST", f"{base}/versions", f"Bearer {TOKEN}")])
 
+    def test_containers_read_probe_targets_the_applications_list(self):
+        seen = []
+
+        def fake(request):
+            seen.append((request.get_method(), request.full_url))
+            return 200
+
+        with patch.object(boundary, "_status", fake):
+            self.assertEqual(boundary.containers_read_status(ACCOUNT, TOKEN), 200)
+        self.assertEqual(seen, [("GET", f"{boundary.API}/accounts/{ACCOUNT}/containers/applications")])
+
     def test_unreachable_cloudflare_is_a_refusal(self):
         class Opener:
             def open(self, *args, **kwargs):
@@ -80,12 +91,14 @@ class BoundaryTest(unittest.TestCase):
                 self.assertEqual(boundary.main(), 1)
         env = {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT, "CLOUDFLARE_API_TOKEN": TOKEN}
         out = io.StringIO()
-        with patch.dict("os.environ", env, clear=True), patch.object(boundary, "probe", answers()), redirect_stdout(out):
+        with patch.dict("os.environ", env, clear=True), patch.object(boundary, "probe", answers()), \
+                patch.object(boundary, "containers_read_status", return_value=200), redirect_stdout(out):
             self.assertEqual(boundary.main(), 0)
         self.assertNotIn(TOKEN, out.getvalue())
         self.assertNotIn(ACCOUNT, out.getvalue())
+        self.assertIn('"residual_containers_applications_read": 200', out.getvalue())
         with patch.dict("os.environ", env, clear=True), patch.object(boundary, "probe", answers(production=200)), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                patch.object(boundary, "containers_read_status", return_value=200), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(boundary.main(), 1)
 
 
