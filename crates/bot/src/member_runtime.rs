@@ -938,6 +938,26 @@ fn error_text(err: MemberError) -> String {
     }
 }
 
+/// Generic failure copy for an operational fault; marks the flow so the reply
+/// shows its `Ref:`. Policy and refusal copy never goes through here.
+fn failure_reply() -> String {
+    two_bot_core::interaction_scope::record_failure("member_moderation");
+    FAILURE_REPLY.to_owned()
+}
+
+/// Operational faults (storage, identity, authority, uncertain Discord), not
+/// policy refusals or a definitive Discord rejection.
+fn is_operational_failure(err: &MemberError) -> bool {
+    match err {
+        MemberError::Discord(MemberDiscordError::Rejected(_)) => false,
+        MemberError::Discord(_)
+        | MemberError::Store(_)
+        | MemberError::BotIdentityUnknown
+        | MemberError::AuthorityUnavailable => true,
+        _ => false,
+    }
+}
+
 /// Build the execution and run it exactly once. Every `Err(String)` here is
 /// already the user-facing ephemeral text.
 async fn execute(
@@ -948,7 +968,7 @@ async fn execute(
 ) -> Result<MemberResult, String> {
     let actor_id = actor_id(interaction);
     if actor_id.is_empty() {
-        return Err(FAILURE_REPLY.to_owned());
+        return Err(failure_reply());
     }
     // Strict decode precedes every cooldown, read, claim and mutation: a
     // malformed invocation refuses with a correction and zero stored
@@ -967,7 +987,7 @@ async fn execute(
     let admitted = member
         .actor_cooldowns
         .lock()
-        .map_err(|_| FAILURE_REPLY.to_owned())?
+        .map_err(|_| failure_reply())?
         .admit(&actor_id, interaction.id.get(), Instant::now());
     if !admitted {
         tracing::info!(actor = %actor_id, guild = %member.guild_id, "member moderation cooldown refused");
@@ -1035,6 +1055,9 @@ async fn execute(
                     refusal_cause.unwrap_or(AuthorityCause::MalformedRoles),
                     action,
                 );
+            }
+            if is_operational_failure(&err) {
+                two_bot_core::interaction_scope::record_failure("member_moderation");
             }
             Err(MemberRuntime::error_text_with_log(
                 err,

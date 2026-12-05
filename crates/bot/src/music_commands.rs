@@ -775,9 +775,11 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         };
         let flight = InFlight(Arc::clone(&self.busy), key);
         let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
+        // A spawned task inherits no flow: open one so a failure shows its `Ref:`.
+        let flow = two_bot_discord::flow::interaction_meta(&interaction.0);
         let run = Self::run(music, replies, interaction.0.clone(), job);
         tokio::spawn(async move {
-            run.await;
+            two_bot_discord::flow::in_flow(flow, run).await;
             drop((permit, flight))
         });
     }
@@ -1019,13 +1021,15 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             Job::Playlist(guild, member, Ok(command)) => {
                 music.playlist(guild, member, interaction.id.get(), command)
                     .await
-                    .unwrap_or_else(|_| "Couldn't confirm the playlist request. Check your playlists before trying again.".into())
+                    .unwrap_or_else(|_| {
+                        unconfirmed("Couldn't confirm the playlist request. Check your playlists before trying again.").into()
+                    })
             }
         };
         let response = InteractionResponse {
             kind: InteractionResponseType::ChannelMessageWithSource,
             data: Some(InteractionResponseData {
-                content: Some(text),
+                content: Some(two_bot_discord::flow::reply_content(&text).into_owned()),
                 ..Default::default()
             }),
         };
@@ -1179,14 +1183,16 @@ async fn remove_favorites(
         .await
     {
         Ok(()) => done,
-        Err(ControlError::Unavailable) => "Couldn't confirm that your favorites were updated.",
+        Err(ControlError::Unavailable) => {
+            unconfirmed("Couldn't confirm that your favorites were updated.")
+        }
     }
 }
 
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
     if music.configure(guild_id, setting).await.is_err() {
         // A late answer may still save it; repeating the change is harmless.
-        return "Couldn't confirm the change. Try again.".to_owned();
+        return unconfirmed("Couldn't confirm the change. Try again.").to_owned();
     }
     match setting {
         Setting::Stay247(true) => "24/7 mode is on.",
@@ -1215,7 +1221,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                     Some(found) => *song = found.mbid,
                     None => return "No song matches that search.".to_owned(),
                 },
-                Err(ControlError::Unavailable) => return UNAVAILABLE.to_owned(),
+                Err(ControlError::Unavailable) => return unconfirmed(UNAVAILABLE).to_owned(),
             }
         }
     }
@@ -1267,8 +1273,15 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
-        Ok(Reply::Lyrics(_)) | Err(ControlError::Unavailable) => failure.to_owned(),
+        Ok(Reply::Lyrics(_)) | Err(ControlError::Unavailable) => unconfirmed(failure).to_owned(),
     }
+}
+
+/// Failure copy for an operation that did not confirm: marks the flow failed
+/// so the reply shows its `Ref:`. Refusal copy never goes through here.
+fn unconfirmed(copy: &'static str) -> &'static str {
+    two_bot_core::interaction_scope::record_failure("music_unavailable");
+    copy
 }
 
 /// Escaped `title — artist`, cut to `units` UTF-16 units with an ellipsis.
