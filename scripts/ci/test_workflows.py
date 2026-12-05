@@ -12826,8 +12826,8 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        job_id = "ci-evidence"
-        self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
+        job_id = "capture-budget"
+        self.assertTrue(runner_allowed(job_id, self.workflows["pipeline-benchmark.yml"]["jobs"][job_id]["runs-on"]))
         for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
                         "${{ vars.CI_OVERFLOW_RUNNER }}", "${{ matrix.runner }}"):
@@ -13069,6 +13069,73 @@ for (const optIn of ["false", "true"]) {
                 ("main artifact or credential job", {"github.event_name": "push",
                                                      "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
             ))
+
+    def test_pr_ci_jobs_follow_the_boat_switch(self):
+        # Every job in a pull_request, merge_group or push workflow, and in the
+        # local workflows they call, reads CI_HEAVY_RUNNER with the trusted
+        # same-repository guard. Workflows listed here stay on GitHub-hosted
+        # runners. Boat's overflow replay skips only fully switched workflows.
+        github_only = {
+            "supply-chain.yml": "PR lint, gitleaks and size gates stay on GitHub",
+            "codeql.yml": "security scanning on push and schedule",
+            "staging-migrate-reviewed.yml": "holds staging migration credentials",
+            "pipeline-benchmark.yml": "timings compare a GitHub-hosted baseline",
+            "pr-evidence.yml": "T0 evidence publisher; its runner changes under T0 review",
+        }
+        # Org reusable calls run the central workflow's own runner; the replay
+        # treats them as neutral. Any new external call must be listed here.
+        neutral_calls = {("review-rules.yml", "review-rules"), ("test-guard.yml", "test-guard")}
+        triggers = {"pull_request", "merge_group", "push"}
+        pr_ci = {name for name, workflow in self.workflows.items() if triggers & set(workflow["on"])}
+        self.assertLessEqual(set(github_only), pr_ci, "remove allowlisted workflows that no longer run PR CI")
+        switched = pr_ci - set(github_only)
+        for name in sorted(switched):
+            for job in self.workflows[name]["jobs"].values():
+                target = job.get("uses", "")
+                if target.startswith("./.github/workflows/"):
+                    switched.add(target.removeprefix("./.github/workflows/"))
+        self.assertTrue({"check.yml", "sbom.yml", "reusable-rust-nextest.yml", "mutation.yml",
+                         "ci-speed.yml"} <= switched)
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.event_name": "pull_request",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.event.pull_request.base.ref": "main",
+            "github.base_ref": "main",
+            "github.ref": "refs/pull/42/merge",
+            "github.ref_protected": False,
+            "vars.CI_BLACKSMITH_2VCPU": "",
+            "vars.CI_BLACKSMITH_HEAVY": "",
+            "inputs.allow_blacksmith": True,
+        }
+        main = {"github.ref": "refs/heads/main", "github.ref_protected": True,
+                "github.event.pull_request.head.repo.full_name": "", "github.event.pull_request.base.ref": ""}
+        off_cases = tuple(
+            (f"{event} with {label or 'unset'} switch",
+             {"vars.CI_HEAVY_RUNNER": label, **({} if event == "pull_request" else {**main, "github.event_name": event})},
+             PUBLIC_RUNNER)
+            for label in (PUBLIC_RUNNER, "") for event in
+            ("pull_request", "merge_group", "push", "schedule", "workflow_dispatch"))
+        on_cases = (
+            ("trusted same-repository PR", {"vars.CI_HEAVY_RUNNER": "boat"}, "boat"),
+            ("fork PR", {"vars.CI_HEAVY_RUNNER": "boat",
+                         "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("untrusted actor", {"vars.CI_HEAVY_RUNNER": "boat", "github.actor": "contributor"}, PUBLIC_RUNNER),
+            ("merge queue", {**main, "github.event_name": "merge_group", "vars.CI_HEAVY_RUNNER": "boat"}, PUBLIC_RUNNER),
+        )
+        for name in sorted(switched):
+            for job_id, job in self.workflows[name]["jobs"].items():
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertNotIn("${{", job.get("name", job_id), "required check names stay literal")
+                    if "uses" in job:
+                        if not job["uses"].startswith("./.github/workflows/"):
+                            self.assertIn((name, job_id), neutral_calls)
+                        continue
+                    runs_on = job["runs-on"]
+                    self.assertIsInstance(runs_on, str)
+                    self.assertIn("vars.CI_HEAVY_RUNNER == 'boat'", runs_on)
+                    self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", runs_on)
+                    self.assert_runner_cases(runs_on, defaults, off_cases + on_cases)
 
     def test_heavy_blacksmith_fallback_requires_main_and_budget(self):
         label = "blacksmith-2vcpu-ubuntu-2404"

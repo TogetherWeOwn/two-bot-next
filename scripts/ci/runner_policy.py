@@ -96,15 +96,25 @@ CHECK_HEAVY_PR_JOBS = {
     "coverage-build", "coverage-archive-shard",
     "moderation-db", "db-compatibility", "community-db", "worker",
 }
+# Light PR gates keep the Blacksmith fallback when the Boat switch is off.
+BOAT_MAIN_OR_PR_GATE_RUNNER = (
+    "${{ " + BOAT_TRUST + "&& " + BOAT_MAIN_OR_PR + "&& vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || "
+    + PR_GATE_RUNNER.removeprefix("${{ ")
+)
 CHECK_RUNNERS = {
-    **dict.fromkeys(CHECK_PR_GATES, with_boat_main(PR_GATE_RUNNER)),
-    **dict.fromkeys(CHECK_HEAVY_PR_JOBS, BOAT_MAIN_OR_PR_RUNNER),
+    **dict.fromkeys(CHECK_PR_GATES, BOAT_MAIN_OR_PR_GATE_RUNNER),
+    **dict.fromkeys(CHECK_HEAVY_PR_JOBS | {"ci-evidence"}, BOAT_MAIN_OR_PR_RUNNER),
     "container": BOAT_PR_RUNNER,
     "fuzz-compile": heavy_boat_runner(BOAT_MAIN_OR_PR, HEAVY_BLACKSMITH_RUNNER),
     "rust-tests": RUST_TESTS_RUNNER,
     "ignored-db-runtime": heavy_boat_runner(BOAT_MAIN_OR_PR, IGNORED_DB_RUNTIME_RUNNER),
 }
 RELEASE_READ_JOBS = {"sbom-target", "verify-sbom", "verdict"}
+# Advisory PR-CI workflows whose every job follows the shared Boat switch.
+SWITCHED_WORKFLOW_JOBS = {
+    "ci-speed.yml": {"changes", "report"},
+    "mutation.yml": {"rust-mutation", "python-mutation", "worker-mutation"},
+}
 
 
 def expected_runner(workflow, job_id):
@@ -119,6 +129,8 @@ def expected_runner(workflow, job_id):
         return BOAT_PR_RUNNER
     if workflow == "check.yml":
         return CHECK_RUNNERS.get(job_id, PUBLIC_RUNNER)
+    if job_id in SWITCHED_WORKFLOW_JOBS.get(workflow, ()):
+        return BOAT_MAIN_OR_PR_RUNNER
     if workflow == "supply-chain.yml" and job_id in SUPPLY_CHAIN_PR_GATES:
         return PR_GATE_RUNNER
     return PUBLIC_RUNNER
