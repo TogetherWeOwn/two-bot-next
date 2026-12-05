@@ -73,6 +73,7 @@ class CoverageArchiveTests(unittest.TestCase):
         cov = self.root / "cov"
         cov.write_text(
             "#!/usr/bin/env python3\nimport os, shlex, subprocess\n"
+            "open(os.environ['COVERAGE_INVOCATIONS'], 'a').close()\n"
             "runner = shlex.split(os.environ['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER'])\n"
             f"env = os.environ | {{'CARGO_PKG_NAME': 'package', 'LLVM_PROFILE_FILE': {str(self.root / 'profile')!r}}}\n"
             + "".join(f"subprocess.run(runner + [{str(path)!r}], cwd={str(self.root / 'package')!r}, env=env, check=True)\n"
@@ -115,6 +116,7 @@ class CoverageArchiveTests(unittest.TestCase):
                 ("same run, event tree", {"GITHUB_RUN_ID": "43"}),
                 ("checkout differs from the event SHA", {"GITHUB_SHA": "0" * 40})):
             with self.subTest(expected):
+                self.addCleanup(shutil.rmtree, self.target, ignore_errors=True)
                 self.assertRefused(self.restore(**args), expected)
                 shutil.rmtree(self.target, ignore_errors=True)
 
@@ -124,12 +126,14 @@ class CoverageArchiveTests(unittest.TestCase):
         cases = (
             # Only the traversal check can refuse this one: it is a regular file under debug/.
             ("traversal", "debug/../../outside", tarfile.REGTYPE, outside),
+            # The debug/ prefix check also refuses an absolute name; this pins the outcome.
             ("absolute", str(absolute), tarfile.REGTYPE, absolute),
             ("outside the debug tree", "elsewhere/file", tarfile.REGTYPE, self.target / "elsewhere/file"),
             ("link", "debug/link", tarfile.SYMTYPE, self.target / "debug/link"),
         )
         for label, name, kind, destination in cases:
             with self.subTest(label):
+                self.addCleanup(shutil.rmtree, self.target, ignore_errors=True)
                 self.write_members((name, b"payload", kind))
                 self.assertRefused(self.restore(), "invalid coverage archive member")
                 self.assertFalse(destination.exists() or destination.is_symlink(), destination)
@@ -153,8 +157,9 @@ class CoverageArchiveTests(unittest.TestCase):
             ("compiled harness never ran", ((harness, True), (second, True)), (harness,), disagree),
             ("ran harness was not compiled", ((harness, True),), (harness, second), disagree),
             ("harness ran twice", ((harness, True),), (harness, harness), disagree),
-            # Nothing ran, so Cargo's plan file is never created: refused, with a different error.
-            ("no harness ran", ((harness, True),), (), ""),
+            # An empty recorded plan with no compiled harness agrees with Cargo; only `not tests` refuses it.
+            ("no harness recorded or compiled", ((helper, False),), (), disagree),
+            ("no harness ran", ((harness, True),), (), disagree),
         )
         for label, reported, run, message in cases:
             with self.subTest(label):
