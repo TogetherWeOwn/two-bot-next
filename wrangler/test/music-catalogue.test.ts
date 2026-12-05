@@ -71,7 +71,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-schedule": return Response.json(this.delay);
             case "/fixture-ranks": return Response.json(this.ranks);
             case "/fixture-similar": return Response.json(this.sameArtist(new URL(request.url).searchParams.get("seed")));
-            case "/fixture-legacy": return Response.json(this.sql.exec("UPDATE state SET synced = synced + 1, cursor = 'legacy-page'").toArray());
+            case "/fixture-legacy-page": return Response.json(this.sql.exec("UPDATE state SET cursor = cursor").toArray());
+            case "/fixture-legacy-publish": return Response.json(this.sql.exec("UPDATE state SET published = 1 - published, cursor = NULL").toArray());
             case "/fixture-freeze": { // stops this isolate's clock at the current millisecond
               const frozen = Date.now();
               Date.now = () => frozen;
@@ -240,18 +241,22 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.deepEqual(calls, [`${origin}/v1/tracks?limit=100`, `${origin}/v1/tracks?limit=100&cursor=${fixtures.first.next_cursor}`]);
   pages = [fixtures.first, fixtures.first];
   await step();
+  await fixture("legacy-page");
+  assert.equal(await step(), 1);
+  assert.equal(calls.at(-1), `${origin}/v1/tracks?limit=100`);
+  assert.deepEqual((await similar(seed.mbid)).recordings, [seed.mbid, related.mbid]);
+  pages = [fixtures.first];
   assert.equal(await step(), 60_000); // Repeated cursor rolls back the incomplete refresh.
   assert.deepEqual(await (await search("night rain")).json(), initial);
   assert.equal(await step(), 60_000); // 503 preserves the published snapshot.
   assert.deepEqual(await (await search("night rain")).json(), initial);
-  assert.deepEqual((await similar(seed.mbid)).recordings, [seed.mbid, related.mbid]);
   redirect = true;
   const before = calls.length;
   await step();
   assert.deepEqual(calls.slice(before), [`${origin}/v1/tracks?limit=100`]);
   assert.deepEqual(await (await search("night rain")).json(), initial);
   redirect = false;
-  await fixture("legacy");
+  await fixture("legacy-publish");
   assert.equal(await similar(seed.mbid), null);
   pages = [fixtures.last];
   const entered = Promise.withResolvers<void>();
@@ -269,7 +274,6 @@ test("signed local search publishes complete cursor snapshots and sends only pag
     resume.resolve();
   }
   assert.equal(await refresh, 6 * 60 * 60 * 1000);
-  assert.equal(calls.at(-1), `${origin}/v1/tracks?limit=100`);
   assert.deepEqual((await (await search("rain")).json()).map((row) => row.title), ["Rain Again"]);
   assert.equal(await similar(seed.mbid), null);
   // A half-set Access pair is a configuration error: no NNTune call is made.
