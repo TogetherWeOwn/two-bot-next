@@ -763,9 +763,9 @@ async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
     let stats = played.1.unwrap();
     assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
     let first_audio = stats.first_audio_sent_at.unwrap();
-    // Both tasks run on one test thread. The welcome permits the first send,
-    // and the relay observes that packet after the sender records the time.
-    let first_send = seen.last_binary_sent_at.unwrap()..=seen.first_rtp_received_at.unwrap();
+    // The welcome permits the first send. The relay can receive that packet
+    // before the player records its timestamp, but the next send follows it.
+    let first_send = seen.last_binary_sent_at.unwrap()..=seen.second_rtp_received_at.unwrap();
     assert!(
         first_send.contains(&first_audio),
         "{first_audio:?} outside {first_send:?}"

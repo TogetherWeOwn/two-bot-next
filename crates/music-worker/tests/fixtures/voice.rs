@@ -73,7 +73,7 @@ pub struct Seen {
     pub ops: Vec<u8>,
     pub frames: usize,
     pub last_binary_sent_at: Option<Instant>,
-    pub first_rtp_received_at: Option<Instant>,
+    pub second_rtp_received_at: Option<Instant>,
     /// The `seq_ack` of the worker's last resume (op 7).
     pub resume_ack: Option<i64>,
     /// The voice token of each identify (op 0).
@@ -84,8 +84,10 @@ impl Seen {
     fn observe_udp(&mut self, received: usize) {
         // Keepalives are the 4-byte SSRC; RTP carries a 12-byte header.
         if received > 12 {
-            self.first_rtp_received_at.get_or_insert_with(Instant::now);
             self.frames += 1;
+            if self.frames == 2 {
+                self.second_rtp_received_at = Some(Instant::now());
+            }
         }
     }
 }
