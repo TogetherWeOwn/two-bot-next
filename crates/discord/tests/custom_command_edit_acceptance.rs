@@ -11,8 +11,7 @@
 //! Every rejected edit must own its interaction and reply: a missing handler
 //! cannot pass this matrix by doing nothing. No Builder implementation consulted.
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::{any::Any, future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc, time::Duration};
 

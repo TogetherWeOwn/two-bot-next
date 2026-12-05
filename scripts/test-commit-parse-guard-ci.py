@@ -15,6 +15,8 @@ STAGE = [
 ]
 GUARD = 'NODE_PATH="$RUNNER_TEMP/release-fixture/node_modules" node ../scripts/test-commit-parse-guard.cjs'
 SELECTED = "        if: needs.job-inputs.outputs.worker != 'false'"
+NPM_SUITE = ("        if: needs.job-inputs.outputs.worker == 'true'"
+             " && needs.job-inputs.outputs.worker-drift-only == 'false'")
 
 
 def worker_steps(text):
@@ -38,7 +40,7 @@ class CommitParserWorkflowTests(unittest.TestCase):
                          "install and guard need separate, consecutive step conclusions")
         for index, command in [(installs[0], INSTALL), (guards[0], GUARD)]:
             step = self.steps[index]
-            self.assertIn(SELECTED, step.splitlines())
+            self.assertIn(NPM_SUITE, step.splitlines())
             self.assertRegex(step, r"^      - name: .+")
             self.assertNotIn("continue-on-error:", step)
             self.assertNotIn("timeout-minutes:", step)

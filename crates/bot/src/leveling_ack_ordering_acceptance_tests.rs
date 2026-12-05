@@ -43,7 +43,7 @@ use two_bot_testsupport::TestDatabase;
 /// accepted connections, stamps the first one, holds every connection open
 /// without speaking the wire protocol (so the first store read pends), and
 /// fails every held read on shutdown.
-struct FakePg {
+pub(super) struct FakePg {
     port: u16,
     connects: Arc<AtomicU64>,
     first_connect_at: Arc<Mutex<Option<std::time::Instant>>>,
@@ -52,7 +52,7 @@ struct FakePg {
 }
 
 impl FakePg {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake pg listen");
@@ -91,14 +91,14 @@ impl FakePg {
         }
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!(
             "postgres://ack_acceptance@127.0.0.1:{}/ack_acceptance",
             self.port
         )
     }
 
-    fn connects(&self) -> u64 {
+    pub(super) fn connects(&self) -> u64 {
         self.connects.load(Ordering::Relaxed)
     }
 
@@ -107,13 +107,13 @@ impl FakePg {
     }
 
     /// Fail every held read, then stop accepting.
-    async fn shutdown(&self) {
+    pub(super) async fn shutdown(&self) {
         self.release.notify_waiters();
         self.handle.abort();
     }
 }
 
-fn pending_pool(url: &str) -> PgPool {
+pub(super) fn pending_pool(url: &str) -> PgPool {
     PgPoolOptions::new()
         .min_connections(0)
         .max_connections(1)
@@ -122,7 +122,7 @@ fn pending_pool(url: &str) -> PgPool {
         .expect("lazy acceptance pool")
 }
 
-fn runtime_with_pool(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+pub(super) fn runtime_with_pool(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
     let executor =
         ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).expect("mock executor");
     CommandRuntime::new(

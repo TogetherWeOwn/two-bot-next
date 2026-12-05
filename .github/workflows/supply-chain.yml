@@ -1,16 +1,10 @@
 name: supply-chain
+run-name: >-
+  ${{ (github.event.pull_request.number || inputs.pr_number) && format('PR gate #{0} into {1}', github.event.pull_request.number || inputs.pr_number, github.event.pull_request.base.ref || 'main') || '' }}
 
-# Folded lightweight gate (TOG-11810): the old `pr-lint.yml` and
-# `secret-scan.yml` workflows each occupied a whole `two-selfhosted` runner
-# slot per PR push. This single workflow runs both checks serially
-# (`gitleaks` needs `pr-lint`, but runs whatever pr-lint concluded), so one
-# PR push costs one slot at a time.
-#
-# Required-check names are pinned: the `protect-main` ruleset requires the
-# `gitleaks` context and the `pr-conventions` ruleset requires the `pr-lint`
-# context, so both job `name:` fields below must stay exactly as they are.
-# (A check-run name is the job name, not the workflow name.)
-#
+# Lightweight gate for PR size, metadata and secrets. Keep the required job
+# names stable when moving jobs between workflows.
+
 # Org convention for every change that lands on main (TogetherWeOwn GitHub standard):
 #   * PR title = Conventional Commits header: `type(scope): summary`, <= 100 chars, no trailing period.
 #     Types: feat fix perf refactor test docs build ci chore revert style security.
@@ -34,9 +28,11 @@ name: supply-chain
 
 on:
   pull_request:
-    # Both checks already run on drafts. Edits can change lint input at the
-    # same head, so they still need a fresh verdict.
-    types: [opened, edited, synchronize, reopened]
+    # Metadata changes recheck the gate. Readiness refreshes the verdict
+    # for the full check run on an unchanged head.
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
   merge_group:
     types: [checks_requested]
   push:
@@ -48,7 +44,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Release PR number to validate"
+        description: "Open PR number to validate"
         required: true
         type: string
 
@@ -62,14 +58,31 @@ env:
   REQUIRE_CARD_REF: "false"
   PR_STANDARDS_MODE: "warn"
 
-# Superseded PR runs (pushes and title/body edits) cancel the in-flight one.
-# Push-to-main runs key on the commit SHA, so every main commit still gets
-# exactly one pr-lint and one gitleaks run.
+# Keep review and dispatch groups separate from head updates.
 concurrency:
-  group: supply-chain-${{ github.event.pull_request.number || inputs.pr_number || github.sha }}
+  group: supply-chain-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  pr-size-gate:
+    name: pr-size-gate
+    if: github.event.pull_request.number || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      issues: write # Update size labels and ensure the size-exception label.
+      pull-requests: write # Maintain advisory and required gate comments.
+    uses: TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@649943c1ed8a1af8f8760e075f3923237dd72e50
+    with:
+      runs-on: >-
+        ${{ toJSON((github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+        && vars.CI_BLACKSMITH_2VCPU || 'ubuntu-latest') }}
+      pr-number: ${{ inputs.pr_number || '' }}
+      advisory-label: true
+      # The generated inventory is excluded. Hand-written migration SQL is counted.
+      exclude-extra: "migrations.lock"
+
   pr-lint:
     name: pr-lint
     permissions:
@@ -109,7 +122,7 @@ jobs:
           EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ github.event.pull_request.number && 'pull_request' || github.event_name }}
         shell: bash
         run: |
           python3 -I - <<'PY'
@@ -237,12 +250,12 @@ jobs:
       # never a skip of the same base-branch attestation floor. Push and
       # merge_group have no inventory here and keep their existing checks.
       - name: List changed files
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.event.pull_request.number || github.event_name == 'workflow_dispatch'
         id: changed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ github.event.pull_request.number && 'pull_request' || github.event_name }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: python3 -I {0}
@@ -337,7 +350,7 @@ jobs:
               output.write(f"changed_files_file={files_path}\nbase_sha={base}\n")
 
       - name: Check out base-branch gate
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.event.pull_request.number || github.event_name == 'workflow_dispatch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The already-merged policy, never the PR head: the working-tree
@@ -356,7 +369,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify base-branch gate snapshot
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.event.pull_request.number || github.event_name == 'workflow_dispatch'
         env:
           EXPECTED_BASE_SHA: ${{ steps.changed.outputs.base_sha }}
         shell: python3 -I {0}
@@ -512,10 +525,10 @@ jobs:
       - name: Scan the full history
         env:
           GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ github.event.pull_request.number && 'pull_request' || github.event_name }}
           # Dispatch validates a PR head, not merged code. Its policy comes
           # only from main; merge_group supplies a full target ref instead.
-          BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || (github.event_name == 'workflow_dispatch' && 'refs/heads/main') }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref || (github.event_name == 'workflow_dispatch' && 'refs/heads/main') }}
         # PR, queue and dispatch scans use only merged policy. The wrapper
         # validates the base ref and pins one commit for both policy files.
         run: bash .github/scripts/gitleaks-scan.sh

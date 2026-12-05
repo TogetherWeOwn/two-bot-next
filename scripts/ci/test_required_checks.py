@@ -17,10 +17,11 @@ import tempfile
 import textwrap
 import tomllib
 import unittest
+from unittest.mock import patch
 
 import yaml
 
-from runner_policy import HEAVY_BLACKSMITH_RUNNER, PR_GATE_RUNNER
+from runner_policy import expected_runner
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED = {"ci-ok", "gitleaks", "pr-lint"}
@@ -34,7 +35,7 @@ WEEKLY_EVENTS = "(github.event_name == 'schedule' || github.event_name == 'workf
 NEXTEST_IF = ("needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' "
               "|| github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')")
 # job-inputs mode outputs: the harness sets these explicitly, never to `selected`.
-MODE_DEFAULTS = {"REUSE": "false", "FULL_SUITE": "false"}
+MODE_DEFAULTS = {"REUSE": "false", "FULL_SUITE": "false", "WORKER_DRIFT_ONLY": "false"}
 TREE_A = "a" * 40
 RECORD = {"reuse": "true", "reason": "fixture", "source-sha": "b" * 40, "source-pr": "12",
           "source-run-id": "345", "source-run-attempt": "1", "main-tree": TREE_A, "source-tree": TREE_A}
@@ -85,12 +86,49 @@ class RequiredChecksReportTests(unittest.TestCase):
         check = self.workflows["check.yml"]["jobs"]["check"]
         # Lint skips only on a verified tree-identical main push; a failed
         # selector leaves `reuse` empty, so lint still runs and fails.
-        self.assertEqual(check["if"], "${{ always() && needs.job-inputs.outputs.reuse != 'true' }}")
+        self.assertEqual(check["if"], "${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true' "
+                         "&& (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}")
         self.assertIn("job-inputs", check["needs"])
         guard = next(step for step in check["steps"]
                      if step.get("name") == "require job inputs selection to pass")
         self.assertEqual(guard["if"], "needs.job-inputs.result != 'success'")
         self.assertEqual(guard["run"], "exit 1")
+
+    def test_cheap_pr_gate_uses_latest_run_on_the_exact_head(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        step = jobs["job-inputs"]["steps"][0]
+        self.assertEqual(step["id"], "pr_gate")
+        self.assertEqual(step["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(jobs["job-inputs"]["outputs"]["pr-gate"], "${{ steps.pr_gate.outcome }}")
+        self.assertIn("needs.job-inputs.outputs.pr-gate == 'success'", jobs["worker"]["if"])
+        env = {
+            "GITHUB_REPOSITORY": "TogetherWeOwn/two-bot-next",
+            "PR_HEAD": "a" * 40, "PR_NUMBER": "42", "PR_BASE_REF": "main",
+            "PR_HEAD_REPO": "fork/two-bot-next", "PR_HEAD_REF": "fix/topic",
+        }
+        supply = {
+            "path": ".github/workflows/supply-chain.yml",
+            "id": 1, "head_sha": env["PR_HEAD"], "head_branch": env["PR_HEAD_REF"],
+            "head_repository": {"full_name": env["PR_HEAD_REPO"]},
+            "event": "pull_request", "status": "completed", "conclusion": "success",
+            "display_title": "PR gate #42 into main", "pull_requests": [],
+        }
+        standards = {**supply, "id": 2, "path": ".github/workflows/pr-standards-required.yml"}
+        for update, passes in (
+            ({}, True),
+            ({"id": 3, "conclusion": "failure"}, False),
+            ({"id": 3, "conclusion": "cancelled"}, False),
+            ({"id": 3, "conclusion": "failure", "display_title": "PR gate #41 into main"}, True),
+            ({"id": 3, "conclusion": "failure", "head_sha": "b" * 40}, True),
+        ):
+            with self.subTest(update=update), patch.dict(os.environ, env), patch("time.sleep"):
+                payload = json.dumps({"workflow_runs": [supply, standards, {**supply, **update}]})
+                with patch("subprocess.check_output", return_value=payload):
+                    if passes:
+                        exec(step["run"], {})
+                    else:
+                        with self.assertRaises(SystemExit):
+                            exec(step["run"], {})
 
     def test_ci_ok_covers_selectors_and_path_filtered_jobs(self):
         agg = self.workflows["check.yml"]["jobs"]["ci-ok"]
@@ -100,16 +138,16 @@ class RequiredChecksReportTests(unittest.TestCase):
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
                     "parity-docs", "community-db",
-                    "feeds-db", "moderation-db", "fuzz-compile",
+                    "moderation-db", "fuzz-compile",
                     "nextest"):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
         self.assertNotIn("container", agg["needs"])
-        self.assertEqual(agg["runs-on"], PR_GATE_RUNNER)
+        self.assertEqual(agg["runs-on"], expected_runner("check.yml", "ci-ok"))
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
-                       "COMMUNITY_DB_RESULT", "FEEDS_DB_RESULT",
+                       "COMMUNITY_DB_RESULT",
                        "MODERATION_DB_RESULT", "RUST_TESTS_RESULT",
                        "COVERAGE_PLAN_RESULT", "COVERAGE_SHARD_RESULT",
                        "PATCH_COVERAGE_RESULT",
@@ -131,8 +169,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("name"), "fuzz compile")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
-        self.assertEqual(job.get("runs-on"), HEAVY_BLACKSMITH_RUNNER)
+        self.assertEqual(job.get("if"), "needs.job-inputs.outputs.fuzz != 'false'")
+        self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "fuzz-compile"))
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
@@ -179,19 +217,37 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn("FUZZ_COMPILE_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
 
     def test_fuzz_compiler_cache_is_scoped_and_advisory(self):
-        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        job = self.workflows["check.yml"]["jobs"]["fuzz-compile"]
+        steps = job["steps"]
         by_name = {step.get("name"): step for step in steps}
-        install = by_name["Start fuzz compiler cache"]
+        start = by_name["Start fuzz compiler cache"]
         probe = by_name["Check fuzz compiler cache availability"]
+        restore = by_name["Restore cargo cache"]
+        enable = by_name["Enable fuzz compiler cache"]
+        install = by_name["Install pinned cargo-fuzz"]
         compile_step = by_name["Compile-only fuzz build (no execution)"]
-        self.assertEqual(install["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
-        self.assertEqual(install["continue-on-error"], "true")
+        self.assertNotIn("RUSTC_WRAPPER", job["env"])
+        self.assertEqual(start["if"], "needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(start["continue-on-error"], "true")
         self.assertEqual(probe["if"], "steps.fuzz_cache.outcome == 'success'")
-        self.assertIn('if timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertIn('if timeout 30s sccache "$stable_rustc" --print cfg', probe["run"])
+        self.assertIn('timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
+        self.assertEqual(restore["if"], start["if"])
+        self.assertTrue(restore["with"]["cache-bin"].startswith(
+            "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && "
+        ))
+        self.assertEqual(enable["if"], "steps.fuzz_cache_ready.outputs.enabled == 'true'")
+        self.assertIn("RUSTC_WRAPPER=sccache", enable["run"])
+        self.assertIn("SCCACHE_IGNORE_SERVER_IO_ERROR=1", enable["run"])
+        self.assertNotIn("if", install)
+        self.assertNotIn("continue-on-error", install)
         self.assertNotIn("if", compile_step)
         self.assertNotIn("continue-on-error", compile_step)
-        self.assertLess(steps.index(install), steps.index(probe))
-        self.assertLess(steps.index(probe), steps.index(compile_step))
+        self.assertLess(steps.index(start), steps.index(probe))
+        self.assertLess(steps.index(probe), steps.index(restore))
+        self.assertLess(steps.index(restore), steps.index(enable))
+        self.assertLess(steps.index(enable), steps.index(install))
+        self.assertLess(steps.index(install), steps.index(compile_step))
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
@@ -418,7 +474,7 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     REUSE_SKIPPED = {job: "skipped" for job in (
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
-        "ignored-db-runtime", "self-role-store", "community-db", "feeds-db", "tickets-postgres",
+        "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
         "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
 
@@ -462,6 +518,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual((code, outputs.get("full-attest")), (0, "true"))
         for label, mode, results, selected in (
             ("draft head", {**ready, "FULL_SUITE": "false"}, plain, "true"),
+            ("Worker drift only", {**ready, "WORKER_DRIFT_ONLY": "true"}, plain, "true"),
             ("affected coverage", {**ready, "COVERAGE_WIDENED": "false"}, plain, "true"),
             ("main push", {**ready, "EVENT_NAME": "push"}, plain, "true"),
             ("deselected lane", ready, {**plain, "fuzz-compile": "skipped"}, "false"),
@@ -552,15 +609,63 @@ class RequiredChecksReportTests(unittest.TestCase):
         for name in AGGREGATORS:
             self.assertEqual(self.run_aggregator(name, {}), 0, f"{name}: all green")
             for job in sorted(needed):
-                for result in ("failure", "cancelled", "skipped"):
+                for result in ("failure", "cancelled", "skipped", ""):
                     with self.subTest(aggregator=name, job=job, result=result):
                         self.assertEqual(self.run_aggregator(name, {job: result}, selected="true"), 1)
             with self.subTest(aggregator=name, job="job-inputs"):
                 self.assertEqual(self.run_aggregator(name, {"job-inputs": "failure"}), 1)
 
+    def test_evidence_refuses_cancelled_coverage_upstream(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        evidence = jobs["ci-evidence"]
+        self.assertIn("github.workflow_ref != ''", evidence["if"])
+        self.assertEqual(evidence["needs"], "ci-ok")
+        self.assertEqual(jobs["ci-ok"]["outputs"]["upstream-cancelled"],
+                         "${{ steps.aggregate.outputs.upstream-cancelled }}")
+        guard = evidence["steps"][0]
+        for condition in ("always()", "cancelled()", "needs.ci-ok.result == 'cancelled'",
+                          "needs.ci-ok.outputs.upstream-cancelled == 'true'"):
+            self.assertIn(condition, guard["if"])
+        for result, cancelled in (("cancelled", "true"), ("failure", "false")):
+            with self.subTest(result=result):
+                code, outputs, _ = self.aggregate("ci-ok", {"coverage-shard": result})
+                self.assertEqual(code, 1)
+                self.assertEqual(outputs["upstream-cancelled"], cancelled)
+        guard_result = subprocess.run(["bash", "-c", guard["run"]], capture_output=True, text=True, timeout=5)
+        self.assertEqual(guard_result.returncode, 1)
+        self.assertIn("upstream cancelled", guard_result.stdout)
+
+    def test_evidence_checks_publisher_inputs_before_running_it(self):
+        steps = self.workflows["check.yml"]["jobs"]["ci-evidence"]["steps"]
+        self.assertIn("/.github/scripts/pr_evidence.py", steps[1]["with"]["sparse-checkout"].splitlines())
+        publish = steps[-1]
+        self.assertEqual(publish["env"]["EVIDENCE_HEAD"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(publish["env"]["GH_TOKEN"], "${{ github.token }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = root / "summary"
+            summary.touch()
+            publisher = root / ".github/scripts/pr_evidence.py"
+            publisher.parent.mkdir(parents=True)
+            publisher.write_text("import sys\nassert sys.argv[1:] == ['publish']\nprint('published')\n")
+            gh = root / "gh"
+            gh.touch(mode=0o755)
+            env = {"PATH": f"{root}{os.pathsep}{os.defpath}", "GH_TOKEN": "fixture", "EVIDENCE_HEAD": "a" * 40,
+                   "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_STEP_SUMMARY": str(summary)}
+            for missing in (None, "GH_TOKEN", "EVIDENCE_HEAD", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_STEP_SUMMARY"):
+                with self.subTest(missing=missing):
+                    run = subprocess.run(
+                        ["bash", "-c", publish["run"]], cwd=root,
+                        env={k: v for k, v in env.items() if k != missing}, capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(run.returncode, int(missing is not None), run.stderr)
+                    self.assertIn("published" if missing is None else "ci-evidence requires", run.stdout)
+
     def test_container_inputs_is_an_always_run_gate_even_on_docs_only_changes(self):
         selector = self.workflows["check.yml"]["jobs"]["container-inputs"]
-        self.assertNotIn("if", selector)
+        self.assertEqual(selector["needs"], "job-inputs")
+        self.assertEqual(selector["if"], "${{ !cancelled() && "
+                         "(github.event_name != 'pull_request' || needs.job-inputs.result == 'success') }}")
         for selected in ("true", "false"):
             for result in ("failure", "cancelled", "skipped", "", "pending", "queued", "in_progress"):
                 with self.subTest(selected=selected, result=result):
@@ -587,7 +692,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         # lint still pass. Docs changes continue to select the worker lane.
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
                  "ignored-db-stores", "ignored-db-runtime",
-                 "community-db", "feeds-db", "moderation-db",
+                 "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
         for name in AGGREGATORS:
             with self.subTest(aggregator=name):
@@ -607,6 +712,19 @@ class RequiredChecksReportTests(unittest.TestCase):
             for result in ("", "cancelled", "failure"):
                 with self.subTest(job=job, result=result):
                     self.assertEqual(self.run_aggregator("ci-ok", {job: result}, selected="false"), 1)
+
+    def test_fuzz_skip_is_independent_of_rust_and_requires_an_explicit_false(self):
+        for rust, fuzz, result, want in (
+            ("true", "false", "skipped", 0),
+            ("false", "true", "skipped", 1),
+            ("true", "", "skipped", 1),
+            ("true", "invalid", "skipped", 1),
+            ("true", "false", "failure", 1),
+        ):
+            with self.subTest(rust=rust, fuzz=fuzz, result=result):
+                self.assertEqual(self.run_aggregator(
+                    "ci-ok", {"fuzz-compile": result},
+                    mode={"RUST_SELECTED": rust, "FUZZ_SELECTED": fuzz}), want)
 
     def test_docs_fixture_route_preserves_unrelated_regressions(self):
         jobs = self.workflows["check.yml"]["jobs"]

@@ -198,6 +198,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   MUSIC_CONTROL?: Fetcher;
   /** Exact "1" routes music control both ways; anything else keeps it dark. */
   TWO_MUSIC_ENABLED?: string;
+  TWO_MUSIC_LYRICS_ENABLED?: string;
   /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
   MUSIC_CONTROL_HMAC?: string;
   TWO_GAME_PRICE?: string;
@@ -935,6 +936,7 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (musicReady(env)) {
     vars["TWO_MUSIC_ENABLED"] = "1";
     vars["MUSIC_CONTROL_HMAC"] = env.MUSIC_CONTROL_HMAC!;
+    if (env.TWO_MUSIC_LYRICS_ENABLED === "1") vars["TWO_MUSIC_LYRICS_ENABLED"] = "1";
   }
   return vars;
 }

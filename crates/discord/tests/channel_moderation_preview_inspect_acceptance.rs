@@ -55,8 +55,7 @@
 //! [`respond`]: ChannelModerationRuntime::respond
 //! [`plan_purge`]: two_bot_core::plan_purge
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use common::{aged_message_id, fresh_message_id, MockRest, ScriptedResponse};
 use serde_json::{json, Value};

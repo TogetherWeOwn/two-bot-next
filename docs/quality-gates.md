@@ -47,10 +47,13 @@ explicitly deselects it.
   accepted URL (`cargo llvm-cov --no-report` per suite, merged with a final
   `cargo llvm-cov report --workspace --lcov` — without `--workspace` the
   report scopes to the root package only and exports an empty report): the
-  channel-moderation, feeds-store,
+  channel-moderation,
   legacy-verify and staging-migrate suites under the exact `agent_test` URL,
   the internal-events, raid-list and reengagement-list suites under the
   empty-password form, and member-moderation behind `MEMBER_TESTDB`.
+  Every Rust-selected run requires the dedicated `core-feeds_store` and
+  `core-stream_live_store` legs against the exact `agent_test` URL. The
+  feed-store leg is the sole CI execution of its ignored tests.
   Shortfalls and missing or empty reports fail the PR. Diff paths Git
   C-quotes (non-ASCII or escaped file names) are decoded to the same
   repository-relative names the LCOV report uses, so they count like any
@@ -188,11 +191,12 @@ HARD exit codes is one part of that evidence.
 
 ## Scanner dependency triage
 
-The HARD Semgrep step pulls the official `semgrep/semgrep` 1.187.0 image,
-pinned by digest in `.github/workflows/check.yml`, when the Rust selector
-allows the step to run. It calls `scripts/ci/semgrep-gate.sh` inside the image.
-The repo tracks no Python manifest for the
-scanner. The image still bundles Semgrep's pinned `mcp`, `opentelemetry-api`
+When the Rust selector enables the HARD Semgrep step, GitHub Actions and
+Boat install Semgrep 1.187.0 in a temporary Python 3.11 virtual environment.
+`scripts/ci/semgrep-requirements.txt` pins the scanner and its dependencies by
+wheel hash for the Debian Bookworm x86-64 check container. The step calls
+`scripts/ci/semgrep-gate.sh` with that environment on `PATH`.
+Semgrep depends on `mcp`, `opentelemetry-api`
 and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992),
 [#12018](https://github.com/semgrep/semgrep/issues/12018),
 [#12098](https://github.com/semgrep/semgrep/issues/12098)). The gate only runs
@@ -200,11 +204,10 @@ and `wcmatch` (upstream [#11992](https://github.com/semgrep/semgrep/issues/11992
 an OpenTelemetry exporter. It does call `wcmatch` glob matching on checkout
 paths ([GHSA-53pm-wgxf-c6qf](https://github.com/advisories/GHSA-53pm-wgxf-c6qf));
 the worst case is a stalled scan that fails closed at the 600-second timeout.
-The scan runs without network access and mounts the checkout read-only. The
-container receives the diff refs and scanner settings through explicit environment
-variables.
+The scan uses the vendored rules with metrics and version checks disabled.
+The gate receives the diff refs through explicit environment variables.
 Certifi 2026.10.19 fixes [GHSA-6q48-6c7w-9gw2](https://github.com/advisories/GHSA-6q48-6c7w-9gw2);
-the 1.187.0 image ships 2026.11.20.
+the lock pins 2026.11.20.
 Before scanning, the gate runs
 `python3 scripts/ci/check-semgrep-trust-store.py` against that installed
 `certifi.where()` bundle. It rejects the compromised emSign ECC

@@ -327,6 +327,10 @@ pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
 pub const MUSIC_SEEK_MAX_SECONDS: i64 = 1200;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
+    music_commands_with_lyrics(false)
+}
+
+pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
         CommandOption::new(name, description, CommandOptionType::SubCommand)
     };
@@ -350,7 +354,7 @@ pub fn music_commands() -> Vec<CommandDefinition> {
             .required()
             .int_range(1, MUSIC_QUEUE_POSITIONS)
     };
-    vec![
+    let mut commands = vec![
         CommandDefinition::new("music", "Play music in your voice channel").options(vec![
             sub("play", "Add a song to the queue").sub_options(vec![song()]),
             sub("play-next", "Put a song first in the queue").sub_options(vec![song()]),
@@ -432,7 +436,16 @@ pub fn music_commands() -> Vec<CommandDefinition> {
                 ]),
             ]),
         ]),
-    ]
+    ];
+    if enabled {
+        commands[0].options.push(
+            sub("lyrics", "Show lyrics for the current song").sub_options(vec![
+                CommandOption::new("page", "Lyrics page", CommandOptionType::Integer)
+                    .int_range(1, MUSIC_QUEUE_PAGES),
+            ]),
+        );
+    }
+    commands
 }
 
 pub fn lobby_beacon_commands() -> Vec<CommandDefinition> {
