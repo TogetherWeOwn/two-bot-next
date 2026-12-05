@@ -106,6 +106,15 @@ class_name = "TwoBotContainer"
 [[env.production.hyperdrive]]
 binding = "REDIRECT_DB"
 id = "production-binding"
+[env.production.observability]
+enabled = true
+[env.production.observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+[env.production.observability.traces]
+enabled = true
+head_sampling_rate = 0.1
 '''
 RUN_ROUTE = f"repos/{REPO}/actions/runs/{STAGE_RUN}"
 ARTIFACTS_ROUTE = RUN_ROUTE + "/artifacts?per_page=100"
@@ -329,6 +338,8 @@ class ImmutablePromotionIntakeTests(PromotionFixture):
         original = tomllib.loads(CONFIG)["env"]["production"]
         self.assertEqual(config["env"]["production"]["hyperdrive"], original["hyperdrive"])
         self.assertEqual(config["env"]["production"]["durable_objects"], original["durable_objects"])
+        # Logs and Traces must reach the deployed production Worker unchanged.
+        self.assertEqual(config["env"]["production"]["observability"], original["observability"])
         self.assertEqual(config["env"]["production"]["vars"]["ENV_SENTINEL"], "production-only")
         self.assertNotIn("TWO_DEPLOY_ENV", config["env"]["production"]["vars"])
         self.assertEqual(self.config.read_text(), CONFIG)

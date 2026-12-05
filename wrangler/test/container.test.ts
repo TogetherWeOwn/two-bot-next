@@ -1609,7 +1609,7 @@ test("bounded staging: queued status returns unknown without asserting cleanup",
   t.mock.timers.tick(10_000);
   const response = await result;
   assert.equal(response.status, 503);
-  assert.equal(await response.text(), "staging_status_unknown");
+  assert.equal(await response.text(), `staging_status_unknown\nRef: ${response.headers.get("x-request-id")}\n`);
   assert.equal(response.headers.get("content-type")?.includes("application/json"), false);
 });
 
@@ -2119,6 +2119,7 @@ for (const path of ["/health", "/readyz"]) {
         release: "unknown",
         worker_version: ID,
         log_url: LOG_QUERY_URL,
+        request_id: response.headers.get("x-request-id"),
       })));
       assert.ok(h.logs.every((line) =>
         !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(WORKER_ENV.DATABASE_URL)));

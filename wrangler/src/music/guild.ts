@@ -535,7 +535,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /** Report the initial ephemeral edit to the HTTP caller while the live view continues here. */
-  async lyricView(press: Press, token: string): Promise<FollowupOutcome | undefined> {
+  async lyricView(press: Press, token: string, requestId?: string): Promise<FollowupOutcome | undefined> {
     const { guild, identity, channel, user, message } = press;
     const app = this.env[`MUSIC_BOT_APP_${identity}`];
     if (!app || !lyricsEnabled(this.env) || !this.#claimPress(press)) return;
@@ -559,9 +559,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     };
     // A playback failure before the first edit makes the fallback the initial delivery.
     // Later fallbacks preserve the first result already reported to the caller.
-    const fallback = () => edit(LYRICS_UNAVAILABLE, true).catch(() => false);
+    // A refusal shown to the member names the request that logged it.
+    const refusal = (text: string) => requestId ? `${text}\n-# Ref: ${requestId}` : text;
+    const fallback = () => edit(refusal(LYRICS_UNAVAILABLE), true).catch(() => false);
     if (!slot || this.#lyricViews.has(key) || this.#lyricViews.size >= 8) {
-      await edit(slot ? LYRICS_UNAVAILABLE : ENDED, true).catch(fallback);
+      await edit(refusal(slot ? LYRICS_UNAVAILABLE : ENDED), true).catch(fallback);
       return first;
     }
     this.#lyricViews.add(key);

@@ -94,6 +94,13 @@ test("named envs deploy full Logs, sampled Traces and query redaction", () => {
   }
 });
 
+test("each bot environment carries its own Web Analytics site tag for the dashboard beacon", () => {
+  const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
+  const tags = REQUIRED_ENVS.map((env) => raw.env?.[env]?.vars?.WEB_ANALYTICS_SITE_TAG);
+  for (const tag of tags) assert.match(String(tag), /^[a-f0-9]{32}$/, "the page drops the beacon without a valid tag");
+  assert.notEqual(tags[0], tags[1], "staging and production must not share a site");
+});
+
 test("Music observes the control Worker and binds only the private unobserved follow-up service", () => {
   const raw = experimental_readRawConfig({ config: MUSIC_CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
