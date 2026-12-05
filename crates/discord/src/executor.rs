@@ -188,6 +188,14 @@ pub enum DiscordError {
     Guard(#[from] GuardError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelReadError {
+    #[error("Discord returned Missing Access for the channel")]
+    MissingAccess,
+    #[error(transparent)]
+    Discord(#[from] DiscordError),
+}
+
 impl DiscordError {
     /// Fixed-vocabulary cause for logs. Never the error text: `Unavailable`
     /// can carry transport detail and `Rejected` provider text.
@@ -2856,6 +2864,26 @@ impl ActionExecutor {
     ) -> Result<Option<serde_json::Value>, DiscordError> {
         self.get_json_strict_until_map(path, deadline, throw_for_status)
             .await
+    }
+
+    /// Read one channel with a caller deadline and preserve Discord's
+    /// specific Missing Access response without returning its body.
+    pub async fn get_channel_json_until(
+        &self,
+        channel_id: Id<ChannelMarker>,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, ChannelReadError> {
+        self.get_json_strict_until_map(&format!("/channels/{channel_id}"), deadline, |response| {
+            if response.status == 403
+                && serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .is_ok_and(|body| body["code"].as_u64() == Some(50001))
+            {
+                ChannelReadError::MissingAccess
+            } else {
+                throw_for_status(response).into()
+            }
+        })
+        .await
     }
 
     async fn get_json_strict_until_map<E: From<DiscordError>>(
