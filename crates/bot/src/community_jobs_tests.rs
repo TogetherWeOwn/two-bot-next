@@ -758,16 +758,17 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         12,
         "one counts read + eleven roster requests"
     );
-    // A fresh executor has no in-memory cadence state: the persisted bit gates it.
+    // Recreate the executor and job state. The persisted marker gates the scan.
     let restarted = executor(&mock);
-    presence_tick(pool, &restarted, guild, &state, now + 3_600_000)
+    let restarted_state = fresh_state(enabled_gates(), 14);
+    presence_tick(pool, &restarted, guild, &restarted_state, now + 3_600_000)
         .await
         .unwrap();
     presence_tick(
         pool,
         &restarted,
         guild,
-        &state,
+        &restarted_state,
         now + BOT_FLOOR_MAX_AGE_MS as i64 - 1,
     )
     .await
@@ -777,7 +778,7 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         pool,
         &restarted,
         guild,
-        &state,
+        &restarted_state,
         now + BOT_FLOOR_MAX_AGE_MS as i64,
     )
     .await

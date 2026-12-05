@@ -18,6 +18,10 @@ on:
         description: "Full 40-hex commit on main with green ci-ok and worker check (drain: the SHA production already serves)"
         required: true
         type: string
+      staging_interactions:
+        description: Enable staging S1/S2 and their signed Discord interactions for launch proof
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -48,6 +52,7 @@ jobs:
           SHA: ${{ inputs.sha }}
           ACTION: ${{ inputs.action }}
           AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
+          STAGING_INTERACTIONS: ${{ inputs.staging_interactions }}
         shell: python3 {0}
         run: |
           import json, os, re, subprocess, sys
@@ -69,6 +74,8 @@ jobs:
 
           if action not in ("staging", "production", "drain"):
               refuse("unknown action")
+          if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":
+              refuse("staging interactions can only be enabled by the staging action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
               refuse("dispatch from protected main only")
           # A rerun would reuse this guard's verdict after CI may have changed.
@@ -156,6 +163,7 @@ jobs:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: staging
       TARGET: staging
+      STAGING_INTERACTIONS: ${{ inputs.staging_interactions }}
     defaults:
       run:
         working-directory: wrangler
@@ -169,7 +177,7 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
-      # --keep-vars: staging's operator-set pool and identity vars survive.
+      # --keep-vars preserves other operator-set staging vars.
       - name: Recheck that the admitted CI attempt is still current and green
         env:
           GH_TOKEN: ${{ github.token }}
@@ -177,6 +185,14 @@ jobs:
           CI_ATTEMPT: ${{ needs.guard.outputs.ci_attempt }}
         run: |
           set -euo pipefail
+          if [ "$STAGING_INTERACTIONS" = true ]; then
+            held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-music-production.yml/runs?per_page=100" \
+              --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id')
+            if [ -n "$held" ]; then
+              echo "::error::Previous production music dispatch may hold the shared Discord apps"
+              exit 1
+            fi
+          fi
           latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=100" \
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
@@ -188,7 +204,27 @@ jobs:
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
           test -f scripts/music-deploy.py # a SHA that predates its own verification never uploads
-          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars \
+          config=music.wrangler.toml
+          pool=0
+          if [ "$STAGING_INTERACTIONS" = true ]; then
+            test -f music-followups.wrangler.toml
+            python3 scripts/music-deploy.py qualify
+            config=music.launch.toml
+            python3 - <<'PY'
+          from pathlib import Path
+          head, staging = Path("music.wrangler.toml").read_text().split("\n[env.staging]\n")
+          section, rest = staging.split("\n[env.production]\n")
+          assert section.count("\nworkers_dev = false\n") == 1, "staging workers_dev line moved"
+          section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
+          Path("music.launch.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
+          PY
+            pool=2
+          fi
+          if [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID"
+          fi
+          npx --no-install wrangler deploy --config "$config" --env staging --keep-vars \
+            --var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
         env:
@@ -196,7 +232,10 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          python3 scripts/music-deploy.py live --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID"
+          pool=0
+          if [ "$STAGING_INTERACTIONS" = true ]; then pool=2; fi
+          python3 scripts/music-deploy.py live --env staging --sha "$SHA" \
+            --run "music staging run $GITHUB_RUN_ID" --pool "$pool"
           {
             echo "### TWO Music $ACTION"
             echo "- \`$TARGET\` serves \`$SHA\` at 100%"
@@ -265,6 +304,9 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
           pool=()
           if [ "$ACTION" = drain ]; then pool=(--var MUSIC_POOL_SIZE:0); fi
+          if [ "$ACTION" = production ] && [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID"
+          fi
           npx --no-install wrangler deploy --config music.wrangler.toml --env production \
             --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
       - name: Verify the served version

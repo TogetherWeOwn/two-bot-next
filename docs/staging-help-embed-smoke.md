@@ -124,6 +124,26 @@ Neither an offline fixture pass nor a historical run using the GitHub URL
 proves Images adoption. The synthetic read-back proves the URL field, not a
 visual render or image fetch by Discord.
 
+### Product bot callback evidence
+
+Filter the product bot's JSON logs to `msg=help_discovery_callback_accepted`
+and the full `build_sha` confirmed as serving by `/readyz`. One event counts
+one confirmed discovery page. `callback_kind=slash` identifies `/help` with
+no command selector. `callback_kind=component` identifies page navigation.
+The event records `brand_kit`, `footer_approved` and `icon_approved` from the
+sanitized outbound embed and `ack_us` from gateway receipt to callback
+confirmation. The existing callback is the only Discord request. The receipt
+contains no member or interaction IDs, tokens, cursor values or embed text.
+
+Use a window with genuine product-bot invocations and a nonzero count of
+successful discovery replies. Account for each sampled success with one event
+from the serving SHA. Both approval fields must be true on every event. Compute
+the nearest-rank p95 of `ack_us` for the slash sample and compare it with
+150,000 µs. A missing event, false approval or empty sample leaves the launch
+check open. Topic replies, recovery replies and unconfirmed sends produce no
+receipt. The event proves Discord accepted the outbound callback. The Discord
+client's display and icon fetch remain separate observations.
+
 ## CI gate and provisioning
 
 `.github/workflows/help-embed-synthetic.yml` runs only from `main`, by manual

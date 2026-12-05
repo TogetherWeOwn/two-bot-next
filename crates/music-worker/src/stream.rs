@@ -51,7 +51,12 @@ impl RangeReader for Ranges {
 }
 
 /// Runs on the blocking pool because the FLAC reader needs synchronous random access.
-pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Result<(), Failure> {
+pub fn track(
+    client: Arc<Client>,
+    track: &Track,
+    start: Duration,
+    output: Sender<Vec<u8>>,
+) -> Result<(), Failure> {
     let runtime = Handle::current();
     let playback = Arc::new(Mutex::new(Playback::new(client)));
     let maintain = async || playback.lock().await.maintain().await;
@@ -68,7 +73,7 @@ pub fn track(client: Arc<Client>, track: &Track, output: Sender<Vec<u8>>) -> Res
             bytes,
             total,
         };
-        encode(ranges, |packet| {
+        encode(ranges, start, |packet| {
             runtime.block_on(async {
                 let permit = loop {
                     maintain().await.map_err(|_| Failure::Audio)?;
@@ -105,7 +110,9 @@ async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
     for cancel in [false, true] {
         let (client, beat, ended) = fixture::playback();
         let (send, mut receive) = tokio::sync::mpsc::channel(1);
-        let done = tokio::task::spawn_blocking(move || track(client, &fixture::track(), send));
+        let done = tokio::task::spawn_blocking(move || {
+            track(client, &fixture::track(), Duration::ZERO, send)
+        });
         tokio::time::timeout(Duration::from_secs(5), beat.notified())
             .await
             .unwrap();

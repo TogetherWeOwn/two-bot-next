@@ -89,6 +89,26 @@ async fn check(docs: [Value; 5], expected: Result<(), Refusal>, reads: usize) {
 }
 
 #[tokio::test]
+async fn channel_read_distinguishes_discord_missing_access() {
+    use two_bot_discord::ChannelReadError;
+
+    for (status, code) in [(403, 50001), (403, 50013), (404, 50001), (200, 0)] {
+        let response = ScriptedResponse::json(status, json!({"code": code}));
+        let rest = MockRest::start(vec![response], ScriptedResponse::status(500)).await;
+        let result = executor(&rest)
+            .get_channel_json_until(Id::new(77), Instant::now() + Duration::from_secs(5))
+            .await;
+        match (status, code) {
+            (403, 50001) => assert!(matches!(result, Err(ChannelReadError::MissingAccess))),
+            (403, _) => assert!(matches!(result, Err(ChannelReadError::Discord(_)))),
+            (404, _) => assert!(matches!(result, Ok(None))),
+            _ => assert!(matches!(result, Ok(Some(_)))),
+        }
+        assert_eq!(rest.requests()[0].path, "/api/v10/channels/77");
+    }
+}
+
+#[tokio::test]
 async fn admits_current_staff_with_discord_overwrite_precedence() {
     let mut docs = evidence();
     docs[4]["permission_overwrites"] = json!([

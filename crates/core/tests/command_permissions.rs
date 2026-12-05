@@ -10,7 +10,8 @@ use two_bot_core::{
     SlashOutcome,
 };
 
-const GUILD: u64 = 2222;
+const GUILD: u64 = 1545644954272137297;
+const APP: u64 = 1469137636663758888;
 
 fn all_on() -> RouterGates {
     RouterGates {
@@ -106,27 +107,26 @@ fn documented_legacy_rows_equal_parity_section1() {
     // `/lockdown-preview` (48, unpublished until its publication slice),
     // in-place `/command-edit` (49), plus `/command-clone` (50), and the
     // dark private automod verdict preview `/automod-preview`
-    // (51, unpublished until its publication slice).
+    // (51, unpublished until its publication slice), and /mod-preflight (52).
     // No Next-only row appears in the legacy §1 table above;
     // the registry-equality test below covers every published builtin instead.
-    // 52 entries: 51 contiguous parity rows plus the `/lfg-edit` companion
-    // sharing LFG row 26.
-    assert_eq!(COMMAND_PERMISSIONS.len(), 52);
+    // 53 entries, including the `/lfg-edit` companion to row 26.
+    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.command)
             .collect::<HashSet<_>>()
             .len(),
-        52
+        53
     );
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.parity_row)
             .collect::<HashSet<_>>(),
-        (1..=51).collect::<HashSet<_>>(),
-        "parity rows are contiguous 1..=51"
+        (1..=52).collect::<HashSet<_>>(),
+        "parity rows are contiguous 1..=52"
     );
     for (name, parity_row, required_permissions) in
         [("command-inspect", 33, 1 << 5), ("lfg-list", 38, 1 << 33)]
@@ -239,6 +239,7 @@ fn next_only_read_permission_rows_do_not_become_mutation_policy_hooks() {
         ("moderation-recent", 47, 1_099_511_627_776),
         ("lockdown-preview", 48, 16),
         ("automod-preview", 51, 32),
+        ("mod-preflight", 52, 1_099_511_627_776),
     ] {
         let row = command_permission(name).expect("read has a permission row");
         assert_eq!(row.parity_row, number);
@@ -264,11 +265,11 @@ fn permission_table_equals_the_complete_published_registry() {
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
         .collect();
-    assert_eq!(builtins.len(), 49);
+    assert_eq!(builtins.len(), 50);
     // Routed-but-unpublished commands stay dark: adjudicated by the router
     // and permission table, absent from the publish set. The publication
     // slice removes the entry here when it ships the definition.
-    const DARK_COMMANDS: [&str; 2] = ["lockdown-preview", "automod-preview"];
+    const DARK_COMMANDS: &[&str] = two_bot_core::router::DARK_RESERVED_NAMES;
     assert_eq!(published.len(), builtins.len() + 1 - DARK_COMMANDS.len());
     for row in builtins {
         if DARK_COMMANDS.contains(&row.command) {
@@ -304,7 +305,8 @@ fn permission_table_equals_the_complete_published_registry() {
 
 #[test]
 fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handler() {
-    let router = InteractionRouter::new(all_on());
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(APP);
     for row in COMMAND_PERMISSIONS
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
@@ -361,7 +363,8 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
 
 #[test]
 fn every_routed_builtin_name_has_a_permission_row() {
-    let router = InteractionRouter::new(all_on());
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(APP);
     let published = router.publish_set(&[]).unwrap();
     let mut universe: HashSet<&str> = published
         .iter()
@@ -405,7 +408,7 @@ fn every_routed_builtin_name_has_a_permission_row() {
             other => panic!("{name} is published or retained but does not route: {other:?}"),
         }
     }
-    assert_eq!(routed, 49, "every retained builtin routes");
+    assert_eq!(routed, 50, "every retained builtin routes");
 }
 
 #[test]

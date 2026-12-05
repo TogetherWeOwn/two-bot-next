@@ -5,20 +5,23 @@ export const PLAY_ROUTE = "/internal/session/play";
 export const PLAY_WINDOW_MS = 50_000;
 export const SESSION_ROUTE = "/internal/session/control";
 export const SESSION_WINDOW_MS = 10_000;
-const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle"] as const;
+const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle", "previous"] as const;
 export type PlayerCommand =
   | { action: typeof SIMPLE_ACTIONS[number] | "status" }
   | { action: "remove"; from: number }
   | { action: "move"; from: number; to: number }
+  | { action: "seek"; seconds: number }
   | { action: "loop"; mode: "off" | "track" | "queue" };
 
 export function playerCommand(action: unknown, fields: Record<string, unknown>): PlayerCommand | undefined {
-  const { from, to, mode } = fields;
+  const { from, to, mode, seconds } = fields;
   const count = Object.keys(fields).length;
   const position = (value: unknown): value is number =>
     typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100;
   if (action === "remove" && count === 1 && position(from)) return { action, from };
   if (action === "move" && count === 2 && position(from) && position(to)) return { action, from, to };
+  if (action === "seek" && count === 1 && typeof seconds === "number"
+    && Number.isInteger(seconds) && seconds >= 0 && seconds <= 1200) return { action, seconds };
   if (action === "loop" && count === 1 && (mode === "off" || mode === "track" || mode === "queue")) return { action, mode };
   const simple = SIMPLE_ACTIONS.find((name) => name === action);
   if (count === 0 && simple) return { action: simple };
@@ -75,7 +78,7 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
 }
 
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "favorites-for" | "confirm", payload: object,
+  secret: string, route: "channel-members" | "favorites-for" | "confirm" | "favorite", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);

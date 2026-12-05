@@ -191,7 +191,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     config: Arc<CardConfig>,
     client: Arc<Client>,
     view: impl Fn() -> Option<View>,
-    send: impl Fn(Value) -> F,
+    send: impl Fn(Value, u64, u64) -> F,
 ) {
     let mut posted = None;
     let mut metadata = Value::Null;
@@ -227,7 +227,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 let now = Instant::now().into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let update = payload(&config, &current, &metadata, accent, revision, create);
-                let delivery = send(update).await;
+                let delivery = send(update, revision, current.play).await;
                 if current.terminal {
                     return;
                 }
@@ -283,7 +283,7 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
                 }),
             })
         },
-        |body| {
+        |body, _, _| {
             sent.borrow_mut().push(body);
             std::future::ready(Delivery::Delivered)
         },
